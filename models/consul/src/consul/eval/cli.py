@@ -71,6 +71,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--thinking", choices=["on", "off"])
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="tasks asked at once; match the server's parallel slots (llama-server -np)",
+    )
+    parser.add_argument(
         "--no-persona",
         action="store_true",
         help="turn off the Consul harness's persona slot (eval H2's second arm)",
@@ -159,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         context_tier=args.context_tier,
         context_tokens=CONTEXT_TIERS[args.context_tier],
         overlap=overlap,
+        workers=max(1, args.workers),
     )
     if imperium_settings is not None:
         report["imperium"] = imperium_settings
