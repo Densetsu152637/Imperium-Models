@@ -164,6 +164,10 @@ def test_failed_runs_land_in_tasks_failed():
         overlap={"ok": True},
     )
     assert report["tasks_failed"] == 2
+    assert report["tasks_completed"] == 1
+    # The completed task is the reference critique, so it scores perfectly on its own.
+    assert report["metrics_completed"]["format"]["score"] == 1.0
+    assert report["metrics"]["format"]["score"] < 1.0
     assert runs_by_exit_reason(records) == {"completed": 1, "max_steps": 1, "no_json": 1}
 
 
@@ -204,3 +208,11 @@ def test_settings_record_has_what_a_rerun_needs():
 def test_parse_result_keeps_the_record_fields():
     text, record = parse_result("t", 0, _out("hello"))
     assert text == "hello" and isinstance(record, RunRecord) and record.completion_tokens == 30
+
+
+def test_no_persona_needs_a_harness(monkeypatch):
+    monkeypatch.setattr(cli, "load_tasks", lambda path: [make_task(1, held=True)])
+    monkeypatch.setattr(cli, "overlap_report", lambda *a: {"ok": True})
+    args = ["--backend", "imperium", "--imperium", "imperium", "--no-persona"]
+    assert cli.main(args) == 2
+    assert cli.main(["--no-persona"]) == 2
