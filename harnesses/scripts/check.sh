@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RATIO="${RATIO:-ratio}"
-DRAFT="0.21"
+DRAFT="0.23"
 
 version="$("$RATIO" --version)"
 echo "$version"

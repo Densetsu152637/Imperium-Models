@@ -27,8 +27,9 @@ pub const IMPASSE_AFTER = 3
 /// parallel reads, and Ratio's `abort` cancellation class).
 pub const READ_ONLY = ["read_file", "grep", "glob", "list_dir", "web_search", "web_fetch", "tool_search"]
 
-/// Emperor's role text, frozen per version and handed to Princeps with its hash. Put into the
-/// main conversation as a harness notice at the start of each turn (see `turn`).
+/// Emperor's role text, frozen per version and handed to Princeps with its hash. The host appends
+/// it to the engine's own system prompt for the main conversation (`system_append`, Ratio
+/// v0.3.0), so the engine's policy, memory and skills layers stay.
 pub const ROLE = """
   You are Emperor, the root agent. Work in this order.
   1. Goals. State the goals of the request, each with a check that can be verified (a command, a
@@ -151,11 +152,11 @@ pub harness turn(turn: Turn) -> Reply
   with {
     context: main,
     sampling: { temperature: 0.0, top_p: 0.95 },
+    system_append: prompt { system ROLE },
   }
 {
   let conv = context.main()
   context.append_turn(conv, turn)
-  context.notice(conv, ROLE)
   let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
   let max_steps = session.info().max_steps
   var steps = 0
