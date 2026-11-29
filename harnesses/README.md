@@ -8,18 +8,27 @@ Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over on
 | `emperor` | `main.ratio` | The root loop: `std:default` plus the design's seven steps. Consul gates every plan change, long briefs are refused, subagent reports go to Consul, and an impasse rule fires after repeated failures |
 
 **Status:**
-- Both packages pass `ratio check` with no errors and no warnings, against Ratio main `e451ca0` (spec draft 0.20, pinned in `RATIO_REV`).
-- Running the harnesses waits for Imperium's RatioHost (stage 13) and Ratio's language-ready notice.
-- The `test` blocks run then, under `imperium harness test`. Some are pure; the rest use the scripted host and the fixtures in `consul.fixtures/`.
+- Both packages pass `ratio check` with no errors and no warnings, against Ratio main `fccb7de` (spec draft 0.21, stage 12, pinned in `RATIO_REV`).
+- **Consul runs.** The Rust driver in `driver/` runs Consul on Ratio's scripted host, and 13 tests pass. They cover the clean-plan accept, each method running in its own frame, the persona slot, a planted finding, an invented citation being dropped, a blank finding being dropped, grounding at the claim, a claim its own source refutes, recomputed arithmetic, failed methods, delta rounds, and an H2 reply that validates against `consul/schema.py`.
+- **Emperor's plan gate runs.** Its decisions are pure, and 13 gate cases pass.
+- **Emperor's loop does not run yet.** It needs conversation `model.chat` and `model.loop`, which arrive with RatioHost (stage 13). So does running anything inside Imperium.
+- **The `test` blocks are not run yet.** They wait for a Ratio test runner. The driver covers the same behaviours now.
 
 ## Checking
 
 ```bash
 cargo install --git https://github.com/Densetsu152637/Ratio --rev "$(cat harnesses/RATIO_REV)" ratio-cli
-bash harnesses/scripts/check.sh
+bash harnesses/scripts/check.sh     # ratio check, then the driver's scripted-host tests
 ```
 
-CI runs the same check (`checks (harnesses)` in `.github/workflows/checks.yml`).
+CI runs the same steps in `checks (harnesses)` (`.github/workflows/checks.yml`).
+
+**How the driver works.**
+- `driver/drive/main.ratio` holds scenario functions that call Consul with fixed inputs.
+- `driver/tests/*.rs` run each scenario on Ratio's `ScriptedHost`, then check what it returns and the system prompt of every model call.
+- The host answers model calls in the order they are made. That order follows Ratio's deterministic scheduler, so every test first asserts the order it relies on. A change in Ratio's scheduling then fails loudly instead of misrouting replies.
+
+**Emperor's role text.** Ratio's recipe was `system: context.system_default()` plus ROLE, but its checker refuses it: an entry's declared configuration must be effect-free, and `context.system_default()` is an engine read. This has been reported to the Ratio session. Until it is resolved, ROLE stays a per-turn harness notice.
 
 ## Consul's methods
 

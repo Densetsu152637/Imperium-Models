@@ -1,0 +1,12 @@
+[package]
+name = "harness-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Runs the Emperor and Consul Ratio harnesses against Ratio's scripted host"
+
+[workspace]
+
+[dependencies]
+serde_json = "1"
+ratio = { package = "ratio-lang", git = "https://github.com/Densetsu152637/Ratio", rev = "fccb7de73040d59c298374b59ef88281d74e22f6" }
