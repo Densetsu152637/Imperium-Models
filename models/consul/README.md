@@ -124,6 +124,38 @@ one of the defect's keywords; critiques that word a defect very differently are 
 recall is a lower bound. The eval refuses to run if the held-out tasks overlap the training
 tasks.
 
+### Through Imperium (R5 eval H2)
+
+`--backend imperium` asks Consul through Imperium's headless agent loop (`imperium run --headless
+--json`) instead of calling the endpoint directly, so the result counts for the harness, not just
+the weights.
+
+```bash
+uv run data heldout --count 240
+uv run eval --backend imperium --imperium <path to imperium> --root-model http://127.0.0.1:8080/v1 \
+  --model llamacpp:<served name> [--harness consul] [--no-persona] --output runs/h2.json
+```
+
+- **Labels.** Without `--harness` the stock loop runs with `CONSUL_SYSTEM` as a prompt overlay:
+  the report's `backend` is `imperium-overlay`, which measures the prompt. With `--harness consul`
+  (the Ratio harness in `harnesses/consul`, once Imperium runs Ratio) it is
+  `imperium-harness:consul`. The two are never pooled.
+- **Plan only.** Every run is in `plan` permission mode, where Imperium refuses edits, commands
+  and any tool that would ask; no other mode is accepted, and `extra_args` may not change it (the
+  user's sandbox-only rule for headless runs). Each task runs in an empty scratch workspace,
+  passed as a task file (`id`, `prompt`, `persona`) so no command line grows too long.
+- **Failures.** A run with a nonzero exit, an exit reason other than `completed`, an `error`, an
+  empty reply, unreadable output, a timeout, or an executable that will not start is counted in
+  `tasks_failed`, never scored as an answer, and the eval exits 1.
+- **Report fields.** `imperium` holds the settings that reproduce the run: every
+  `ImperiumSettings` field, the backend label, the executable's path and `--version`,
+  `overlay_sha256` (the overlay's hash, or null with a harness), and the held-out file and its
+  sha256 (the set is seeded). `runs` lists, per task: `task_id`, `exit_code`, `exit_reason`,
+  `prompt_hash`, `engine` (Imperium's version and commit), `prompt_tokens`, `completion_tokens`
+  and `error`. `runs_by_exit_reason` counts them.
+- `--dry-run` with `--backend imperium` is refused: the dry run replays reference critiques and
+  never calls Imperium.
+
 ## Licence
 
 [Apache-2.0](LICENSE)
