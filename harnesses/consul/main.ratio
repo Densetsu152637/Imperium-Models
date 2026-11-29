@@ -131,8 +131,13 @@ pub harness consul(
   eval.metric("consul_methods", math.to_float(list.len(methods)))
   eval.metric("consul_findings", math.to_float(list.len(findings)))
   {
-    verdict: verdict(findings),
-    summary: summary(kind, findings, methods),
+    // An incomplete critique never accepts: a review whose methods failed did not happen.
+    verdict: if list.is_empty(failed) { verdict(findings) } else { Verdict.revise },
+    summary: if list.is_empty(failed) {
+      summary(kind, findings, methods)
+    } else {
+      "Incomplete: {list.len(failed)} of {list.len(methods)} methods failed; this is not a review."
+    },
     findings: findings,
     resolved: resolved,
     methods: methods,

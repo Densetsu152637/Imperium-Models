@@ -64,7 +64,7 @@ fn a_clean_plan_is_accepted_by_seven_separate_methods() {
 }
 
 #[test]
-fn every_method_runs_in_its_own_frame_with_only_its_own_question() {
+fn each_method_prompt_holds_only_its_own_question() {
     let ran = run("clean_plan", &clean_plan_replies());
     for s in &ran.systems {
         let others = ["small enough to check", "what defeats", "does a rule actually license"];
@@ -90,7 +90,9 @@ fn a_planted_finding_reaches_the_critique_with_its_method() {
         "basis": "check", "fix_or_check": "Freeze writes or dual-write first."}]}"#;
     let mut replies = clean_plan_replies();
     replies[2] = planted; // warrant
-    let c = run("clean_plan", &replies).json();
+    let ran = run("clean_plan", &replies);
+    assert_eq!(order(&ran), PLAN_ORDER);
+    let c = ran.json();
     assert_eq!(c["verdict"], "revise");
     let f = &findings(&c)[0];
     assert_eq!((f["id"].as_str(), f["method"].as_str()), (Some("f1"), Some("warrant")));
@@ -103,8 +105,11 @@ fn a_citation_the_model_invents_is_dropped_and_its_finding_becomes_judgement() {
         "fix_or_check": "Time the restore.", "sources": ["https://invented.example/x"]}]}"#;
     let mut replies = clean_plan_replies();
     replies[3] = invented; // defeaters
-    let c = run("clean_plan", &replies).json();
+    let ran = run("clean_plan", &replies);
+    assert_eq!(order(&ran), PLAN_ORDER);
+    let c = ran.json();
     let f = &findings(&c)[0];
+    assert_eq!(f["method"], "defeaters");
     assert_eq!(f["sources"], serde_json::json!([]));
     assert_eq!(f["basis"], "judgement");
     assert_eq!(c["verdict"], "accept", "an improvement never blocks");
@@ -116,7 +121,9 @@ fn a_blank_finding_is_dropped() {
         "impact": "Something.", "confidence": "high", "basis": "check", "fix_or_check": "x"}]}"#;
     let mut replies = clean_plan_replies();
     replies[0] = blank;
-    let c = run("clean_plan", &replies).json();
+    let ran = run("clean_plan", &replies);
+    assert_eq!(order(&ran), PLAN_ORDER);
+    let c = ran.json();
     assert!(findings(&c).is_empty());
     assert_eq!(c["verdict"], "accept");
 }
@@ -168,6 +175,8 @@ fn a_failing_method_is_listed_and_never_passes_as_an_accept() {
     let c = ran.json();
     assert_eq!(c["failed"].as_array().unwrap().len(), 7, "{c}");
     assert!(findings(&c).is_empty());
+    assert_ne!(c["verdict"], "accept", "an incomplete review never accepts");
+    assert!(c["summary"].as_str().unwrap().starts_with("Incomplete"), "{c}");
     // The critique is incomplete: the H2 entry raises on it and Emperor treats it as open,
     // whatever its verdict field says.
 }
@@ -200,6 +209,7 @@ fn a_delta_review_ignores_a_resolved_id_the_prior_never_had() {
 fn the_h2_reply_validates_against_the_scorers_schema() {
     let claims = r#"{"claims": []}"#;
     let ran = run("h2_message", &[claims, EMPTY, EMPTY, EMPTY]);
+    assert_eq!(order(&ran), ["grounding", "warrant", "coherence", "defeaters"]);
     let c = ran.json();
     assert_eq!(c["verdict"], "accept");
     let consul = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/consul");

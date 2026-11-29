@@ -28,6 +28,13 @@ fn the_worker_harnesses_decide_as_designed() {
         "quaestor: a final answer with separators is read",
         "quaestor: a bold final answer is read",
         "quaestor: no final answer reads as none",
+        "quaestor: 10/3 = 3.3 holds at its stated precision",
+        "quaestor: 2,000,000 + 1,000 = 2,000,000 does not hold",
+        "quaestor: 100/3 = 33.33 holds",
+        "quaestor: the final answer is the last step's result",
+        "quaestor: a final answer that no step computes is not ok",
+        "quaestor: with no steps the answer is not computed",
+        "apparitor: JSON followed by prose fails a json contract",
     ];
     let ran = run("worker_cases", &[]);
     let text = ran.outcome.unwrap_or_else(|e| panic!("raised: {e}"));

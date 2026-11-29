@@ -53,7 +53,9 @@ pub fn output_ok(format: Format, reply: Untrusted<Str>) -> Bool {
     text => not text.is_empty(r),
     json => {
       let body = re.replace_all(r"^```(json)?\s*|\s*```$", r, "")
-      (text.starts_with(body, r"{") or text.starts_with(body, "[")) and text.extract_json(body) != none
+      let whole = (text.starts_with(body, r"{") and text.ends_with(body, r"}"))
+        or (text.starts_with(body, "[") and text.ends_with(body, "]"))
+      whole and text.extract_json(body) != none
     },
     lines => not text.is_empty(r) and not text.contains(r, "```"),
   }
@@ -65,7 +67,10 @@ pub fn allowed(name: Untrusted<Str>, named: [Untrusted<Str>]) -> Bool {
 }
 
 /// Calls are dispatched only when the brief names their tool; every other call is refused, so
-/// the model's choice never widens what the brief allowed.
+/// the model's choice never widens what the brief allowed. (`model.chat` still offers the frame's
+/// tools: narrowing the offer needs trusted tool names, and the brief's are untrusted, so the
+/// refusal is the enforcement.) Keeping to the brief's steps is the model's, checked by Consul's
+/// review of the report; `orders.steps` is recorded as a metric.
 @task @allow(model_guard)
 pub harness task(task: TaskInput) -> Report
   with { context: main }
@@ -91,6 +96,7 @@ pub harness task(task: TaskInput) -> Report
     if list.is_empty(reply.tool_calls) {
       if output_ok(o.format, reply.text) {
         eval.metric("apparitor_refused_calls", math.to_float(refused))
+        eval.metric("apparitor_brief_steps", math.to_float(o.steps))
         break { text: reply.text, ok: true }
       }
       if retried {
