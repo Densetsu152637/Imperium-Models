@@ -151,6 +151,7 @@ pub fn worker_cases() -> [Bool] {
     not q.answer_computed(400.0, []),
     // Apparitor: trailing prose after JSON fails a json contract 27
     not output_ok(orders.format, r"""{"ok": true} and that is all"""),
+    not output_ok(orders.format, r"""{"a": 1} prose {"b": 2}"""),
   ]
 }
 
