@@ -28,6 +28,8 @@ def run_task(
         text = answer(task)
     except ModelError as error:
         return score_critique(task, None), str(error)
+    except Exception as error:  # noqa: BLE001 - one task's fault must not lose the others
+        return score_critique(task, None), f"{type(error).__name__}: {error}"
     try:
         critique = extract_answer(text)
     except CritiqueParseError:
