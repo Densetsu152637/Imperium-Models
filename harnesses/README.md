@@ -12,7 +12,7 @@ Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over on
 
 **Status:**
 - All six packages (the five harnesses and the driver's scenarios) pass `ratio check` with no errors and no warnings, against Ratio v0.3.0 (`8573803`, spec draft 0.23, stage 12, pinned in `RATIO_REV`).
-- **Consul runs.** The Rust driver in `driver/` runs Consul on Ratio's scripted host, and 13 tests pass. They cover the clean-plan accept, each method running in its own frame, the persona slot, a planted finding, an invented citation being dropped, a blank finding being dropped, grounding at the claim, a claim its own source refutes, recomputed arithmetic, failed methods, delta rounds, and an H2 reply that validates against `consul/schema.py`.
+- **Consul runs.** The Rust driver in `driver/` runs Consul on Ratio's scripted host, and 16 tests pass. They cover the `critic` adapter (passing, blocking, incomplete), and the clean-plan accept, each method running in its own frame, the persona slot, a planted finding, an invented citation being dropped, a blank finding being dropped, grounding at the claim, a claim its own source refutes, recomputed arithmetic, failed methods, delta rounds, and an H2 reply that validates against `consul/schema.py`.
 - **Emperor's plan gate runs.** Its decisions are pure, and 13 gate cases pass.
 - **The worker harnesses' decisions run.** 28 cases pass for Aedile, Apparitor and Quaestor. Their design is Imperium-Research `docs/emperor-consul-harnesses/worker-harnesses.md`. These cases found a real bug: `re.replace` replaces only the first match, so a bold `**Final answer:**` was missed. Quaestor and Apparitor now use `re.replace_all`.
 - **The loops do not run yet.** Emperor's and the workers' loops need conversation `model.chat` and `model.loop`, which arrive with RatioHost (stage 13). So does running anything inside Imperium.
@@ -31,6 +31,14 @@ CI runs the same steps in `checks (harnesses)` (`.github/workflows/checks.yml`).
 - `driver/drive/main.ratio` holds scenario functions that call Consul with fixed inputs.
 - `driver/tests/*.rs` run each scenario on Ratio's `ScriptedHost`, then check what it returns and the system prompt of every model call.
 - The host answers model calls in the order they are made. That order follows Ratio's deterministic scheduler, so every test that routes replies by position asserts that order first, so a change in Ratio's scheduling fails loudly instead of misrouting replies.
+
+**Consul as `std:consul_escalation`'s critic.** That package takes its critic from a setting, which was the user's choice. `user:consul.critic` is the adapter it loads, with type `harness(Untrusted<Str>, Untrusted<Str>, Str) -> Untrusted<Critique>`: the work, the goals and the kind (`"result"` or `"plan"`), returning Ratio's `Critique`. The mapping:
+- an acceptance-changing finding with high confidence is a `blocker`;
+- any other acceptance-changing finding is `major`;
+- the rest are `minor`;
+- the review passes only when it is complete, accepts, and has nothing above `minor`.
+
+Consul's own alias for its critique type is now `Review`, so it no longer shadows Ratio's `Critique`.
 
 **Role text.** Emperor and the three workers set `system_append: prompt { system ROLE }` (Ratio v0.3.0). The host keeps the engine's own system prompt, with its policy, memory and skills layers, and appends the role text after it. That replaces the earlier per-turn notice.
 

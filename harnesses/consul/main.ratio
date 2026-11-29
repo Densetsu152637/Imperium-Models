@@ -17,7 +17,7 @@ import "./review.ratio" {
 import "./methods.ratio" as m
 
 /// Re-exports for packages that call Consul (imports are never re-exported).
-pub type Critique = ConsulCritique
+pub type Review = ConsulCritique
 pub type Kind = ArtifactKind
 pub type CriticFinding = Finding
 pub type CriticMethod = Method
@@ -143,6 +143,38 @@ pub harness consul(
     methods: methods,
     failed: failed,
     round: round,
+  }
+}
+
+/// Consul as the critic `std:consul_escalation` takes from its `critic` setting
+/// (`[harness.settings."std:consul_escalation"] critic = "user:consul.critic"`). The type is the
+/// one the package expects: `harness(Untrusted<Str>, Untrusted<Str>, Str) -> Untrusted<Critique>`,
+/// that is the work, the goals and the review kind (`"result"` or `"plan"`), giving Ratio's
+/// `Critique` shape (`think.critique`'s). A review with failed methods never passes.
+pub harness critic(work: Untrusted<Str>, goals: Untrusted<Str>, kind: Str) -> Untrusted<Critique>
+  with { context: none, title: "consul: critic" }
+{
+  let artifact_kind = if kind == "plan" { ArtifactKind.plan } else { ArtifactKind.report }
+  let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
+  let c = consul(work, artifact_kind, goals) with { budget: review_budget(window) }
+  let issues = list.map(c.findings, |f| issue_of(f))
+  let failed_note = if list.is_empty(c.failed) { "" } else { " Incomplete: some methods failed." }
+  {
+    pass: list.is_empty(c.failed) and c.verdict is accept and not list.any(issues, |i| not (i.severity is minor)),
+    issues: issues,
+    summary: "{c.summary}{failed_note}",
+  }
+}
+
+/// A finding as one of Ratio's `Issue`s: acceptance-changing with high confidence is a blocker,
+/// other acceptance-changing findings are major, the rest minor. (`Severity` here is Consul's, so
+/// Ratio's is reached through the field's expected type.)
+fn issue_of(f: Finding) -> Untrusted<Issue> {
+  {
+    severity: if f.severity is acceptance_changing { if f.confidence is high { blocker } else { major } } else { minor },
+    location: f.location,
+    problem: f.impact,
+    fix: f.fix_or_check,
   }
 }
 
