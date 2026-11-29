@@ -584,14 +584,24 @@ impl HybridSession {
             parts.push(s);
         }
         if j > have {
+            // One shape whatever the prefix length: the encoder runs over the rest of the
+            // block's L - 1 positions, padded, and the states from `j` on are zeroed. It is
+            // causal, so the padding leaves the states before `j` as they are; a shape per
+            // length would compile its kernels anew inside a block's decode.
+            let n = l - 1 - have;
             let saved: Vec<LayerSnapshot> = self.encoder.iter().map(LayerCache::snapshot).collect();
-            let x = model.embed(ids_tensor(&fixed[have..], &self.device));
-            parts.push(model.encoder().forward(x, Some(&mut self.encoder)));
+            let mut ids = fixed[have..].to_vec();
+            ids.resize(n, 0);
+            let x = model.embed(ids_tensor(&ids, &self.device));
+            let states = model.encoder().forward(x, Some(&mut self.encoder));
             for (c, s) in self.encoder.iter_mut().zip(&saved) {
                 c.restore(s);
             }
-        }
-        if j < l - 1 {
+            let keep: Vec<f32> = (0..n).map(|i| if have + i < j { 1.0 } else { 0.0 }).collect();
+            let keep = Tensor::<3>::from_data(TensorData::new(keep, [1, n, 1]), &self.device)
+                .cast(states.dtype());
+            parts.push(states * keep);
+        } else if j < l - 1 {
             parts.push(Tensor::zeros([1, l - 1 - j, d], &self.device));
         }
         Tensor::cat(parts, 1)
