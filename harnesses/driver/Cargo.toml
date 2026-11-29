@@ -9,4 +9,4 @@ description = "Runs the Emperor and Consul Ratio harnesses against Ratio's scrip
 
 [dependencies]
 serde_json = "1"
-ratio = { package = "ratio-lang", git = "https://github.com/Densetsu152637/Ratio", rev = "fccb7de73040d59c298374b59ef88281d74e22f6" }
+ratio = { package = "ratio-lang", git = "https://github.com/Densetsu152637/Ratio", rev = "857380353a15bb664e9b8c57f5f30831abe1b36c" }
