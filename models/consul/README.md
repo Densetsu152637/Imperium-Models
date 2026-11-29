@@ -156,6 +156,9 @@ uv run eval --backend imperium --imperium <path to imperium> --root-model http:/
   the `tasks_completed` tasks only, so a failed run does not read as a missed defect; the gates
   are judged on `metrics`, over all tasks.
 - `--no-persona` needs `--harness`: the overlay has no persona slot, so it is refused there.
+- `--workers N` asks N tasks at once (the report records `workers`); keep N at most the server's
+  `-np` slots, since a queued request's wait counts against its timeout. Results, `tasks` and
+  `runs` keep the task order whatever the worker count, and a task that crashes fails alone.
 - `--dry-run` with `--backend imperium` is refused: the dry run replays reference critiques and
   never calls Imperium.
 
