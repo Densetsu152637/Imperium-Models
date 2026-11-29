@@ -101,10 +101,12 @@ def run_suite(
     context_tokens: int,
     overlap: dict | None,
 ) -> dict:
-    scores, entries = [], []
+    scores, entries, completed = [], [], []
     for task in tasks:
         score, error = run_task(task, answer)
         scores.append(score)
+        if error is None:
+            completed.append(score)
         entries.append({"id": task.id, "class": task.task_class, "error": error, **score.to_dict()})
     return {
         "schema_version": SCHEMA_VERSION,
@@ -122,5 +124,9 @@ def run_suite(
         "tasks_failed": sum(1 for e in entries if e["error"]),
         "overflows": 0,
         "metrics": aggregate(scores),
+        # The same metrics over the tasks that completed: a failed run scores as a miss above,
+        # which mixes harness or engine failures into recall. Gates read `metrics`.
+        "tasks_completed": len(completed),
+        "metrics_completed": aggregate(completed),
         "tasks": entries,
     }
