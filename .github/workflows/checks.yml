@@ -28,3 +28,21 @@ jobs:
       - name: Project checks
         shell: bash
         run: bash models/${{ matrix.model }}/scripts/check.sh
+  harnesses:
+    # The Emperor and Consul harnesses: Ratio's static checker at the pinned Ratio commit.
+    name: checks (harnesses)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build ratio at the pinned commit
+        shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 install --locked --git https://github.com/Densetsu152637/Ratio \
+            --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
+      - name: Harness checks
+        shell: bash
+        run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh

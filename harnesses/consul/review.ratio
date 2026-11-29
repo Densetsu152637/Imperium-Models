@@ -1,0 +1,353 @@
+// Consul's types, its deterministic triage and its merge step. Nothing in this file calls a model
+// or a tool, so all of it is pure and testable without a host.
+//
+// The result shape is the critique format of Imperium-Models `models/consul/src/consul/schema.py`
+// (CRITIQUE_SCHEMA): the H2 scorer reads Consul's replies with it, so a field renamed here must be
+// renamed there too.
+
+/// What Consul reviews.
+pub enum ArtifactKind { plan, diff, report }
+
+/// Whether a finding changes whether the artifact is accepted.
+pub enum Severity { acceptance_changing, improvement, out_of_scope }
+
+pub enum Confidence { high, medium, low }
+
+/// What a finding rests on: `check`, reasoned from the artifact or a tool result; `source`, a
+/// provided source; `judgement`, opinion with neither behind it.
+pub enum Basis { check, source, judgement }
+
+pub enum Verdict { accept, revise, reject }
+
+/// Consul's critique methods (design.md, "Methods and their sources").
+pub enum Method {
+  critical_questions,
+  warrant,
+  defeaters,
+  counter_model,
+  reproduce,
+  grounding,
+  rivals,
+  coherence,
+  granularity,
+  precedent,
+  delta,
+}
+
+/// A finding as a method's model pass writes it. The method and the id are added by the harness.
+pub type RawFinding = {
+  severity: Severity,
+  location: Str "Where: 'Step 4', 'orders.py:L13', 'Claim 2', 'Acceptance'",
+  impact: Str "What goes wrong if this stands",
+  confidence: Confidence,
+  basis: Basis,
+  fix_or_check: Str "The smallest fix or check that would settle it",
+  sources?: [Str] "URLs from the provided sources that support the finding",
+}
+
+/// What a model-pass method returns.
+pub type MethodFindings = { findings: [RawFinding] }
+
+/// One finding in Consul's critique.
+pub type Finding = {
+  id: Str,
+  method: Method,
+  severity: Severity,
+  location: Untrusted<Str>,
+  impact: Untrusted<Str>,
+  confidence: Confidence,
+  basis: Basis,
+  fix_or_check: Untrusted<Str>,
+  sources: [Untrusted<Str>],
+}
+
+/// Consul's critique: the shape of CRITIQUE_SCHEMA, plus the methods that ran, the methods that
+/// failed (a critique with a failed method is incomplete and never accepts) and the review round
+/// (1 for a first review, then one more per delta review).
+pub type ConsulCritique = {
+  verdict: Verdict,
+  summary: Str,
+  findings: [Finding],
+  resolved: [Untrusted<Str>],
+  methods: [Method],
+  failed: [Method],
+  round: Int,
+}
+
+/// The most findings a critique keeps (schema.py MAX_FINDINGS).
+pub const MAX_FINDINGS = 12
+
+/// Above this many characters the debate of rival hypotheses is skipped: it costs four model
+/// calls, and on a long artifact the cheaper methods already have more to say.
+pub const RIVALS_MAX_CHARS = 12000
+
+/// Cheap features of an artifact, read without a model call.
+pub type Features = {
+  chars: Int,
+  urls: Int,
+  commands: Int,
+  numbers: Int,
+}
+
+pub const URL_PATTERN = r"https?://[^\s)\]>`'\x22]+"
+const COMMAND_PATTERN = r"`[^`\n]+`"
+const NUMBER_PATTERN = r"\b\d+(\.\d+)?(\s*(ms|s|x|MB|GB|rows|requests|documents)\b|%)"
+
+pub fn features(artifact: Untrusted<Str>) -> Features {
+  {
+    chars: text.len(artifact),
+    urls: list.len(re.find_all(URL_PATTERN, artifact)),
+    commands: list.len(re.find_all(COMMAND_PATTERN, artifact)),
+    numbers: list.len(re.find_all(NUMBER_PATTERN, artifact)),
+  }
+}
+
+/// What the frame can do, read once by the caller (`tools.has` is an engine read).
+pub type Abilities = { commands: Bool, web: Bool, files: Bool }
+
+/// Triage: the method set for an artifact, chosen deterministically (design.md, flow step 1).
+pub fn triage(kind: ArtifactKind, f: Features, has_prior: Bool, can: Abilities) -> [Method] {
+  let base: [Method] = match kind {
+    plan => [
+      Method.granularity,
+      Method.critical_questions,
+      Method.warrant,
+      Method.defeaters,
+      Method.counter_model,
+      Method.grounding,
+      Method.rivals,
+      Method.precedent,
+    ],
+    diff => [Method.grounding, Method.reproduce, Method.counter_model, Method.defeaters],
+    report => [
+      Method.grounding,
+      Method.reproduce,
+      Method.warrant,
+      Method.coherence,
+      Method.defeaters,
+    ],
+  }
+  let kept = list.filter(base, |m| keep(m, f, can))
+  if has_prior { list.push(kept, Method.delta) } else { kept }
+}
+
+fn keep(m: Method, f: Features, can: Abilities) -> Bool {
+  match m {
+    // Precedent needs the web; without it the method is skipped with a log line by the caller.
+    precedent => can.web,
+    // Reproduce needs numbers to recompute (re-running commands waits for a sandbox).
+    reproduce => f.numbers > 0,
+    rivals => f.chars <= RIVALS_MAX_CHARS,
+    _ => true,
+  }
+}
+
+/// Why each method in `all` but not in `chosen` was left out, for the run's log and metrics.
+pub fn skipped(kind: ArtifactKind, chosen: [Method], f: Features, can: Abilities) -> [Str] {
+  let all = triage(kind, f, false, { commands: true, web: true, files: true })
+  let wide = list.filter(all, |m| not list.contains(chosen, m))
+  list.map(wide, |m| {
+    let why = match m {
+      precedent => "no web search in this frame, or a headless run",
+      reproduce => "no numbers to recompute",
+      rivals => "artifact longer than {RIVALS_MAX_CHARS} characters",
+      _ => "not chosen",
+    }
+    "{method_name(m)}: {why}"
+  })
+}
+
+pub fn kind_name(k: ArtifactKind) -> Str {
+  match k {
+    plan => "plan",
+    diff => "diff",
+    report => "report",
+  }
+}
+
+pub fn method_name(m: Method) -> Str {
+  match m {
+    critical_questions => "critical questions by scheme",
+    warrant => "warrant check",
+    defeaters => "defeater search",
+    counter_model => "counter-model",
+    reproduce => "reproduce",
+    grounding => "grounding check",
+    rivals => "rival hypotheses",
+    coherence => "coherence is not truth",
+    granularity => "granularity and order",
+    precedent => "precedent",
+    delta => "delta review",
+  }
+}
+
+fn severity_rank(s: Severity) -> Int {
+  match s {
+    acceptance_changing => 0,
+    improvement => 1,
+    out_of_scope => 2,
+  }
+}
+
+fn confidence_rank(c: Confidence) -> Int {
+  match c {
+    high => 0,
+    medium => 1,
+    low => 2,
+  }
+}
+
+/// Two findings are the same when they point at the same place and say nearly the same thing.
+pub fn same_finding(a: Finding, b: Finding) -> Bool {
+  same(a, b)
+}
+
+fn same(a: Finding, b: Finding) -> Bool {
+  text.lower(text.trim(a.location)) == text.lower(text.trim(b.location))
+    and text.similarity(a.impact, b.impact) >= 0.8
+}
+
+/// Merge (design.md, flow step 3): duplicates are dropped, keeping the more serious and more
+/// certain copy; findings are ranked by impact and numbered: f1, f2, ... in a first review, and
+/// r2f1, r2f2, ... in round 2, so a delta review's ids never collide with the ids it resolves. A
+/// finding citing a source but left with none is labelled judgement.
+pub fn merge(found: [Finding], round: Int = 1) -> [Finding] {
+  let prefix = if round <= 1 { "f" } else { "r{round}f" }
+  let ranked = list.sort_by(found, |x| severity_rank(x.severity) * 10 + confidence_rank(x.confidence))
+  let unique = list.fold(ranked, [], |acc: [Finding], x| {
+    if list.any(acc, |y| same(x, y)) { acc } else { list.push(acc, x) }
+  })
+  let kept = list.take(unique, MAX_FINDINGS)
+  list.map_indexed(kept, |i, x| {
+    let basis = if x.basis is source and list.is_empty(x.sources) { Basis.judgement } else { x.basis }
+    { ..x, id: "{prefix}{i + 1}", basis: basis }
+  })
+}
+
+/// At most MAX_FINDINGS, the most serious first, keeping order otherwise (a delta review's standing
+/// findings come before its new ones of the same severity).
+pub fn cap(found: [Finding]) -> [Finding] {
+  list.take(list.sort_by(found, |x| severity_rank(x.severity)), MAX_FINDINGS)
+}
+
+/// The verdict follows the findings: accept with no acceptance-changing finding; reject when three
+/// or more are held with high confidence, since then the approach itself is in doubt; else revise.
+pub fn verdict(findings: [Finding]) -> Verdict {
+  let blocking = list.filter(findings, |x| x.severity is acceptance_changing)
+  let certain = list.count(blocking, |x| x.confidence is high)
+  if list.is_empty(blocking) {
+    Verdict.accept
+  } else if certain >= 3 {
+    Verdict.reject
+  } else {
+    Verdict.revise
+  }
+}
+
+/// A summary written from the findings, without a model call.
+pub fn summary(kind: ArtifactKind, findings: [Finding], methods: [Method]) -> Str {
+  let blocking = list.count(findings, |x| x.severity is acceptance_changing)
+  let n = list.len(findings)
+  if n == 0 {
+    "No findings: the {kind_name(kind)} holds up under {list.len(methods)} methods."
+  } else {
+    "{n} findings on the {kind_name(kind)}, {blocking} of them acceptance-changing, from {list.len(methods)} methods."
+  }
+}
+
+/// Converts a method's raw findings into findings of that method. A finding with a blank location,
+/// impact or fix is dropped (schema.py refuses blank fields); cited URLs are kept only when they
+/// are exactly one of the `given` sources, so a model can never introduce a citation. Ids are set
+/// by `merge`.
+pub fn tag(m: Method, raw: Untrusted<MethodFindings>, given: [Untrusted<Str>]) -> [Finding] {
+  let whole = list.filter(raw.findings, |r| {
+    not text.is_empty(text.trim(r.location))
+      and not text.is_empty(text.trim(r.impact))
+      and not text.is_empty(text.trim(r.fix_or_check))
+  })
+  list.map(whole, |r| {
+    {
+      id: "",
+      method: m,
+      severity: r.severity,
+      location: text.trim(r.location),
+      impact: r.impact,
+      confidence: r.confidence,
+      basis: r.basis,
+      fix_or_check: r.fix_or_check,
+      sources: list.filter(list.map(r.sources ?? [], |u| normal_url(u)), |u| list.contains(given, u)),
+    }
+  })
+}
+
+/// A URL as the scorer compares it: trimmed, with trailing sentence punctuation removed
+/// (schema.py `urls_in`).
+pub fn normal_url(u: Untrusted<Str>) -> Untrusted<Str> {
+  re.replace(r"[.,;:]+$", text.trim(u), "")
+}
+
+/// The URLs cited in a text, in order, without duplicates.
+pub fn cited_urls(s: Untrusted<Str>) -> [Untrusted<Str>] {
+  list.unique(list.map(re.find_all(URL_PATTERN, s), |m| normal_url(m.text)))
+}
+
+/// The URLs of the given sources (the eval's `- url (title): text` lines, or any text).
+pub fn source_urls(sources: Untrusted<Str>) -> [Untrusted<Str>] {
+  cited_urls(sources)
+}
+
+/// The claim, step or section a URL sits in: the nearest `Claim N`, `Step N`, numbered step or
+/// `Summary` heading at or above its line, else "Sources".
+pub fn location_of(artifact: Untrusted<Str>, link: Untrusted<Str>) -> Untrusted<Str> {
+  var label: Untrusted<Str> = "Sources"
+  for line in text.lines(artifact) {
+    let t = text.trim(line)
+    if let c = re.captures(r"^(Claim \d+|Step \d+|Summary|Acceptance)\b", t) {
+      label = c.groups[1] ?? label
+    } else if let c = re.captures(r"^(\d+)[.)]\s", t) {
+      label = "Step {c.groups[1] ?? ""}"
+    }
+    if text.contains(line, link) {
+      return label
+    }
+  }
+  "Sources"
+}
+
+
+test "triage picks the plan set and adds delta review with a prior" {
+  let f = { chars: 800, urls: 1, commands: 0, numbers: 2 }
+  let can = { commands: false, web: false, files: true }
+  let ms = triage(ArtifactKind.plan, f, true, can)
+  assert(list.contains(ms, Method.granularity), "granularity runs on plans")
+  assert(not list.contains(ms, Method.precedent), "precedent needs the web")
+  assert(list.last(ms) == Method.delta, "delta review runs last when a prior is given")
+}
+
+test "triage drops reproduce on a diff with nothing to re-run" {
+  let f = { chars: 300, urls: 0, commands: 0, numbers: 0 }
+  let ms = triage(ArtifactKind.diff, f, false, { commands: true, web: true, files: true })
+  assert_eq(ms, [Method.grounding, Method.counter_model, Method.defeaters])
+}
+
+test "merge drops duplicates, ranks by impact and numbers the findings" {
+  let a: Finding = {
+    id: "",
+    method: Method.warrant,
+    severity: Severity.improvement,
+    location: "Step 3",
+    impact: "The ingest rate is assumed, not measured.",
+    confidence: Confidence.medium,
+    basis: Basis.check,
+    fix_or_check: "Measure it.",
+    sources: [],
+  }
+  let b = { ..a, method: Method.defeaters, severity: Severity.acceptance_changing }
+  let c = { ..a, location: "Step 8", impact: "Old data is deleted with no restore test.", basis: Basis.source }
+  let out = merge([a, b, c])
+  assert_eq(list.len(out), 2)
+  assert_eq(out[0].id, "f1")
+  assert(out[0].severity is acceptance_changing, "the serious copy is kept")
+  assert(out[1].basis is judgement, "a source finding without a source is judgement")
+  assert(verdict(out) is revise, "one acceptance-changing finding means revise")
+}
