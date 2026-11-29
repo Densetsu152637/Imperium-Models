@@ -138,7 +138,7 @@ uv run eval --backend imperium --imperium <path to imperium> --root-model http:/
 
 - **Labels.** Without `--harness` the stock loop runs with `CONSUL_SYSTEM` as a prompt overlay:
   the report's `backend` is `imperium-overlay`, which measures the prompt. With `--harness consul`
-  (the Ratio harness in `harnesses/consul`, once Imperium runs Ratio) it is
+  (the Ratio harness in Imperium-AI `harnesses/consul`, once Imperium runs Ratio) it is
   `imperium-harness:consul`. The two are never pooled.
 - **Plan only.** Every run is in `plan` permission mode, where Imperium refuses edits, commands
   and any tool that would ask; no other mode is accepted, and `extra_args` may not change it (the
