@@ -24,11 +24,20 @@ fn cli(args: &[&str]) -> Cli {
     Cli::try_parse_from(normalize_args(args)).unwrap()
 }
 
+/// Every request has a deadline, so a stuck server fails the test instead of hanging it.
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap()
+}
+
+async fn get(url: &str) -> reqwest::Result<reqwest::Response> {
+    client().get(url).send().await
+}
+
 async fn wait_ready(running: &Running) {
     let url = format!("http://{}/health", running.addr);
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        if reqwest::get(&url).await.is_ok_and(|r| r.status() == 200) {
+        if get(&url).await.is_ok_and(|r| r.status() == 200) {
             return;
         }
         assert!(running.state.failure().is_none(), "{:?}", running.state.failure());
@@ -38,15 +47,15 @@ async fn wait_ready(running: &Running) {
 }
 
 async fn chat(running: &Running, body: Value) -> Value {
-    reqwest::Client::new()
+    client()
         .post(format!("http://{}/v1/chat/completions", running.addr))
         .json(&body)
         .send()
         .await
-        .unwrap()
+        .expect("the chat request")
         .json()
         .await
-        .unwrap()
+        .expect("the chat reply")
 }
 
 fn greedy(content: &str) -> Value {
@@ -85,7 +94,7 @@ async fn random_weights_serve_a_chat_completion_for_both_architectures() {
         let base = format!("http://{}", running.addr);
 
         let props: Value =
-            reqwest::get(format!("{base}/props")).await.unwrap().json().await.unwrap();
+            get(&format!("{base}/props")).await.expect("/props").json().await.unwrap();
         assert_eq!(props["default_generation_settings"]["n_ctx"], 256, "512 split over 2 slots");
         assert_eq!(props["total_slots"], 2);
 
@@ -107,7 +116,9 @@ async fn saved_weights_load_and_give_the_same_replies_as_the_random_weights_they
         let dir = tempfile::tempdir().unwrap();
         let (config_path, tokenizer) = write_tiny(dir.path(), &config);
         let weights = dir.path().join("tiny.safetensors");
-        // The server seeds the device and then builds the model; do the same to save it.
+        // The server seeds the device and then builds the model; do the same to save it. Both
+        // servers run on the CPU: random weights come from the device's own generator, so a CUDA
+        // server would draw different ones from the same seed.
         let device = Device::flex();
         device.seed(5);
         match &config {
@@ -122,6 +133,8 @@ async fn saved_weights_load_and_give_the_same_replies_as_the_random_weights_they
             &weights,
             "--tokenizer",
             &tokenizer,
+            "--device",
+            "cpu",
             "--port",
             "0",
             "-c",
@@ -137,6 +150,8 @@ async fn saved_weights_load_and_give_the_same_replies_as_the_random_weights_they
             "5",
             "--config",
             &config_path,
+            "--device",
+            "cpu",
             "--port",
             "0",
             "-c",
@@ -245,5 +260,6 @@ fn imperiums_llama_server_launch_line_parses() {
     assert_eq!(short.n_gpu_layers.as_deref(), Some("0"));
     assert_eq!(short.parallel, 3);
     assert!(short.warnings().iter().any(|w| w.contains("--cache-type-k q8_0")));
-    assert!(short.warnings().iter().any(|w| w.contains("--parallel 3")));
+    // --parallel is real batching now: no note.
+    assert!(!short.warnings().iter().any(|w| w.contains("--parallel")));
 }
