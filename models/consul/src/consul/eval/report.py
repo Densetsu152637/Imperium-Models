@@ -28,6 +28,8 @@ def run_task(
         text = answer(task)
     except ModelError as error:
         return score_critique(task, None), str(error)
+    except Exception as error:  # noqa: BLE001 - one task's fault must not lose the others
+        return score_critique(task, None), f"{type(error).__name__}: {error}"
     try:
         critique = extract_answer(text)
     except CritiqueParseError:
@@ -100,10 +102,19 @@ def run_suite(
     context_tier: str,
     context_tokens: int,
     overlap: dict | None,
+    workers: int = 1,
 ) -> dict:
+    """`workers` > 1 asks that many tasks at once (threads; each answer is a subprocess or an HTTP
+    call). Results keep task order, so a report does not depend on the worker count."""
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda t: run_task(t, answer), tasks))
+    else:
+        results = [run_task(t, answer) for t in tasks]
     scores, entries, completed = [], [], []
-    for task in tasks:
-        score, error = run_task(task, answer)
+    for task, (score, error) in zip(tasks, results, strict=True):
         scores.append(score)
         if error is None:
             completed.append(score)
@@ -116,6 +127,7 @@ def run_suite(
         "dry_run": dry_run,
         "context_tier": context_tier,
         "context_tokens": context_tokens,
+        "workers": workers,
         "goals": "C1, C2, C3 (C4 is not implemented)",
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
         "judge": "deterministic (seeded ground truth)",

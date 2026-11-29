@@ -71,6 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--thinking", choices=["on", "off"])
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="tasks asked at once; at most the server's parallel slots (llama-server -np), "
+        "since queued requests count against each request's timeout",
+    )
+    parser.add_argument(
         "--no-persona",
         action="store_true",
         help="turn off the Consul harness's persona slot (eval H2's second arm)",
@@ -110,6 +117,9 @@ def main(argv: list[str] | None = None) -> int:
             "llama.cpp backends have no persona slot to turn off",
             file=sys.stderr,
         )
+        return 2
+    if args.workers < 1:
+        print("eval: --workers must be at least 1", file=sys.stderr)
         return 2
     if args.dry_run and args.backend == "imperium":
         print(
@@ -159,8 +169,12 @@ def main(argv: list[str] | None = None) -> int:
         context_tier=args.context_tier,
         context_tokens=CONTEXT_TIERS[args.context_tier],
         overlap=overlap,
+        workers=args.workers,
     )
     if imperium_settings is not None:
+        # Workers finish in any order; the records follow the task order, as `tasks` does.
+        order = {t.id: i for i, t in enumerate(tasks)}
+        runs.sort(key=lambda r: order.get(r.task_id, len(order)))
         report["imperium"] = imperium_settings
         report["runs"] = [asdict(r) for r in runs]
         report["runs_by_exit_reason"] = runs_by_exit_reason(runs)
