@@ -216,3 +216,85 @@ def test_no_persona_needs_a_harness(monkeypatch):
     args = ["--backend", "imperium", "--imperium", "imperium", "--no-persona"]
     assert cli.main(args) == 2
     assert cli.main(["--no-persona"]) == 2
+
+
+def test_workers_keep_task_order_and_records():
+    tasks = [make_task(s, held=True) for s in range(1, 9)]
+    replies = {t.id: _out(json.dumps(reference_critique(t))) for t in tasks}
+
+    def run(cmd, **kw):
+        tid = json.loads(Path(cmd[cmd.index("--task") + 1]).read_text("utf-8"))["id"]
+        return subprocess.CompletedProcess(cmd, 0, replies[tid], "")
+
+    common = dict(
+        model="m",
+        backend="b",
+        dry_run=False,
+        context_tier="32k",
+        context_tokens=32768,
+        overlap={"ok": True},
+    )
+    records: list = []
+    serial = run_suite(tasks, imperium_answer(_settings(), [], run=run), **common)
+    parallel = run_suite(tasks, imperium_answer(_settings(), records, run=run), workers=4, **common)
+    assert [e["id"] for e in parallel["tasks"]] == [t.id for t in tasks]
+    assert parallel["metrics"] == serial["metrics"] and parallel["workers"] == 4
+    assert sorted(r.task_id for r in records) == sorted(t.id for t in tasks)
+
+
+def test_a_crashing_task_fails_alone_with_workers():
+    tasks = [make_task(s, held=True) for s in range(1, 7)]
+    bad = tasks[2].id
+
+    def answer(task):
+        if task.id == bad:
+            raise ConnectionResetError("dropped")
+        return json.dumps(reference_critique(task))
+
+    common = dict(
+        model="m",
+        backend="b",
+        dry_run=False,
+        context_tier="32k",
+        context_tokens=32768,
+        overlap={"ok": True},
+    )
+    report = run_suite(tasks, answer, workers=3, **common)
+    assert report["tasks_failed"] == 1 and report["tasks_completed"] == 5
+    assert next(e for e in report["tasks"] if e["id"] == bad)["error"].startswith(
+        "ConnectionResetError"
+    )
+
+
+def test_cli_puts_runs_in_task_order(monkeypatch, tmp_path):
+    tasks = [make_task(s, held=True) for s in range(1, 7)]
+    monkeypatch.setattr(cli, "load_tasks", lambda path: tasks)
+    monkeypatch.setattr(cli, "overlap_report", lambda *a: {"ok": True})
+    monkeypatch.setattr(cli, "settings_record", lambda s: {})
+    import time
+
+    def fake_answer(settings, records):
+        def answer(task):
+            time.sleep(0.01 * (len(tasks) - tasks.index(task)))  # later tasks finish first
+            records.append(RunRecord(task.id, 0, "completed", None, None))
+            return json.dumps(reference_critique(task))
+
+        return answer
+
+    monkeypatch.setattr(cli, "imperium_answer", fake_answer)
+    (tmp_path / "t.jsonl").write_text("", encoding="utf-8")
+    out = tmp_path / "r.json"
+    args = [
+        "--backend",
+        "imperium",
+        "--imperium",
+        "imperium",
+        "--workers",
+        "3",
+        "--output",
+        str(out),
+    ]
+    assert cli.main(args + ["--tasks", str(tmp_path / "t.jsonl")]) == 0
+    report = json.loads(out.read_text("utf-8"))
+    assert [r["task_id"] for r in report["runs"]] == [t.id for t in tasks]
+    assert cli.main(["--workers", "0"]) == 2
