@@ -257,12 +257,17 @@ fn op_text(o: Op) -> Str {
   }
 }
 
+/// A location copied by the model, or the fallback when it is blank (schema.py refuses blanks).
+fn place(location: Untrusted<Str>, fallback: Untrusted<Str>) -> Untrusted<Str> {
+  if text.is_empty(text.trim(location)) { fallback } else { text.trim(location) }
+}
+
 fn rechecked(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Finding {
   {
     id: "",
     method: Method.reproduce,
     severity: Severity.acceptance_changing,
-    location: location,
+    location: place(location, "Summary"),
     impact: impact,
     confidence: Confidence.high,
     basis: Basis.check,
@@ -300,7 +305,7 @@ pub harness grounding(b: Brief) -> [Finding]
     if list.contains(given, link) {
       let v = think.verify(c.claim, [source_text(b.sources, link)])
       if v.status is refuted {
-        out = list.push(out, grounded(c.location, "The claim contradicts its own source: {v.reasons}", link, Basis.source, "Make the claim agree with the source, or justify the departure."))
+        out = list.push(out, grounded(place(c.location, location_of(b.artifact, link)), "The claim contradicts its own source: {v.reasons}", link, Basis.source, "Make the claim agree with the source, or justify the departure."))
       }
     }
   }
@@ -398,6 +403,12 @@ pub harness precedent(b: Brief) -> [Finding]
     format MethodFindings
   })
   tag(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
+}
+
+/// Precedent's search results are live web pages: they are kept out of headless runs, whose
+/// findings may cite only the task's given sources and must be reproducible.
+pub fn precedent_allowed(web: Bool, headless: Bool) -> Bool {
+  web and not headless
 }
 
 type DeltaOut = { findings: [RawFinding], resolved: [Str] "Ids of earlier findings the revision fixes" }

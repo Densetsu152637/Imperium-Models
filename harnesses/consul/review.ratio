@@ -224,6 +224,12 @@ pub fn merge(found: [Finding], round: Int = 1) -> [Finding] {
   })
 }
 
+/// At most MAX_FINDINGS, the most serious first, keeping order otherwise (a delta review's standing
+/// findings come before its new ones of the same severity).
+pub fn cap(found: [Finding]) -> [Finding] {
+  list.take(list.sort_by(found, |x| severity_rank(x.severity)), MAX_FINDINGS)
+}
+
 /// The verdict follows the findings: accept with no acceptance-changing finding; reject when three
 /// or more are held with high confidence, since then the approach itself is in doubt; else revise.
 pub fn verdict(findings: [Finding]) -> Verdict {

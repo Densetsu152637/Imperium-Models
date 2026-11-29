@@ -10,7 +10,7 @@ meta {
 // of 7 are the model's, taught by the role text; steps 4, 5, 6 and the impasse half of 7 are
 // enforced here.
 
-import user:consul { consul, review_budget, PRINCEPS, FALLBACK_WINDOW, Critique, Kind }
+import user:consul { consul, review_budget, PRINCEPS, FALLBACK_WINDOW, Critique, Kind, script_quiet }
 
 /// Plan-gate rounds per turn before Emperor proceeds with the findings still open (design.md,
 /// plan-gate rule 6).
@@ -85,15 +85,6 @@ pub fn shape(p: Untrusted<Plan>?) -> Str {
   }
 }
 
-/// Whether an `update_plan` call changes the plan's shape. Arguments that do not decode as a plan
-/// count as a change: the gate errs towards a review.
-fn changes_shape(c: ToolCall, current: Str) -> Bool {
-  match result(|| json.decode::<Plan>(c.arguments)) {
-    Ok { value } => shape(value) != current,
-    Err { .. } => true,
-  }
-}
-
 fn rejected(r: ToolResult) -> Bool {
   match r.outcome {
     ok => false,
@@ -152,24 +143,33 @@ pub harness turn(turn: Turn) -> Reply
       break { text: reply.text, status: ReplyStatus.done }
     }
 
-    // Plan-gate rule 1-2: when the reply changes the plan, only reads run with it; every other
-    // call is held and answered as held, so the model decides again with the critique in view.
-    let plan_changing = gate_holds(gate) and list.any(calls, |c| c.name == "update_plan" and changes_shape(c, last_plan))
+    // Plan-gate rule 1-2: `update_plan` runs first; when it changed the plan's shape (not only a
+    // step's status) and the gate still reviews, only reads run with it, and every other call is
+    // answered as held, so the model decides again with the critique in view. Deciding from the
+    // stored plan, not the call's arguments, means an update that omits optional fields is judged
+    // by what it did (critic finding D1).
+    var done: Map<Int, ToolResult> = map.from([])
+    for (i, c) in list.enumerate(calls) {
+      if c.name == "update_plan" {
+        done = map.set(done, i, tools.dispatch(conv, c))
+      }
+    }
+    let plan_changing = gate_holds(gate) and not map.is_empty(done) and shape(session.plan()) != last_plan
     let plan = list.map(calls, |c| dispose(c.name, c.arguments, plan_changing))
     var results: [ToolResult] = []
-    if list.all(plan, |d| d is run) {
-      results = tools.dispatch_all(conv, calls)
-    } else {
-      for (c, d) in list.zip(calls, plan) {
-        let r = match d {
+    for (i, (c, d)) in list.enumerate(list.zip(calls, plan)) {
+      let r = if let earlier = map.get(done, i) {
+        earlier
+      } else {
+        match d {
           run => tools.dispatch(conv, c),
           hold => tools.refuse(conv, c, HELD),
           refuse_brief => tools.refuse(conv, c, BRIEF_TOO_LONG),
         }
-        results = list.push(results, r)
       }
-      eval.metric("emperor_held_calls", math.to_float(list.count(plan, |d| d is hold)))
+      results = list.push(results, r)
     }
+    eval.metric("emperor_held_calls", math.to_float(list.count(plan, |d| d is hold)))
 
     // Step 7, impasse: failures and refusals in a row (held calls are the gate's, not failures).
     for (r, d) in list.zip(results, plan) {
@@ -306,16 +306,15 @@ test "the gate stops holding after its last round" {
   assert(not gate_holds({ rounds: MAX_PLAN_ROUNDS, prior: none, open: true }), "after the cap nothing is held")
 }
 
-// Scripted-host test of the plan gate: it runs under `imperium harness test` once RatioHost lands.
-// The final scripted reply is chosen only when its `when`, the hold text Emperor itself writes,
-// occurs in the request: so the test passes only if the edit really was answered as held.
+// Scripted-host tests of the plan gate: they run under `imperium harness test` once RatioHost
+// lands. Each final reply is chosen by a `when` that only one outcome can produce, so the test
+// fails if the wrong thing happened.
 test "a plan batched with a write holds the write until Consul has reviewed the plan" {
   let plan = json.parse(r"""
     {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
      "steps": [{"title": "Fix parse_int", "status": "pending", "depends_on": [],
                 "acceptance": "cargo test parser passes"}]}
     """)
-  let empty = json.parse(r"""{"findings": []}""")
   eval.script_model([
     {
       tool_calls: [
@@ -323,20 +322,37 @@ test "a plan batched with a write holds the write until Consul has reviewed the 
         { id: "c2", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old: "a", new: "b" }) },
       ],
     },
-    { when: "Copy out what can be re-checked", json: json.parse(r"""{"arithmetic": []}""") },
-    { when: "Copy out each claim in the artifact that cites a URL", json: json.parse(r"""{"claims": []}""") },
-    { when: "Name the strongest alternative", text: "none" },
-    { when: "one of Consul's reviewers", json: empty },
-    { when: "one of Consul's reviewers", json: empty },
-    { when: "one of Consul's reviewers", json: empty },
-    { when: "one of Consul's reviewers", json: empty },
-    { when: "one of Consul's reviewers", json: empty },
-    { when: "one of Consul's reviewers", json: empty },
-    { when: "held for plan review; re-issue it", text: "SAW-THE-HOLD" },
+    // If the edit had run, its result would be in the next request and this reply would be taken.
+    { when: "EDIT-RAN", text: "WRONG: the edit ran before the review" },
+    { when: "Consul accepts the plan. Re-issue any held calls", text: "SAW-THE-ACCEPTED-REVIEW" },
   ])
+  script_quiet()
   eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }])
   eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
   let r = turn(session.turn())
   assert(r.status is done, "the turn finishes")
-  assert_eq(r.text, "SAW-THE-HOLD")
+  assert_eq(r.text, "SAW-THE-ACCEPTED-REVIEW")
+}
+
+test "a status-only update with fields left out holds nothing" {
+  // Imperium's update_plan needs only steps, title and status (critic finding D1).
+  let first = json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Fix parse_int", "status": "pending", "depends_on": [],
+                "acceptance": "cargo test parser passes"}]}
+    """)
+  let tick = json.parse(r"""{"steps": [{"title": "Fix parse_int", "status": "in_progress"}]}""")
+  eval.script_model([
+    { tool_calls: [{ id: "c1", name: "update_plan", arguments: first }] },
+    { when: "Consul accepts the plan", tool_calls: [
+      { id: "c2", name: "update_plan", arguments: tick },
+      { id: "c3", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old: "a", new: "b" }) },
+    ] },
+    { when: "EDIT-RAN", text: "THE-EDIT-RAN" },
+  ])
+  script_quiet()
+  eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }, { ok: true, text: "Plan updated." }])
+  eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
+  let r = turn(session.turn())
+  assert_eq(r.text, "THE-EDIT-RAN")
 }
