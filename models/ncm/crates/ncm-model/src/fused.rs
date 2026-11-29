@@ -68,6 +68,14 @@ pub fn active(device: &Device) -> bool {
     FUSED_KERNELS.load(Ordering::Relaxed) && on_cuda(device)
 }
 
+/// Whether `device` is a CUDA device (autodiff or not) and the fused kernels are allowed: the
+/// gate of kernels that carry their own backward ([`crate::kernels::memory_attention`]).
+/// [`active`] is false on autodiff devices, so the inference kernels never meet a gradient.
+#[cfg(feature = "cuda")]
+pub(crate) fn trainable_active(device: &Device) -> bool {
+    FUSED_KERNELS.load(Ordering::Relaxed) && on_cuda(&device.clone().without_autodiff())
+}
+
 #[cfg(feature = "cuda")]
 fn on_cuda(device: &Device) -> bool {
     use burn::backend::DispatchDevice;

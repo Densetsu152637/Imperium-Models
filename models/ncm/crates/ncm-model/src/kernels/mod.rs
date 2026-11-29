@@ -11,6 +11,7 @@ mod attend;
 mod delta;
 mod gemv;
 pub mod hybrid;
+mod memattn;
 mod norm;
 pub(crate) mod quant;
 mod retrieval;
@@ -290,6 +291,9 @@ pub trait NcmKernels: Backend {
         k: FloatTensor<Self>,
         v: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    /// See [`memory_usage`]: records the device's memory counters, returns `x`.
+    fn ncm_memory_probe(x: FloatTensor<Self>) -> FloatTensor<Self>;
 
     /// See [`attend_decode`], with a mask.
     fn ncm_attend_decode_masked(
@@ -902,6 +906,15 @@ impl NcmKernels for CubeBackend {
         out
     }
 
+    fn ncm_memory_probe(x: CubeTensor) -> CubeTensor {
+        let u =
+            x.client.memory_report(cubecl_runtime::memory_management::MemoryScope::Device).usage();
+        PROBE[0].store(u.bytes_in_use, std::sync::atomic::Ordering::Relaxed);
+        PROBE[1].store(u.bytes_reserved, std::sync::atomic::Ordering::Relaxed);
+        PROBE[2].store(u.number_allocs, std::sync::atomic::Ordering::Relaxed);
+        x
+    }
+
     fn ncm_attend_decode(q: CubeTensor, k: CubeTensor, v: CubeTensor) -> CubeTensor {
         launch_attend_decode(q, k, v, None, 1)
     }
@@ -1208,6 +1221,19 @@ fn launch_attend_decode(
         }
     }
     out
+}
+
+static PROBE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The CUDA device's memory counters (diagnostics): bytes in use by live tensors, bytes the
+/// memory pool has reserved from the driver, and live allocations. `device` must be a plain
+/// (not autodiff) device; it shares the pool with its autodiff wrapper.
+pub fn memory_usage(device: &burn::tensor::Device) -> (u64, u64, u64) {
+    let x = Tensor::<1>::zeros([1], device);
+    drop(<Dispatch as NcmKernels>::ncm_memory_probe(x.into_dispatch()));
+    let get = |i: usize| PROBE[i].load(std::sync::atomic::Ordering::Relaxed);
+    (get(0), get(1), get(2))
 }
 
 /// Whether [`attend_decode`] takes `rows` query rows per key/value head of width `d` against
@@ -1600,4 +1626,342 @@ mod cache_tests {
             assert!(root.ends_with(std::path::Path::new("ncm").join("kernels")));
         }
     }
+}
+
+// ------------------------------------------------------------------ training memory attention
+
+/// The hybrid's memory attention for training, memory-efficient ([`memattn`]): see
+/// [`memory_attention`]. With `Autodiff` its backward recomputes the scores; nothing of size
+/// rows x keys is kept.
+#[backend_extension(Cube, Autodiff: cfg(feature = "train"))]
+pub trait NcmTrainKernels: Backend {
+    /// See [`memory_attention`].
+    #[allow(clippy::too_many_arguments)]
+    fn ncm_memory_attention(
+        q: FloatTensor<Self>,
+        sk: FloatTensor<Self>,
+        sv: FloatTensor<Self>,
+        ek: FloatTensor<Self>,
+        ev: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        win: IntTensor<Self>,
+        groups: usize,
+        nb: usize,
+    ) -> FloatTensor<Self>;
+}
+
+/// Dimensions of one memory-attention call.
+#[derive(Clone, Copy, Debug)]
+struct MemDims {
+    b: usize,
+    kvh: usize,
+    rows: usize,
+    d: usize,
+    groups: usize,
+    nb: usize,
+    qp: usize,
+    e: usize,
+}
+
+impl MemDims {
+    fn of(q: &CubeTensor, ek: &CubeTensor, groups: usize, nb: usize) -> Self {
+        let [b, kvh, rows, d] = q.meta.shape().dims::<4>();
+        let nq = rows / groups;
+        let e = ek.meta.shape().dims::<4>()[2] / nb;
+        Self { b, kvh, rows, d, groups, nb, qp: nq / nb, e }
+    }
+
+    fn row_cubes(&self) -> usize {
+        self.b * self.kvh * self.groups * self.nb * self.qp.div_ceil(memattn::TQ)
+    }
+}
+
+/// The forward: the output `[B, KVH, R, d]` and the rows' log-sum-exp `[B KVH R]` (f32).
+#[allow(clippy::too_many_arguments)]
+fn mem_attn_forward(
+    q: &CubeTensor,
+    sk: &CubeTensor,
+    sv: &CubeTensor,
+    ek: &CubeTensor,
+    ev: &CubeTensor,
+    bias: &CubeTensor,
+    win: &CubeTensor,
+    m: MemDims,
+) -> (CubeTensor, CubeTensor) {
+    let out = empty_like(q, vec![m.b, m.kvh, m.rows, m.d]);
+    let lse = scratch(q, vec![m.b * m.kvh * m.rows], DType::F32);
+    let dtype = elem(q.dtype);
+    unsafe {
+        memattn::mem_attn_fwd_kernel::launch_unchecked(
+            &q.client,
+            CubeCount::Static(m.row_cubes() as u32, 1, 1),
+            CubeDim::new_1d(memattn::CUBE as u32),
+            q.clone().into_tensor_arg(),
+            sk.clone().into_tensor_arg(),
+            sv.clone().into_tensor_arg(),
+            ek.clone().into_tensor_arg(),
+            ev.clone().into_tensor_arg(),
+            bias.clone().into_tensor_arg(),
+            win.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            lse.clone().into_tensor_arg(),
+            m.kvh,
+            m.groups,
+            m.nb,
+            m.qp,
+            m.e,
+            m.d,
+            dtype,
+        );
+    }
+    (out, lse)
+}
+
+/// The backward: gradients of `q`, `sk`, `sv`, `ek`, `ev` from the output's gradient `dout`.
+#[allow(clippy::too_many_arguments)]
+fn mem_attn_backward(
+    q: &CubeTensor,
+    sk: &CubeTensor,
+    sv: &CubeTensor,
+    ek: &CubeTensor,
+    ev: &CubeTensor,
+    bias: &CubeTensor,
+    win: &CubeTensor,
+    out: &CubeTensor,
+    lse: &CubeTensor,
+    dout: CubeTensor,
+    m: MemDims,
+) -> [CubeTensor; 5] {
+    let dout = burn_cubecl::kernel::into_contiguous(dout);
+    let dtype = elem(q.dtype);
+    let count = m.b * m.kvh * m.rows;
+    let dd = scratch(q, vec![count], DType::F32);
+    let dq = empty_like(q, vec![m.b, m.kvh, m.rows, m.d]);
+    let n = sk.meta.shape().dims::<4>()[2];
+    let ne = ek.meta.shape().dims::<4>()[2];
+    let dsk = empty_like(q, vec![m.b, m.kvh, n, m.d]);
+    let dsv = empty_like(q, vec![m.b, m.kvh, n, m.d]);
+    let dek = empty_like(q, vec![m.b, m.kvh, ne, m.d]);
+    let dev = empty_like(q, vec![m.b, m.kvh, ne, m.d]);
+    let client = q.client.clone();
+    unsafe {
+        memattn::mem_attn_rowdot_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(count.div_ceil(memattn::CUBE) as u32, 1, 1),
+            CubeDim::new_1d(memattn::CUBE as u32),
+            dout.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            dd.clone().into_tensor_arg(),
+            count,
+            m.d,
+            dtype,
+        );
+        memattn::mem_attn_dq_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(m.row_cubes() as u32, 1, 1),
+            CubeDim::new_1d(memattn::CUBE as u32),
+            q.clone().into_tensor_arg(),
+            sk.clone().into_tensor_arg(),
+            sv.clone().into_tensor_arg(),
+            ek.clone().into_tensor_arg(),
+            ev.clone().into_tensor_arg(),
+            bias.clone().into_tensor_arg(),
+            win.clone().into_tensor_arg(),
+            dout.clone().into_tensor_arg(),
+            lse.clone().into_tensor_arg(),
+            dd.clone().into_tensor_arg(),
+            dq.clone().into_tensor_arg(),
+            m.kvh,
+            m.groups,
+            m.nb,
+            m.qp,
+            m.e,
+            m.d,
+            dtype,
+        );
+        let sources = [(0u32, sk, sv, &dsk, &dsv, n), (1u32, ek, ev, &dek, &dev, ne)];
+        for (src, k, v, dk, dv, keys) in sources {
+            if keys == 0 {
+                continue;
+            }
+            let cubes = m.b * m.kvh * keys.div_ceil(memattn::TK);
+            memattn::mem_attn_dkv_kernel::launch_unchecked(
+                &client,
+                CubeCount::Static(cubes as u32, 1, 1),
+                CubeDim::new_1d(memattn::CUBE as u32),
+                q.clone().into_tensor_arg(),
+                k.clone().into_tensor_arg(),
+                v.clone().into_tensor_arg(),
+                bias.clone().into_tensor_arg(),
+                win.clone().into_tensor_arg(),
+                dout.clone().into_tensor_arg(),
+                lse.clone().into_tensor_arg(),
+                dd.clone().into_tensor_arg(),
+                dk.clone().into_tensor_arg(),
+                dv.clone().into_tensor_arg(),
+                m.kvh,
+                m.groups,
+                m.nb,
+                m.qp,
+                m.e,
+                keys,
+                src,
+                m.d,
+                dtype,
+            );
+        }
+    }
+    [dq, dsk, dsv, dek, dev]
+}
+
+impl NcmTrainKernels for CubeBackend {
+    fn ncm_memory_attention(
+        q: CubeTensor,
+        sk: CubeTensor,
+        sv: CubeTensor,
+        ek: CubeTensor,
+        ev: CubeTensor,
+        bias: CubeTensor,
+        win: CubeTensor,
+        groups: usize,
+        nb: usize,
+    ) -> CubeTensor {
+        let m = MemDims::of(&q, &ek, groups, nb);
+        mem_attn_forward(&q, &sk, &sv, &ek, &ev, &bias, &win, m).0
+    }
+}
+
+#[cfg(feature = "train")]
+mod train_autodiff {
+    use super::*;
+    use burn::backend::Autodiff;
+    use burn::backend::autodiff::checkpoint::base::Checkpointer;
+    use burn::backend::autodiff::checkpoint::strategy::CheckpointStrategy;
+    use burn::backend::autodiff::grads::Gradients;
+    use burn::backend::autodiff::ops::{Backward, Ops, OpsKind};
+
+    /// What the backward needs: the inputs, the output and the log-sum-exp (never the scores).
+    #[derive(Clone, Debug)]
+    struct MemAttnState {
+        q: CubeTensor,
+        sk: CubeTensor,
+        sv: CubeTensor,
+        ek: CubeTensor,
+        ev: CubeTensor,
+        bias: CubeTensor,
+        win: CubeTensor,
+        out: CubeTensor,
+        lse: CubeTensor,
+        dims: MemDims,
+    }
+
+    #[derive(Debug)]
+    struct MemAttn;
+
+    impl Backward<CubeBackend, 5> for MemAttn {
+        type State = MemAttnState;
+
+        fn backward(
+            self,
+            ops: Ops<Self::State, 5>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let s = ops.state;
+            let dout = grads.consume::<CubeBackend>(&ops.node);
+            let gradients = mem_attn_backward(
+                &s.q, &s.sk, &s.sv, &s.ek, &s.ev, &s.bias, &s.win, &s.out, &s.lse, dout, s.dims,
+            );
+            for (parent, grad) in ops.parents.into_iter().zip(gradients) {
+                if let Some(node) = parent {
+                    grads.register::<CubeBackend>(node.id, grad);
+                }
+            }
+        }
+    }
+
+    impl<C: CheckpointStrategy> NcmTrainKernels for Autodiff<CubeBackend, C> {
+        fn ncm_memory_attention(
+            q: FloatTensor<Self>,
+            sk: FloatTensor<Self>,
+            sv: FloatTensor<Self>,
+            ek: FloatTensor<Self>,
+            ev: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            win: IntTensor<Self>,
+            groups: usize,
+            nb: usize,
+        ) -> FloatTensor<Self> {
+            let prep = MemAttn
+                .prepare::<C>([q.node(), sk.node(), sv.node(), ek.node(), ev.node()])
+                .compute_bound()
+                .stateful();
+            let (qp, skp, svp, ekp, evp) = (
+                q.primitive().clone(),
+                sk.primitive().clone(),
+                sv.primitive().clone(),
+                ek.primitive().clone(),
+                ev.primitive().clone(),
+            );
+            let biasp = bias.primitive().clone();
+            let m = MemDims::of(&qp, &ekp, groups, nb);
+            let (out, lse) = mem_attn_forward(&qp, &skp, &svp, &ekp, &evp, &biasp, &win, m);
+            match prep {
+                OpsKind::Tracked(prep) => {
+                    let state = MemAttnState {
+                        q: qp,
+                        sk: skp,
+                        sv: svp,
+                        ek: ekp,
+                        ev: evp,
+                        bias: biasp,
+                        win,
+                        out: out.clone(),
+                        lse,
+                        dims: m,
+                    };
+                    prep.finish(state, out)
+                }
+                OpsKind::UnTracked(prep) => prep.finish(out),
+            }
+        }
+    }
+}
+
+/// The hybrid's memory attention in one memory-efficient operation (CUDA): `q` `[B, KVH, R, d]`
+/// (pre-scaled; `groups` query heads per KV head folded into the rows, `R = groups nb qp`),
+/// the sequence `sk`, `sv` `[B, KVH, N, d]` with block `i`'s window `win[2i] .. win[2i + 1]`,
+/// and the block entries `ek`, `ev` `[B, KVH, nb E, d]` with the additive `bias` `[Bb, nb E]`;
+/// returns `softmax(q k^T + bias) v` over both sources together, `[B, KVH, R, d]`. Its backward
+/// recomputes the scores ([`NcmTrainKernels`]). `d` must be a multiple of 16, at most 64.
+#[allow(clippy::too_many_arguments)]
+pub fn memory_attention(
+    q: Tensor<4>,
+    sk: Tensor<4>,
+    sv: Tensor<4>,
+    ek: Tensor<4>,
+    ev: Tensor<4>,
+    bias: Tensor<2>,
+    win: Tensor<1, Int>,
+    groups: usize,
+    nb: usize,
+) -> Tensor<4> {
+    let bias = bias.cast(q.dtype());
+    let out = <Dispatch as NcmTrainKernels>::ncm_memory_attention(
+        q.into_dispatch(),
+        sk.into_dispatch(),
+        sv.into_dispatch(),
+        ek.into_dispatch(),
+        ev.into_dispatch(),
+        bias.into_dispatch(),
+        win.into_dispatch(),
+        groups,
+        nb,
+    );
+    Tensor::from_dispatch(out)
+}
+
+/// Whether [`memory_attention`] takes heads of width `d`.
+pub fn memory_attention_fits(d: usize) -> bool {
+    d.is_multiple_of(16) && d <= 64
 }

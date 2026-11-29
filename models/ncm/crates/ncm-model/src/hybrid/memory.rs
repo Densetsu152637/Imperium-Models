@@ -349,6 +349,43 @@ impl MemoryAttention {
         LayerKv { seq, extra }
     }
 
+    /// [`Self::forward`] through [`crate::kernels::memory_attention`].
+    #[cfg(feature = "cuda")]
+    fn forward_fused(
+        &self,
+        x: Tensor<3>,
+        q_pos: &[usize],
+        rope_base: f64,
+        kv: &LayerKv,
+        memory: &Memory,
+    ) -> Tensor<3> {
+        let [b, nq, _] = x.dims();
+        let (h, hd, nb) = (self.heads, self.head_dim, memory.nb);
+        let kvh = self.kv_heads;
+        let groups = h / kvh;
+        let device = x.device();
+        let scale = 1.0 / (hd as f64).sqrt();
+        let q = self.q.forward(x).reshape([b, nq, h, hd]).swap_dims(1, 2);
+        let q = apply_rope(q, &Rope::at(q_pos, hd, rope_base, &device)) * scale;
+        // Head h = kvh * G + g: a KV head's query heads, folded into its rows.
+        let q = q.reshape([b, kvh, groups * nq, hd]);
+        let e = memory.extra_len();
+        let (ek, ev) = (kv.extra.0.clone(), kv.extra.1.clone());
+        let bias = Tensor::<3>::zeros([b, nb, e], &device)
+            .mask_fill(memory.extra_hidden.clone(), f32::NEG_INFINITY)
+            .reshape([b, nb * e]);
+        let (sk, sv, windows) = match &kv.seq {
+            Some((sk, sv)) => (sk.clone(), sv.clone(), memory.windows.clone()),
+            // No sequence: the entries stand in, behind empty windows.
+            None => (ek.clone(), ev.clone(), vec![(0, 0); nb]),
+        };
+        let win: Vec<i32> = windows.iter().flat_map(|&(lo, hi)| [lo as i32, hi as i32]).collect();
+        let win = Tensor::<1, Int>::from_data(TensorData::new(win, [2 * nb]), &device);
+        let out = crate::kernels::memory_attention(q, sk, sv, ek, ev, bias, win, groups, nb);
+        let out = out.reshape([b, h, nq, hd]);
+        self.o.forward(out.swap_dims(1, 2).reshape([b, nq, h * hd]))
+    }
+
     /// `x` `[B, nb * q, d]` (q queries per block, block-major) at absolute positions `q_pos`
     /// attending over the layer's memory keys `kv`: `[B, nb * q, d]`.
     pub fn forward(
@@ -359,6 +396,14 @@ impl MemoryAttention {
         kv: &LayerKv,
         memory: &Memory,
     ) -> Tensor<3> {
+        // CUDA: one memory-efficient operation over the whole memory (no chunks needed: it
+        // never holds a rows x keys score matrix, and its backward recomputes the scores).
+        #[cfg(feature = "cuda")]
+        if crate::kernels::memory_attention_fits(self.head_dim)
+            && crate::fused::trainable_active(&x.device())
+        {
+            return self.forward_fused(x, q_pos, rope_base, kv, memory);
+        }
         if let Some(chunks) = memory.chunks() {
             let q_per = x.dims()[1] / memory.nb;
             let e = memory.extra_len();
@@ -377,43 +422,67 @@ impl MemoryAttention {
         let (h, hd, nb) = (self.heads, self.head_dim, memory.nb);
         let q_per = nq / nb;
         let device = x.device();
-        let groups = h / self.kv_heads;
-        let expand = |t: &Tensor<4>| {
-            let [b, kvh, n, d] = t.dims();
-            t.clone().unsqueeze_dim::<5>(2).expand([b, kvh, groups, n, d]).reshape([b, h, n, d])
-        };
+        let kvh = self.kv_heads;
+        let groups = h / kvh;
         let q = self.q.forward(x).reshape([b, nq, h, hd]).swap_dims(1, 2);
-        let q = apply_rope(q, &Rope::at(q_pos, hd, rope_base, &device));
+        // The scale on the queries (`[nq, hd]`), not on the scores (`[nq, n]`): autodiff keeps
+        // what each operation outputs, and the scores are the large tensors here.
         let scale = 1.0 / (hd as f64).sqrt();
+        let q = apply_rope(q, &Rope::at(q_pos, hd, rope_base, &device)) * scale;
+        // A group's query heads folded into its rows (head h = kvh * G + g): K and V are used
+        // per KV head as they are, never expanded and copied per query head.
         let e = memory.extra_len();
-        let (ek, ev) = (expand(&kv.extra.0), expand(&kv.extra.1));
-        let s_extra = q
-            .clone()
-            .reshape([b, h, nb, q_per, hd])
-            .matmul(ek.reshape([b, h, nb, e, hd]).swap_dims(3, 4))
-            * scale;
-        let hidden =
-            memory.extra_hidden.clone().reshape([b, 1, nb, 1, e]).expand([b, h, nb, q_per, e]);
-        let s_extra = s_extra.mask_fill(hidden, f32::NEG_INFINITY).reshape([b, h, nq, e]);
+        let (ek, ev) = (&kv.extra.0, &kv.extra.1);
+        let qe = q.clone().reshape([b, kvh, groups, nb, q_per, hd]).swap_dims(2, 3);
+        let qe = qe.reshape([b, kvh, nb, groups * q_per, hd]);
+        let s_extra = qe.matmul(ek.clone().reshape([b, kvh, nb, e, hd]).swap_dims(3, 4));
+        let hidden = memory.extra_hidden.clone().reshape([b, 1, nb, 1, e]).expand([
+            b,
+            kvh,
+            nb,
+            groups * q_per,
+            e,
+        ]);
+        let s_extra = s_extra.mask_fill(hidden, f32::NEG_INFINITY);
+        // Back to rows in query order: [b, kvh, groups * nq, e].
+        let to_rows = |t: Tensor<5>, w: usize| {
+            t.reshape([b, kvh, nb, groups, q_per, w]).swap_dims(2, 3).reshape([
+                b,
+                kvh,
+                groups * nq,
+                w,
+            ])
+        };
+        let extra_out = |p: Tensor<4>| {
+            let [_, _, _, w] = p.dims();
+            let p = p.reshape([b, kvh, groups, nb, q_per, w]).swap_dims(2, 3);
+            let p = p.reshape([b, kvh, nb, groups * q_per, w]);
+            to_rows(p.matmul(ev.clone().reshape([b, kvh, nb, e, hd])), hd)
+        };
+        let s_extra = to_rows(s_extra, e);
         let out = match &kv.seq {
-            None => {
-                let p = softmax(s_extra, 3).reshape([b, h, nb, q_per, e]);
-                p.matmul(ev.reshape([b, h, nb, e, hd])).reshape([b, h, nq, hd])
-            }
+            None => extra_out(softmax(s_extra, 3)),
             Some((sk, sv)) => {
-                let (sk, sv) = (expand(sk), expand(sv));
                 let n = sk.dims()[2];
+                let qs = q.reshape([b, kvh, groups * nq, hd]);
                 let mask = memory.seq_mask(&memory.windows, q_per, &device);
-                let mask = mask.reshape([1, 1, nq, n]).expand([b, h, nq, n]);
+                let mask = mask
+                    .reshape([1, 1, 1, nq, n])
+                    .expand([b, kvh, groups, nq, n])
+                    .reshape([b, kvh, groups * nq, n]);
                 let s_seq =
-                    (q.matmul(sk.swap_dims(2, 3)) * scale).mask_fill(mask, f32::NEG_INFINITY);
-                let p = softmax(Tensor::cat(vec![s_seq, s_extra], 3), 3);
-                let p_seq = p.clone().narrow(3, 0, n);
-                let p_extra = p.narrow(3, n, e).reshape([b, h, nb, q_per, e]);
-                p_seq.matmul(sv)
-                    + p_extra.matmul(ev.reshape([b, h, nb, e, hd])).reshape([b, h, nq, hd])
+                    qs.matmul(sk.clone().swap_dims(2, 3)).mask_fill(mask, f32::NEG_INFINITY);
+                // One softmax over both sources without concatenating their scores: a shared
+                // maximum (no gradient flows through it; it only shifts the exponent), the
+                // weights, and their sums.
+                let top = s_seq.clone().max_dim(3).max_pair(s_extra.clone().max_dim(3)).detach();
+                let w_seq = (s_seq - top.clone()).exp();
+                let w_extra = (s_extra - top).exp();
+                let total = w_seq.clone().sum_dim(3) + w_extra.clone().sum_dim(3);
+                (w_seq.matmul(sv.clone()) + extra_out(w_extra)) / total
             }
         };
+        let out = out.reshape([b, h, nq, hd]);
         self.o.forward(out.swap_dims(1, 2).reshape([b, nq, h * hd]))
     }
 }

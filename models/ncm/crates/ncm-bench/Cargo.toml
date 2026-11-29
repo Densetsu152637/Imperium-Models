@@ -20,7 +20,7 @@ cuda = ["burn/cuda", "ncm-model/cuda"]
 wgpu = ["burn/wgpu"]
 
 [dependencies]
-ncm-model = { path = "../ncm-model" }
-burn = { workspace = true, features = ["flex"] }
+ncm-model = { path = "../ncm-model", features = ["train"] }
+burn = { workspace = true, features = ["flex", "autodiff", "optim"] }
 clap = { workspace = true }
 serde_json = { workspace = true }

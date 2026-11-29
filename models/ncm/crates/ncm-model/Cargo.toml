@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 # Fused CubeCL kernels for v2 decode on CUDA devices (src/kernels). Local GPU builds only: CI has
 # no CUDA toolkit and never enables it; without it every device runs the reference path.
-cuda = ["burn/cuda", "burn/extension", "dep:burn-cubecl", "dep:cubecl-cuda"]
+cuda = ["burn/cuda", "burn/extension", "dep:burn-cubecl", "dep:cubecl-cuda", "dep:cubecl-runtime"]
 # Training helpers that need autodiff devices (`hybrid::train`).
 train = ["burn/autodiff"]
 
@@ -25,6 +25,7 @@ burn-cubecl = { version = "=0.22.1", default-features = false, features = ["std"
 # Only for its `persistence` feature: the on-disk cache of compiled kernels
 # (`kernels::enable_kernel_cache`).
 cubecl-cuda = { version = "=0.11.4", default-features = false, features = ["persistence"], optional = true }
+cubecl-runtime = { version = "=0.11.4", optional = true }
 
 [dev-dependencies]
 burn = { workspace = true, features = ["flex"] }

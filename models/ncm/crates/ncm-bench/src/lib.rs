@@ -24,6 +24,7 @@
 pub mod hybrid;
 pub mod predict;
 pub mod train_memory;
+pub mod train_step;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
