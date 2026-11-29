@@ -12,7 +12,7 @@ meta {
 
 import "./review.ratio" {
   ArtifactKind, Severity, Confidence, Basis, Verdict, Method, Finding, ConsulCritique, Abilities,
-  features, triage, skipped, merge, verdict, summary, method_name, same_finding, MAX_FINDINGS
+  features, triage, skipped, merge, verdict, summary, method_name, same_finding, cap
 }
 import "./methods.ratio" as m
 
@@ -60,7 +60,11 @@ pub harness consul(
   }
 {
   // Commands wait for a sandbox (methods.ratio, counter-model), and no method reads files yet.
-  let can: Abilities = { commands: false, web: tools.has("web_search"), files: false }
+  let can: Abilities = {
+    commands: false,
+    web: m.precedent_allowed(tools.has("web_search"), eval.is_headless()),
+    files: false,
+  }
   let f = features(artifact)
   let methods = triage(kind, f, prior != none, can)
   for why in skipped(kind, methods, f, can) {
@@ -96,7 +100,7 @@ pub harness consul(
     match result(|| m.delta(b, p)) {
       Ok { value } => {
         let (new, fixed) = value
-        resolved = fixed
+        resolved = list.filter(fixed, |id| list.any(p.findings, |x| x.id == id))
         found = list.concat(found, new)
       },
       Err { error } => {
@@ -117,7 +121,7 @@ pub harness consul(
     }
   })
   let fresh = list.filter(weighed, |x| not list.any(standing, |y| same_finding(x, y)))
-  let findings = list.take(list.concat(standing, merge(fresh, round: round)), MAX_FINDINGS)
+  let findings = cap(list.concat(standing, merge(fresh, round: round)))
   eval.metric("consul_methods", math.to_float(list.len(methods)))
   eval.metric("consul_findings", math.to_float(list.len(findings)))
   {
@@ -238,7 +242,7 @@ test "parse_request reads the H2 runner's message" {
 /// Empty answers for every method, so a test can plant one finding and see it come through. The
 /// specific replies come first: the scripted host takes the first reply whose `when` occurs in the
 /// request, and every model-pass method's prompt also holds "one of Consul's reviewers".
-fn script_quiet() {
+pub fn script_quiet() {
   let empty = json.parse(r"""{"findings": []}""")
   eval.script_model([
     { when: "Copy out what can be re-checked", json: json.parse(r"""{"arithmetic": []}""") },
