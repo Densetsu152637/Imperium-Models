@@ -100,6 +100,20 @@ fn upper_mask(c: usize, include_diagonal: bool, device: &Device) -> Tensor<2, Bo
     Tensor::from_data(TensorData::new(data, [c, c]), device)
 }
 
+/// `true` outside the lower-left `s x s` block of each `2s x 2s` diagonal block of a `c x c`
+/// matrix (the entries block doubling's step `s` does not read).
+fn off_block_mask(c: usize, s: usize, device: &Device) -> Tensor<2, Bool> {
+    let data: Vec<bool> = (0..c * c)
+        .map(|n| {
+            let (i, j) = (n / c, n % c);
+            let same_pair = i / (2 * s) == j / (2 * s);
+            let lower_left = (i / s) % 2 == 1 && (j / s) % 2 == 0;
+            !(same_pair && lower_left)
+        })
+        .collect();
+    Tensor::from_data(TensorData::new(data, [c, c]), device)
+}
+
 /// The chunked (parallel) form over `[B, H, T, *]` inputs, chunks of `chunk` tokens, starting
 /// from `state`. Equal to [`delta_rule_recurrent`] up to rounding.
 pub fn delta_rule_chunked(
@@ -146,17 +160,22 @@ pub fn delta_rule_chunked(
     let neg_a = (kb.clone().matmul(k.clone().swap_dims(3, 4)) * decay.clone())
         .mask_fill(not_below, 0.0)
         .neg();
-    // A is strictly lower triangular, so (I + A)^-1 = sum_m (-A)^m
-    //   = (I - A)(I + A^2)(I + A^4)...: exact once the powers reach C.
+    // (I + A)^-1 by block doubling: X_1 = I (the inverse of every 1 x 1 diagonal block), and
+    // X_2s = X_s - X_s (A . M_s) X_s, where M_s keeps the lower-left s x s block inside each
+    // 2s x 2s diagonal block. Every X_s is the exact inverse of its diagonal blocks, so the
+    // values stay as small as the inverse's own. (The power series (I - A)(I + A^2)(I + A^4)..
+    // is exact in theory but cancels catastrophically: with near-identical keys, as in a long
+    // run of one repeated token, A's powers reach binomial sizes and the chunk turns to NaN.)
     let eye =
         Tensor::<2>::eye(c, &device).cast(FloatDType::from(q.dtype())).reshape([1, 1, 1, c, c]);
-    let mut inverse = neg_a.clone() + eye;
-    let mut power = neg_a;
-    let mut covered = 2;
-    while covered < c {
-        power = power.clone().matmul(power);
-        inverse = inverse.clone() + inverse.matmul(power.clone());
-        covered *= 2;
+    let mut inverse = eye.expand([b, h, n, c, c]);
+    let mut s = 1;
+    while s < c {
+        let off = off_block_mask(c, s, &device).reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
+        // A . M_s, with A = -neg_a.
+        let a_off = neg_a.clone().neg().mask_fill(off, 0.0);
+        inverse = inverse.clone() - inverse.clone().matmul(a_off).matmul(inverse);
+        s *= 2;
     }
     let gamma_exp = gamma.clone().exp().unsqueeze_dim::<5>(4);
     let values = inverse.clone().matmul(v * beta);
