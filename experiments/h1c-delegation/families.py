@@ -76,8 +76,8 @@ DOMAINS = [
 # --- 1. Multi-file fix -----------------------------------------------------------------------
 
 # Each bug lives in one module and breaks the package's total through the chain
-# pricing -> taxes -> ledger. The correct line, then four ways to get it wrong: the first three
-# are dev bugs, the last is held out, so held-out tasks carry bugs dev runs never show.
+# pricing -> taxes -> ledger. The correct line, then five ways to get it wrong: the first three
+# are dev bugs, the last two are held out, so held-out tasks carry bugs dev runs never show.
 FIXED = {
     "pricing": "    return price * (1 - percent / 100)\n",
     "taxes": "    return round(amount * (1 + rate), 2)\n",
@@ -89,18 +89,21 @@ BUGS = {
         "    return price * (1 + percent / 100)\n",
         "    return price * percent / 100\n",
         "    return price - percent\n",
+        "    return price * (1 - percent / 10)\n",
     ],
     "taxes": [
         "    return round(amount * (1 + rate), 1)\n",
         "    return round(amount * rate, 2)\n",
         "    return round(amount + rate, 2)\n",
         "    return int(amount * (1 + rate))\n",
+        "    return round(amount * (1 - rate), 2)\n",
     ],
     "ledger": [
         "    for i in range(len(lines) - 1):\n",
         "    for i in range(1, len(lines)):\n",
         "    for i in range(len(lines) // 2):\n",
         "    for i in range(len(lines))[:-1]:\n",
+        "    for i in range(len(lines) - 2):\n",
     ],
 }
 
