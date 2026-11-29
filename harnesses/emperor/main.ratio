@@ -74,14 +74,53 @@ fn brief_chars(arguments: Json) -> Int {
   })
 }
 
-/// What a plan is, for the gate: its goal and its steps' titles, dependencies and checks. Step
-/// statuses are left out, so ticking a step off is not a plan change (critic finding F6).
+/// What a plan is, for the gate: its goal, assumptions, and its steps' titles, dependencies and
+/// checks. Step statuses are left out, so ticking a step off is not a plan change (critic finding
+/// F6). An update that drops the goal, a dependency or a check does change it.
 pub fn shape(p: Untrusted<Plan>?) -> Str {
   if let plan = p {
     let steps = list.map(plan.steps, |s| { title: s.title, depends_on: s.depends_on, acceptance: s.acceptance })
-    hash.stable({ goal: plan.goal, steps: steps, assumptions: plan.assumptions })
+    shape_of(plan.goal, steps, plan.assumptions)
   } else {
     hash.stable(none)
+  }
+}
+
+type StepShape = { title: Untrusted<Str>, depends_on: [Untrusted<Str>], acceptance: Untrusted<Str>? }
+
+fn shape_of(goal: Untrusted<Str>, steps: [StepShape], assumptions: [Untrusted<Str>]) -> Str {
+  hash.stable({ goal: goal, steps: steps, assumptions: assumptions })
+}
+
+/// `update_plan`'s arguments as Imperium's schema allows them: only `steps`, `title` and `status`
+/// are required.
+type PlanArgs = {
+  goal?: Str,
+  assumptions?: [Str],
+  open_questions?: [Str],
+  steps: [{ title: Str, status: Str, depends_on?: [Str], owner?: Str, acceptance?: Str }],
+}
+
+/// The shape of the plan an `update_plan` call would store. Imperium replaces the plan with the
+/// newest call's (docs/03-agent-engine.md), so a missing field is empty, not kept. Arguments that
+/// do not decode count as a change: the gate errs towards a review.
+fn call_shape(c: ToolCall) -> Str? {
+  match result(|| json.decode::<PlanArgs>(c.arguments)) {
+    Ok { value } => {
+      let steps = list.map(value.steps, |s| { title: s.title, depends_on: s.depends_on ?? [], acceptance: s.acceptance })
+      shape_of(value.goal ?? "", steps, value.assumptions ?? [])
+    },
+    Err { .. } => none,
+  }
+}
+
+/// Whether a reply's plan updates change the plan's shape: the last `update_plan` call is the one
+/// that stays.
+fn reply_changes_plan(calls: [ToolCall], current: Str) -> Bool {
+  if let last = list.last(list.filter(calls, |c| c.name == "update_plan")) {
+    if let h = call_shape(last) { h != current } else { true }
+  } else {
+    false
   }
 }
 
@@ -143,33 +182,27 @@ pub harness turn(turn: Turn) -> Reply
       break { text: reply.text, status: ReplyStatus.done }
     }
 
-    // Plan-gate rule 1-2: `update_plan` runs first; when it changed the plan's shape (not only a
-    // step's status) and the gate still reviews, only reads run with it, and every other call is
-    // answered as held, so the model decides again with the critique in view. Deciding from the
-    // stored plan, not the call's arguments, means an update that omits optional fields is judged
-    // by what it did (critic finding D1).
-    var done: Map<Int, ToolResult> = map.from([])
-    for (i, c) in list.enumerate(calls) {
-      if c.name == "update_plan" {
-        done = map.set(done, i, tools.dispatch(conv, c))
-      }
-    }
-    let plan_changing = gate_holds(gate) and not map.is_empty(done) and shape(session.plan()) != last_plan
+    // Plan-gate rule 1-2: when the reply's update_plan changes the plan's shape (not only a step's
+    // status) and the gate still reviews, only reads and update_plan run with it, and every other
+    // call is answered as held, so the model decides again with the critique in view. The change is
+    // judged from the call's own arguments under Imperium's replace semantics, so every call is
+    // still dispatched in order and each result follows its call (critic findings D1, E2).
+    let plan_changing = gate_holds(gate) and reply_changes_plan(calls, last_plan)
     let plan = list.map(calls, |c| dispose(c.name, c.arguments, plan_changing))
     var results: [ToolResult] = []
-    for (i, (c, d)) in list.enumerate(list.zip(calls, plan)) {
-      let r = if let earlier = map.get(done, i) {
-        earlier
-      } else {
-        match d {
+    if list.all(plan, |d| d is run) {
+      results = tools.dispatch_all(conv, calls)
+    } else {
+      for (c, d) in list.zip(calls, plan) {
+        let r = match d {
           run => tools.dispatch(conv, c),
           hold => tools.refuse(conv, c, HELD),
           refuse_brief => tools.refuse(conv, c, BRIEF_TOO_LONG),
         }
+        results = list.push(results, r)
       }
-      results = list.push(results, r)
+      eval.metric("emperor_held_calls", math.to_float(list.count(plan, |d| d is hold)))
     }
-    eval.metric("emperor_held_calls", math.to_float(list.count(plan, |d| d is hold)))
 
     // Step 7, impasse: failures and refusals in a row (held calls are the gate's, not failures).
     for (r, d) in list.zip(results, plan) {
@@ -334,14 +367,18 @@ test "a plan batched with a write holds the write until Consul has reviewed the 
   assert_eq(r.text, "SAW-THE-ACCEPTED-REVIEW")
 }
 
-test "a status-only update with fields left out holds nothing" {
-  // Imperium's update_plan needs only steps, title and status (critic finding D1).
+test "a status-only update holds nothing" {
+  // The tick resends the plan with one status changed, as Imperium's replace semantics need.
   let first = json.parse(r"""
     {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
      "steps": [{"title": "Fix parse_int", "status": "pending", "depends_on": [],
                 "acceptance": "cargo test parser passes"}]}
     """)
-  let tick = json.parse(r"""{"steps": [{"title": "Fix parse_int", "status": "in_progress"}]}""")
+  let tick = json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Fix parse_int", "status": "in_progress", "depends_on": [],
+                "acceptance": "cargo test parser passes"}]}
+    """)
   eval.script_model([
     { tool_calls: [{ id: "c1", name: "update_plan", arguments: first }] },
     { when: "Consul accepts the plan", tool_calls: [
