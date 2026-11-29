@@ -31,6 +31,7 @@ Example (flags illustrative until the sandbox lands):
 import argparse
 import hashlib
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -43,6 +44,12 @@ from check import check, prefixed, write
 from families import build
 
 HERE = Path(__file__).parent
+
+
+def split_args(s: str) -> list[str]:
+    """Shell-style words; on Windows backslashes stay, so `C:\\tools\\sb.exe` survives."""
+    words = shlex.split(s, posix=os.name != "nt")
+    return [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w for w in words]
 ARMS = {"stock": None, "std_default": "std:default", "emperor": "emperor"}
 TIMEOUT_S = 900
 
@@ -71,7 +78,7 @@ def command(a, harness: str | None, ws: Path, task_file: Path) -> list[str]:
            "--flag", f"max_steps={a.max_steps}"]
     if harness:
         cmd += ["--harness", harness]
-    return cmd + shlex.split(a.imperium_args)
+    return cmd + split_args(a.imperium_args)
 
 
 def settings(a) -> dict:
@@ -104,17 +111,28 @@ def run_one(a, task, sandbox) -> dict:
             j = json.loads(p.stdout)
         except json.JSONDecodeError:
             j = {"exit_reason": "no_json"}
-        total = (j.get("ledger") or {}).get("total") or {}
+        total = (j.get("ledger") or {}).get("total")
+        # Tokens are null when Imperium reported no ledger, never 0: summarize counts them apart.
         record |= {"exit_code": p.returncode, "exit_reason": j.get("exit_reason"), "error": j.get("error"),
                    "prompt_hash": j.get("prompt_hash"), "engine": j.get("engine"),
-                   "prompt_tokens": total.get("prompt_tokens", 0),
-                   "completion_tokens": total.get("completion_tokens", 0),
-                   "model_calls": total.get("model_calls", 0)}
+                   "prompt_tokens": total.get("prompt_tokens") if total else None,
+                   "completion_tokens": total.get("completion_tokens") if total else None,
+                   "model_calls": total.get("model_calls") if total else None}
         reply = j.get("final_reply") or ""
         # A run that did not complete is a fail, never scored as an answer.
-        result = check(task, ws, reply, sandbox) if p.returncode == 0 and j.get("exit_reason") == "completed" else None
+        result = None
+        if p.returncode == 0 and j.get("exit_reason") == "completed":
+            try:
+                result = check(task, ws, reply, sandbox, scratch=scratch)
+            except Exception as e:  # a checker fault fails this task and the run goes on
+                record["checker_error"] = f"{type(e).__name__}: {e}"
     except subprocess.TimeoutExpired:
-        record |= {"exit_code": None, "exit_reason": "outer_timeout"}
+        record |= {"exit_code": None, "exit_reason": "outer_timeout", "prompt_tokens": None,
+                   "completion_tokens": None, "model_calls": None}
+        result = None
+    except OSError as e:
+        record |= {"exit_code": None, "exit_reason": "not_started", "error": str(e), "prompt_tokens": None,
+                   "completion_tokens": None, "model_calls": None}
         result = None
     finally:
         record["wall_s"] = round(time.monotonic() - start, 1)
@@ -129,7 +147,7 @@ def main(argv=None) -> int:
     if not a.imperium_args.strip() or not a.checker_sandbox.strip():
         print("run: --imperium-args and --checker-sandbox must name the sandbox (sandbox-only rule)", file=sys.stderr)
         return 2
-    sandbox = prefixed(shlex.split(a.checker_sandbox))
+    sandbox = prefixed(split_args(a.checker_sandbox))
     a.out.mkdir(parents=True, exist_ok=True)
     out = a.out / f"{a.arm}-{a.split}.jsonl"
     (a.out / f"{a.arm}-{a.split}.settings.json").write_text(json.dumps(settings(a), indent=2) + "\n", encoding="utf-8")

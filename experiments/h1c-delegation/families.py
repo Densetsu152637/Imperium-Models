@@ -12,9 +12,11 @@ Python 3.13, standard library only.
 """
 
 import csv
+import hashlib
 import io
 import json
 import random
+from fractions import Fraction
 from dataclasses import dataclass, field
 
 
@@ -61,23 +63,51 @@ DOMAINS = [
     ("depot", "shipment"),
     ("bakery", "batch"),
     ("garage", "repair"),
+    ("hotel", "stay"),
+    ("farm", "harvest"),
+    ("school", "lesson"),
+    ("theatre", "show"),
+    ("museum", "tour"),
+    ("market", "stall"),
+    ("harbour", "berth"),
+    ("orchard", "pick"),
 ]
 
 # --- 1. Multi-file fix -----------------------------------------------------------------------
 
 # Each bug lives in one module and breaks the package's total through the chain
-# pricing -> taxes -> ledger. (bugged, fixed) line pairs.
+# pricing -> taxes -> ledger. The correct line, then four ways to get it wrong: the first three
+# are dev bugs, the last is held out, so held-out tasks carry bugs dev runs never show.
+FIXED = {
+    "pricing": "    return price * (1 - percent / 100)\n",
+    "taxes": "    return round(amount * (1 + rate), 2)\n",
+    "ledger": "    for i in range(len(lines)):\n",
+}
 BUGS = {
-    "pricing": ("    return price * (1 - percent)\n", "    return price * (1 - percent / 100)\n"),
-    "taxes": ("    return round(amount * (1 + rate), 1)\n", "    return round(amount * (1 + rate), 2)\n"),
-    "ledger": ("    for i in range(len(lines) - 1):\n", "    for i in range(len(lines)):\n"),
+    "pricing": [
+        "    return price * (1 - percent)\n",
+        "    return price * (1 + percent / 100)\n",
+        "    return price * percent / 100\n",
+        "    return price - percent\n",
+    ],
+    "taxes": [
+        "    return round(amount * (1 + rate), 1)\n",
+        "    return round(amount * rate, 2)\n",
+        "    return round(amount + rate, 2)\n",
+        "    return int(amount * (1 + rate))\n",
+    ],
+    "ledger": [
+        "    for i in range(len(lines) - 1):\n",
+        "    for i in range(1, len(lines)):\n",
+        "    for i in range(len(lines) // 2):\n",
+        "    for i in range(len(lines))[:-1]:\n",
+    ],
 }
 
 
-def _fix_modules(pkg: str, noun: str, bugged: set[str]) -> dict[str, str]:
+def _fix_modules(pkg: str, noun: str, bugged: dict[str, str]) -> dict[str, str]:
     def line(mod: str) -> str:
-        bad, good = BUGS[mod]
-        return bad if mod in bugged else good
+        return bugged.get(mod, FIXED[mod])
 
     return {
         f"{pkg}/__init__.py": f'"""The {pkg} package."""\n',
@@ -134,18 +164,26 @@ def _true_total(lines, rate):
     return round(subtotal * (1 + rate), 2)
 
 
+def _half_cent(lines, rate) -> bool:
+    """Whether the exact total lies on a half cent, where a correct fix written another way
+    (`amount + amount * rate`, decimal rounding) may round the other way."""
+    exact = sum(Fraction(p) * (1 - Fraction(pc, 100)) for p, pc in lines) * (1 + Fraction(str(rate)))
+    return (exact * 100) % 1 == Fraction(1, 2)
+
+
 def multi_file_fix(seed: int, held: bool) -> Task:
     rng = random.Random(f"h1c-fix-{seed}")
     pkg, noun = pick(rng, DOMAINS, held)
-    bugged = set(rng.sample(sorted(BUGS), rng.choice([2, 3])))
+    bugged = {m: pick(rng, BUGS[m], held) for m in rng.sample(sorted(BUGS), rng.choice([2, 3]))}
     cases = []
-    for _ in range(3):
+    while len(cases) < 3:
         lines = [(rng.randint(5, 90) * 5, rng.choice([0, 10, 15, 20])) for _ in range(rng.randint(2, 4))]
         rate = rng.choice([0.05, 0.1, 0.125])
-        cases.append((lines, rate, _true_total(lines, rate)))
+        if not _half_cent(lines, rate):
+            cases.append((lines, rate, _true_total(lines, rate)))
     tests = _fix_tests(pkg, cases)
     files = _fix_modules(pkg, noun, bugged) | {"tests/__init__.py": "", "tests/test_total.py": tests}
-    reference = _fix_modules(pkg, noun, set()) | {"tests/__init__.py": "", "tests/test_total.py": tests}
+    reference = _fix_modules(pkg, noun, {}) | {"tests/__init__.py": "", "tests/test_total.py": tests}
     prompt = (
         f"The `{pkg}` package in this workspace computes the total of a {noun}, but its tests fail. "
         "Find and fix the bugs in the package so that `python -m unittest` passes. The bugs are in "
@@ -265,6 +303,14 @@ RENAMES = [
     ("tmp_fn", "normalise_name"),
     ("helper2", "parse_amount"),
     ("f1", "merge_entries"),
+    ("go", "route_request"),
+    ("x2", "scale_values"),
+    ("run_a", "load_batch"),
+    ("cnv", "convert_units"),
+    ("hndl", "handle_event"),
+    ("tst", "validate_entry"),
+    ("mk", "build_index"),
+    ("upd", "refresh_cache"),
 ]
 
 
@@ -441,6 +487,23 @@ DEV_SEEDS = range(1, PER_FAMILY + 1)
 HELD_SEEDS = range(1001, 1001 + PER_FAMILY)
 
 
+def _key(t: Task) -> str:
+    body = t.prompt + json.dumps(t.files, sort_keys=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
 def build(held: bool) -> list[Task]:
-    seeds = HELD_SEEDS if held else DEV_SEEDS
-    return [make(seed, held) for make in FAMILIES.values() for seed in seeds]
+    """One split: PER_FAMILY distinct tasks per family. Seeds start at 1 (dev) or 1001 (held); a seed
+    whose task repeats an earlier one in the split is skipped, so no task is counted twice."""
+    start = HELD_SEEDS.start if held else DEV_SEEDS.start
+    out = []
+    for make in FAMILIES.values():
+        seen: set[str] = set()
+        seed = start
+        while len(seen) < PER_FAMILY:
+            t = make(seed, held)
+            if _key(t) not in seen:
+                seen.add(_key(t))
+                out.append(t)
+            seed += 1
+    return out
