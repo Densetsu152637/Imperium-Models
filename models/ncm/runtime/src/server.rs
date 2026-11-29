@@ -374,7 +374,12 @@ async fn collect_response(
     while let Some(message) = rx.recv().await {
         match message {
             Message::Token(token) => parser.push(token).into_iter().for_each(|e| reply.apply(e)),
-            Message::Done(result) => stats = Some(result.map_err(engine_error)?),
+            // Stop here: the cancel watcher holds a sender until `rx` drops, so the channel
+            // never closes while we read it.
+            Message::Done(result) => {
+                stats = Some(result.map_err(engine_error)?);
+                break;
+            }
         }
     }
     parser.finish().into_iter().for_each(|e| reply.apply(e));
