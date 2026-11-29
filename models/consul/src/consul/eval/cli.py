@@ -104,6 +104,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.no_persona and not (args.backend == "imperium" and args.harness):
+        print(
+            "eval: --no-persona needs --backend imperium --harness <profile>; the overlay and "
+            "llama.cpp backends have no persona slot to turn off",
+            file=sys.stderr,
+        )
+        return 2
     if args.dry_run and args.backend == "imperium":
         print(
             "eval: --dry-run replays the reference critique; drop --backend imperium",
