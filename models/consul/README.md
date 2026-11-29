@@ -152,7 +152,10 @@ uv run eval --backend imperium --imperium <path to imperium> --root-model http:/
   `overlay_sha256` (the overlay's hash, or null with a harness), and the held-out file and its
   sha256 (the set is seeded). `runs` lists, per task: `task_id`, `exit_code`, `exit_reason`,
   `prompt_hash`, `engine` (Imperium's version and commit), `prompt_tokens`, `completion_tokens`
-  and `error`. `runs_by_exit_reason` counts them.
+  and `error`. `runs_by_exit_reason` counts them. `metrics_completed` repeats the metrics over
+  the `tasks_completed` tasks only, so a failed run does not read as a missed defect; the gates
+  are judged on `metrics`, over all tasks.
+- `--no-persona` needs `--harness`: the overlay has no persona slot, so it is refused there.
 - `--dry-run` with `--backend imperium` is refused: the dry run replays reference critiques and
   never calls Imperium.
 
