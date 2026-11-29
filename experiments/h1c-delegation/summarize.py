@@ -21,13 +21,17 @@ def summarize(folder: Path) -> dict:
         for r in records:
             by_family[r["family"]].append(r)
         passes = [r for r in records if r["passed"]]
-        tokens = sum(r.get("prompt_tokens", 0) + r.get("completion_tokens", 0) for r in records)
+        known = [r for r in records if r.get("prompt_tokens") is not None and r.get("completion_tokens") is not None]
+        unknown = len(records) - len(known)
+        tokens = sum(r["prompt_tokens"] + r["completion_tokens"] for r in known)
         wall = sum(r.get("wall_s", 0) for r in records)
         out[path.stem] = {
             "tasks": len(records),
             "passed": len(passes),
             "pass_rate": round(len(passes) / len(records), 3) if records else None,
-            "tokens_per_pass": round(tokens / len(passes)) if passes else None,
+            # Null when any run reported no tokens: a hung arm must not look cheap.
+            "tokens_per_pass": round(tokens / len(passes)) if passes and not unknown else None,
+            "runs_without_tokens": unknown,
             "seconds_per_pass": round(wall / len(passes), 1) if passes else None,
             "not_completed": sum(1 for r in records if r.get("exit_reason") != "completed"),
             "families": {f: f"{sum(r['passed'] for r in rs)}/{len(rs)}" for f, rs in sorted(by_family.items())},

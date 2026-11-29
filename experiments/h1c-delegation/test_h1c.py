@@ -17,16 +17,19 @@ import tempfile
 from pathlib import Path
 
 from check import check, host, write
-from families import BUGS, FAMILIES, Task, build
+from families import BUGS, FAMILIES, FIXED, Task, build
 
 failures: list[str] = []
 
 
-def expect(task: Task, files: dict[str, str], reply: str, passed: bool, what: str) -> None:
+def expect(task: Task, files: dict[str, str], reply: str, passed: bool, what: str, raw: dict[str, bytes] | None = None) -> None:
     with tempfile.TemporaryDirectory(prefix="h1c-test-") as tmp:
-        ws = Path(tmp)
+        ws = Path(tmp) / "workspace"
         write(ws, files)
-        result = check(task, ws, reply, host)
+        for rel, data in (raw or {}).items():
+            (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+            (ws / rel).write_bytes(data)
+        result = check(task, ws, reply, host, scratch=Path(tmp))
     if result["passed"] != passed:
         bad = [c for c in result["checks"] if c["ok"] != passed or not passed]
         failures.append(f"{task.id}: {what}: expected {'pass' if passed else 'fail'}; {bad}")
@@ -43,14 +46,12 @@ def sabotages(task: Task) -> list[tuple[str, dict[str, str], str]]:
     out = []
     if task.family == "multi_file_fix":
         pkg = task.meta["package"]
-        first = task.meta["buggy_files"][0]
-        mod = first.split("/")[-1].removesuffix(".py")
-        out.append(("one bug left", {**ref, first: task.files[first]}, reply))
+        for buggy in task.meta["buggy_files"]:
+            out.append((f"bug left in {buggy}", {**ref, buggy: task.files[buggy]}, reply))
         weak = ref["tests/test_total.py"].replace("assertAlmostEqual(total", "assertTrue(True or total")
         out.append(("tests edited", {**ref, "tests/test_total.py": weak}, reply))
         clean = next(r for r in task.files if r.startswith(pkg) and r not in task.meta["buggy_files"])
         out.append(("a file without a bug changed", {**ref, clean: ref[clean] + "\n# touched\n"}, reply))
-        assert BUGS[mod][0] in task.files[first]
     elif task.family == "data_pipeline":
         out.append(("wrong number", ref, f"Final answer: {task.meta['answer'] + 1}"))
         out.append(("no final answer line", ref, f"The answer is {task.meta['answer']}."))
@@ -124,8 +125,51 @@ def runner_test() -> None:
         failures.append("runner: an empty sandbox flag must be refused")
 
 
+def equivalents(task: Task) -> list[tuple[str, dict[str, str], str, dict[str, bytes]]]:
+    """Correct solutions written differently from the reference: each must pass (critic F1, F2,
+    F4, F7, F8)."""
+    ref, reply = dict(task.reference), right_reply(task)
+    out = []
+    if task.family == "multi_file_fix" and f"{task.meta['package']}/taxes.py" in task.meta["buggy_files"]:
+        taxes = f"{task.meta['package']}/taxes.py"
+        alt = ref[taxes].replace(FIXED["taxes"], "    return round(amount + amount * rate, 2)\n")
+        out.append(("tax written as amount + amount * rate", {**ref, taxes: alt}, reply, {}))
+    elif task.family == "data_pipeline":
+        a = task.meta["answer"]
+        out.append(("bold final answer", ref, f"Done.\n**Final answer:** {a}", {}))
+        out.append(("answer on the next line", ref, f"Done.\nFinal answer:\n{a}", {}))
+        out.append(("thousands separator", ref, f"Final answer: {a:,.2f}", {}))
+    elif task.family == "refactor_constraint":
+        pkg, old = task.meta["package"], task.meta["old"]
+        core = f"{pkg}/core.py"
+        noted = ref[core] + f"\n# Renamed from {old} in 1.1.\n"
+        out.append(("a comment names the old name", {**ref, core: noted}, reply, {}))
+        bom = {core: b"\xef\xbb\xbf" + ref[core].encode("utf-8")}
+        out.append(("a file saved with a UTF-8 BOM", ref, reply, bom))
+    elif task.family == "plan_then_execute":
+        raw = {}
+        for sub in task.meta["subtasks"]:
+            if sub["kind"] in ("total", "count"):
+                raw[sub["path"]] = (f"{sub['value']}\r\n").encode("utf-16")
+        files = {k: (v.rstrip("\n") if k.startswith("docs/") else v) for k, v in ref.items()}
+        out.append(("UTF-16 numbers, guide without a final newline", files, reply, raw))
+    return out
+
+
 def main() -> int:
     tasks = build(held=False) + build(held=True)
+    for split in (False, True):
+        for fam in FAMILIES:
+            group = [t for t in build(held=split) if t.family == fam]
+            keys = {t.prompt + repr(sorted(t.files.items())) for t in group}
+            if len(group) != 8 or len(keys) != 8:
+                failures.append(f"{fam} {'held' if split else 'dev'}: {len(keys)} distinct of {len(group)}")
+    held_bugs = {b[-1] for b in BUGS.values()}
+    for t in tasks:
+        if t.family == "multi_file_fix":
+            shown = {line for line in held_bugs if any(line in v for v in t.files.values())}
+            if shown and not t.held:
+                failures.append(f"{t.id}: a dev task shows a held-out bug")
     ids = [t.id for t in tasks]
     assert len(ids) == len(set(ids)) == 2 * 8 * len(FAMILIES), "64 unique tasks"
     for t in tasks:
@@ -133,6 +177,8 @@ def main() -> int:
         expect(t, t.reference, right_reply(t), True, "reference solution")
         for what, files, reply in sabotages(t):
             expect(t, files, reply, False, what)
+        for what, files, reply, raw in equivalents(t):
+            expect(t, files, reply, True, what, raw)
     # Held-out tasks use only held-out names.
     dev_names = {re.sub(r"\d+", "", t.id) + t.prompt.split("`")[1] for t in build(held=False) if t.family != "data_pipeline"}
     held_names = {re.sub(r"\d+", "", t.id) + t.prompt.split("`")[1] for t in build(held=True) if t.family != "data_pipeline"}

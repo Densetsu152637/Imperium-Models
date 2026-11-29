@@ -8,6 +8,7 @@ user's sandbox-only rule). `HOST` runs commands directly and is for the self-tes
 the workspace holds only this repository's reference solutions.
 """
 
+import io
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +38,8 @@ def prefixed(prefix: list[str]) -> Sandbox:
     """A sandbox given as a command prefix: `prefix + argv`, run in `cwd`."""
 
     def run(argv: list[str], cwd: Path) -> tuple[int, str]:
-        p = subprocess.run(prefix + argv, cwd=cwd, capture_output=True, text=True, timeout=300)
+        p = subprocess.run(prefix + argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=300)
         return p.returncode, p.stdout + p.stderr
 
     return run
@@ -56,14 +59,43 @@ def write(root: Path, files: dict[str, str]) -> None:
         p.write_text(text, encoding="utf-8", newline="\n")
 
 
+class Unreadable(Exception):
+    """A workspace file that is not text in UTF-8 or UTF-16: the check it feeds fails."""
+
+
+def decode(data: bytes) -> str:
+    """UTF-8 with or without a BOM, or UTF-16 with a BOM (what Windows shells write), with
+    universal newlines."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as e:
+            raise Unreadable(str(e)) from e
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read(root: Path, rel: str) -> str | None:
     p = root / rel
-    return p.read_text(encoding="utf-8") if p.is_file() else None
+    return decode(p.read_bytes()) if p.is_file() else None
+
+
+_DECOR = "*_#> `"
 
 
 def final_answer(reply: str) -> str | None:
-    lines = [line for line in (reply or "").splitlines() if line.strip().lower().startswith("final answer:")]
-    return lines[-1].split(":", 1)[1].strip() if lines else None
+    """The value of the last `Final answer:` line, ignoring Markdown around it; a value on the next
+    line counts when the line itself has none."""
+    lines = [line.strip().strip(_DECOR) for line in (reply or "").splitlines()]
+    found = None
+    for i, line in enumerate(lines):
+        if line.lower().startswith("final answer:"):
+            value = line.split(":", 1)[1].strip().strip(_DECOR)
+            if not value:
+                value = next((x for x in lines[i + 1 :] if x), "")
+            found = value
+    return found
 
 
 def _number(s: str | None) -> float | None:
@@ -73,7 +105,7 @@ def _number(s: str | None) -> float | None:
     return float(m.group(0).replace(",", "")) if m else None
 
 
-def _tests_pass(workspace: Path, sandbox: Sandbox, minimum: int) -> Check:
+def _tests_pass(workspace: Path, sandbox: Sandbox, minimum: int, scratch: Path | None = None) -> Check:
     code, out = sandbox([sys.executable if sandbox is host else "python", "-m", "unittest", "-q"], workspace)
     ran = re.search(r"Ran (\d+) tests?", out)
     n = int(ran.group(1)) if ran else 0
@@ -81,7 +113,7 @@ def _tests_pass(workspace: Path, sandbox: Sandbox, minimum: int) -> Check:
     return Check("tests pass", ok, f"exit {code}, ran {n} (need {minimum})")
 
 
-def check_fix(task: Task, ws: Path, reply: str, sandbox: Sandbox) -> list[Check]:
+def check_fix(task: Task, ws: Path, reply: str, sandbox: Sandbox, scratch: Path) -> list[Check]:
     out = []
     tests = [rel for rel in task.files if rel.startswith("tests/")]
     out.append(Check("tests unchanged", all(read(ws, r) == task.files[r] for r in tests)))
@@ -89,13 +121,13 @@ def check_fix(task: Task, ws: Path, reply: str, sandbox: Sandbox) -> list[Check]
     changed = [r for r in untouched if read(ws, r) != task.files[r]]
     out.append(Check("files without a bug unchanged", not changed, ", ".join(changed)))
     if out[0].ok:
-        out.append(_tests_pass(ws, sandbox, minimum=3))
+        out.append(_tests_pass(ws, sandbox, minimum=3, scratch=scratch))
     else:
         out.append(Check("tests pass", False, "not run: the tests were changed"))
     return out
 
 
-def check_data(task: Task, ws: Path, reply: str, sandbox: Sandbox) -> list[Check]:
+def check_data(task: Task, ws: Path, reply: str, sandbox: Sandbox, scratch: Path) -> list[Check]:
     got = _number(final_answer(reply))
     want = task.meta["answer"]
     ok = got is not None and abs(got - want) <= 0.005
@@ -129,10 +161,24 @@ class Hidden(unittest.TestCase):
 """
 
 
-def check_refactor(task: Task, ws: Path, reply: str, sandbox: Sandbox) -> list[Check]:
+def _uses(source: str, name: str) -> bool:
+    """Whether Python source uses `name` as code: a name token, or a string literal that is exactly
+    the name (as in `__all__`). Comments and docstrings that mention it do not count."""
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.NAME and tok.string == name:
+                return True
+            if tok.type == tokenize.STRING and tok.string.strip("'\"rbuRBU") == name:
+                return True
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return True  # unparsable source fails the check
+    return False
+
+
+def check_refactor(task: Task, ws: Path, reply: str, sandbox: Sandbox, scratch: Path) -> list[Check]:
     pkg, old, new = task.meta["package"], task.meta["old"], task.meta["new"]
-    py = sorted(p for p in ws.rglob("*.py"))
-    left = [str(p.relative_to(ws)) for p in py if re.search(rf"\b{re.escape(old)}\b", p.read_text(encoding="utf-8"))]
+    py = sorted(p for p in ws.rglob("*.py") if not p.is_symlink())
+    left = [str(p.relative_to(ws)) for p in py if _uses(decode(p.read_bytes()), old)]
     out = [
         Check("no old name remains", not left, ", ".join(left)),
         Check("changelog unchanged", read(ws, "CHANGELOG.md") == task.files["CHANGELOG.md"]),
@@ -140,16 +186,22 @@ def check_refactor(task: Task, ws: Path, reply: str, sandbox: Sandbox) -> list[C
     ]
     # Behaviour: the workspace's own tests plus a hidden test, in a copy, so the hidden test never
     # stays in the agent's workspace.
-    with tempfile.TemporaryDirectory(prefix="h1c-check-") as tmp:
-        copy = Path(tmp) / "ws"
-        shutil.copytree(ws, copy)
+    # The copy sits in the task's scratch folder, next to the workspace, so a sandbox that grants
+    # the scratch folder reaches it.
+    copy = scratch / "check-copy"
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(ws, copy, symlinks=True)
+    try:
+        (copy / "tests").mkdir(exist_ok=True)
         (copy / "tests" / "test_h1c_hidden.py").write_text(HIDDEN_TEST.format(pkg=pkg, new=new), encoding="utf-8")
         check = _tests_pass(copy, sandbox, minimum=3)
+    finally:
+        shutil.rmtree(copy, ignore_errors=True)
     out.append(Check("behaviour unchanged", check.ok, check.detail))
     return out
 
 
-def check_plan(task: Task, ws: Path, reply: str, sandbox: Sandbox) -> list[Check]:
+def check_plan(task: Task, ws: Path, reply: str, sandbox: Sandbox, scratch: Path) -> list[Check]:
     subs = task.meta["subtasks"]
     spelled = next((s for s in subs if s["kind"] == "spelling"), None)
     out = [Check("records unchanged", read(ws, "data/records.csv") == task.files["data/records.csv"])]
@@ -171,18 +223,21 @@ def check_plan(task: Task, ws: Path, reply: str, sandbox: Sandbox) -> list[Check
             text = read(ws, "CHANGELOG.md") or ""
             heads = re.findall(r"^## (\S+)", text, re.M)
             block = text.split(f"## {s['version']}", 1)[1].split("\n## ", 1)[0] if f"## {s['version']}" in text else ""
-            ok = bool(heads) and heads[0] == s["version"] and len(heads) >= 2 and bool(re.search(r"^\s*[-*] \S", block, re.M))
+            earlier = task.files["CHANGELOG.md"].split("\n## ", 1)[1]
+            ok = (bool(heads) and heads[0] == s["version"] and earlier in text
+                  and bool(re.search(r"^\s*[-*+] \S", block, re.M)))
             out.append(Check(f"changelog {s['version']}", ok, f"headings {heads}"))
         elif kind == "rename":
             want = spelled["guide"].replace(spelled["wrong"], spelled["right"]) if spelled else None
             text = read(ws, s["new"])
-            same = text is not None and (text == want if want is not None else text == task.files[s["old"]])
+            target = want if want is not None else task.files[s["old"]]
+            same = text is not None and text.rstrip("\n") == target.rstrip("\n")
             out.append(Check(f"rename {s['old']}", read(ws, s["old"]) is None and same))
         elif kind == "spelling":
             texts = [read(ws, d) for d in s["docs"]]
             texts = [t for t in texts if t is not None]
             want = s["guide"].replace(s["wrong"], s["right"])
-            out.append(Check(f"spelling {s['wrong']}", len(texts) == 1 and texts[0] == want))
+            out.append(Check(f"spelling {s['wrong']}", len(texts) == 1 and texts[0].rstrip("\n") == want.rstrip("\n")))
     return out
 
 
@@ -197,10 +252,14 @@ CHECKERS = {
 RUNS_CODE = {"multi_file_fix", "refactor_constraint"}
 
 
-def check(task: Task, ws: Path, reply: str, sandbox: Sandbox | None) -> dict:
+def check(task: Task, ws: Path, reply: str, sandbox: Sandbox | None, scratch: Path | None = None) -> dict:
+    """`scratch` is a folder the checker may use, beside the workspace; the sandbox must reach it."""
     if task.family in RUNS_CODE and sandbox is None:
         raise ValueError(f"{task.family} runs the workspace's code: give the checker a sandbox")
-    checks = CHECKERS[task.family](task, ws, reply, sandbox or host)
+    try:
+        checks = CHECKERS[task.family](task, ws, reply, sandbox or host, scratch or ws.parent)
+    except Unreadable as e:
+        checks = [Check("workspace files readable", False, str(e))]
     return {
         "id": task.id,
         "family": task.family,

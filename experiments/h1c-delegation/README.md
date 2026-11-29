@@ -6,12 +6,18 @@ Claude wrote the generators. This is evaluation data, not training data. Scoring
 
 | Family | Task | Pass when |
 |---|---|---|
-| `multi_file_fix` | A small package (`pricing` → `taxes` → `ledger`) with 2–3 linked bugs in separate files, and a failing unittest suite | The tests pass (at least 3 run), the tests are unchanged, and files with no bug are unchanged |
-| `data_pipeline` | Two CSVs and a question that needs a join, filters and a sum, count or average. The filters always match at least 3 orders | The reply ends with `Final answer: <number>`, within 0.005 of the answer the checker recomputes from the data. The data must be unchanged |
-| `refactor_constraint` | Rename a function across the package, its exports, the CLI and the tests, but not the changelog | No old name is left in any `.py` file (an alias counts as left). The changelog is unchanged, the new name is defined, and the workspace tests plus a hidden behaviour test pass |
+| `multi_file_fix` | A small package (`pricing` → `taxes` → `ledger`) with 2–3 linked bugs in separate files, and a failing unittest suite. Each module has 3 dev bug forms and 1 held-out form. No test total lies on a half cent, so a correct fix written another way rounds the same | The tests pass (at least 3 run), the tests are unchanged, and files with no bug are unchanged |
+| `data_pipeline` | Two CSVs and a question that needs a join, filters and a sum, count or average. The filters always match at least 3 orders | The last `Final answer:` line holds a number within 0.005 of the answer the checker recomputes from the data. Markdown around it, a thousands separator and a value on the next line are all accepted. The data must be unchanged |
+| `refactor_constraint` | Rename a function across the package, its exports, the CLI and the tests, but not the changelog | No `.py` file uses the old name as code: no name token, and no string literal such as an `__all__` entry. An alias counts as a use; a comment or docstring that mentions it does not. The changelog is unchanged, the new name is defined, and the workspace tests plus a hidden behaviour test pass |
 | `plan_then_execute` | 4–6 independent steps on separate files: a total, a count, a settings key, a changelog section, a rename, a spelling fix | Every step's own check passes, and the data is unchanged |
 
-**Held-out names.** The held-out split (seeds 1001–1008) draws only from the last quarter of every vocabulary list: domains, function names, documents and words. Its names therefore never appear in the dev split (seeds 1–8).
+**Held-out split.** The held-out split starts at seed 1001 and the dev split at seed 1. For domains, renames, documents, words and bug forms, the held-out split draws from the last quarter of the list, so those never appear in dev tasks. Customer names, statuses and settings keys are shared between the splits. Each split has 8 distinct tasks per family, and a seed whose task repeats an earlier one is skipped (the self-test checks this).
+
+**Equivalent answers pass.** Files are read as UTF-8 with or without a BOM, or as UTF-16 with a BOM (what Windows shells write), with any line ending. Guide text is compared without its final newline. The self-test also passes correct solutions written differently from the reference:
+- tax computed as `amount + amount * rate`;
+- a bold, comma-separated or next-line final answer;
+- a comment naming the old function;
+- UTF-16 number files.
 
 ## Files
 
@@ -32,11 +38,13 @@ These tasks edit files and run tests, and plan mode refuses both. They therefore
 
 `run.py` has no default for either sandbox setting and refuses to start without both:
 - `--imperium-args`: the flags that put the agent's run in the sandbox.
-- `--checker-sandbox`: a command prefix for the checker's own test commands. The multi-file-fix and refactor checks run code the agent wrote, so that code never runs on the host either.
+- `--checker-sandbox`: a command prefix for the checker's own test commands. The multi-file-fix and refactor checks run code the agent wrote, so that code never runs on the host either. The prefix must grant the task's scratch folder, because the refactor check runs its hidden test in a copy there, beside the workspace. On Windows, backslashes in either flag are kept.
 
 Only the self-test runs tests on the host, and its workspaces hold only this folder's reference solutions.
 
-A run that does not complete is a fail and is never checked: a nonzero exit, an exit reason other than `completed`, unreadable output, or the outer timeout.
+A run that does not complete is a fail and is never checked: a nonzero exit, an exit reason other than `completed`, unreadable output, the outer timeout, or an executable that will not start. A checker fault fails only that task and is recorded as `checker_error`. A run with no token ledger records its tokens as null. `summarize.py` then reports `tokens_per_pass` as null and counts those runs in `runs_without_tokens`, so an arm that hangs cannot look cheap.
+
+**Separation.** 8 tasks per family is small, and ties within noise pass H1's "at least" gate. If the first runs cannot tell the arms apart, raise `PER_FAMILY` before relying on the gate.
 
 ## Running H1
 
