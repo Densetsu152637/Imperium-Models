@@ -35,6 +35,7 @@ fn the_worker_harnesses_decide_as_designed() {
         "quaestor: a final answer that no step computes is not ok",
         "quaestor: with no steps the answer is not computed",
         "apparitor: JSON followed by prose fails a json contract",
+        "apparitor: two JSON values with prose between fail a json contract",
     ];
     let ran = run("worker_cases", &[]);
     let text = ran.outcome.unwrap_or_else(|e| panic!("raised: {e}"));

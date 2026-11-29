@@ -55,7 +55,8 @@ pub fn output_ok(format: Format, reply: Untrusted<Str>) -> Bool {
       let body = re.replace_all(r"^```(json)?\s*|\s*```$", r, "")
       let whole = (text.starts_with(body, r"{") and text.ends_with(body, r"}"))
         or (text.starts_with(body, "[") and text.ends_with(body, "]"))
-      whole and text.extract_json(body) != none
+      // The whole body must parse as one JSON value, not just begin with one.
+      whole and (result(|| json.parse(body)) is Ok)
     },
     lines => not text.is_empty(r) and not text.contains(r, "```"),
   }

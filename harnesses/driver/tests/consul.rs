@@ -186,7 +186,9 @@ fn a_delta_review_keeps_standing_findings_and_reports_what_the_revision_resolved
     let mut replies = clean_plan_replies();
     replies.push(r#"{"findings": [], "resolved": ["f1"]}"#);
     let ran = run("delta", &replies);
-    assert_eq!(order(&ran).last(), Some(&"delta"));
+    let mut want = PLAN_ORDER.to_vec();
+    want.push("delta");
+    assert_eq!(order(&ran), want);
     let c = ran.json();
     assert_eq!(c["round"], 2);
     assert_eq!(c["resolved"], serde_json::json!(["f1"]));
