@@ -261,11 +261,14 @@ def check(task: Task, ws: Path, reply: str, sandbox: Sandbox | None, scratch: Pa
     """`scratch` is a folder the checker may use, beside the workspace; the sandbox must reach it."""
     if task.family in RUNS_CODE and sandbox is None:
         raise ValueError(f"{task.family} runs the workspace's code: give the checker a sandbox")
+    own = scratch or Path(tempfile.mkdtemp(prefix="h1c-check-"))
     try:
-        own = scratch or Path(tempfile.mkdtemp(prefix="h1c-check-"))
         checks = CHECKERS[task.family](task, ws, reply, sandbox or host, own)
     except Unreadable as e:
         checks = [Check("workspace files readable", False, str(e))]
+    finally:
+        if scratch is None:
+            shutil.rmtree(own, ignore_errors=True)
     return {
         "id": task.id,
         "family": task.family,
