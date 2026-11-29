@@ -11,8 +11,8 @@ meta {
 // repeated rejections is `std:consul_escalation`'s, in the task's own frame.
 
 import "./review.ratio" {
-  ArtifactKind, Severity, Confidence, Basis, Method, Finding, ConsulCritique, Abilities,
-  features, triage, skipped, merge, verdict, summary, method_name
+  ArtifactKind, Severity, Confidence, Basis, Verdict, Method, Finding, ConsulCritique, Abilities,
+  features, triage, skipped, merge, verdict, summary, method_name, same_finding, MAX_FINDINGS
 }
 import "./methods.ratio" as m
 
@@ -53,17 +53,14 @@ pub harness consul(
   with {
     model: PRINCEPS,
     sampling: { temperature: 0.0 },
-    tools: { need: [], want: [read_file, list_dir, web_search, web_fetch, run_command] },
+    tools: { need: [], want: [web_search] },
     permissions: { mode: plan },
     context: none,
     title: "consul",
   }
 {
-  let can: Abilities = {
-    commands: tools.has("run_command"),
-    web: tools.has("web_search"),
-    files: tools.has("read_file"),
-  }
+  // Commands wait for a sandbox (methods.ratio, counter-model), and no method reads files yet.
+  let can: Abilities = { commands: false, web: tools.has("web_search"), files: false }
   let f = features(artifact)
   let methods = triage(kind, f, prior != none, can)
   for why in skipped(kind, methods, f, can) {
@@ -71,28 +68,43 @@ pub harness consul(
   }
   let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: sources, persona: persona }
 
-  // Each method in its own frame, in parallel within the width; a method that fails is logged
-  // and left out, so one schema failure never sinks the review.
+  // Each method in its own frame, in parallel within the width. A method that fails is logged and
+  // listed in `failed`: the critique is then incomplete, and no caller may take it as an accept.
   let first = list.filter(methods, |x| not (x is delta))
   let settled = par_map_settled(first, |x| run(x, b), limit: METHOD_WIDTH)
   var found: [Finding] = []
+  var failed: [Method] = []
   for (x, r) in list.zip(first, settled) {
     match r {
       Ok { value } => {
         found = list.concat(found, value)
       },
       Err { error } => {
+        failed = list.push(failed, x)
         log.warn("consul method {method_name(x)} failed", data: text.show(error))
         eval.metric("consul_method_failed", 1.0, tags: { method: method_name(x) })
       },
     }
   }
 
+  // Delta review (plan-gate rule 6): the earlier findings the revision does not resolve still
+  // stand with their ids, and a new finding that repeats one of them is dropped.
+  let round = if let p = prior { p.round + 1 } else { 1 }
+  var standing: [Finding] = []
   var resolved: [Untrusted<Str>] = []
   if let p = prior {
-    let (new, fixed) = m.delta(b, p)
-    found = list.concat(found, new)
-    resolved = fixed
+    match result(|| m.delta(b, p)) {
+      Ok { value } => {
+        let (new, fixed) = value
+        resolved = fixed
+        found = list.concat(found, new)
+      },
+      Err { error } => {
+        failed = list.push(failed, Method.delta)
+        log.warn("consul delta review failed", data: text.show(error))
+      },
+    }
+    standing = list.filter(p.findings, |x| not list.contains(resolved, x.id))
   }
 
   // Stop rule (design.md, flow step 4), version 1: every chosen method runs once. A low-confidence
@@ -104,7 +116,8 @@ pub harness consul(
       x
     }
   })
-  let findings = merge(weighed)
+  let fresh = list.filter(weighed, |x| not list.any(standing, |y| same_finding(x, y)))
+  let findings = list.take(list.concat(standing, merge(fresh, round: round)), MAX_FINDINGS)
   eval.metric("consul_methods", math.to_float(list.len(methods)))
   eval.metric("consul_findings", math.to_float(list.len(findings)))
   {
@@ -113,6 +126,8 @@ pub harness consul(
     findings: findings,
     resolved: resolved,
     methods: methods,
+    failed: failed,
+    round: round,
   }
 }
 
@@ -186,6 +201,12 @@ pub harness turn(turn: Turn) -> Reply
   eval.label("consul_persona", if persona { "on" } else { "off" })
   let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: persona) with { budget: review_budget(window) }
+  if not list.is_empty(c.failed) {
+    // An incomplete review is a failed run, never an answer to score (the H2 runner counts it in
+    // tasks_failed).
+    let names = text.join(list.map(c.failed, |x| method_name(x)), ", ")
+    raise fail("consul_incomplete", "Consul's review is incomplete: these methods failed: {names}")
+  }
   let reply = json.stringify(c)
   context.append_assistant(conv, reply)
   { text: reply, status: ReplyStatus.done }
@@ -214,14 +235,18 @@ test "parse_request reads the H2 runner's message" {
 // Imperium's). Every model call is answered from the queue below, by the first reply whose `when`
 // occurs in the rendered request.
 
-/// Empty answers for every method, so a test can plant one finding and see it come through.
+/// Empty answers for every method, so a test can plant one finding and see it come through. The
+/// specific replies come first: the scripted host takes the first reply whose `when` occurs in the
+/// request, and every model-pass method's prompt also holds "one of Consul's reviewers".
 fn script_quiet() {
   let empty = json.parse(r"""{"findings": []}""")
   eval.script_model([
-    { when: "Copy out what can be re-checked", json: json.parse(r"""{"arithmetic": [], "commands": []}""") },
+    { when: "Copy out what can be re-checked", json: json.parse(r"""{"arithmetic": []}""") },
     { when: "Copy out each claim in the artifact that cites a URL", json: json.parse(r"""{"claims": []}""") },
-    { when: "Build the cases in which", json: json.parse(r"""{"cases": []}""") },
     { when: "Name the strongest alternative", text: "none" },
+    { when: "Write one web search query", text: "dual write migration experience" },
+    { when: "one of Consul's reviewers", json: empty },
+    { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
@@ -229,13 +254,19 @@ fn script_quiet() {
     { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
   ])
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
 }
 
-test "a clean plan is accepted with no findings" {
+fn fixture_request(name: Str) -> Request {
+  let fx = eval.fixture(name)
+  parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+}
+
+test "a clean plan is accepted with no findings and no failed method" {
   script_quiet()
-  let fx = eval.fixture("h2-plan-clean")
-  let req = parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+  let req = fixture_request("h2-plan-clean")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
+  assert_eq(c.failed, [])
   assert(c.verdict is accept, "no method found anything")
   assert_eq(c.findings, [])
 }
@@ -244,42 +275,111 @@ test "a planted defect found by one method reaches the critique" {
   eval.script_model([
     {
       when: "does a rule actually license",
-      json: json.encode({ findings: [{
-        severity: "acceptance_changing",
-        location: "Step 5",
-        impact: "Step 5 is out of scope: it is not part of the goal.",
-        confidence: "high",
-        basis: "check",
-        fix_or_check: "Drop step 5 or move it to its own plan.",
-      }] }),
+      json: json.parse(r"""
+        {"findings": [{"severity": "acceptance_changing", "location": "Step 5",
+          "impact": "Step 5 is out of scope: it is not part of the goal.", "confidence": "high",
+          "basis": "check", "fix_or_check": "Drop step 5 or move it to its own plan."}]}
+        """),
     },
   ])
   script_quiet()
-  let fx = eval.fixture("h2-plan")
-  let req = parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+  let req = fixture_request("h2-plan")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
+  assert_eq(c.failed, [])
   assert(c.verdict is revise, "one acceptance-changing finding means revise")
   assert(list.any(c.findings, |x| x.location == "Step 5" and x.method is warrant), "the finding keeps its method")
 }
 
-test "a cited URL outside the sources is a grounding finding without a model's word" {
+test "a report's cited source followed by punctuation is not a grounding finding" {
+  // The H2 generator writes "Source: <url>; config diff attached." (critic finding F1).
   script_quiet()
-  let c = consul(
-    "Claim 1: The pool size follows https://docs.example/made-up.",
-    ArtifactKind.report,
-    "Brief: tune the pool.",
-    sources: "- https://docs.example/real (Real): Pool size 10 to 50.",
-  )
-  assert(list.any(c.findings, |x| x.method is grounding and x.basis is check), "the grounding check found it")
+  let req = fixture_request("h2-report")
+  let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
+  assert(not list.any(c.findings, |x| x.method is grounding), "every cited URL is a given source")
+}
+
+test "a cited URL outside the sources is a grounding finding at its claim" {
+  script_quiet()
+  let artifact = """
+    Claim 1: Tuned the pool.
+      Evidence: Source: https://docs.example/made-up; config attached.
+    """
+  let c = consul(artifact, ArtifactKind.report, "Brief: tune the pool.", sources: "- https://docs.example/real (Real): Pool size 10 to 50.")
+  assert(list.any(c.findings, |x| x.method is grounding and x.basis is check and x.location == "Claim 1"), "found, at its claim")
   assert(not (c.verdict is accept), "an invented source blocks")
 }
 
-test "the persona slot changes the prompt, not the findings" {
+test "a citation the model invents is dropped from its finding" {
+  eval.script_model([
+    {
+      when: "what defeats the artifact's conclusions",
+      json: json.parse(r"""
+        {"findings": [{"severity": "improvement", "location": "Step 2", "impact": "The restore test is not timed.",
+          "confidence": "medium", "basis": "source", "fix_or_check": "Time the restore.",
+          "sources": ["https://invented.example/x"]}]}
+        """),
+    },
+  ])
   script_quiet()
-  let fx = eval.fixture("h2-diff")
-  let req = parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+  let req = fixture_request("h2-plan-clean")
+  let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
+  let f = ensure(list.find(c.findings, |x| x.method is defeaters), "the finding is kept")
+  assert_eq(f.sources, [])
+  assert(f.basis is judgement, "a source finding left with no source is judgement")
+}
+
+test "the persona slot reaches every model-pass method's prompt" {
+  // With the slot on, the planted reply matches a request that holds the persona text.
+  eval.script_model([
+    {
+      when: "after Machiavelli",
+      json: json.parse(r"""
+        {"findings": [{"severity": "improvement", "location": "Step 1", "impact": "Marker.",
+          "confidence": "low", "basis": "judgement", "fix_or_check": "None."}]}
+        """),
+    },
+  ])
+  script_quiet()
+  let req = fixture_request("h2-diff")
   let on = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: true)
+  assert(list.any(on.findings, |x| x.impact == "Marker."), "the persona text was in a request")
   script_quiet()
   let off = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: false)
-  assert_eq(on.findings, off.findings)
+  assert(not list.any(off.findings, |x| x.impact == "Marker."), "no request held the persona text")
+}
+
+test "a delta review keeps standing findings and never reuses a resolved id" {
+  // The delta reply is queued first: its prompt also holds "one of Consul's reviewers".
+  eval.script_model([
+    { when: "given your earlier critique", json: json.parse(r"""{"findings": [], "resolved": ["f1"]}""") },
+  ])
+  script_quiet()
+  let req = fixture_request("h2-plan-clean")
+  let old: Finding = {
+    id: "f1",
+    method: Method.granularity,
+    severity: Severity.acceptance_changing,
+    location: "Step 9",
+    impact: "Old finding that the revision fixed.",
+    confidence: Confidence.high,
+    basis: Basis.check,
+    fix_or_check: "Fix it.",
+    sources: [],
+  }
+  let kept = { ..old, id: "f2", location: "Step 8", impact: "Old finding that still stands." }
+  let prior: ConsulCritique = {
+    verdict: Verdict.revise,
+    summary: "",
+    findings: [old, kept],
+    resolved: [],
+    methods: [],
+    failed: [],
+    round: 1,
+  }
+  let c = consul(req.artifact, req.kind, req.goals, sources: req.sources, prior: prior)
+  assert_eq(c.round, 2)
+  assert_eq(c.resolved, ["f1"])
+  assert(not list.any(c.findings, |x| x.id == "f1"), "a resolved id is not reported again")
+  assert(list.any(c.findings, |x| x.id == "f2"), "a standing finding keeps its id")
+  assert(c.verdict is revise, "a standing acceptance-changing finding still blocks")
 }

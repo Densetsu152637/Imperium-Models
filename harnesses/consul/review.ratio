@@ -61,13 +61,17 @@ pub type Finding = {
   sources: [Untrusted<Str>],
 }
 
-/// Consul's critique: the shape of CRITIQUE_SCHEMA, plus the methods that ran.
+/// Consul's critique: the shape of CRITIQUE_SCHEMA, plus the methods that ran, the methods that
+/// failed (a critique with a failed method is incomplete and never accepts) and the review round
+/// (1 for a first review, then one more per delta review).
 pub type ConsulCritique = {
   verdict: Verdict,
   summary: Str,
   findings: [Finding],
   resolved: [Untrusted<Str>],
   methods: [Method],
+  failed: [Method],
+  round: Int,
 }
 
 /// The most findings a critique keeps (schema.py MAX_FINDINGS).
@@ -87,7 +91,7 @@ pub type Features = {
 
 pub const URL_PATTERN = r"https?://[^\s)\]>`'\x22]+"
 const COMMAND_PATTERN = r"`[^`\n]+`"
-const NUMBER_PATTERN = r"\b\d+(\.\d+)?\s*(ms|s|%|x|MB|GB|rows|requests|documents)\b"
+const NUMBER_PATTERN = r"\b\d+(\.\d+)?(\s*(ms|s|x|MB|GB|rows|requests|documents)\b|%)"
 
 pub fn features(artifact: Untrusted<Str>) -> Features {
   {
@@ -131,8 +135,8 @@ fn keep(m: Method, f: Features, can: Abilities) -> Bool {
   match m {
     // Precedent needs the web; without it the method is skipped with a log line by the caller.
     precedent => can.web,
-    // Reproduce needs something to re-run: a command it may run, or numbers to recompute.
-    reproduce => (can.commands and f.commands > 0) or f.numbers > 0,
+    // Reproduce needs numbers to recompute (re-running commands waits for a sandbox).
+    reproduce => f.numbers > 0,
     rivals => f.chars <= RIVALS_MAX_CHARS,
     _ => true,
   }
@@ -145,7 +149,7 @@ pub fn skipped(kind: ArtifactKind, chosen: [Method], f: Features, can: Abilities
   list.map(wide, |m| {
     let why = match m {
       precedent => "no web tools in this frame",
-      reproduce => "nothing to re-run or recompute",
+      reproduce => "no numbers to recompute",
       rivals => "artifact longer than {RIVALS_MAX_CHARS} characters",
       _ => "not chosen",
     }
@@ -194,15 +198,21 @@ fn confidence_rank(c: Confidence) -> Int {
 }
 
 /// Two findings are the same when they point at the same place and say nearly the same thing.
+pub fn same_finding(a: Finding, b: Finding) -> Bool {
+  same(a, b)
+}
+
 fn same(a: Finding, b: Finding) -> Bool {
   text.lower(text.trim(a.location)) == text.lower(text.trim(b.location))
     and text.similarity(a.impact, b.impact) >= 0.8
 }
 
 /// Merge (design.md, flow step 3): duplicates are dropped, keeping the more serious and more
-/// certain copy; findings are ranked by impact and renumbered f1, f2, ...; a finding with no
-/// source and no check behind it is labelled judgement.
-pub fn merge(found: [Finding]) -> [Finding] {
+/// certain copy; findings are ranked by impact and numbered: f1, f2, ... in a first review, and
+/// r2f1, r2f2, ... in round 2, so a delta review's ids never collide with the ids it resolves. A
+/// finding citing a source but left with none is labelled judgement.
+pub fn merge(found: [Finding], round: Int = 1) -> [Finding] {
+  let prefix = if round <= 1 { "f" } else { "r{round}f" }
   let ranked = list.sort_by(found, |x| severity_rank(x.severity) * 10 + confidence_rank(x.confidence))
   let unique = list.fold(ranked, [], |acc: [Finding], x| {
     if list.any(acc, |y| same(x, y)) { acc } else { list.push(acc, x) }
@@ -210,7 +220,7 @@ pub fn merge(found: [Finding]) -> [Finding] {
   let kept = list.take(unique, MAX_FINDINGS)
   list.map_indexed(kept, |i, x| {
     let basis = if x.basis is source and list.is_empty(x.sources) { Basis.judgement } else { x.basis }
-    { ..x, id: "f{i + 1}", basis: basis }
+    { ..x, id: "{prefix}{i + 1}", basis: basis }
   })
 }
 
@@ -239,22 +249,65 @@ pub fn summary(kind: ArtifactKind, findings: [Finding], methods: [Method]) -> St
   }
 }
 
-/// Converts a method's raw findings into findings of that method. Ids are set by `merge`.
-pub fn tag(m: Method, raw: Untrusted<MethodFindings>) -> [Finding] {
-  list.map(raw.findings, |r| {
+/// Converts a method's raw findings into findings of that method. A finding with a blank location,
+/// impact or fix is dropped (schema.py refuses blank fields); cited URLs are kept only when they
+/// are exactly one of the `given` sources, so a model can never introduce a citation. Ids are set
+/// by `merge`.
+pub fn tag(m: Method, raw: Untrusted<MethodFindings>, given: [Untrusted<Str>]) -> [Finding] {
+  let whole = list.filter(raw.findings, |r| {
+    not text.is_empty(text.trim(r.location))
+      and not text.is_empty(text.trim(r.impact))
+      and not text.is_empty(text.trim(r.fix_or_check))
+  })
+  list.map(whole, |r| {
     {
       id: "",
       method: m,
       severity: r.severity,
-      location: r.location,
+      location: text.trim(r.location),
       impact: r.impact,
       confidence: r.confidence,
       basis: r.basis,
       fix_or_check: r.fix_or_check,
-      sources: r.sources ?? [],
+      sources: list.filter(list.map(r.sources ?? [], |u| normal_url(u)), |u| list.contains(given, u)),
     }
   })
 }
+
+/// A URL as the scorer compares it: trimmed, with trailing sentence punctuation removed
+/// (schema.py `urls_in`).
+pub fn normal_url(u: Untrusted<Str>) -> Untrusted<Str> {
+  re.replace(r"[.,;:]+$", text.trim(u), "")
+}
+
+/// The URLs cited in a text, in order, without duplicates.
+pub fn cited_urls(s: Untrusted<Str>) -> [Untrusted<Str>] {
+  list.unique(list.map(re.find_all(URL_PATTERN, s), |m| normal_url(m.text)))
+}
+
+/// The URLs of the given sources (the eval's `- url (title): text` lines, or any text).
+pub fn source_urls(sources: Untrusted<Str>) -> [Untrusted<Str>] {
+  cited_urls(sources)
+}
+
+/// The claim, step or section a URL sits in: the nearest `Claim N`, `Step N`, numbered step or
+/// `Summary` heading at or above its line, else "Sources".
+pub fn location_of(artifact: Untrusted<Str>, link: Untrusted<Str>) -> Untrusted<Str> {
+  var label: Untrusted<Str> = "Sources"
+  for line in text.lines(artifact) {
+    let t = text.trim(line)
+    if let c = re.captures(r"^(Claim \d+|Step \d+|Summary|Acceptance)\b", t) {
+      label = c.groups[1] ?? label
+    } else if let c = re.captures(r"^(\d+)[.)]\s", t) {
+      label = "Step {c.groups[1] ?? ""}"
+    }
+    if text.contains(line, link) {
+      return label
+    }
+  }
+  "Sources"
+}
+
 
 test "triage picks the plan set and adds delta review with a prior" {
   let f = { chars: 800, urls: 1, commands: 0, numbers: 2 }

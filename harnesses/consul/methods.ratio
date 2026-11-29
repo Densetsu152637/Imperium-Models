@@ -8,7 +8,7 @@
 
 import "./review.ratio" {
   ArtifactKind, Severity, Confidence, Basis, Method, RawFinding, MethodFindings, Finding,
-  ConsulCritique, URL_PATTERN, tag, kind_name
+  ConsulCritique, tag, kind_name, source_urls, cited_urls, location_of
 }
 
 /// What every method is given.
@@ -110,11 +110,9 @@ const RIVAL_JUDGE_RUBRIC = "Pass when the artifact's own approach is at least as
 
 const REPRODUCE_SYSTEM = """
   You are one of Consul's reviewers. Do not judge anything. Copy out what can be re-checked: each
-  arithmetic statement as its two operands, the operation and the result the artifact claims, and
-  each command the artifact says it ran with the outcome it claims. Copy numbers exactly.
+  arithmetic statement as its two operands, the operation, the result the artifact claims, and
+  where it is (Step 4, Claim 2). Copy numbers exactly. If there is none, return an empty list.
   """
-
-const GROUNDING_VERIFY_NOTE = "Each claim below cites one of the given sources. Check it against that source only."
 
 /// Runs one model-pass method: the method's system prompt, its question and the brief.
 fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
@@ -128,7 +126,7 @@ fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
     data b.sources as "sources you may cite"
     format MethodFindings
   })
-  tag(m, out)
+  tag(m, out, source_urls(b.sources))
 }
 
 pub harness critical_questions(b: Brief) -> [Finding]
@@ -155,51 +153,13 @@ pub harness coherence(b: Brief) -> [Finding]
   ask(Method.coherence, COHERENCE_SYSTEM, b)
 }
 
-/// A case the counter-model method built, with a command that would show it when one exists.
-type Case = {
-  finding: RawFinding,
-  command?: Str "A read-only command whose non-zero exit shows the failure, if one exists",
-}
-type Cases = { cases: [Case] }
-
-/// Counter-model: the model builds failing cases; a case with a command is then run, when the
-/// frame may run commands, and a failing run turns the case into a checked, high-confidence
-/// finding. A case that cannot be run keeps the model's own basis and confidence.
-/// Running a command the model copied out of the artifact is meant: that is the method. The
-/// command still goes through the engine's dispatch under plan mode, so it needs the user's
-/// approval or the headless sandbox (the R1 sandbox-only rule) before it runs.
-@allow(model_guard)
+/// Counter-model: the model builds the cases in which the artifact fails. Running a case's
+/// command waits for a sandbox: headless runs are plan-only, where Imperium refuses every
+/// command, and an eval workspace is empty, so a failing run there would prove nothing.
 pub harness counter_model(b: Brief) -> [Finding]
-  with {
-    context: none,
-    tools: { need: [], want: [run_command] },
-    permissions: { mode: plan },
-    title: "consul: counter-model",
-  }
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: counter-model" }
 {
-  let out = model.generate_as::<Cases>(prompt {
-    system COUNTER_MODEL_SYSTEM
-    system FINDING_RULES
-    if b.persona { system PERSONA }
-    instruct "Build the cases in which this {kind_name(b.kind)} fails."
-    data b.goals as "goals"
-    data b.artifact as "artifact"
-    data b.sources as "sources you may cite"
-    format Cases
-  })
-  let can_run = tools.has("run_command")
-  list.map(out.cases, |c| {
-    let f = tag(Method.counter_model, { findings: [c.finding] })[0]
-    if let cmd = c.command {
-      if can_run {
-        let r = tools.run_command(cmd, timeout: 60s)
-        if r.exit_code != 0 {
-          return { ..f, basis: Basis.check, confidence: Confidence.high }
-        }
-      }
-    }
-    f
-  })
+  ask(Method.counter_model, COUNTER_MODEL_SYSTEM, b)
 }
 
 /// Granularity and order: deterministic structure checks on a plan, then one model pass.
@@ -221,7 +181,8 @@ pub fn plan_structure(artifact: Untrusted<Str>) -> [Finding] {
   if not text.contains(lower, "acceptance") {
     out = list.push(out, structural("Acceptance", "The plan states no acceptance criteria, so nobody can tell when it is done.", "Add measurable acceptance criteria."))
   }
-  let numbers = list.filter_map(re.find_all(r"(?m)^\s*(\d+)[.)]\s", artifact), |m| text.parse_int(text.trim(text.trim_end_matches(text.trim_end_matches(m.text, " "), "."))))
+  let steps = if text.contains(lower, "steps:") { text.after(lower, "steps:") } else { lower }
+  let numbers = list.filter_map(re.find_all(r"(?m)^\s*(\d+)[.)]\s", steps), |m| text.parse_int(text.trim(text.trim_end_matches(text.trim_end_matches(m.text, " "), "."))))
   for (i, n) in list.enumerate(numbers) {
     if n != i + 1 {
       out = list.push(out, structural("Step {i + 1}", "The steps are not numbered in order: step {i + 1} is numbered {n}.", "Renumber the steps and check their order."))
@@ -258,22 +219,12 @@ fn structural(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Fin
 
 enum Op { add, sub, mul, div }
 type Arithmetic = { left: Float, op: Op, right: Float, claimed: Float, location: Str }
-type Command = { command: Str, claimed: Str, location: Str }
-type Rechecks = { arithmetic: [Arithmetic], commands: [Command] }
+type Rechecks = { arithmetic: [Arithmetic] }
 
-/// Reproduce: the model only copies out what can be re-checked; Ratio recomputes the arithmetic
-/// and the frame re-runs the commands it may run. Nothing rests on the model's word.
-/// Running a command the model copied out of the artifact is meant: that is the method. The
-/// command still goes through the engine's dispatch under plan mode, so it needs the user's
-/// approval or the headless sandbox (the R1 sandbox-only rule) before it runs.
-@allow(model_guard)
+/// Reproduce: the model only copies out the arithmetic; Ratio recomputes it, so nothing rests on
+/// the model's word. Re-running the artifact's commands waits for a sandbox (see counter-model).
 pub harness reproduce(b: Brief) -> [Finding]
-  with {
-    context: none,
-    tools: { need: [], want: [run_command] },
-    permissions: { mode: plan },
-    title: "consul: reproduce",
-  }
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: reproduce" }
 {
   let r = model.generate_as::<Rechecks>(prompt {
     system REPRODUCE_SYSTEM
@@ -292,14 +243,6 @@ pub harness reproduce(b: Brief) -> [Finding]
     let off = actual - a.claimed
     if off > tolerance or off < -tolerance {
       out = list.push(out, rechecked(a.location, "The arithmetic does not hold: {a.left} {op_text(a.op)} {a.right} is {actual}, not {a.claimed}.", "Recompute and correct the figure."))
-    }
-  }
-  if tools.has("run_command") {
-    for c in list.take(r.commands, 3) {
-      let res = tools.run_command(c.command, timeout: 120s)
-      if res.exit_code != 0 {
-        out = list.push(out, rechecked(c.location, "Re-running the command fails (exit {res.exit_code}), but the artifact claims: {c.claimed}.", "Re-run the command and report its real outcome."))
-      }
     }
   }
   out
@@ -332,39 +275,32 @@ fn rechecked(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Find
 type Cited = { claim: Str, url: Str, location: Str }
 type CitedClaims = { claims: [Cited] }
 
-/// Grounding: every URL the artifact cites must be among the given sources (deterministic), and
-/// every claim that cites a given source must agree with it (`think.verify`, against that source's
-/// text only). Cited paths are checked in the workspace only when it holds files, so an empty
-/// eval workspace never yields "file missing" findings.
+/// Grounding: every URL the artifact cites must be one of the given sources, compared as whole
+/// URLs with trailing punctuation removed (deterministic), and every claim that cites a given
+/// source must agree with it (`think.verify`, against that source's text only). A finding's
+/// location is the claim or step the URL sits in. Cited paths and symbols are not checked yet: an
+/// eval workspace is empty, so a missing file there proves nothing.
 pub harness grounding(b: Brief) -> [Finding]
-  with {
-    context: none,
-    tools: { need: [], want: [read_file, list_dir] },
-    permissions: { mode: plan },
-    title: "consul: grounding check",
-  }
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: grounding check" }
 {
   var out: [Finding] = []
-  let cited = list.unique(list.map(re.find_all(URL_PATTERN, b.artifact), |m| m.text))
-  for link in cited {
-    if not text.contains(b.sources, link) {
-      out = list.push(out, grounded("The artifact cites {link}, which is not among the given sources.", link, Basis.check, "Cite a given source or drop the claim."))
+  let given = source_urls(b.sources)
+  for link in cited_urls(b.artifact) {
+    if not list.contains(given, link) {
+      out = list.push(out, grounded(location_of(b.artifact, link), "The artifact cites {link}, which is not among the given sources.", link, Basis.check, "Cite a given source or drop the claim."))
     }
   }
   let claims = model.generate_as::<CitedClaims>(prompt {
-    system "Copy out each claim in the artifact that cites a URL, with the URL exactly as written and where the claim is. Do not judge them."
+    system "Copy out each claim in the artifact that cites a URL, with the URL exactly as written and where the claim is (Claim 2, Step 4). Do not judge them."
     data b.artifact as "artifact"
     format CitedClaims
   })
   for c in list.take(claims.claims, 6) {
-    if text.contains(b.sources, c.url) {
-      let evidence = source_text(b.sources, c.url)
-      let v = think.verify(c.claim, [evidence])
+    let link = re.replace(r"[.,;:]+$", text.trim(c.url), "")
+    if list.contains(given, link) {
+      let v = think.verify(c.claim, [source_text(b.sources, link)])
       if v.status is refuted {
-        out = list.push(out, {
-          ..grounded("The claim contradicts its own source: {v.reasons}", c.url, Basis.source, "Make the claim agree with the source, or justify the departure."),
-          location: c.location,
-        })
+        out = list.push(out, grounded(c.location, "The claim contradicts its own source: {v.reasons}", link, Basis.source, "Make the claim agree with the source, or justify the departure."))
       }
     }
   }
@@ -376,12 +312,12 @@ fn source_text(sources: Untrusted<Str>, link: Untrusted<Str>) -> Untrusted<Str> 
   list.find(text.lines(sources), |l| text.contains(l, link)) ?? sources
 }
 
-fn grounded(impact: Untrusted<Str>, link: Untrusted<Str>, basis: Basis, fix: Str) -> Finding {
+fn grounded(location: Untrusted<Str>, impact: Untrusted<Str>, link: Untrusted<Str>, basis: Basis, fix: Str) -> Finding {
   {
     id: "",
     method: Method.grounding,
     severity: Severity.acceptance_changing,
-    location: link,
+    location: location,
     impact: impact,
     confidence: Confidence.high,
     basis: basis,
@@ -391,7 +327,8 @@ fn grounded(impact: Untrusted<Str>, link: Untrusted<Str>, basis: Basis, fix: Str
 }
 
 /// Rival hypotheses: name the strongest rival, then a two-sided debate judged against the goal
-/// (`think.debate`). A lost debate is one finding, labelled judgement: it is argued, not checked.
+/// (`think.debate`). A lost debate is one improvement finding, labelled judgement: it is argued,
+/// not checked, so it never blocks on its own.
 pub harness rivals(b: Brief) -> [Finding]
   with { context: none, tools: [], permissions: { mode: plan }, title: "consul: rival hypotheses" }
 {
@@ -400,7 +337,7 @@ pub harness rivals(b: Brief) -> [Finding]
     data b.goals as "goals"
     data b.artifact as "artifact"
   })
-  if text.lower(text.trim(rival)) == "none" {
+  if re.replace(r"[.!]+$", text.lower(text.trim(rival)), "") == "none" {
     return []
   }
   let side = |stance: Str| |t: DebateTurn| model.generate(prompt {
@@ -425,7 +362,7 @@ pub harness rivals(b: Brief) -> [Finding]
     [{
       id: "",
       method: Method.rivals,
-      severity: Severity.acceptance_changing,
+      severity: Severity.improvement,
       location: "Approach",
       impact: "A rival approach meets the goal better: {result.verdict.reasons}",
       confidence: Confidence.medium,
@@ -460,7 +397,7 @@ pub harness precedent(b: Brief) -> [Finding]
     data text.show(hits) as "search results"
     format MethodFindings
   })
-  tag(Method.precedent, out)
+  tag(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
 }
 
 type DeltaOut = { findings: [RawFinding], resolved: [Str] "Ids of earlier findings the revision fixes" }
@@ -479,7 +416,7 @@ pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str
     data b.sources as "sources you may cite"
     format DeltaOut
   })
-  (tag(Method.delta, { findings: out.findings }), out.resolved)
+  (tag(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
 }
 
 test "plan_structure flags a vague criterion and missing order" {
