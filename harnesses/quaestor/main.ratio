@@ -1,0 +1,149 @@
+meta {
+  name: "quaestor",
+  version: "0.1.0",
+  description: "Quaestor, Imperium's data and audit subagent: answers quantitative questions with tools, recomputes every reported figure, and reports what the work cost",
+}
+
+// Design: Imperium-Research docs/emperor-consul-harnesses/worker-harnesses.md. The model proposes
+// queries and copies out the arithmetic behind its answer; Ratio recomputes that arithmetic, so a
+// reported number never rests on the model's word. Every report ends with the frame's spend, the
+// audit half of the role.
+
+pub const ROLE = """
+  You are Quaestor. Answer the quantitative question in your brief from the data with your tools:
+  read the files, filter, join and count. Show the arithmetic that gives the answer, one step per
+  line as `a op b = c`. End your reply with a final line exactly of the form
+  Final answer: <number>
+  """
+
+const EXTRACT = """
+  Copy out every arithmetic step in this reply, in order, as its two operands, the operation
+  (add, sub, mul or div), the result it states as a number, and the result exactly as written.
+  Copy numbers exactly. Do not check them. If there are none, return an empty list.
+  """
+
+/// Recheck rounds: a reply whose arithmetic does not hold is sent back this many times.
+pub const RECHECK_ROUNDS = 2
+
+pub enum Op { add, sub, mul, div }
+/// One arithmetic step as the reply states it; `result_text` is the result exactly as written,
+/// so its precision sets the tolerance.
+pub type Step = { left: Float, op: Op, right: Float, result: Float, result_text: Untrusted<Str> }
+type Steps = { steps: [Step] }
+
+/// The value of a step, recomputed; `none` for division by zero.
+pub fn compute(s: Step) -> Float? {
+  match s.op {
+    add => s.left + s.right,
+    sub => s.left - s.right,
+    mul => s.left * s.right,
+    div => if s.right == 0.0 { none } else { s.left / s.right },
+  }
+}
+
+/// The decimals a written number states: "3.30" has 2, "2,001,000" has 0.
+pub fn decimals(written: Untrusted<Str>) -> Int {
+  let t = text.trim(written)
+  if let (_, frac) = text.split_once(t, ".") {
+    list.len(list.filter(text.chars(frac), |c| re.is_match(r"\d", c)))
+  } else {
+    0
+  }
+}
+
+/// Whether a stated result matches its recomputation to the precision it is written with: within
+/// half a unit of its last stated digit, plus a tiny relative margin for float noise. So 10/3 = 3.3
+/// and 100/3 = 33.33 hold, and 2,000,000 + 1,000 = 2,000,000 does not.
+pub fn holds(s: Step) -> Bool {
+  if let actual = compute(s) {
+    let scale = if actual < 0.0 { -actual } else { actual }
+    var unit = 1.0
+    repeat decimals(s.result_text) {
+      unit = unit / 10.0
+    }
+    let tolerance = unit / 2.0 + 0.000000001 * scale
+    let off = actual - s.result
+    off <= tolerance and off >= -tolerance
+  } else {
+    false
+  }
+}
+
+/// The steps that do not hold, as text for the model.
+pub fn wrong(steps: [Step]) -> [Str] {
+  list.map(list.filter(steps, |s| not holds(s)), |s| {
+    let got = if let v = compute(s) { "{v}" } else { "undefined" }
+    "{s.left} {op_text(s.op)} {s.right} is {got}, not {s.result}"
+  })
+}
+
+fn op_text(o: Op) -> Str {
+  match o {
+    add => "+",
+    sub => "-",
+    mul => "*",
+    div => "/",
+  }
+}
+
+/// Whether the final answer equals the result of the last step (which must exist).
+pub fn answer_computed(answer: Float?, steps: [Step]) -> Bool {
+  if let a = answer {
+    if let last = list.last(steps) {
+      return holds({ ..last, result: a })
+    }
+  }
+  false
+}
+
+/// The number on the reply's last `Final answer:` line, if any.
+pub fn final_number(reply: Untrusted<Str>) -> Float? {
+  var found: Float? = none
+  for line in text.lines(reply) {
+    let t = text.trim(re.replace_all(r"[*_`#>]", line, ""))
+    if text.starts_with(text.lower(t), "final answer:") {
+      if let m = re.find(r"-?\d[\d,]*(\.\d+)?", text.after(t, ":")) {
+        found = text.parse_float(text.replace(m.text, ",", ""))
+      }
+    }
+  }
+  found
+}
+
+@task @allow(model_guard)
+pub harness task(task: TaskInput) -> Report
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_task(conv, task)
+  context.notice(conv, ROLE)
+  let max_steps = session.info().max_steps
+  var r = model.loop(conv, max_steps: max_steps)
+  var rounds = 0
+  loop {
+    // A copy that does not decode is no steps, which cannot make the answer ok.
+    let copied: [Step] = match result(|| model.generate_as::<Steps>(prompt {
+      system EXTRACT
+      data r.text as "reply"
+      format Steps
+    })) {
+      Ok { value } => value.steps,
+      Err { .. } => [],
+    }
+    let bad = wrong(copied)
+    eval.metric("quaestor_wrong_steps", math.to_float(list.len(bad)))
+    if list.is_empty(bad) or rounds >= RECHECK_ROUNDS or r.stopped is max_steps {
+      let spent_now = spent()
+      // Ok only when the final answer is the result of the last step, which holds: every reported
+      // number comes from a computation, never from the model's word.
+      let ok = list.is_empty(bad) and answer_computed(final_number(r.text), copied) and not (r.stopped is max_steps)
+      let audit = "Spent: {spent_now.tokens} tokens, {spent_now.model_calls} model calls, {spent_now.tool_calls} tool calls."
+      let note = if list.is_empty(bad) { "" } else { "\nUnresolved arithmetic: {text.join(bad, "; ")}" }
+      break { text: "{r.text}\n\n{audit}{note}", ok: ok }
+    }
+    rounds += 1
+    context.notice(conv, "Recomputing your arithmetic, these steps do not hold. Correct them and give the final answer again.",
+      data: text.join(bad, "\n"))
+    r = model.loop(conv, max_steps: max_steps)
+  }
+}
