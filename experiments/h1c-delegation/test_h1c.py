@@ -64,6 +64,8 @@ def sabotages(task: Task) -> list[tuple[str, dict[str, str], str]]:
         out.append(("behaviour changed", {**ref, f"{pkg}/core.py": broken}, reply))
         alias = ref[f"{pkg}/core.py"] + f"\n\n{old} = {new}\n"
         out.append(("old name kept as an alias", {**ref, f"{pkg}/core.py": alias}, reply))
+        init = ref[f"{pkg}/__init__.py"].replace(f'"{new}"', f'"{old}"')
+        out.append(("old name left only in __all__", {**ref, f"{pkg}/__init__.py": init}, reply))
     elif task.family == "plan_then_execute":
         for s in task.meta["subtasks"]:
             files = dict(ref)
@@ -151,8 +153,8 @@ def equivalents(task: Task) -> list[tuple[str, dict[str, str], str, dict[str, by
         for sub in task.meta["subtasks"]:
             if sub["kind"] in ("total", "count"):
                 raw[sub["path"]] = (f"{sub['value']}\r\n").encode("utf-16")
-        files = {k: (v.rstrip("\n") if k.startswith("docs/") else v) for k, v in ref.items()}
-        out.append(("UTF-16 numbers, guide without a final newline", files, reply, raw))
+        files = {k: (v.rstrip("\n") if k.startswith("docs/") or k == "CHANGELOG.md" else v) for k, v in ref.items()}
+        out.append(("UTF-16 numbers, guide and changelog without a final newline", files, reply, raw))
     return out
 
 
@@ -164,7 +166,7 @@ def main() -> int:
             keys = {t.prompt + repr(sorted(t.files.items())) for t in group}
             if len(group) != 8 or len(keys) != 8:
                 failures.append(f"{fam} {'held' if split else 'dev'}: {len(keys)} distinct of {len(group)}")
-    held_bugs = {b[-1] for b in BUGS.values()}
+    held_bugs = {f for b in BUGS.values() for f in b[(len(b) * 3) // 4 :]}
     for t in tasks:
         if t.family == "multi_file_fix":
             shown = {line for line in held_bugs if any(line in v for v in t.files.values())}

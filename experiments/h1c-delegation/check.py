@@ -8,6 +8,7 @@ user's sandbox-only rule). `HOST` runs commands directly and is for the self-tes
 the workspace holds only this repository's reference solutions.
 """
 
+import ast
 import io
 import json
 import os
@@ -168,8 +169,12 @@ def _uses(source: str, name: str) -> bool:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             if tok.type == tokenize.NAME and tok.string == name:
                 return True
-            if tok.type == tokenize.STRING and tok.string.strip("'\"rbuRBU") == name:
-                return True
+            if tok.type == tokenize.STRING:
+                try:
+                    if ast.literal_eval(tok.string) == name:
+                        return True
+                except (ValueError, SyntaxError):
+                    pass
     except (tokenize.TokenError, SyntaxError, IndentationError):
         return True  # unparsable source fails the check
     return False
@@ -223,7 +228,7 @@ def check_plan(task: Task, ws: Path, reply: str, sandbox: Sandbox, scratch: Path
             text = read(ws, "CHANGELOG.md") or ""
             heads = re.findall(r"^## (\S+)", text, re.M)
             block = text.split(f"## {s['version']}", 1)[1].split("\n## ", 1)[0] if f"## {s['version']}" in text else ""
-            earlier = task.files["CHANGELOG.md"].split("\n## ", 1)[1]
+            earlier = task.files["CHANGELOG.md"].split("\n## ", 1)[1].rstrip("\n")
             ok = (bool(heads) and heads[0] == s["version"] and earlier in text
                   and bool(re.search(r"^\s*[-*+] \S", block, re.M)))
             out.append(Check(f"changelog {s['version']}", ok, f"headings {heads}"))
@@ -257,7 +262,8 @@ def check(task: Task, ws: Path, reply: str, sandbox: Sandbox | None, scratch: Pa
     if task.family in RUNS_CODE and sandbox is None:
         raise ValueError(f"{task.family} runs the workspace's code: give the checker a sandbox")
     try:
-        checks = CHECKERS[task.family](task, ws, reply, sandbox or host, scratch or ws.parent)
+        own = scratch or Path(tempfile.mkdtemp(prefix="h1c-check-"))
+        checks = CHECKERS[task.family](task, ws, reply, sandbox or host, own)
     except Unreadable as e:
         checks = [Check("workspace files readable", False, str(e))]
     return {
