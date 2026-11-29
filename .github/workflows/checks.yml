@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: bash models/${{ matrix.model }}/scripts/check.sh
   harnesses:
-    # The Emperor and Consul harnesses: Ratio's static checker at the pinned Ratio commit.
+    # The harnesses: Ratio's checker and the scripted-host driver tests, at the pinned Ratio commit.
     name: checks (harnesses)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -43,6 +43,11 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           cargo +1.99.1 install --locked --git https://github.com/Densetsu152637/Ratio \
             --rev "$(cat harnesses/RATIO_REV)" ratio-cli --root "$RUNNER_TEMP/ratio"
-      - name: Harness checks
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+      - name: Harness checks and scripted-host tests
         shell: bash
-        run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh
+        run: |
+          rustup default 1.99.1
+          RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh

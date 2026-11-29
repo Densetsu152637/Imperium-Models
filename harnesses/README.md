@@ -6,20 +6,33 @@ Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over on
 |---|---|---|
 | `consul` | `main.ratio`, `methods.ratio`, `review.ratio` | The critic. A deterministic triage picks a method set for each artifact kind. The methods run in parallel, each in its own frame. Duplicate findings are merged into one critique in the `consul/schema.py` format. A `@turn` entry runs one review per headless turn, for eval H2 |
 | `emperor` | `main.ratio` | The root loop: `std:default` plus the design's seven steps. Consul gates every plan change, long briefs are refused, subagent reports go to Consul, and an impasse rule fires after repeated failures |
+| `aedile` | `main.ratio` | A subagent implementer (the user's Aedile and Faber roles merged). It states its checks, plans, builds and verifies, then reports in three parts: done, verified and not done. Its `code` craft runs the brief's `Check:` command, as untrusted text under the subagent's own permissions, until it passes, at most 3 more rounds. The report is `ok` only when that check last passed, so it never takes the model's word. A question for the dispatcher is raised the moment the model asks it. The craft is chosen from the brief, or by an `aedile-code` agent file |
+| `apparitor` | `main.ratio` | A subagent strict executor (the user's Apparitor and Lictor roles merged). It runs only the tools on its brief's `Tools:` line and refuses any other call. Its reply must meet the brief's `Output:` format (json, lines or text), with one retry |
+| `quaestor` | `main.ratio` | A subagent for data, arithmetic and audit. The model copies out the arithmetic behind its answer, and Ratio recomputes it to the precision each result is written with. The report is `ok` only when the final answer is the last step's computed result. Wrong steps go back to the model, at most twice. Every report ends with the frame's tokens, model calls and tool calls |
 
 **Status:**
-- Both packages pass `ratio check` with no errors and no warnings, against Ratio main `e451ca0` (spec draft 0.20, pinned in `RATIO_REV`).
-- Running the harnesses waits for Imperium's RatioHost (stage 13) and Ratio's language-ready notice.
-- The `test` blocks run then, under `imperium harness test`. Some are pure; the rest use the scripted host and the fixtures in `consul.fixtures/`.
+- Both packages pass `ratio check` with no errors and no warnings, against Ratio main `fccb7de` (spec draft 0.21, stage 12, pinned in `RATIO_REV`).
+- **Consul runs.** The Rust driver in `driver/` runs Consul on Ratio's scripted host, and 13 tests pass. They cover the clean-plan accept, each method running in its own frame, the persona slot, a planted finding, an invented citation being dropped, a blank finding being dropped, grounding at the claim, a claim its own source refutes, recomputed arithmetic, failed methods, delta rounds, and an H2 reply that validates against `consul/schema.py`.
+- **Emperor's plan gate runs.** Its decisions are pure, and 13 gate cases pass.
+- **The worker harnesses' decisions run.** 28 cases pass for Aedile, Apparitor and Quaestor. Their design is Imperium-Research `docs/emperor-consul-harnesses/worker-harnesses.md`. These cases found a real bug: `re.replace` replaces only the first match, so a bold `**Final answer:**` was missed. Quaestor and Apparitor now use `re.replace_all`.
+- **The loops do not run yet.** Emperor's and the workers' loops need conversation `model.chat` and `model.loop`, which arrive with RatioHost (stage 13). So does running anything inside Imperium.
+- **The `test` blocks are not run yet.** They wait for a Ratio test runner. The driver covers the same behaviours now.
 
 ## Checking
 
 ```bash
 cargo install --git https://github.com/Densetsu152637/Ratio --rev "$(cat harnesses/RATIO_REV)" ratio-cli
-bash harnesses/scripts/check.sh
+bash harnesses/scripts/check.sh     # ratio check, then the driver's scripted-host tests
 ```
 
-CI runs the same check (`checks (harnesses)` in `.github/workflows/checks.yml`).
+CI runs the same steps in `checks (harnesses)` (`.github/workflows/checks.yml`).
+
+**How the driver works.**
+- `driver/drive/main.ratio` holds scenario functions that call Consul with fixed inputs.
+- `driver/tests/*.rs` run each scenario on Ratio's `ScriptedHost`, then check what it returns and the system prompt of every model call.
+- The host answers model calls in the order they are made. That order follows Ratio's deterministic scheduler, so every test that routes replies by position asserts that order first, so a change in Ratio's scheduling fails loudly instead of misrouting replies.
+
+**Emperor's role text.** Ratio's recipe was `system: context.system_default()` plus ROLE, but its checker refuses it: an entry's declared configuration must be effect-free, and `context.system_default()` is an engine read. This has been reported to the Ratio session. Until it is resolved, ROLE stays a per-turn harness notice.
 
 ## Consul's methods
 

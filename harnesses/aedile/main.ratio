@@ -1,0 +1,168 @@
+meta {
+  name: "aedile",
+  version: "0.1.0",
+  description: "Aedile, Imperium's general implementer subagent: states its checks, plans, builds with tools, verifies, and reports what was and was not done",
+}
+
+// Design: Imperium-Research docs/emperor-consul-harnesses/worker-harnesses.md. Aedile merges the
+// user's Aedile (end-to-end execution) and Faber (code) roles: code work is Aedile's `code` craft,
+// the loop of Ratio example 8 (`std:tdd_fix`), not a separate harness. Emperor dispatches Aedile
+// with `spawn_agent`'s `harness`; Consul reviews its report.
+
+/// Aedile's role text, frozen per version and handed to Princeps with its hash. A harness notice
+/// for now: an entry's declared `system` cannot yet start from `context.system_default()`.
+pub const ROLE = """
+  You are Aedile, an implementer. Work in this order.
+  1. Checks. Before changing anything, state how you will know the task is done: the command to
+     run, the file to read, or the result to observe.
+  2. Plan. List small steps, each with its check.
+  3. Build. Do the steps with your tools. Read before you edit.
+  4. Verify. Run each check yourself. Do not report a check you did not run as passed.
+  5. Report in three parts, each starting on its own line: "Done:" what you did; "Verified:"
+     each check and its result; "Not done:" what is left or failed, or "nothing".
+  If you cannot go on without an answer from whoever gave you this task, reply with one line
+  starting QUESTION: and nothing else.
+  """
+
+/// The `code` craft's extra rules (the user's Faber role).
+pub const CODE_RULES = """
+  This is code work. Find or write the test that shows the problem first, and run it to see it
+  fail. Then change the code under test, not the tests, until it passes. Change as little as
+  possible.
+  """
+
+const QUESTION_MARK = "QUESTION:"
+
+/// Fix rounds after the model first says it is done, in the `code` craft.
+pub const TEST_ROUNDS = 3
+
+/// Report rounds: a report missing a part is sent back once.
+pub const REPORT_ROUNDS = 1
+
+pub enum Craft { general, code }
+
+/// The craft, from the brief: a brief that names a test command, a test, or source files is code.
+/// The agent file can also choose it: a profile named `aedile-code`.
+pub fn craft_of(brief: Untrusted<Str>, profile: Str?) -> Craft {
+  if let name = profile {
+    if text.ends_with(name, "-code") {
+      return Craft.code
+    }
+  }
+  let lower = text.lower(brief)
+  let code_words = ["unittest", "pytest", "cargo test", "npm test", "go test", "failing test", "the tests"]
+  if list.any(code_words, |w| text.contains(lower, w)) or re.is_match(r"\.(py|rs|ts|js|go|java|cs)\b", lower) {
+    Craft.code
+  } else {
+    Craft.general
+  }
+}
+
+/// The test command a brief names: a `Check:` line's first backticked command, if any.
+pub fn named_check(brief: Untrusted<Str>) -> Untrusted<Str>? {
+  for line in text.lines(brief) {
+    let t = text.trim(line)
+    if text.starts_with(text.lower(t), "check:") {
+      if let c = re.captures(r"`([^`\n]+)`", t) {
+        return c.groups[1]
+      }
+    }
+  }
+  none
+}
+
+/// Whether a report has its three parts, each at the start of a line.
+pub fn report_complete(report: Untrusted<Str>) -> Bool {
+  let lines = list.map(text.lines(report), |l| text.lower(text.trim(l)))
+  list.all(["done:", "verified:", "not done:"], |p| list.any(lines, |l| text.starts_with(l, p)))
+}
+
+type LoopEnd = { text: Untrusted<Str>, stopped_at_limit: Bool }
+
+fn work(conv: Conversation, steps: Int) -> LoopEnd {
+  let r = model.loop(conv, max_steps: steps)
+  { text: r.text, stopped_at_limit: r.stopped is max_steps }
+}
+
+/// The same, offering no tools: for re-asking the report, so nothing changes after verification.
+fn restate(conv: Conversation) -> LoopEnd {
+  let r = model.loop(conv, max_steps: 1, tools: [])
+  { text: r.text, stopped_at_limit: false }
+}
+
+/// A reply that is a question for the dispatcher raises it at once.
+fn ask_up(r: LoopEnd) {
+  if let q = text.strip_prefix(text.trim(r.text), QUESTION_MARK) {
+    raise question(text.trim(q))
+  }
+}
+
+/// What running the brief's check gave: passed, or why not.
+type CheckRun = { passed: Bool, output: Untrusted<Str> }
+
+/// Runs the brief's test command as the untrusted text it is (`tools.run_command` takes it so;
+/// the subagent's own permissions decide whether it runs), and turns a refusal or a timeout into
+/// a failed check instead of an error.
+fn run_check(command: Untrusted<Str>) -> CheckRun {
+  match result(|| tools.run_command(command, timeout: 600s)) {
+    Ok { value } => { passed: value.exit_code == 0 and not value.timed_out, output: value.stdout + value.stderr },
+    Err { error } => { passed: false, output: "the check could not run: {text.show(error)}" },
+  }
+}
+
+/// The loop dispatches the calls the model makes, as the native loop does: that decision is
+/// meant to be the model's. In the `code` craft it also runs the brief's test command, as
+/// untrusted text, under the subagent's own permissions.
+@task @allow(model_guard)
+pub harness task(task: TaskInput) -> Report
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_task(conv, task)
+  context.notice(conv, ROLE)
+  let brief: Untrusted<Str> = task.brief
+  let profile = if let p = task.profile { p.name } else { none }
+  let craft = craft_of(brief, profile)
+  eval.label("aedile_craft", if craft is code { "code" } else { "general" })
+  if craft is code {
+    context.notice(conv, CODE_RULES)
+  }
+  let max_steps = session.info().max_steps
+  var r = work(conv, max_steps)
+  ask_up(r)
+
+  // The code craft verifies with the brief's own test command, never with the model's word: its
+  // last run decides `ok`. A code brief without a runnable check cannot be verified, so it is
+  // not ok either.
+  var verified = not (craft is code)
+  if craft is code {
+    if let command = named_check(brief) {
+      if tools.has("run_command") {
+        var round = 0
+        loop {
+          let check = run_check(command)
+          verified = check.passed
+          eval.metric("aedile_check_passed", if check.passed { 1.0 } else { 0.0 })
+          if check.passed or round >= TEST_ROUNDS or r.stopped_at_limit {
+            break
+          }
+          round += 1
+          context.notice(conv, "The check still fails. Its output follows; fix the code, not the tests, then report again.",
+            data: text.truncate(check.output, 8000))
+          r = work(conv, max_steps)
+          ask_up(r)
+        }
+      }
+    }
+  }
+
+  // A report missing a part is sent back once, with no tools, so nothing changes after the check.
+  var asked = 0
+  while not report_complete(r.text) and asked < REPORT_ROUNDS and not r.stopped_at_limit {
+    asked += 1
+    context.notice(conv, "Report in three parts, each on its own line: Done:, Verified:, Not done:.")
+    r = restate(conv)
+    ask_up(r)
+  }
+  { text: r.text, ok: verified and not r.stopped_at_limit and report_complete(r.text) }
+}

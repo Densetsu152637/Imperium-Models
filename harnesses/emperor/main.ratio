@@ -49,7 +49,7 @@ const BRIEF_TOO_LONG = "the brief is longer than {MAX_BRIEF_CHARS} characters; g
 const IMPASSE = "Several tool calls in a row have failed or been refused. Do not repeat them. Restate the goal, relax one assumption you hold, or park this step and report it."
 
 /// What to do with one tool call of a reply.
-enum Disposition { run, hold, refuse_brief }
+pub enum Disposition { run, hold, refuse_brief }
 
 /// Tools that hand work to another agent, and the argument fields that carry the brief.
 const BRIEF_TOOLS = ["spawn_agent", "delegate_chunks", "queue_agent", "steer_agent"]
@@ -116,7 +116,7 @@ fn call_shape(c: ToolCall) -> Str? {
 
 /// Whether a reply's plan updates change the plan's shape: the last `update_plan` call is the one
 /// that stays.
-fn reply_changes_plan(calls: [ToolCall], current: Str) -> Bool {
+pub fn reply_changes_plan(calls: [ToolCall], current: Str) -> Bool {
   if let last = list.last(list.filter(calls, |c| c.name == "update_plan")) {
     if let h = call_shape(last) { h != current } else { true }
   } else {
@@ -132,11 +132,11 @@ fn rejected(r: ToolResult) -> Bool {
 }
 
 /// The state of one turn's plan gate.
-type Gate = { rounds: Int, prior: Critique?, open: Bool }
+pub type Gate = { rounds: Int, prior: Critique?, open: Bool }
 
 /// Calls are held only while the gate still reviews: after the last round nothing is held, since
 /// no critique would follow.
-fn gate_holds(g: Gate) -> Bool {
+pub fn gate_holds(g: Gate) -> Bool {
   g.rounds < MAX_PLAN_ROUNDS
 }
 

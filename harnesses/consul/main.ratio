@@ -19,6 +19,12 @@ import "./methods.ratio" as m
 /// Re-exports for packages that call Consul (imports are never re-exported).
 pub type Critique = ConsulCritique
 pub type Kind = ArtifactKind
+pub type CriticFinding = Finding
+pub type CriticMethod = Method
+pub type CriticSeverity = Severity
+pub type CriticConfidence = Confidence
+pub type CriticBasis = Basis
+pub type CriticVerdict = Verdict
 
 /// The model table id of Princeps, the one model Emperor and Consul run on.
 pub const PRINCEPS: ModelRef = "princeps"
@@ -125,8 +131,13 @@ pub harness consul(
   eval.metric("consul_methods", math.to_float(list.len(methods)))
   eval.metric("consul_findings", math.to_float(list.len(findings)))
   {
-    verdict: verdict(findings),
-    summary: summary(kind, findings, methods),
+    // An incomplete critique never accepts: a review whose methods failed did not happen.
+    verdict: if list.is_empty(failed) { verdict(findings) } else { Verdict.revise },
+    summary: if list.is_empty(failed) {
+      summary(kind, findings, methods)
+    } else {
+      "Incomplete: {list.len(failed)} of {list.len(methods)} methods failed; this is not a review."
+    },
     findings: findings,
     resolved: resolved,
     methods: methods,
