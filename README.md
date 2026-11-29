@@ -16,3 +16,4 @@ more specialised model gets its own `models/<name>` folder with the same layout.
 - Plan from now to release and v2: [models/emperor/docs/plan.md](models/emperor/docs/plan.md)
 - How to run each step: [models/emperor/docs/runbook.md](models/emperor/docs/runbook.md)
 - Checks for one model: `bash models/<name>/scripts/check.sh` (CI runs each model)
+- The Emperor and Consul harnesses (Ratio source for the one model Princeps): [harnesses](harnesses/README.md); checks: `bash harnesses/scripts/check.sh`
