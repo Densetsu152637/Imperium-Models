@@ -33,11 +33,21 @@ async fn get(url: &str) -> reqwest::Result<reqwest::Response> {
     client().get(url).send().await
 }
 
+/// Server lifecycle calls (`start`, `stop`, `wait`) have a deadline too.
+async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(120), f)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish within 120 s"))
+}
+
 async fn wait_ready(running: &Running) {
     let url = format!("http://{}/health", running.addr);
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        if get(&url).await.is_ok_and(|r| r.status() == 200) {
+        // Each poll waits at most until the deadline, so the loop cannot overrun it.
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        let poll = client().get(&url).timeout(left).send().await;
+        if poll.is_ok_and(|r| r.status() == 200) {
             return;
         }
         assert!(running.state.failure().is_none(), "{:?}", running.state.failure());
@@ -76,17 +86,20 @@ async fn random_weights_serve_a_chat_completion_for_both_architectures() {
     for config in [tiny_tok_config(), tiny_ncm_config()] {
         let dir = tempfile::tempdir().unwrap();
         let (config_path, _) = write_tiny(dir.path(), &config);
-        let running = start(cli(&[
-            "--random-weights",
-            "--config",
-            &config_path,
-            "--port",
-            "0",
-            "-c",
-            "512",
-            "--parallel",
-            "2",
-        ]))
+        let running = within(
+            "start",
+            start(cli(&[
+                "--random-weights",
+                "--config",
+                &config_path,
+                "--port",
+                "0",
+                "-c",
+                "512",
+                "--parallel",
+                "2",
+            ])),
+        )
         .await
         .unwrap();
         // Listening at once; ready once the model has loaded.
@@ -105,7 +118,7 @@ async fn random_weights_serve_a_chat_completion_for_both_architectures() {
         let again = chat(&running, greedy("hello")).await;
         assert_eq!(body["choices"], again["choices"], "greedy replies repeat");
 
-        running.stop().await.unwrap();
+        within("stop", running.stop()).await.unwrap();
     }
 }
 
@@ -128,35 +141,41 @@ async fn saved_weights_load_and_give_the_same_replies_as_the_random_weights_they
         let weights = weights.display().to_string();
 
         // The config comes from the weight file's header: no --config, no --arch.
-        let loaded = start(cli(&[
-            "--model",
-            &weights,
-            "--tokenizer",
-            &tokenizer,
-            "--device",
-            "cpu",
-            "--port",
-            "0",
-            "-c",
-            "256",
-        ]))
+        let loaded = within(
+            "start",
+            start(cli(&[
+                "--model",
+                &weights,
+                "--tokenizer",
+                &tokenizer,
+                "--device",
+                "cpu",
+                "--port",
+                "0",
+                "-c",
+                "256",
+            ])),
+        )
         .await
         .unwrap();
         wait_ready(&loaded).await;
         // Built one after the other: model construction seeds a process-wide generator.
-        let random = start(cli(&[
-            "--random-weights",
-            "--weights-seed",
-            "5",
-            "--config",
-            &config_path,
-            "--device",
-            "cpu",
-            "--port",
-            "0",
-            "-c",
-            "256",
-        ]))
+        let random = within(
+            "start",
+            start(cli(&[
+                "--random-weights",
+                "--weights-seed",
+                "5",
+                "--config",
+                &config_path,
+                "--device",
+                "cpu",
+                "--port",
+                "0",
+                "-c",
+                "256",
+            ])),
+        )
         .await
         .unwrap();
         wait_ready(&random).await;
@@ -164,8 +183,8 @@ async fn saved_weights_load_and_give_the_same_replies_as_the_random_weights_they
         let a = chat(&random, greedy("compare these")).await;
         assert_eq!(a["choices"][0]["message"], b["choices"][0]["message"]);
         assert_eq!(b["model"], "tiny", "the alias defaults to the weight file's name");
-        random.stop().await.unwrap();
-        loaded.stop().await.unwrap();
+        within("stop", random.stop()).await.unwrap();
+        within("stop", loaded.stop()).await.unwrap();
     }
 }
 
@@ -176,21 +195,24 @@ async fn a_bad_weight_file_fails_the_launch() {
     let (config_path, tokenizer) = write_tiny(dir.path(), &tiny_tok_config());
     let weights = dir.path().join("bad.safetensors");
     std::fs::write(&weights, b"not a safetensors file at all").unwrap();
-    let running = start(cli(&[
-        "--model",
-        &weights.display().to_string(),
-        "--tokenizer",
-        &tokenizer,
-        "--config",
-        &config_path,
-        "--port",
-        "0",
-    ]))
+    let running = within(
+        "start",
+        start(cli(&[
+            "--model",
+            &weights.display().to_string(),
+            "--tokenizer",
+            &tokenizer,
+            "--config",
+            &config_path,
+            "--port",
+            "0",
+        ])),
+    )
     .await
     .unwrap();
     // The server answers 503 while loading and then exits with the reason, so a supervisor that
     // polls /health sees the process die instead of waiting forever.
-    let error = running.wait().await.unwrap_err();
+    let error = within("wait", running.wait()).await.unwrap_err();
     assert!(error.contains("bad.safetensors"), "{error}");
 }
 
@@ -198,7 +220,7 @@ async fn a_bad_weight_file_fails_the_launch() {
 async fn launch_mistakes_are_explained_before_anything_starts() {
     let message = |args: &[&str]| {
         let cli = cli(args);
-        async move { start(cli).await.err().expect("a refused launch") }
+        async move { within("start", start(cli)).await.err().expect("a refused launch") }
     };
     assert!(message(&["--random-weights"]).await.contains("--arch"));
     assert!(message(&["--arch", "tok"]).await.contains("--model is required"));

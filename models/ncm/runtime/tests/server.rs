@@ -29,8 +29,17 @@ fn tools() -> Value {
     }}])
 }
 
+/// Requests have a deadline: a reply that never ends fails the test instead of hanging it.
 async fn post(server: &TestServer, path: &str, body: &Value) -> reqwest::Response {
-    reqwest::Client::new().post(server.url(path)).json(body).send().await.unwrap()
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .unwrap()
+        .post(server.url(path))
+        .json(body)
+        .send()
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -118,6 +127,9 @@ async fn tokenize_detokenize_and_apply_template() {
     assert!(prompt.ends_with("<|im_start|>user\nhi\n<|im_end|>\n<|im_start|>assistant\n"));
 }
 
+/// Also the regression test for non-streaming replies ending at `Done`: the request's cancel
+/// watcher holds a sender of the reply channel open for as long as the reply is read, so a
+/// reader that waited for the channel to close would never answer (and time out here).
 #[tokio::test]
 async fn a_chat_completion_has_the_openai_shape() {
     let (server, backend) = TestServer::scripted("Hello there.\n<|im_end|>", 4096).await;
