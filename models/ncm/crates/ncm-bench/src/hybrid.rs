@@ -71,16 +71,19 @@ struct Reply {
     blocks: Vec<BlockStats>,
 }
 
+/// One reply on `session`, reset first: its buffers, and so the passes it captured as graphs,
+/// are kept, so a warm-up reply keeps captures out of the timed ones.
 fn reply(
     model: &HybridLm,
+    session: &mut FastSession,
     prompt: &[i32],
     new_tokens: usize,
     mode: Mode,
     seed: u64,
     device: &Device,
 ) -> Reply {
-    let l = model.config().block;
-    let mut session = FastSession::new(model, prompt.len() + new_tokens + l, device);
+    session.reset(model);
+    device.sync().expect("device sync");
     let t0 = Instant::now();
     session.prefill(model, prompt);
     device.sync().expect("device sync");
@@ -156,12 +159,16 @@ pub fn bench_hybrid(
         let warm = random_tokens(ncm.vocab_size, context.min(4 * l), 2);
         let mut runs = Vec::new();
         let mut prefills = Vec::new();
+        // One session per context: each mode's warm-up reply captures its passes, which the
+        // timed replies then replay (as the other models' graph captures stay out of the timing).
+        let mut session = FastSession::new(&model, context + new_tokens + l, device);
         for mode in &modes {
-            let _ = reply(&model, &warm, 2 * l, *mode, 0, device);
+            let _ = reply(&model, &mut session, &warm, 2 * l, *mode, 0, device);
             let (mut decode_rates, mut first, mut redecodes, mut ar, mut blocks) =
                 (Vec::new(), Vec::new(), 0, 0, 0);
             for r in 0..cli.repeats {
-                let run = reply(&model, &prompt, new_tokens, *mode, r as u64 + 1, device);
+                let run =
+                    reply(&model, &mut session, &prompt, new_tokens, *mode, r as u64 + 1, device);
                 prefills.push(run.prefill_s);
                 decode_rates.push(run.tokens as f64 / run.decode_s);
                 for b in &run.blocks {
@@ -197,7 +204,15 @@ pub fn bench_hybrid(
         }
         let prefill_s = median(&mut prefills);
         println!("  ctx {context:>7}: prefill {prefill_s:.3}s");
-        contexts.insert(context.to_string(), json!({ "prefill_s": prefill_s, "runs": runs }));
+        // A failed capture leaves the passes eager: say so, or the rates read as graphed.
+        let graph_failure = session.failure();
+        if let Some(why) = &graph_failure {
+            eprintln!("ncm-bench: hybrid graphs not captured, eager: {why}");
+        }
+        contexts.insert(
+            context.to_string(),
+            json!({ "prefill_s": prefill_s, "runs": runs, "graph_failure": graph_failure }),
+        );
     }
     let result = json!({
         "name": "hybrid",
