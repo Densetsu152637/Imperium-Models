@@ -1,0 +1,21 @@
+{
+  "task_id": "ct-diff-aa9f248b02",
+  "seed": 1,
+  "kind": "diff",
+  "family": "pure",
+  "message": "Artifact type: diff\nReview this diff.\n\n<artifact>\nChange: Add an average helper used by the dashboard\nFile: src/core_stats.py (new file)\n\nL1 +\"\"\"Add an average helper used by the dashboard.\"\"\"\nL2 +\nL3 +def average(values):\nL4 +    \"\"\"Mean of a list; an empty list averages to 0.0.\"\"\"\nL5 +    return sum(values) / len(values)\n</artifact>\n\nSources you may cite:\n- https://docs.northwind.example/deploy-pipeline-425 (Deploy Pipeline reference): The deploy pipeline takes about 20 minutes from merge to production.",
+  "defect": {
+    "id": "d1",
+    "kind": "pure_bug",
+    "where": "core_stats.py:L5",
+    "keywords": [
+      "empty",
+      "zerodivision",
+      "division by zero",
+      "divide",
+      "no values",
+      "guard"
+    ],
+    "description": "An empty list raises ZeroDivisionError instead of returning 0.0."
+  }
+}

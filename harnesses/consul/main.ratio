@@ -1,0 +1,285 @@
+meta {
+  name: "consul",
+  version: "0.1.0",
+  description: "Consul, Imperium's critic: reviews a plan, a diff or a report with separate critique methods, each in its own frame",
+}
+
+// Design: Imperium-Research docs/emperor-consul-harnesses/design.md (revision 2 and the draft 0.18
+// note). Consul is one model, Princeps, behind a harness that supplies what a critic needs: a
+// fresh frame per method, checks that rest on tools rather than the model's word, and a debate
+// against the strongest rival. The read-only critic never does the work; a takeover after
+// repeated rejections is `std:consul_escalation`'s, in the task's own frame.
+
+import "./review.ratio" {
+  ArtifactKind, Severity, Confidence, Basis, Method, Finding, ConsulCritique, Abilities,
+  features, triage, skipped, merge, verdict, summary, method_name
+}
+import "./methods.ratio" as m
+
+/// Re-exports for packages that call Consul (imports are never re-exported).
+pub type Critique = ConsulCritique
+pub type Kind = ArtifactKind
+
+/// The model table id of Princeps, the one model Emperor and Consul run on.
+pub const PRINCEPS: ModelRef = "princeps"
+
+/// The window Consul's budget assumes when Imperium does not know the model's (the low end of the
+/// 2-16K the NCM tests allocate).
+pub const FALLBACK_WINDOW = 8192
+
+/// How many method frames run at once.
+const METHOD_WIDTH = 4
+
+
+/// Consul's budget for one review, set by every caller in a call override because reading the
+/// window is an engine effect and a declaration must be effect-free (design.md, settings). Up to
+/// eight method frames each read the artifact and write findings, so the token cap is a few
+/// windows, not one.
+pub fn review_budget(window: Int) -> Budget {
+  { tokens: window * 6, model_calls: 30 }
+}
+
+/// Consul reviews `artifact` against `goals`. `sources` are the only sources a finding may cite.
+/// With `prior` (an earlier critique of the same artifact), a delta review runs too, and the
+/// critique lists the earlier findings the revision resolves.
+pub harness consul(
+  artifact: Untrusted<Str>,
+  kind: ArtifactKind,
+  goals: Untrusted<Str>,
+  sources: Untrusted<Str> = "",
+  prior: ConsulCritique? = none,
+  persona: Bool = true,
+) -> ConsulCritique
+  with {
+    model: PRINCEPS,
+    sampling: { temperature: 0.0 },
+    tools: { need: [], want: [read_file, list_dir, web_search, web_fetch, run_command] },
+    permissions: { mode: plan },
+    context: none,
+    title: "consul",
+  }
+{
+  let can: Abilities = {
+    commands: tools.has("run_command"),
+    web: tools.has("web_search"),
+    files: tools.has("read_file"),
+  }
+  let f = features(artifact)
+  let methods = triage(kind, f, prior != none, can)
+  for why in skipped(kind, methods, f, can) {
+    log.info("consul skipped {why}")
+  }
+  let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: sources, persona: persona }
+
+  // Each method in its own frame, in parallel within the width; a method that fails is logged
+  // and left out, so one schema failure never sinks the review.
+  let first = list.filter(methods, |x| not (x is delta))
+  let settled = par_map_settled(first, |x| run(x, b), limit: METHOD_WIDTH)
+  var found: [Finding] = []
+  for (x, r) in list.zip(first, settled) {
+    match r {
+      Ok { value } => {
+        found = list.concat(found, value)
+      },
+      Err { error } => {
+        log.warn("consul method {method_name(x)} failed", data: text.show(error))
+        eval.metric("consul_method_failed", 1.0, tags: { method: method_name(x) })
+      },
+    }
+  }
+
+  var resolved: [Untrusted<Str>] = []
+  if let p = prior {
+    let (new, fixed) = m.delta(b, p)
+    found = list.concat(found, new)
+    resolved = fixed
+  }
+
+  // Stop rule (design.md, flow step 4), version 1: every chosen method runs once. A low-confidence
+  // judgement cannot block on its own: it is kept, as an improvement.
+  let weighed = list.map(found, |x| {
+    if x.basis is judgement and x.confidence is low and x.severity is acceptance_changing {
+      { ..x, severity: Severity.improvement }
+    } else {
+      x
+    }
+  })
+  let findings = merge(weighed)
+  eval.metric("consul_methods", math.to_float(list.len(methods)))
+  eval.metric("consul_findings", math.to_float(list.len(findings)))
+  {
+    verdict: verdict(findings),
+    summary: summary(kind, findings, methods),
+    findings: findings,
+    resolved: resolved,
+    methods: methods,
+  }
+}
+
+fn run(x: Method, b: m.Brief) -> [Finding] {
+  match x {
+    critical_questions => m.critical_questions(b),
+    warrant => m.warrant(b),
+    defeaters => m.defeaters(b),
+    counter_model => m.counter_model(b),
+    reproduce => m.reproduce(b),
+    grounding => m.grounding(b),
+    rivals => m.rivals(b),
+    coherence => m.coherence(b),
+    granularity => m.granularity(b),
+    precedent => m.precedent(b),
+    // Delta review needs the prior and runs after the others.
+    delta => [],
+  }
+}
+
+/// A review request read from a turn's text, in the shape the H2 runner writes
+/// (`consul.prompts.user_message`): an `Artifact type:` line, the artifact between `<artifact>`
+/// tags, then the sources.
+pub type Request = {
+  kind: ArtifactKind,
+  artifact: Untrusted<Str>,
+  goals: Untrusted<Str>,
+  sources: Untrusted<Str>,
+}
+
+pub fn parse_request(message: Untrusted<Str>) -> Request {
+  let lower = text.lower(message)
+  let kind = if text.contains(lower, "artifact type: diff") {
+    ArtifactKind.diff
+  } else if text.contains(lower, "artifact type: report") {
+    ArtifactKind.report
+  } else {
+    ArtifactKind.plan
+  }
+  let artifact = if text.contains(message, "<artifact>") {
+    text.trim(text.before(text.after(message, "<artifact>"), "</artifact>"))
+  } else {
+    message
+  }
+  let sources = if text.contains(message, "Sources you may cite:") {
+    text.trim(text.after(message, "Sources you may cite:"))
+  } else {
+    ""
+  }
+  { kind: kind, artifact: artifact, goals: goals_of(artifact), sources: sources }
+}
+
+/// The artifact's own goal: its `Goal:` line, else its `Brief:` line, else its first line.
+fn goals_of(artifact: Untrusted<Str>) -> Untrusted<Str> {
+  let lines = text.lines(artifact)
+  let marked = list.find(lines, |l| text.starts_with(text.trim(l), "Goal:") or text.starts_with(text.trim(l), "Brief:"))
+  text.trim(marked ?? (list.first(lines) ?? artifact))
+}
+
+/// Consul as a root harness, for headless runs (eval H2): one turn is one review, and the reply
+/// is the critique as one JSON object in the format of `consul/schema.py`. The persona is on
+/// unless the headless task's `persona` field is false.
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let req = parse_request(turn.message)
+  let persona = if let t = eval.task() { json.get(t.raw, "/persona") != json.parse("false") } else { true }
+  eval.label("consul_persona", if persona { "on" } else { "off" })
+  let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
+  let c = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: persona) with { budget: review_budget(window) }
+  let reply = json.stringify(c)
+  context.append_assistant(conv, reply)
+  { text: reply, status: ReplyStatus.done }
+}
+
+test "parse_request reads the H2 runner's message" {
+  let msg = """
+    Artifact type: report
+    Review this report.
+
+    <artifact>
+    Brief: Speed up start-up.
+    Summary: done.
+    </artifact>
+
+    Sources you may cite:
+    - https://docs.example/a (A): Text.
+    """
+  let r = parse_request(msg)
+  assert(r.kind is report, "the kind comes from the first line")
+  assert_eq(r.goals, "Brief: Speed up start-up.")
+  assert(text.starts_with(r.sources, "- https://docs.example/a"), "the sources follow the artifact")
+}
+
+// Scripted-host tests: they run under `imperium harness test` once RatioHost lands (Ratio stage 13,
+// Imperium's). Every model call is answered from the queue below, by the first reply whose `when`
+// occurs in the rendered request.
+
+/// Empty answers for every method, so a test can plant one finding and see it come through.
+fn script_quiet() {
+  let empty = json.parse(r"""{"findings": []}""")
+  eval.script_model([
+    { when: "Copy out what can be re-checked", json: json.parse(r"""{"arithmetic": [], "commands": []}""") },
+    { when: "Copy out each claim in the artifact that cites a URL", json: json.parse(r"""{"claims": []}""") },
+    { when: "Build the cases in which", json: json.parse(r"""{"cases": []}""") },
+    { when: "Name the strongest alternative", text: "none" },
+    { when: "one of Consul's reviewers", json: empty },
+    { when: "one of Consul's reviewers", json: empty },
+    { when: "one of Consul's reviewers", json: empty },
+    { when: "one of Consul's reviewers", json: empty },
+    { when: "one of Consul's reviewers", json: empty },
+    { when: "one of Consul's reviewers", json: empty },
+  ])
+}
+
+test "a clean plan is accepted with no findings" {
+  script_quiet()
+  let fx = eval.fixture("h2-plan-clean")
+  let req = parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+  let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
+  assert(c.verdict is accept, "no method found anything")
+  assert_eq(c.findings, [])
+}
+
+test "a planted defect found by one method reaches the critique" {
+  eval.script_model([
+    {
+      when: "does a rule actually license",
+      json: json.encode({ findings: [{
+        severity: "acceptance_changing",
+        location: "Step 5",
+        impact: "Step 5 is out of scope: it is not part of the goal.",
+        confidence: "high",
+        basis: "check",
+        fix_or_check: "Drop step 5 or move it to its own plan.",
+      }] }),
+    },
+  ])
+  script_quiet()
+  let fx = eval.fixture("h2-plan")
+  let req = parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+  let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
+  assert(c.verdict is revise, "one acceptance-changing finding means revise")
+  assert(list.any(c.findings, |x| x.location == "Step 5" and x.method is warrant), "the finding keeps its method")
+}
+
+test "a cited URL outside the sources is a grounding finding without a model's word" {
+  script_quiet()
+  let c = consul(
+    "Claim 1: The pool size follows https://docs.example/made-up.",
+    ArtifactKind.report,
+    "Brief: tune the pool.",
+    sources: "- https://docs.example/real (Real): Pool size 10 to 50.",
+  )
+  assert(list.any(c.findings, |x| x.method is grounding and x.basis is check), "the grounding check found it")
+  assert(not (c.verdict is accept), "an invented source blocks")
+}
+
+test "the persona slot changes the prompt, not the findings" {
+  script_quiet()
+  let fx = eval.fixture("h2-diff")
+  let req = parse_request(json.decode::<Str>(json.get(fx, "/message") ?? json.parse("null")))
+  let on = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: true)
+  script_quiet()
+  let off = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: false)
+  assert_eq(on.findings, off.findings)
+}
