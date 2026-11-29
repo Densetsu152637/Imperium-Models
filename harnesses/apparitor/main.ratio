@@ -74,11 +74,10 @@ pub fn allowed(name: Untrusted<Str>, named: [Untrusted<Str>]) -> Bool {
 /// review of the report; `orders.steps` is recorded as a metric.
 @task @allow(model_guard)
 pub harness task(task: TaskInput) -> Report
-  with { context: main }
+  with { context: main, system_append: prompt { system ROLE } }
 {
   let conv = context.main()
   context.append_task(conv, task)
-  context.notice(conv, ROLE)
   let brief: Untrusted<Str> = task.brief
   let o = orders_of(brief)
   if list.is_empty(o.tools) {

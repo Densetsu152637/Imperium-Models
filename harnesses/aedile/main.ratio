@@ -9,8 +9,8 @@ meta {
 // the loop of Ratio example 8 (`std:tdd_fix`), not a separate harness. Emperor dispatches Aedile
 // with `spawn_agent`'s `harness`; Consul reviews its report.
 
-/// Aedile's role text, frozen per version and handed to Princeps with its hash. A harness notice
-/// for now: an entry's declared `system` cannot yet start from `context.system_default()`.
+/// Aedile's role text, frozen per version and handed to Princeps with its hash. The host appends
+/// it to the engine's own system prompt (`system_append`, Ratio v0.3.0).
 pub const ROLE = """
   You are Aedile, an implementer. Work in this order.
   1. Checks. Before changing anything, state how you will know the task is done: the command to
@@ -115,11 +115,10 @@ fn run_check(command: Untrusted<Str>) -> CheckRun {
 /// untrusted text, under the subagent's own permissions.
 @task @allow(model_guard)
 pub harness task(task: TaskInput) -> Report
-  with { context: main }
+  with { context: main, system_append: prompt { system ROLE } }
 {
   let conv = context.main()
   context.append_task(conv, task)
-  context.notice(conv, ROLE)
   let brief: Untrusted<Str> = task.brief
   let profile = if let p = task.profile { p.name } else { none }
   let craft = craft_of(brief, profile)
