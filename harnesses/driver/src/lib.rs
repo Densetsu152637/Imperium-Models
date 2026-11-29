@@ -51,7 +51,7 @@ fn package(name: &str) -> ratio::PackageId {
 pub fn run(func: &str, replies: &[&str]) -> Ran {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut reg = ratio::MemoryRegistry::new();
-    for name in ["consul", "emperor"] {
+    for name in ["consul", "emperor", "aedile", "apparitor", "quaestor"] {
         add_dir(&mut reg, &package(name), &root.join(name));
     }
     add_dir(&mut reg, &package("drive"), &root.join("driver/drive"));

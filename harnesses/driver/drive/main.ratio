@@ -94,6 +94,58 @@ pub fn gate_cases() -> [Bool] {
   ]
 }
 
+import user:aedile { craft_of, named_check, report_complete }
+import user:apparitor { orders_of, output_ok, allowed }
+import user:quaestor { holds, final_number, wrong }
+import user:quaestor as q
+
+/// The worker harnesses' decisions, without a conversation: each case's result, in order.
+pub fn worker_cases() -> [Bool] {
+  let code_brief = """
+    Fix the failing test in parser.rs.
+    Check: `cargo test parser` passes.
+    """
+  let general_brief = "Write a summary of the meeting notes in notes.md for the team."
+  let orders = orders_of("""
+    Tools: read_file, run_command
+    Output: json
+    1. Read config.toml.
+    2. Run `tool --dump`.
+    """)
+  let good = { left: 900.0, op: user_op_sub(), right: 500.0, result: 400.0 }
+  let bad = { ..good, result: 300.0 }
+  [
+    // Aedile 0-6
+    craft_of(code_brief, none) is code,
+    craft_of(general_brief, none) is general,
+    craft_of(general_brief, "aedile-code") is code,
+    named_check(code_brief) == "cargo test parser",
+    named_check(general_brief) == none,
+    report_complete("Done: fixed it.\nVerified: cargo test passes.\nNot done: nothing."),
+    not report_complete("Done: fixed it. All good."),
+    // Apparitor 7-14
+    orders.tools == ["read_file", "run_command"],
+    orders.format is json,
+    orders.steps == 2,
+    output_ok(orders.format, r"""{"ok": true}"""),
+    not output_ok(orders.format, "Here is the result: ok"),
+    allowed("read_file", orders.tools),
+    not allowed("write_file", orders.tools),
+    orders_of("1. Do it.").tools == [],
+    // Quaestor 15-20
+    holds(good),
+    not holds(bad),
+    list.len(wrong([good, bad])) == 1,
+    final_number("Total is 1,234.50.\nFinal answer: 1,234.50") == 1234.5,
+    final_number("**Final answer:** 42") == 42.0,
+    final_number("no answer here") == none,
+  ]
+}
+
+fn user_op_sub() -> q.Op {
+  q.Op.sub
+}
+
 fn show(c: Critique) -> Untrusted<Str> {
   json.stringify(c)
 }

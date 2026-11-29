@@ -19,7 +19,7 @@ case "$version" in
   *) echo "error: these harnesses are checked against Ratio spec draft $DRAFT (harnesses/RATIO_REV)" >&2; exit 1 ;;
 esac
 
-out="$("$RATIO" check consul emperor driver/drive 2>&1)" || { echo "$out"; exit 1; }
+out="$("$RATIO" check consul emperor aedile apparitor quaestor driver/drive 2>&1)" || { echo "$out"; exit 1; }
 echo "$out"
 case "$out" in
   *": 0 errors, 0 warnings"*) ;;
