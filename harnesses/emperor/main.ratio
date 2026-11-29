@@ -217,11 +217,18 @@ pub harness turn(turn: Turn) -> Reply
     }
 
     // Plan-gate rule 3-6: Consul reviews the changed plan, as a delta review from the second round.
-    let h = shape(session.plan())
-    if h != last_plan {
-      last_plan = h
-      if let p = session.plan() {
-        gate = review_plan(conv, p, gate, window)
+    // Only a reply's own update_plan can start a review: a plan rewritten by compaction (the
+    // carried plan block is shortened) is not a plan change. When the update was refused, the
+    // held calls get no critique, so the model is told to re-issue them.
+    if list.any(calls, |c| c.name == "update_plan") {
+      let h = shape(session.plan())
+      if h != last_plan {
+        last_plan = h
+        if let p = session.plan() {
+          gate = review_plan(conv, p, gate, window)
+        }
+      } else if plan_changing {
+        context.notice(conv, "The plan update did not take effect, so no review follows. Re-issue the held calls if they are still wanted.")
       }
     }
 
