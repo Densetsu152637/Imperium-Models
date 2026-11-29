@@ -5,7 +5,7 @@ meta { name: "drive", version: "0.1.0", description: "Scenarios that call the Co
 // reply list maps to methods one to one (see the driver's tests).
 
 import user:consul {
-  consul, Kind, Critique, parse_request,
+  consul, critic, Kind, Review, parse_request,
   CriticFinding, CriticMethod, CriticSeverity, CriticConfidence, CriticBasis, CriticVerdict
 }
 
@@ -159,7 +159,7 @@ fn user_op_sub() -> q.Op {
   q.Op.sub
 }
 
-fn show(c: Critique) -> Untrusted<Str> {
+fn show(c: Review) -> Untrusted<Str> {
   json.stringify(c)
 }
 
@@ -192,7 +192,7 @@ pub fn delta() -> Untrusted<Str> {
     sources: [],
   }
   let kept = { ..old, id: "f2", location: "Step 8", impact: "Old finding that still stands." }
-  let prior: Critique = {
+  let prior: Review = {
     verdict: CriticVerdict.revise,
     summary: "",
     findings: [old, kept],
@@ -225,4 +225,9 @@ pub fn h2_message() -> Untrusted<Str> {
     """
   let req = parse_request(msg)
   show(consul(req.artifact, req.kind, req.goals, sources: req.sources))
+}
+
+/// Consul through the `critic` adapter `std:consul_escalation` loads, on the plan.
+pub fn critic_plan() -> Untrusted<Str> {
+  json.stringify(critic(PLAN, "Goal: Move the report data with no data loss.", "plan"))
 }
