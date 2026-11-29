@@ -148,7 +148,7 @@ pub fn skipped(kind: ArtifactKind, chosen: [Method], f: Features, can: Abilities
   let wide = list.filter(all, |m| not list.contains(chosen, m))
   list.map(wide, |m| {
     let why = match m {
-      precedent => "no web tools in this frame",
+      precedent => "no web search in this frame, or a headless run",
       reproduce => "no numbers to recompute",
       rivals => "artifact longer than {RIVALS_MAX_CHARS} characters",
       _ => "not chosen",
