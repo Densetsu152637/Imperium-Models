@@ -10,7 +10,7 @@ meta {
 // of 7 are the model's, taught by the role text; steps 4, 5, 6 and the impasse half of 7 are
 // enforced here.
 
-import user:consul { consul, review_budget, PRINCEPS, FALLBACK_WINDOW, Critique, Kind, script_quiet }
+import user:consul { consul, review_budget, PRINCEPS, FALLBACK_WINDOW, Review, Kind, script_quiet }
 
 /// Plan-gate rounds per turn before Emperor proceeds with the findings still open (design.md,
 /// plan-gate rule 6).
@@ -133,7 +133,7 @@ fn rejected(r: ToolResult) -> Bool {
 }
 
 /// The state of one turn's plan gate.
-pub type Gate = { rounds: Int, prior: Critique?, open: Bool }
+pub type Gate = { rounds: Int, prior: Review?, open: Bool }
 
 /// Calls are held only while the gate still reviews: after the last round nothing is held, since
 /// no critique would follow.

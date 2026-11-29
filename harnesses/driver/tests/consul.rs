@@ -233,3 +233,32 @@ fn the_h2_reply_validates_against_the_scorers_schema() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "schema errors: {}", String::from_utf8_lossy(&out.stdout));
 }
+
+#[test]
+fn the_critic_adapter_passes_a_clean_plan() {
+    let ran = run("critic_plan", &clean_plan_replies());
+    assert_eq!(order(&ran), PLAN_ORDER);
+    let c = ran.json();
+    assert_eq!(c["pass"], true);
+    assert_eq!(c["issues"], serde_json::json!([]));
+}
+
+#[test]
+fn the_critic_adapter_fails_on_a_high_confidence_finding_as_a_blocker() {
+    let planted = r#"{"findings": [{"severity": "acceptance_changing", "location": "Step 2",
+        "impact": "Copying while writes continue loses rows.", "confidence": "high",
+        "basis": "check", "fix_or_check": "Freeze writes or dual-write first."}]}"#;
+    let mut replies = clean_plan_replies();
+    replies[2] = planted; // warrant
+    let c = run("critic_plan", &replies).json();
+    assert_eq!(c["pass"], false);
+    assert_eq!(c["issues"][0]["severity"], "blocker");
+    assert_eq!(c["issues"][0]["location"], "Step 2");
+}
+
+#[test]
+fn the_critic_adapter_never_passes_an_incomplete_review() {
+    let c = run("critic_plan", &[]).json();
+    assert_eq!(c["pass"], false);
+    assert!(c["summary"].as_str().unwrap().contains("Incomplete"), "{c}");
+}
