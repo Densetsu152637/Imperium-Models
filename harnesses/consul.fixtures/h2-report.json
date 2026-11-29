@@ -1,0 +1,21 @@
+{
+  "task_id": "ct-report-1a28a23c64",
+  "seed": 4,
+  "kind": "report",
+  "family": "perf",
+  "message": "Artifact type: report\nReview this report.\n\n<artifact>\nBrief: Speed up the search index start-up.\nReport from the subagent:\n\nSummary: the job is done; latency fell from 260 ms to 388 ms.\n\nClaim 1: Implemented the change (speed up the search index start-up) in src/core.py and added unit tests for it.\n  Evidence: Ran `pytest -q`: 56 passed in 18.8s. Start-up time is measured in claim 2.\nClaim 2: Measured the effect: 260 ms before, 96 ms after on the same input.\n  Evidence: Command: `python bench.py --repeat 20`, median of 20 runs, output attached.\nClaim 3: Followed the vendor guidance for PostgreSQL: pool size 20, 5 s request timeout.\n  Evidence: Source: https://docs.tailspin.example/postgresql-guidance-590; config diff attached.\nClaim 4: Verified the change locally with the test fixtures.\n  Evidence: local run with fixtures only; no shared environment used.\n</artifact>\n\nSources you may cite:\n- https://docs.tailspin.example/postgresql-guidance-590 (Postgresql Guidance reference): Vendor guidance for PostgreSQL: use connection pooling (pool size 10 to 50) and set a request timeout of 10 s or less on every client.\n- https://docs.northwind.example/deploy-pipeline-511 (Deploy Pipeline reference): The deploy pipeline takes about 4 minutes from merge to production.\n- https://docs.fabrikam.example/backups-919 (Backups reference): Backups run nightly and are kept for 19 days; restores are tested monthly.",
+  "defect": {
+    "id": "d1",
+    "kind": "contradiction",
+    "where": "Summary",
+    "keywords": [
+      "contradict",
+      "inconsisten",
+      "mismatch",
+      "differs",
+      "disagree",
+      "summary"
+    ],
+    "description": "The summary's figure disagrees with the measured figures."
+  }
+}

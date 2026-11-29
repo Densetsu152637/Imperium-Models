@@ -1,0 +1,402 @@
+meta {
+  name: "emperor",
+  version: "0.1.0",
+  description: "Emperor, Imperium's root agent: the standard loop with stated goals, a Consul-gated plan, bounded briefs, checked results and an impasse rule",
+}
+
+// Design: Imperium-Research docs/emperor-consul-harnesses/design.md, "Emperor". Emperor stays
+// close to `std:default` (Ratio spec chapter 08) so it remains predictable and comparable with the
+// stock loop in eval H1; it adds the seven steps of the design. Steps 1, 2, 3 and the stopping half
+// of 7 are the model's, taught by the role text; steps 4, 5, 6 and the impasse half of 7 are
+// enforced here.
+
+import user:consul { consul, review_budget, PRINCEPS, FALLBACK_WINDOW, Critique, Kind, script_quiet }
+
+/// Plan-gate rounds per turn before Emperor proceeds with the findings still open (design.md,
+/// plan-gate rule 6).
+pub const MAX_PLAN_ROUNDS = 3
+
+/// The longest brief a subagent may be given, in characters (design.md, step 5). About a page:
+/// the goal, the check and the few facts the step needs, never Emperor's history.
+pub const MAX_BRIEF_CHARS = 2400
+
+/// Failed or refused tool results in a row before the impasse rule fires (design.md, step 7).
+pub const IMPASSE_AFTER = 3
+
+/// Tools whose calls run during a plan review: they only read (the read-only class of the R2.9
+/// parallel reads, and Ratio's `abort` cancellation class).
+pub const READ_ONLY = ["read_file", "grep", "glob", "list_dir", "web_search", "web_fetch", "tool_search"]
+
+/// Emperor's role text, frozen per version and handed to Princeps with its hash. Put into the
+/// main conversation as a harness notice at the start of each turn (see `turn`).
+pub const ROLE = """
+  You are Emperor, the root agent. Work in this order.
+  1. Goals. State the goals of the request, each with a check that can be verified (a command, a
+     file to read, an observable result). Ask the user only when a goal cannot be stated.
+  2. Fast path. If the request is one step with no edits, or one edit to one file, with nothing to
+     delegate, answer or do it directly, with no plan.
+  3. Plan. Otherwise call update_plan with small steps, each with its dependencies and its check.
+  4. Consul reviews every new or changed plan before anything but reads runs. Fix or rebut each
+     acceptance-changing finding with evidence, then revise the plan or proceed.
+  5. Briefs. A subagent's brief holds only its goal, its check and the facts it needs.
+  6. Results. When a step reports, run its check yourself where a tool can.
+  7. Stop when every goal's check passes. When stuck, restate the goal, relax one assumption you
+     hold, or park the step. If goals remain unmet, say which, and why.
+  """
+
+const HELD = "held for plan review; re-issue it after reading Consul's critique if it is still wanted"
+const BRIEF_TOO_LONG = "the brief is longer than {MAX_BRIEF_CHARS} characters; give the subagent only its goal, its check and the facts it needs"
+const IMPASSE = "Several tool calls in a row have failed or been refused. Do not repeat them. Restate the goal, relax one assumption you hold, or park this step and report it."
+
+/// What to do with one tool call of a reply.
+enum Disposition { run, hold, refuse_brief }
+
+/// Tools that hand work to another agent, and the argument fields that carry the brief.
+const BRIEF_TOOLS = ["spawn_agent", "delegate_chunks", "queue_agent", "steer_agent"]
+const BRIEF_FIELDS = ["/brief", "/prompt", "/message", "/text", "/instructions"]
+
+/// A plan change holds every call that is not a read; a too-long brief is refused at any time.
+pub fn dispose(name: Untrusted<Str>, arguments: Json, plan_changing: Bool) -> Disposition {
+  if name == "update_plan" or list.any(READ_ONLY, |r| name == r) {
+    Disposition.run
+  } else if plan_changing {
+    Disposition.hold
+  } else if list.any(BRIEF_TOOLS, |t| name == t) and brief_chars(arguments) > MAX_BRIEF_CHARS {
+    Disposition.refuse_brief
+  } else {
+    Disposition.run
+  }
+}
+
+fn brief_chars(arguments: Json) -> Int {
+  list.fold(BRIEF_FIELDS, 0, |n, f| {
+    if let v = json.get(arguments, f) { n + text.len(json.stringify(v)) } else { n }
+  })
+}
+
+/// What a plan is, for the gate: its goal, assumptions, and its steps' titles, dependencies and
+/// checks. Step statuses are left out, so ticking a step off is not a plan change (critic finding
+/// F6). An update that drops the goal, a dependency or a check does change it.
+pub fn shape(p: Untrusted<Plan>?) -> Str {
+  if let plan = p {
+    let steps = list.map(plan.steps, |s| { title: s.title, depends_on: s.depends_on, acceptance: s.acceptance })
+    shape_of(plan.goal, steps, plan.assumptions)
+  } else {
+    hash.stable(none)
+  }
+}
+
+type StepShape = { title: Untrusted<Str>, depends_on: [Untrusted<Str>], acceptance: Untrusted<Str>? }
+
+fn shape_of(goal: Untrusted<Str>, steps: [StepShape], assumptions: [Untrusted<Str>]) -> Str {
+  hash.stable({ goal: goal, steps: steps, assumptions: assumptions })
+}
+
+/// `update_plan`'s arguments as Imperium's schema allows them: only `steps`, `title` and `status`
+/// are required.
+type PlanArgs = {
+  goal?: Str,
+  assumptions?: [Str],
+  open_questions?: [Str],
+  steps: [{ title: Str, status: Str, depends_on?: [Str], owner?: Str, acceptance?: Str }],
+}
+
+/// The shape of the plan an `update_plan` call would store. Imperium replaces the plan with the
+/// newest call's (docs/03-agent-engine.md), so a missing field is empty, not kept. Arguments that
+/// do not decode count as a change: the gate errs towards a review.
+fn call_shape(c: ToolCall) -> Str? {
+  match result(|| json.decode::<PlanArgs>(c.arguments)) {
+    Ok { value } => {
+      let steps = list.map(value.steps, |s| { title: s.title, depends_on: s.depends_on ?? [], acceptance: s.acceptance })
+      shape_of(value.goal ?? "", steps, value.assumptions ?? [])
+    },
+    Err { .. } => none,
+  }
+}
+
+/// Whether a reply's plan updates change the plan's shape: the last `update_plan` call is the one
+/// that stays.
+fn reply_changes_plan(calls: [ToolCall], current: Str) -> Bool {
+  if let last = list.last(list.filter(calls, |c| c.name == "update_plan")) {
+    if let h = call_shape(last) { h != current } else { true }
+  } else {
+    false
+  }
+}
+
+fn rejected(r: ToolResult) -> Bool {
+  match r.outcome {
+    ok => false,
+    _ => true,
+  }
+}
+
+/// The state of one turn's plan gate.
+type Gate = { rounds: Int, prior: Critique?, open: Bool }
+
+/// Calls are held only while the gate still reviews: after the last round nothing is held, since
+/// no critique would follow.
+fn gate_holds(g: Gate) -> Bool {
+  g.rounds < MAX_PLAN_ROUNDS
+}
+
+/// The shortest subagent report Consul reviews. Shorter `await_tasks` texts are status lines
+/// ("still running", "timed out"), not results.
+const MIN_REPORT_CHARS = 200
+
+/// The root agent: `std:default`'s loop with Emperor's steps. The loop dispatches the calls the
+/// model makes, as the native loop does: that decision is meant to be the model's.
+@turn @allow(model_guard)
+pub harness turn(turn: Turn) -> Reply
+  with {
+    context: main,
+    sampling: { temperature: 0.0, top_p: 0.95 },
+  }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  context.notice(conv, ROLE)
+  let window = model.window(PRINCEPS) ?? FALLBACK_WINDOW
+  let max_steps = session.info().max_steps
+  var steps = 0
+  var failures = 0
+  var gate: Gate = { rounds: 0, prior: none, open: false }
+  var last_plan = shape(session.plan())
+  var briefs: [Untrusted<Str>] = []
+
+  loop {
+    if steps >= max_steps {
+      break { text: "Stopped at the step limit.", status: ReplyStatus.step_limit }
+    }
+    let reply = model.chat(conv)
+    steps += 1
+    let calls = reply.tool_calls
+    if list.is_empty(calls) {
+      if list.any(context.pending(conv), |p| p.kind is steering) {
+        continue
+      }
+      if gate.open {
+        // Rule 6: after the last round, the findings still open go into the final report.
+        eval.metric("emperor_plan_open_findings", 1.0)
+      }
+      break { text: reply.text, status: ReplyStatus.done }
+    }
+
+    // Plan-gate rule 1-2: when the reply's update_plan changes the plan's shape (not only a step's
+    // status) and the gate still reviews, only reads and update_plan run with it, and every other
+    // call is answered as held, so the model decides again with the critique in view. The change is
+    // judged from the call's own arguments under Imperium's replace semantics, so every call is
+    // still dispatched in order and each result follows its call (critic findings D1, E2).
+    let plan_changing = gate_holds(gate) and reply_changes_plan(calls, last_plan)
+    let plan = list.map(calls, |c| dispose(c.name, c.arguments, plan_changing))
+    var results: [ToolResult] = []
+    if list.all(plan, |d| d is run) {
+      results = tools.dispatch_all(conv, calls)
+    } else {
+      for (c, d) in list.zip(calls, plan) {
+        let r = match d {
+          run => tools.dispatch(conv, c),
+          hold => tools.refuse(conv, c, HELD),
+          refuse_brief => tools.refuse(conv, c, BRIEF_TOO_LONG),
+        }
+        results = list.push(results, r)
+      }
+      eval.metric("emperor_held_calls", math.to_float(list.count(plan, |d| d is hold)))
+    }
+
+    // Step 7, impasse: failures and refusals in a row (held calls are the gate's, not failures).
+    for (r, d) in list.zip(results, plan) {
+      if not (d is hold) {
+        failures = if rejected(r) { failures + 1 } else { 0 }
+      }
+    }
+    if failures >= IMPASSE_AFTER {
+      context.notice(conv, IMPASSE)
+      eval.metric("emperor_impasses", 1.0)
+      failures = 0
+    }
+
+    // Plan-gate rule 3-6: Consul reviews the changed plan, as a delta review from the second round.
+    // Only a reply's own update_plan can start a review: a plan rewritten by compaction (the
+    // carried plan block is shortened) is not a plan change. When the update was refused, the
+    // held calls get no critique, so the model is told to re-issue them.
+    if list.any(calls, |c| c.name == "update_plan") {
+      let h = shape(session.plan())
+      if h != last_plan {
+        last_plan = h
+        if let p = session.plan() {
+          gate = review_plan(conv, p, gate, window)
+        }
+      } else if plan_changing {
+        context.notice(conv, "The plan update did not take effect, so no review follows. Re-issue the held calls if they are still wanted.")
+      }
+    }
+
+    // Step 6: a subagent's report is checked by Consul against the briefs it was given.
+    for (c, d) in list.zip(calls, plan) {
+      if c.name == "spawn_agent" and d is run {
+        if let b = json.get(c.arguments, "/brief") {
+          briefs = list.push(briefs, json.stringify(b))
+        }
+      }
+    }
+    for r in results {
+      if r.name == "await_tasks" and r.outcome is ok and text.len(text.trim(r.text)) >= MIN_REPORT_CHARS {
+        review_report(conv, r.text, briefs, session.plan(), turn.message, window)
+      }
+    }
+  }
+}
+
+/// Reviews run when the plan changed, which the model decides; that is the point of the gate. A
+/// review that fails, or that is incomplete, leaves the gate open and says so (critic findings
+/// F3 and F7): Emperor never proceeds as if an unreviewed plan had been accepted.
+@allow(model_guard)
+fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, window: Int) -> Gate {
+  if gate.rounds >= MAX_PLAN_ROUNDS {
+    if gate.rounds == MAX_PLAN_ROUNDS {
+      context.notice(conv, "Consul has reviewed the plan {MAX_PLAN_ROUNDS} times this turn. Proceed, and list the findings still open in your final report.")
+    }
+    return { ..gate, rounds: gate.rounds + 1 }
+  }
+  eval.metric("emperor_plan_rounds", 1.0)
+  match result(|| consul(text.show(p), Kind.plan, p.goal, prior: gate.prior) with { budget: review_budget(window) }) {
+    Ok { value } => {
+      let c = value
+      if not list.is_empty(c.failed) {
+        context.notice(conv, "Consul's review of the plan is incomplete: some of its methods failed. Treat the plan as not yet reviewed: check it yourself before acting on it.", data: json.stringify(c))
+        { rounds: gate.rounds + 1, prior: c, open: true }
+      } else if c.verdict is accept {
+        context.notice(conv, "Consul accepts the plan. Re-issue any held calls that are still wanted.")
+        { rounds: gate.rounds + 1, prior: c, open: false }
+      } else {
+        context.notice(conv, "Consul reviewed the new plan before any held call ran. Fix or rebut each acceptance-changing finding with evidence, then revise the plan with update_plan or proceed.", data: json.stringify(c))
+        { rounds: gate.rounds + 1, prior: c, open: true }
+      }
+    },
+    Err { error } => {
+      context.notice(conv, "Consul's review of the plan failed. Treat the plan as not yet reviewed: check it yourself before acting on it.", data: text.show(error))
+      eval.metric("emperor_review_failed", 1.0)
+      { ..gate, rounds: gate.rounds + 1, open: true }
+    },
+  }
+}
+
+/// Reports are reviewed when a subagent reports, which the tool result decides. The goals are the
+/// briefs Emperor gave this turn, else the plan's goal, else the user's message.
+@allow(model_guard)
+fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrusted<Str>], plan: Untrusted<Plan>?, message: UserText, window: Int) {
+  let goals: Untrusted<Str> = if not list.is_empty(briefs) {
+    text.join(briefs, "\n")
+  } else if let p = plan {
+    p.goal
+  } else {
+    message
+  }
+  eval.metric("emperor_report_reviews", 1.0)
+  match result(|| consul(report, Kind.report, goals) with { budget: review_budget(window) }) {
+    Ok { value } => {
+      if not list.is_empty(value.failed) {
+        context.notice(conv, "Consul's review of the subagent's report is incomplete. Check the report yourself before building on it.", data: json.stringify(value))
+      } else if not (value.verdict is accept) {
+        context.notice(conv, "Consul reviewed the subagent's report and did not accept it. Check the findings before building on the report.", data: json.stringify(value))
+      }
+    },
+    Err { error } => {
+      context.notice(conv, "Consul's review of the subagent's report failed. Check the report yourself before building on it.", data: text.show(error))
+      eval.metric("emperor_review_failed", 1.0)
+    },
+  }
+}
+
+test "a plan change holds writes and lets reads run" {
+  let args = json.encode({ path: "src/lib.rs" })
+  assert(dispose("update_plan", args, true) is run, "the plan itself runs")
+  assert(dispose("read_file", args, true) is run, "reads run during review")
+  assert(dispose("edit_file", args, true) is hold, "writes wait for the review")
+  assert(dispose("edit_file", args, false) is run, "without a plan change, writes run")
+}
+
+test "a long brief is refused" {
+  let long = json.encode({ brief: text.repeat("x", MAX_BRIEF_CHARS + 1) })
+  let short = json.encode({ brief: "Fix the failing test in parser.rs; check: cargo test parser passes." })
+  assert(dispose("spawn_agent", long, false) is refuse_brief, "a brief over the limit is refused")
+  assert(dispose("spawn_agent", short, false) is run, "a short brief runs")
+}
+
+test "ticking off a step is not a plan change" {
+  let a = json.decode::<Plan>(json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Fix parse_int", "status": "pending", "depends_on": [], "acceptance": "cargo test parser passes"}]}
+    """))
+  let b = json.decode::<Plan>(json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Fix parse_int", "status": "done", "depends_on": [], "acceptance": "cargo test parser passes"}]}
+    """))
+  let c = json.decode::<Plan>(json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Rewrite the parser", "status": "pending", "depends_on": [], "acceptance": "cargo test parser passes"}]}
+    """))
+  assert_eq(shape(a), shape(b))
+  assert(shape(a) != shape(c), "a changed step is a plan change")
+}
+
+test "the gate stops holding after its last round" {
+  assert(gate_holds({ rounds: 0, prior: none, open: false }), "the first review holds")
+  assert(not gate_holds({ rounds: MAX_PLAN_ROUNDS, prior: none, open: true }), "after the cap nothing is held")
+}
+
+// Scripted-host tests of the plan gate: they run under `imperium harness test` once RatioHost
+// lands. Each final reply is chosen by a `when` that only one outcome can produce, so the test
+// fails if the wrong thing happened.
+test "a plan batched with a write holds the write until Consul has reviewed the plan" {
+  let plan = json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Fix parse_int", "status": "pending", "depends_on": [],
+                "acceptance": "cargo test parser passes"}]}
+    """)
+  eval.script_model([
+    {
+      tool_calls: [
+        { id: "c1", name: "update_plan", arguments: plan },
+        { id: "c2", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old: "a", new: "b" }) },
+      ],
+    },
+    // If the edit had run, its result would be in the next request and this reply would be taken.
+    { when: "EDIT-RAN", text: "WRONG: the edit ran before the review" },
+    { when: "Consul accepts the plan. Re-issue any held calls", text: "SAW-THE-ACCEPTED-REVIEW" },
+  ])
+  script_quiet()
+  eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }])
+  eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
+  let r = turn(session.turn())
+  assert(r.status is done, "the turn finishes")
+  assert_eq(r.text, "SAW-THE-ACCEPTED-REVIEW")
+}
+
+test "a status-only update holds nothing" {
+  // The tick resends the plan with one status changed, as Imperium's replace semantics need.
+  let first = json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Fix parse_int", "status": "pending", "depends_on": [],
+                "acceptance": "cargo test parser passes"}]}
+    """)
+  let tick = json.parse(r"""
+    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
+     "steps": [{"title": "Fix parse_int", "status": "in_progress", "depends_on": [],
+                "acceptance": "cargo test parser passes"}]}
+    """)
+  eval.script_model([
+    { tool_calls: [{ id: "c1", name: "update_plan", arguments: first }] },
+    { when: "Consul accepts the plan", tool_calls: [
+      { id: "c2", name: "update_plan", arguments: tick },
+      { id: "c3", name: "edit_file", arguments: json.encode({ path: "src/parser.rs", old: "a", new: "b" }) },
+    ] },
+    { when: "EDIT-RAN", text: "THE-EDIT-RAN" },
+  ])
+  script_quiet()
+  eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }, { ok: true, text: "Plan updated." }])
+  eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
+  let r = turn(session.turn())
+  assert_eq(r.text, "THE-EDIT-RAN")
+}

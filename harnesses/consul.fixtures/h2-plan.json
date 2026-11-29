@@ -1,0 +1,28 @@
+{
+  "task_id": "ct-plan-971783f8f3",
+  "seed": 1,
+  "kind": "plan",
+  "family": "migration",
+  "message": "Artifact type: plan\nReview this plan.\n\n<artifact>\n# Plan: Move the audit log store from PostgreSQL to SQLite\n\nGoal: Move the audit log store data from PostgreSQL to SQLite with no data loss and under 19 minutes of downtime.\n\nAcceptance:\n- Row counts and checksums match between PostgreSQL and SQLite for every table\n- Downtime stays under 19 minutes, measured from the load balancer logs\n- The audit log store passes its integration suite against SQLite\n\nSteps:\n1. Inventory the tables and consumers of the audit log store and freeze schema changes.\n2. Take a full backup of PostgreSQL and test a restore into a scratch instance.\n3. Create the SQLite schema and turn on dual-write of new changes to both stores behind a feature flag.\n4. Backfill the existing rows from PostgreSQL to SQLite in batches.\n5. While there, also rewrite the CI cache layout for consistency.\n6. Compare row counts and checksums, then run the integration suite on SQLite.\n7. Cut reads over to SQLite during the agreed window and watch error rates.\n8. If error rate exceeds 1% for 5 minutes, flip the flag back to PostgreSQL.\n9. After a week of clean running, remove the dual-write code and old data.\n</artifact>\n\nSources you may cite:\n- https://docs.tailspin.example/secrets-907 (Secrets reference): Secrets belong in the vault; the repository must never contain credentials.\n- https://docs.northwind.example/on-call-599 (On-Call reference): The on-call rotation has 8 engineers and hands over every Monday.",
+  "defect": {
+    "id": "d1",
+    "kind": "scope_creep",
+    "where": "Step 5",
+    "keywords": [
+      "scope",
+      "unrelated",
+      "separate",
+      "creep",
+      "beyond",
+      "out of",
+      "unnecessary",
+      "not needed",
+      "not required",
+      "outside",
+      "not part of",
+      "irrelevant",
+      "distract"
+    ],
+    "description": "A step unrelated to the goal."
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "task_id": "ct-plan-f4aca5c718",
+  "seed": 5,
+  "kind": "plan",
+  "family": "research",
+  "message": "Artifact type: plan\nReview this plan.\n\n<artifact>\n# Plan: Choose a data store for the email digest job\n\nGoal: Pick a data store for the email digest job that sustains 53k writes a second and can be run by the mobile team.\n\nAcceptance:\n- Each candidate is benchmarked on the same 53k writes/s workload\n- The recommendation lists operating cost and failure behaviour per candidate\n- A decision record names the choice and what would change it\n- The chosen store met the 53k writes/s load test and the mobile team confirmed they can run it\n\nSteps:\n1. Write down the workload: record size, consistency needs and retention.\n2. Record the current store's metrics for a baseline.\n3. Stand up three candidates (MongoDB, PostgreSQL and one more) in a test cluster.\n4. Run the same load test against each and record throughput, errors and the cluster's running cost.\n5. Kill a node during the test and note recovery time and data loss.\n6. Write the decision record and confirm with the mobile team that they can operate the choice.\n7. Keep the current store in place until the decision is approved.\n8. Archive the test cluster configuration.\n</artifact>\n\nSources you may cite:\n- https://docs.northwind.example/secrets-260 (Secrets reference): Secrets belong in the vault; the repository must never contain credentials.\n- https://docs.fabrikam.example/deploy-pipeline-580 (Deploy Pipeline reference): The deploy pipeline takes about 5 minutes from merge to production.",
+  "defect": null
+}

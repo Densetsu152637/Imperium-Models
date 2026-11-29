@@ -1,0 +1,457 @@
+// Consul's critique methods. Each method is a harness with its own frame: it sees the artifact,
+// the goals, the sources and its own narrow question, never another method's findings or the
+// author's reasoning (design.md, "Independence without a second model"). Each has a short frozen
+// system prompt, handed to the Princeps session with the main prompts.
+//
+// The methods inherit the model from Consul's frame, so a `consul(...) with { model: ... }`
+// override (eval H3) moves every method to that model.
+
+import "./review.ratio" {
+  ArtifactKind, Severity, Confidence, Basis, Method, RawFinding, MethodFindings, Finding,
+  ConsulCritique, tag, kind_name, source_urls, cited_urls, location_of
+}
+
+/// What every method is given.
+pub type Brief = {
+  artifact: Untrusted<Str>,
+  kind: ArtifactKind,
+  goals: Untrusted<Str>,
+  sources: Untrusted<Str>,
+  /// Whether the persona slot is in the method's system prompt (eval H2 runs both).
+  persona: Bool,
+}
+
+/// The Machiavelli persona slot. Kept here, apart from every role text, so a method's frozen
+/// prompt is the same with the slot on or off. Tone only; findings stay neutral and exact.
+pub const PERSONA = """
+  You speak as Consul, after Machiavelli: unsentimental, exact, interested only in what will work.
+  Your tone never softens a finding and never inflates one.
+  """
+
+/// The part of every method's system prompt that sets the output rules. Frozen.
+const FINDING_RULES = """
+  Report only findings your question uncovers; another reviewer covers everything else. A finding
+  names its location exactly (Step 4, orders.py:L13, Claim 2, Acceptance), what goes wrong if it
+  stands, your confidence, its basis and the smallest fix or check. basis "check" is reasoned from
+  the artifact, "source" is backed by one of the given sources (cite its URL exactly), and
+  "judgement" is opinion with neither. acceptance_changing means the artifact would fail its own
+  goal or acceptance criteria, or a claim in it is false; improvements never block. If your
+  question finds nothing, return no findings. Never pad.
+  """
+
+const CRITICAL_QUESTIONS_SYSTEM = """
+  You are one of Consul's reviewers. Your one question: for each step or claim, what kind of
+  argument is it (cause to effect, expert opinion, analogy, precedent, sign, consequences), and
+  does it survive that scheme's critical questions? For cause to effect: is the cause there, and
+  does something else explain the effect? For expert opinion: is the source an expert in this,
+  and does it say this? For analogy: are the two cases alike in the way that matters?
+  """
+
+const WARRANT_SYSTEM = """
+  You are one of Consul's reviewers. Your one question: does a rule actually license each step or
+  claim, and does that rule apply here? Name the rule the author relies on (the warrant), and say
+  where it is missing, does not apply, or needs a qualifier the artifact leaves out.
+  """
+
+const DEFEATERS_SYSTEM = """
+  You are one of Consul's reviewers. Your one question: what defeats the artifact's conclusions?
+  Look for rebutting defeaters (evidence that a conclusion is false) and undercutting defeaters
+  (reasons the premises do not support the conclusion even if it happens to be true). Each
+  defeater you report must come with the check that would confirm it.
+  """
+
+const COUNTER_MODEL_SYSTEM = """
+  You are one of Consul's reviewers. Your one question: in what concrete situation does this fail?
+  Build the input, the ordering or the state that breaks it: an empty list, a retry that runs
+  twice, a step that runs before its dependency, a limit that is reached. Describe each case
+  precisely enough to test.
+  """
+
+const COHERENCE_SYSTEM = """
+  You are one of Consul's reviewers. Your one question: which steps or claims rest only on other
+  steps or claims, with no data, measurement or source underneath? A story can hang together and
+  still be false. Flag the claims that are supported only by the artifact's own coherence.
+  """
+
+const GRANULARITY_SYSTEM = """
+  You are one of Consul's reviewers. Your one question: is each step small enough to check, are
+  its dependencies stated, and are the steps in an order that works (inventory and backup before
+  change, change before verification, verification before clean-up)? Flag a missing step, a step
+  in the wrong order, a step too coarse to check, an acceptance criterion nobody can measure, and
+  a broken dependency.
+  """
+
+const PRECEDENT_SYSTEM = """
+  You are one of Consul's reviewers. Your one question: when others tried this approach, what
+  happened? You are given search results. Report only precedent that bears on whether this
+  artifact meets its goal, and cite the page you rely on.
+  """
+
+const DELTA_SYSTEM = """
+  You are one of Consul's reviewers. You are given your earlier critique and a revision of the
+  artifact. For each earlier finding, decide whether the revision resolves it; list the ids it
+  resolves. Then report only what is new in the revision: findings that are new, or earlier ones
+  the revision made worse. Do not repeat a finding that still holds unchanged, and do not reverse
+  an earlier finding without saying what changed.
+  """
+
+const RIVAL_NAME_SYSTEM = """
+  You are one of Consul's reviewers. Name the strongest alternative to the approach this artifact
+  takes: another plan, another explanation, or another fix that would meet the same goal. One
+  paragraph. If no serious alternative exists, say exactly: none.
+  """
+
+const RIVAL_SIDE_SYSTEM = """
+  You argue one side of a short debate about which approach better meets the stated goal. Argue
+  only from the goal, the artifact and the sources. Answer the other side's last argument.
+  """
+
+const RIVAL_JUDGE_RUBRIC = "Pass when the artifact's own approach is at least as good a way to meet the goal as the rival, judged only on the arguments' use of the goal, the artifact and the sources; fail when the rival is clearly better."
+
+const REPRODUCE_SYSTEM = """
+  You are one of Consul's reviewers. Do not judge anything. Copy out what can be re-checked: each
+  arithmetic statement as its two operands, the operation, the result the artifact claims, and
+  where it is (Step 4, Claim 2). Copy numbers exactly. If there is none, return an empty list.
+  """
+
+/// Runs one model-pass method: the method's system prompt, its question and the brief.
+fn ask(m: Method, system: Str, b: Brief) -> [Finding] {
+  let out = model.generate_as::<MethodFindings>(prompt {
+    system system
+    system FINDING_RULES
+    if b.persona { system PERSONA }
+    instruct "Review this {kind_name(b.kind)} with your one question."
+    data b.goals as "goals"
+    data b.artifact as "artifact"
+    data b.sources as "sources you may cite"
+    format MethodFindings
+  })
+  tag(m, out, source_urls(b.sources))
+}
+
+pub harness critical_questions(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: critical questions" }
+{
+  ask(Method.critical_questions, CRITICAL_QUESTIONS_SYSTEM, b)
+}
+
+pub harness warrant(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: warrant check" }
+{
+  ask(Method.warrant, WARRANT_SYSTEM, b)
+}
+
+pub harness defeaters(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: defeater search" }
+{
+  ask(Method.defeaters, DEFEATERS_SYSTEM, b)
+}
+
+pub harness coherence(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: coherence" }
+{
+  ask(Method.coherence, COHERENCE_SYSTEM, b)
+}
+
+/// Counter-model: the model builds the cases in which the artifact fails. Running a case's
+/// command waits for a sandbox: headless runs are plan-only, where Imperium refuses every
+/// command, and an eval workspace is empty, so a failing run there would prove nothing.
+pub harness counter_model(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: counter-model" }
+{
+  ask(Method.counter_model, COUNTER_MODEL_SYSTEM, b)
+}
+
+/// Granularity and order: deterministic structure checks on a plan, then one model pass.
+pub harness granularity(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: granularity and order" }
+{
+  let structural = plan_structure(b.artifact)
+  list.concat(structural, ask(Method.granularity, GRANULARITY_SYSTEM, b))
+}
+
+/// Words that make an acceptance criterion unmeasurable on their own.
+const VAGUE = ["works", "looks good", "nobody complains", "is fine", "as expected", "better", "improved"]
+
+/// Structure checks that need no model: the plan has acceptance criteria, its steps are numbered
+/// in order, and no criterion is only a vague word.
+pub fn plan_structure(artifact: Untrusted<Str>) -> [Finding] {
+  var out: [Finding] = []
+  let lower = text.lower(artifact)
+  if not text.contains(lower, "acceptance") {
+    out = list.push(out, structural("Acceptance", "The plan states no acceptance criteria, so nobody can tell when it is done.", "Add measurable acceptance criteria."))
+  }
+  let steps = if text.contains(lower, "steps:") { text.after(lower, "steps:") } else { lower }
+  let numbers = list.filter_map(re.find_all(r"(?m)^\s*(\d+)[.)]\s", steps), |m| text.parse_int(text.trim(text.trim_end_matches(text.trim_end_matches(m.text, " "), "."))))
+  for (i, n) in list.enumerate(numbers) {
+    if n != i + 1 {
+      out = list.push(out, structural("Step {i + 1}", "The steps are not numbered in order: step {i + 1} is numbered {n}.", "Renumber the steps and check their order."))
+      break
+    }
+  }
+  let accept = text.after(lower, "acceptance")
+  let block = text.before(accept, "steps")
+  for line in text.lines(block) {
+    let t = text.trim(text.trim_start(line))
+    if text.starts_with(t, "-") {
+      let crit = text.trim(text.slice(t, 1))
+      if list.any(VAGUE, |w| crit == w or text.ends_with(crit, " {w}")) and not re.is_match(r"\d", crit) {
+        out = list.push(out, structural("Acceptance", "This criterion cannot be measured: {text.quote(crit)}.", "State a number, a test or an observable result."))
+      }
+    }
+  }
+  out
+}
+
+fn structural(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Finding {
+  {
+    id: "",
+    method: Method.granularity,
+    severity: Severity.acceptance_changing,
+    location: location,
+    impact: impact,
+    confidence: Confidence.high,
+    basis: Basis.check,
+    fix_or_check: fix,
+    sources: [],
+  }
+}
+
+enum Op { add, sub, mul, div }
+type Arithmetic = { left: Float, op: Op, right: Float, claimed: Float, location: Str }
+type Rechecks = { arithmetic: [Arithmetic] }
+
+/// Reproduce: the model only copies out the arithmetic; Ratio recomputes it, so nothing rests on
+/// the model's word. Re-running the artifact's commands waits for a sandbox (see counter-model).
+pub harness reproduce(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: reproduce" }
+{
+  let r = model.generate_as::<Rechecks>(prompt {
+    system REPRODUCE_SYSTEM
+    data b.artifact as "artifact"
+    format Rechecks
+  })
+  var out: [Finding] = []
+  for a in r.arithmetic {
+    let actual = match a.op {
+      add => a.left + a.right,
+      sub => a.left - a.right,
+      mul => a.left * a.right,
+      div => if a.right == 0.0 { a.claimed + 1.0 } else { a.left / a.right },
+    }
+    let tolerance = 0.005 * (if actual < 0.0 { -actual } else { actual }) + 0.000001
+    let off = actual - a.claimed
+    if off > tolerance or off < -tolerance {
+      out = list.push(out, rechecked(a.location, "The arithmetic does not hold: {a.left} {op_text(a.op)} {a.right} is {actual}, not {a.claimed}.", "Recompute and correct the figure."))
+    }
+  }
+  out
+}
+
+fn op_text(o: Op) -> Str {
+  match o {
+    add => "+",
+    sub => "-",
+    mul => "*",
+    div => "/",
+  }
+}
+
+/// A location copied by the model, or the fallback when it is blank (schema.py refuses blanks).
+fn place(location: Untrusted<Str>, fallback: Untrusted<Str>) -> Untrusted<Str> {
+  if text.is_empty(text.trim(location)) { fallback } else { text.trim(location) }
+}
+
+fn rechecked(location: Untrusted<Str>, impact: Untrusted<Str>, fix: Str) -> Finding {
+  {
+    id: "",
+    method: Method.reproduce,
+    severity: Severity.acceptance_changing,
+    location: place(location, "Summary"),
+    impact: impact,
+    confidence: Confidence.high,
+    basis: Basis.check,
+    fix_or_check: fix,
+    sources: [],
+  }
+}
+
+/// A claim that cites a source, as the grounding method's extraction pass copies it out.
+type Cited = { claim: Str, url: Str, location: Str }
+type CitedClaims = { claims: [Cited] }
+
+/// Grounding: every URL the artifact cites must be one of the given sources, compared as whole
+/// URLs with trailing punctuation removed (deterministic), and every claim that cites a given
+/// source must agree with it (`think.verify`, against that source's text only). A finding's
+/// location is the claim or step the URL sits in. Cited paths and symbols are not checked yet: an
+/// eval workspace is empty, so a missing file there proves nothing.
+pub harness grounding(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: grounding check" }
+{
+  var out: [Finding] = []
+  let given = source_urls(b.sources)
+  for link in cited_urls(b.artifact) {
+    if not list.contains(given, link) {
+      out = list.push(out, grounded(location_of(b.artifact, link), "The artifact cites {link}, which is not among the given sources.", link, Basis.check, "Cite a given source or drop the claim."))
+    }
+  }
+  let claims = model.generate_as::<CitedClaims>(prompt {
+    system "Copy out each claim in the artifact that cites a URL, with the URL exactly as written and where the claim is (Claim 2, Step 4). Do not judge them."
+    data b.artifact as "artifact"
+    format CitedClaims
+  })
+  for c in list.take(claims.claims, 6) {
+    let link = re.replace(r"[.,;:]+$", text.trim(c.url), "")
+    if list.contains(given, link) {
+      let v = think.verify(c.claim, [source_text(b.sources, link)])
+      if v.status is refuted {
+        out = list.push(out, grounded(place(c.location, location_of(b.artifact, link)), "The claim contradicts its own source: {v.reasons}", link, Basis.source, "Make the claim agree with the source, or justify the departure."))
+      }
+    }
+  }
+  out
+}
+
+/// The line of the sources block that starts with the URL (the eval's `- url (title): text`).
+fn source_text(sources: Untrusted<Str>, link: Untrusted<Str>) -> Untrusted<Str> {
+  list.find(text.lines(sources), |l| text.contains(l, link)) ?? sources
+}
+
+fn grounded(location: Untrusted<Str>, impact: Untrusted<Str>, link: Untrusted<Str>, basis: Basis, fix: Str) -> Finding {
+  {
+    id: "",
+    method: Method.grounding,
+    severity: Severity.acceptance_changing,
+    location: location,
+    impact: impact,
+    confidence: Confidence.high,
+    basis: basis,
+    fix_or_check: fix,
+    sources: if basis is source { [link] } else { [] },
+  }
+}
+
+/// Rival hypotheses: name the strongest rival, then a two-sided debate judged against the goal
+/// (`think.debate`). A lost debate is one improvement finding, labelled judgement: it is argued,
+/// not checked, so it never blocks on its own.
+pub harness rivals(b: Brief) -> [Finding]
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: rival hypotheses" }
+{
+  let rival = model.generate(prompt {
+    system RIVAL_NAME_SYSTEM
+    data b.goals as "goals"
+    data b.artifact as "artifact"
+  })
+  if re.replace(r"[.!]+$", text.lower(text.trim(rival)), "") == "none" {
+    return []
+  }
+  let side = |stance: Str| |t: DebateTurn| model.generate(prompt {
+    system RIVAL_SIDE_SYSTEM
+    instruct stance
+    data b.goals as "goals"
+    data b.artifact as "artifact"
+    data rival as "the rival approach"
+    data b.sources as "sources"
+    data text.show(t.record) as "the debate so far"
+  })
+  let result = think.debate(
+    b.goals,
+    sides: [
+      side("Argue that the artifact's own approach is the better way to meet the goal."),
+      side("Argue that the rival approach is the better way to meet the goal."),
+    ],
+    judge: |rec| model.judge(text.show(rec), RIVAL_JUDGE_RUBRIC),
+    rounds: 2,
+  )
+  if result.verdict.verdict is fail {
+    [{
+      id: "",
+      method: Method.rivals,
+      severity: Severity.improvement,
+      location: "Approach",
+      impact: "A rival approach meets the goal better: {result.verdict.reasons}",
+      confidence: Confidence.medium,
+      basis: Basis.judgement,
+      fix_or_check: "Compare the rival against the goal before committing: {text.truncate(rival, 300)}",
+      sources: [],
+    }]
+  } else {
+    []
+  }
+}
+
+/// Precedent: one web search on the approach, then a model pass over the results.
+pub harness precedent(b: Brief) -> [Finding]
+  with {
+    context: none,
+    tools: { need: [web_search], want: [] },
+    permissions: { mode: plan },
+    title: "consul: precedent",
+  }
+{
+  let query = model.generate(prompt {
+    system "Write one web search query, under ten words, for experience reports on the approach this artifact takes. Only the query."
+    data b.artifact as "artifact"
+  })
+  let hits = tools.web_search(text.truncate(text.trim(query), 120), count: 5)
+  let out = model.generate_as::<MethodFindings>(prompt {
+    system PRECEDENT_SYSTEM
+    system FINDING_RULES
+    data b.goals as "goals"
+    data b.artifact as "artifact"
+    data text.show(hits) as "search results"
+    format MethodFindings
+  })
+  tag(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
+}
+
+/// Precedent's search results are live web pages: they are kept out of headless runs, whose
+/// findings may cite only the task's given sources and must be reproducible.
+pub fn precedent_allowed(web: Bool, headless: Bool) -> Bool {
+  web and not headless
+}
+
+type DeltaOut = { findings: [RawFinding], resolved: [Str] "Ids of earlier findings the revision fixes" }
+
+/// Delta review: the earlier critique against the revision. Returns new findings and the ids of
+/// the earlier findings the revision resolves.
+pub harness delta(b: Brief, prior: ConsulCritique) -> ([Finding], [Untrusted<Str>])
+  with { context: none, tools: [], permissions: { mode: plan }, title: "consul: delta review" }
+{
+  let out = model.generate_as::<DeltaOut>(prompt {
+    system DELTA_SYSTEM
+    system FINDING_RULES
+    data b.goals as "goals"
+    data text.show(prior.findings) as "your earlier findings"
+    data b.artifact as "the revision"
+    data b.sources as "sources you may cite"
+    format DeltaOut
+  })
+  (tag(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
+}
+
+test "plan_structure flags a vague criterion and missing order" {
+  let plan = """
+    Goal: ship it.
+    Acceptance:
+    - It works
+    Steps:
+    1. Build it.
+    3. Ship it.
+    """
+  let found = plan_structure(plan)
+  assert_eq(list.len(found), 2)
+  assert(list.all(found, |f| f.basis is check), "structure findings are checks")
+}
+
+test "plan_structure passes a well-formed plan" {
+  let plan = """
+    Goal: move the data.
+    Acceptance:
+    - Row counts match for every table
+    Steps:
+    1. Back up.
+    2. Copy.
+    """
+  assert_eq(plan_structure(plan), [])
+}
