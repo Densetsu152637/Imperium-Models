@@ -290,26 +290,45 @@ impl MemoryAttention {
         let [b, nq, _] = x.dims();
         let (h, hd) = (self.heads, self.head_dim);
         let groups = h / self.kv_heads;
-        let expand = |t: &Tensor<4>| {
-            let [b, kvh, n, d] = t.dims();
-            t.clone().unsqueeze_dim::<5>(2).expand([b, kvh, groups, n, d]).reshape([b, h, n, d])
-        };
         let q = q_rope.apply(self.q.forward(x).reshape([b, nq, h, hd]).swap_dims(1, 2));
         let scale = 1.0 / (hd as f64).sqrt();
-        let (ek, ev, ebias) = extra;
-        let [eb, e] = ebias.dims();
-        let s_extra = q.clone().matmul(expand(ek).swap_dims(2, 3)) * scale
-            + ebias.clone().reshape([eb, 1, 1, e]);
-        let out = match seq {
-            None => softmax(s_extra, 3).matmul(expand(ev)),
-            Some((sk, sv, sbias)) => {
-                let [sb, n] = sbias.dims();
-                let s_seq = q.matmul(expand(sk).swap_dims(2, 3)) * scale
-                    + sbias.clone().reshape([sb, 1, 1, n]);
-                let p = softmax(Tensor::cat(vec![s_seq, s_extra], 3), 3);
-                p.clone().narrow(3, 0, n).matmul(expand(sv)) + p.narrow(3, n, e).matmul(expand(ev))
-            }
+        let kvh = self.kv_heads;
+        // A group's query heads folded into the rows (head h = kvh * G + g): K and V are read
+        // per KV head as they are, never expanded and copied per query head. The sources share
+        // one softmax through a common maximum and summed weights, so their scores are never
+        // concatenated.
+        let q = q.reshape([b, kvh, groups * nq, hd]);
+        let scores = |k: &Tensor<4>, bias: &Tensor<2>| {
+            let [bb, n] = bias.dims();
+            q.clone().matmul(k.clone().swap_dims(2, 3)) * scale
+                + bias.clone().reshape([bb, 1, 1, n])
         };
+        let (ek, ev, ebias) = extra;
+        let mut parts = vec![(scores(ek, ebias), ev)];
+        if let Some((sk, sv, sbias)) = seq {
+            parts.push((scores(sk, sbias), sv));
+        }
+        let top = parts
+            .iter()
+            .map(|(s, _)| s.clone().max_dim(3))
+            .reduce(|a, b| a.max_pair(b))
+            .expect("one source");
+        let mut sum = None;
+        let mut total = None;
+        for (s, v) in parts {
+            let w = (s - top.clone()).exp();
+            let t = w.clone().sum_dim(3);
+            let o = w.matmul(v.clone());
+            sum = Some(match sum {
+                Some(acc) => acc + o,
+                None => o,
+            });
+            total = Some(match total {
+                Some(acc) => acc + t,
+                None => t,
+            });
+        }
+        let out = (sum.expect("one source") / total.expect("one source")).reshape([b, h, nq, hd]);
         self.o.forward(out.swap_dims(1, 2).reshape([b, nq, h * hd]))
     }
 
