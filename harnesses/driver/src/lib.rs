@@ -77,6 +77,7 @@ pub fn run(func: &str, replies: &[&str]) -> Ran {
     for _ in 0..200 {
         host.op("tools.has", Ok(ratio::Value::bool(false)));
         host.op("eval.is_headless", Ok(ratio::Value::bool(true)));
+        host.op("model.window", Ok(ratio::Value::int(32768)));
         for op in ["eval.metric", "eval.label", "log.info", "log.warn", "log.debug", "session.notify"] {
             host.op(op, Ok(ratio::Value::unit()));
         }
