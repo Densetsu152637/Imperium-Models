@@ -28,7 +28,7 @@ esac
 
 # Run the harnesses on Ratio's scripted host (the Rust driver, pinned to the same Ratio commit).
 if command -v cargo >/dev/null 2>&1; then
-  cargo test --quiet --manifest-path driver/Cargo.toml
+  cargo test --quiet --locked --manifest-path driver/Cargo.toml
 else
-  echo "warning: cargo not found: the scripted-host tests did not run" >&2
+  echo "error: cargo not found: the scripted-host tests cannot run" >&2; exit 1
 fi

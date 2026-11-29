@@ -3,7 +3,8 @@
 //! it returned and the system prompt of every model call it made.
 //!
 //! Ratio's scripted host answers model calls in the order they are made. The order follows
-//! Ratio's scheduler and is deterministic, so every test first asserts the order it relies on.
+//! Ratio's scheduler and is deterministic, so every test that routes replies by position asserts
+//! that order first.
 
 use std::path::Path;
 use std::sync::Arc;

@@ -84,9 +84,35 @@ fn work(conv: Conversation, steps: Int) -> LoopEnd {
   { text: r.text, stopped_at_limit: r.stopped is max_steps }
 }
 
+/// The same, offering no tools: for re-asking the report, so nothing changes after verification.
+fn restate(conv: Conversation) -> LoopEnd {
+  let r = model.loop(conv, max_steps: 1, tools: [])
+  { text: r.text, stopped_at_limit: false }
+}
+
+/// A reply that is a question for the dispatcher raises it at once.
+fn ask_up(r: LoopEnd) {
+  if let q = text.strip_prefix(text.trim(r.text), QUESTION_MARK) {
+    raise question(text.trim(q))
+  }
+}
+
+/// What running the brief's check gave: passed, or why not.
+type CheckRun = { passed: Bool, output: Untrusted<Str> }
+
+/// Runs the brief's test command as the untrusted text it is (`tools.run_command` takes it so;
+/// the subagent's own permissions decide whether it runs), and turns a refusal or a timeout into
+/// a failed check instead of an error.
+fn run_check(command: Untrusted<Str>) -> CheckRun {
+  match result(|| tools.run_command(command, timeout: 600s)) {
+    Ok { value } => { passed: value.exit_code == 0 and not value.timed_out, output: value.stdout + value.stderr },
+    Err { error } => { passed: false, output: "the check could not run: {text.show(error)}" },
+  }
+}
+
 /// The loop dispatches the calls the model makes, as the native loop does: that decision is
-/// meant to be the model's. In the `code` craft it also runs the brief's test command, which the
-/// dispatcher wrote.
+/// meant to be the model's. In the `code` craft it also runs the brief's test command, as
+/// untrusted text, under the subagent's own permissions.
 @task @allow(model_guard)
 pub harness task(task: TaskInput) -> Report
   with { context: main }
@@ -103,37 +129,40 @@ pub harness task(task: TaskInput) -> Report
   }
   let max_steps = session.info().max_steps
   var r = work(conv, max_steps)
+  ask_up(r)
 
-  // The code craft verifies with the brief's own test command, never with the model's word.
+  // The code craft verifies with the brief's own test command, never with the model's word: its
+  // last run decides `ok`. A code brief without a runnable check cannot be verified, so it is
+  // not ok either.
+  var verified = not (craft is code)
   if craft is code {
     if let command = named_check(brief) {
       if tools.has("run_command") {
         var round = 0
         loop {
-          let report = eval.run_tests(trust(command, "the test command is the dispatcher's brief, run under the subagent's own permissions"))
-          eval.metric("aedile_test_failed", math.to_float(report.failed))
-          if report.ok or round >= TEST_ROUNDS or r.stopped_at_limit {
+          let check = run_check(command)
+          verified = check.passed
+          eval.metric("aedile_check_passed", if check.passed { 1.0 } else { 0.0 })
+          if check.passed or round >= TEST_ROUNDS or r.stopped_at_limit {
             break
           }
           round += 1
           context.notice(conv, "The check still fails. Its output follows; fix the code, not the tests, then report again.",
-            data: text.truncate(report.raw, 8000))
+            data: text.truncate(check.output, 8000))
           r = work(conv, max_steps)
+          ask_up(r)
         }
       }
     }
   }
 
-  // A report missing a part is sent back once.
+  // A report missing a part is sent back once, with no tools, so nothing changes after the check.
   var asked = 0
   while not report_complete(r.text) and asked < REPORT_ROUNDS and not r.stopped_at_limit {
     asked += 1
     context.notice(conv, "Report in three parts, each on its own line: Done:, Verified:, Not done:.")
-    r = work(conv, 4)
+    r = restate(conv)
+    ask_up(r)
   }
-
-  if let q = text.strip_prefix(text.trim(r.text), QUESTION_MARK) {
-    raise question(text.trim(q))
-  }
-  { text: r.text, ok: not r.stopped_at_limit and report_complete(r.text) }
+  { text: r.text, ok: verified and not r.stopped_at_limit and report_complete(r.text) }
 }

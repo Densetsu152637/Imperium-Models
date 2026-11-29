@@ -112,8 +112,11 @@ pub fn worker_cases() -> [Bool] {
     1. Read config.toml.
     2. Run `tool --dump`.
     """)
-  let good = { left: 900.0, op: user_op_sub(), right: 500.0, result: 400.0 }
-  let bad = { ..good, result: 300.0 }
+  let good: q.Step = { left: 900.0, op: user_op_sub(), right: 500.0, result: 400.0, result_text: "400" }
+  let bad = { ..good, result: 300.0, result_text: "300" }
+  let third: q.Step = { left: 10.0, op: q.Op.div, right: 3.0, result: 3.3, result_text: "3.3" }
+  let big_off: q.Step = { left: 2000000.0, op: q.Op.add, right: 1000.0, result: 2000000.0, result_text: "2,000,000" }
+  let cents: q.Step = { left: 100.0, op: q.Op.div, right: 3.0, result: 33.33, result_text: "33.33" }
   [
     // Aedile 0-6
     craft_of(code_brief, none) is code,
@@ -139,6 +142,15 @@ pub fn worker_cases() -> [Bool] {
     final_number("Total is 1,234.50.\nFinal answer: 1,234.50") == 1234.5,
     final_number("**Final answer:** 42") == 42.0,
     final_number("no answer here") == none,
+    // Quaestor tolerance and computed answers 21-26
+    holds(third),
+    not holds(big_off),
+    holds(cents),
+    q.answer_computed(400.0, [bad, good]),
+    not q.answer_computed(401.0, [good]),
+    not q.answer_computed(400.0, []),
+    // Apparitor: trailing prose after JSON fails a json contract 27
+    not output_ok(orders.format, r"""{"ok": true} and that is all"""),
   ]
 }
 
