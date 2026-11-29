@@ -1,0 +1,112 @@
+meta {
+  name: "apparitor",
+  version: "0.1.0",
+  description: "Apparitor, Imperium's strict executor subagent: runs exactly the steps of its brief with the tools it names, refuses anything else, and returns output in the declared format",
+}
+
+// Design: Imperium-Research docs/emperor-consul-harnesses/worker-harnesses.md. Apparitor merges
+// the user's Apparitor (executes orders without independent decisions) and Lictor (enforces
+// rules and commands) roles. The engine and Ratio's attenuation already enforce permissions; what
+// remains of Lictor is the tool discipline and the output contract here.
+//
+// A brief for Apparitor has three parts the harness reads:
+//   Tools: read_file, run_command        the only tools it may call
+//   Output: json | lines | text          the format of the final reply (default text)
+//   1. ... 2. ...                         the steps, in order
+
+pub const ROLE = """
+  You are Apparitor, an executor. Carry out the numbered steps of your brief exactly, in order,
+  with the tools the brief names. Do not add steps, skip steps or choose other tools. When every
+  step is done, reply with the output in the format the brief declares and nothing else. If a
+  step cannot be done as written, stop and say which step and why.
+  """
+
+/// Output formats a brief can declare.
+pub enum Format { text, json, lines }
+
+/// What the harness reads from a brief.
+pub type Orders = { tools: [Untrusted<Str>], format: Format, steps: Int }
+
+pub fn orders_of(brief: Untrusted<Str>) -> Orders {
+  var tools_named: [Untrusted<Str>] = []
+  var format = Format.text
+  var steps = 0
+  for line in text.lines(brief) {
+    let t = text.trim(line)
+    let lower = text.lower(t)
+    if text.starts_with(lower, "tools:") {
+      tools_named = list.filter(list.map(text.split(text.after(t, ":"), ","), |x| text.trim(x)), |x| not text.is_empty(x))
+    } else if text.starts_with(lower, "output:") {
+      let f = text.trim(text.after(lower, ":"))
+      format = if text.starts_with(f, "json") { Format.json } else if text.starts_with(f, "lines") { Format.lines } else { Format.text }
+    } else if re.is_match(r"^\d+[.)]\s", t) {
+      steps += 1
+    }
+  }
+  { tools: tools_named, format: format, steps: steps }
+}
+
+/// Whether a reply meets the declared format.
+pub fn output_ok(format: Format, reply: Untrusted<Str>) -> Bool {
+  let r = text.trim(reply)
+  match format {
+    text => not text.is_empty(r),
+    json => {
+      let body = re.replace_all(r"^```(json)?\s*|\s*```$", r, "")
+      (text.starts_with(body, r"{") or text.starts_with(body, "[")) and text.extract_json(body) != none
+    },
+    lines => not text.is_empty(r) and not text.contains(r, "```"),
+  }
+}
+
+/// Whether a tool call is one the brief allows.
+pub fn allowed(name: Untrusted<Str>, named: [Untrusted<Str>]) -> Bool {
+  list.any(named, |t| t == name)
+}
+
+/// Calls are dispatched only when the brief names their tool; every other call is refused, so
+/// the model's choice never widens what the brief allowed.
+@task @allow(model_guard)
+pub harness task(task: TaskInput) -> Report
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_task(conv, task)
+  context.notice(conv, ROLE)
+  let brief: Untrusted<Str> = task.brief
+  let o = orders_of(brief)
+  if list.is_empty(o.tools) {
+    context.notice(conv, "Your brief names no tools, so you may call none. Do the steps by reasoning alone, or say which step needs a tool.")
+  }
+  let max_steps = session.info().max_steps
+  var steps = 0
+  var refused = 0
+  var retried = false
+  loop {
+    if steps >= max_steps {
+      break { text: "Stopped at the step limit before every step was done.", ok: false }
+    }
+    let reply = model.chat(conv)
+    steps += 1
+    if list.is_empty(reply.tool_calls) {
+      if output_ok(o.format, reply.text) {
+        eval.metric("apparitor_refused_calls", math.to_float(refused))
+        break { text: reply.text, ok: true }
+      }
+      if retried {
+        break { text: reply.text, ok: false }
+      }
+      retried = true
+      context.notice(conv, "Your reply does not meet the output format the brief declares. Reply again with only the output, in that format.")
+      continue
+    }
+    for c in reply.tool_calls {
+      if allowed(c.name, o.tools) {
+        tools.dispatch(conv, c)
+      } else {
+        refused += 1
+        tools.refuse(conv, c, "the brief does not name this tool; use only the tools it names")
+      }
+    }
+  }
+}
