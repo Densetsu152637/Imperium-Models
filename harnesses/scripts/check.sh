@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RATIO="${RATIO:-ratio}"
-DRAFT="0.20"
+DRAFT="0.21"
 
 version="$("$RATIO" --version)"
 echo "$version"
@@ -19,9 +19,16 @@ case "$version" in
   *) echo "error: these harnesses are checked against Ratio spec draft $DRAFT (harnesses/RATIO_REV)" >&2; exit 1 ;;
 esac
 
-out="$("$RATIO" check consul emperor 2>&1)" || { echo "$out"; exit 1; }
+out="$("$RATIO" check consul emperor driver/drive 2>&1)" || { echo "$out"; exit 1; }
 echo "$out"
 case "$out" in
   *": 0 errors, 0 warnings"*) ;;
   *) echo "error: warnings are not allowed in the harnesses" >&2; exit 1 ;;
 esac
+
+# Run the harnesses on Ratio's scripted host (the Rust driver, pinned to the same Ratio commit).
+if command -v cargo >/dev/null 2>&1; then
+  cargo test --quiet --manifest-path driver/Cargo.toml
+else
+  echo "warning: cargo not found: the scripted-host tests did not run" >&2
+fi
