@@ -11,7 +11,7 @@ Emperor (the root agent) and Consul (the critic) are two Ratio harnesses over on
 | `quaestor` | `main.ratio` | A subagent for data, arithmetic and audit. The model copies out the arithmetic behind its answer, and Ratio recomputes it to the precision each result is written with. The report is `ok` only when the final answer is the last step's computed result. Wrong steps go back to the model, at most twice. Every report ends with the frame's tokens, model calls and tool calls |
 
 **Status:**
-- Both packages pass `ratio check` with no errors and no warnings, against Ratio v0.3.0 (`8573803`, spec draft 0.23, stage 12, pinned in `RATIO_REV`).
+- All six packages (the five harnesses and the driver's scenarios) pass `ratio check` with no errors and no warnings, against Ratio v0.3.0 (`8573803`, spec draft 0.23, stage 12, pinned in `RATIO_REV`).
 - **Consul runs.** The Rust driver in `driver/` runs Consul on Ratio's scripted host, and 13 tests pass. They cover the clean-plan accept, each method running in its own frame, the persona slot, a planted finding, an invented citation being dropped, a blank finding being dropped, grounding at the claim, a claim its own source refutes, recomputed arithmetic, failed methods, delta rounds, and an H2 reply that validates against `consul/schema.py`.
 - **Emperor's plan gate runs.** Its decisions are pure, and 13 gate cases pass.
 - **The worker harnesses' decisions run.** 28 cases pass for Aedile, Apparitor and Quaestor. Their design is Imperium-Research `docs/emperor-consul-harnesses/worker-harnesses.md`. These cases found a real bug: `re.replace` replaces only the first match, so a bold `**Final answer:**` was missed. Quaestor and Apparitor now use `re.replace_all`.
