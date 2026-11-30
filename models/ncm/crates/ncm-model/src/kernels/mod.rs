@@ -1628,11 +1628,12 @@ mod cache_tests {
     }
 }
 
-// ------------------------------------------------------------------ training memory attention
+// ------------------------------------------------------------------------- training kernels
 
-/// The hybrid's memory attention for training, memory-efficient ([`memattn`]): see
-/// [`memory_attention`]. With `Autodiff` its backward recomputes the scores; nothing of size
-/// rows x keys is kept.
+/// Kernels with their own backward, for training. The hybrid's memory attention,
+/// memory-efficient ([`memattn`]): see [`memory_attention`]; with `Autodiff` its backward
+/// recomputes the scores and nothing of size rows x keys is kept. The gated delta rule's state
+/// scan: see [`delta_states`].
 #[backend_extension(Cube, Autodiff: cfg(feature = "train"))]
 pub trait NcmTrainKernels: Backend {
     /// See [`memory_attention`].
@@ -1648,6 +1649,88 @@ pub trait NcmTrainKernels: Backend {
         groups: usize,
         nb: usize,
     ) -> FloatTensor<Self>;
+
+    /// See [`delta_states`].
+    fn ncm_delta_states(
+        a: FloatTensor<Self>,
+        b: FloatTensor<Self>,
+        state: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+}
+
+/// Column group of the trainable state scan for value width `dv`: up to
+/// [`delta::SCAN_COLUMNS`] columns per cube, a power of two dividing `dv`.
+fn states_group(dv: usize) -> usize {
+    let mut g = delta::SCAN_COLUMNS;
+    while !dv.is_multiple_of(g) {
+        g /= 2;
+    }
+    g
+}
+
+/// [`delta::delta_states_kernel`]: `S_0 ..= S_N` `[BH, N + 1, dk, dv]` from `a` `[BH, N, dk,
+/// dk]`, `b` `[BH, N, dk, dv]` and the initial `state` `[BH, dk, dv]`.
+fn delta_states_forward(a: &CubeTensor, b: &CubeTensor, state: &CubeTensor) -> CubeTensor {
+    let [bh, n, dk, dv] = b.meta.shape().dims::<4>();
+    let g = states_group(dv);
+    let out = empty_like(state, vec![bh, n + 1, dk, dv]);
+    unsafe {
+        delta::delta_states_kernel::launch_unchecked(
+            &state.client,
+            CubeCount::Static((bh * dv / g) as u32, 1, 1),
+            CubeDim::new_1d(delta::SCAN_CUBE as u32),
+            a.clone().into_tensor_arg(),
+            b.clone().into_tensor_arg(),
+            state.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            n,
+            dv / g,
+            dk,
+            dv,
+            g,
+            elem(state.dtype),
+        );
+    }
+    out
+}
+
+/// The backward of [`delta_states_forward`]: gradients of `a`, `b` and `state` from the
+/// states `states` (its output) and their gradient `gs`.
+#[cfg(feature = "train")]
+fn delta_states_backward(a: &CubeTensor, states: &CubeTensor, gs: CubeTensor) -> [CubeTensor; 3] {
+    use burn::backend::Slice;
+    use burn::backend::ops::FloatTensorOps;
+    let [bh, n1, dk, dv] = states.meta.shape().dims::<4>();
+    let n = n1 - 1;
+    let g = states_group(dv);
+    let lam = empty_like(states, vec![bh, n1, dk, dv]);
+    unsafe {
+        delta::delta_states_bwd_kernel::launch_unchecked(
+            &states.client,
+            CubeCount::Static((bh * dv / g) as u32, 1, 1),
+            CubeDim::new_1d(delta::SCAN_CUBE as u32),
+            a.clone().into_tensor_arg(),
+            gs.into_tensor_arg(),
+            lam.clone().into_tensor_arg(),
+            n,
+            dv / g,
+            dk,
+            dv,
+            g,
+            elem(states.dtype),
+        );
+    }
+    let all = Slice::new(0, None, 1);
+    let range = |lo: usize, hi: usize| Slice::new(lo as isize, Some(hi as isize), 1);
+    let rows = |x: &CubeTensor, lo: usize, hi: usize| {
+        CubeBackend::float_slice(x.clone(), &[all, range(lo, hi), all, all])
+    };
+    // dB_i = lam_{i+1}, dA_i = lam_{i+1} S_i^T, d state = lam_0.
+    let db = rows(&lam, 1, n1);
+    let prev = CubeBackend::float_swap_dims(rows(states, 0, n), 2, 3);
+    let da = CubeBackend::float_matmul(db.clone(), prev);
+    let ds = CubeBackend::float_reshape(rows(&lam, 0, 1), [bh, dk, dv].into());
+    [da, db, ds]
 }
 
 /// Dimensions of one memory-attention call.
@@ -1829,6 +1912,10 @@ impl NcmTrainKernels for CubeBackend {
         let m = MemDims::of(&q, &ek, groups, nb);
         mem_attn_forward(&q, &sk, &sv, &ek, &ev, &bias, &win, m).0
     }
+
+    fn ncm_delta_states(a: CubeTensor, b: CubeTensor, state: CubeTensor) -> CubeTensor {
+        delta_states_forward(&a, &b, &state)
+    }
 }
 
 #[cfg(feature = "train")]
@@ -1925,6 +2012,55 @@ mod train_autodiff {
                 OpsKind::UnTracked(prep) => prep.finish(out),
             }
         }
+
+        fn ncm_delta_states(
+            a: FloatTensor<Self>,
+            b: FloatTensor<Self>,
+            state: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let prep = DeltaStates
+                .prepare::<C>([a.node(), b.node(), state.node()])
+                .compute_bound()
+                .stateful();
+            let ap = a.primitive().clone();
+            let out = delta_states_forward(&ap, b.primitive(), state.primitive());
+            match prep {
+                OpsKind::Tracked(prep) => {
+                    prep.finish(DeltaStatesState { a: ap, states: out.clone() }, out)
+                }
+                OpsKind::UnTracked(prep) => prep.finish(out),
+            }
+        }
+    }
+
+    /// What the state scan's backward needs: the transitions and the states.
+    #[derive(Clone, Debug)]
+    struct DeltaStatesState {
+        a: CubeTensor,
+        states: CubeTensor,
+    }
+
+    #[derive(Debug)]
+    struct DeltaStates;
+
+    impl Backward<CubeBackend, 3> for DeltaStates {
+        type State = DeltaStatesState;
+
+        fn backward(
+            self,
+            ops: Ops<Self::State, 3>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let s = ops.state;
+            let gs = grads.consume::<CubeBackend>(&ops.node);
+            let gradients = delta_states_backward(&s.a, &s.states, gs);
+            for (parent, grad) in ops.parents.into_iter().zip(gradients) {
+                if let Some(node) = parent {
+                    grads.register::<CubeBackend>(node.id, grad);
+                }
+            }
+        }
     }
 }
 
@@ -1964,4 +2100,18 @@ pub fn memory_attention(
 /// Whether [`memory_attention`] takes heads of width `d`.
 pub fn memory_attention_fits(d: usize) -> bool {
     d.is_multiple_of(16) && d <= 64
+}
+
+/// The state recurrence of the chunked gated delta rule for training, one kernel each way
+/// (CUDA): from the chunk transitions `a` `[BH, N, dk, dk]`, the chunk inputs `b` `[BH, N, dk,
+/// dv]` and the initial `state` `[BH, dk, dv]`, the states `S_0 ..= S_N` `[BH, N + 1, dk, dv]`
+/// with `S_{i+1} = a_i S_i + b_i`. With `Autodiff` its backward runs the adjoint recurrence in
+/// reverse ([`NcmTrainKernels`]); accumulation is in f32. See `crate::delta::delta_chunk_scan`.
+pub fn delta_states(a: Tensor<4>, b: Tensor<4>, state: Tensor<3>) -> Tensor<4> {
+    let out = <Dispatch as NcmTrainKernels>::ncm_delta_states(
+        a.into_dispatch(),
+        b.into_dispatch(),
+        state.into_dispatch(),
+    );
+    Tensor::from_dispatch(out)
 }

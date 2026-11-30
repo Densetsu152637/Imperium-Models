@@ -203,6 +203,72 @@ pub fn delta_rule_chunked(
         return (out, state.reshape([b, h, dk, dv]));
     }
 
+    let (out, state) = delta_chunk_scan(values, w, qk, qg, k_out, carry, state);
+    let out = if pad > 0 { out.narrow(2, 0, t) } else { out };
+    (out, state)
+}
+
+/// The chunk-to-chunk part of [`delta_rule_chunked`] over `[B, H, N, C, *]` chunk tensors
+/// (`values` `[.., dv]`; `w`, `qg`, `k_out` `[.., dk]`; `qk` `[.., C]`), the per-chunk state decay
+/// `carry` `[B, H, N, 1]` and the initial `state` `[B, H, dk, dv]`: per chunk `i`
+///
+/// ```text
+/// fresh = values_i - w_i S
+/// out_i = qg_i S + qk_i fresh
+/// S     = carry_i S + k_out_i^T fresh
+/// ```
+///
+/// Returns the outputs `[B, H, N C, dv]` and the final state. On CUDA with the fused kernels on
+/// (training included) the states come from one trainable scan kernel
+/// ([`crate::kernels::delta_states`], with `S_{i+1} = (carry_i I - k_out_i^T w_i) S_i +
+/// k_out_i^T values_i`) and the rest is chunk-parallel products; elsewhere it is
+/// [`delta_chunk_scan_eager`].
+pub fn delta_chunk_scan(
+    values: Tensor<5>,
+    w: Tensor<5>,
+    qk: Tensor<5>,
+    qg: Tensor<5>,
+    k_out: Tensor<5>,
+    carry: Tensor<4>,
+    state: Tensor<4>,
+) -> (Tensor<4>, Tensor<4>) {
+    #[cfg(feature = "cuda")]
+    if crate::fused::trainable_active(&state.device()) {
+        let [b, h, n, c, dk] = w.dims();
+        let dv = values.dims()[4];
+        let device = state.device();
+        let kt = k_out.swap_dims(3, 4);
+        let eye = Tensor::<2>::eye(dk, &device)
+            .cast(FloatDType::from(w.dtype()))
+            .reshape([1, 1, 1, dk, dk]);
+        let a = eye * carry.unsqueeze_dim::<5>(4) - kt.clone().matmul(w.clone());
+        let input = kt.matmul(values.clone());
+        let states = crate::kernels::delta_states(
+            a.reshape([b * h, n, dk, dk]),
+            input.reshape([b * h, n, dk, dv]),
+            state.reshape([b * h, dk, dv]),
+        )
+        .reshape([b, h, n + 1, dk, dv]);
+        let prev = states.clone().narrow(2, 0, n);
+        let last = states.narrow(2, n, 1).reshape([b, h, dk, dv]);
+        let fresh = values - w.matmul(prev.clone());
+        let out = qg.matmul(prev) + qk.matmul(fresh);
+        return (out.reshape([b, h, n * c, dv]), last);
+    }
+    delta_chunk_scan_eager(values, w, qk, qg, k_out, carry, state)
+}
+
+/// [`delta_chunk_scan`] as a loop over the chunks, a few small ops each: the reference.
+pub fn delta_chunk_scan_eager(
+    values: Tensor<5>,
+    w: Tensor<5>,
+    qk: Tensor<5>,
+    qg: Tensor<5>,
+    k_out: Tensor<5>,
+    carry: Tensor<4>,
+    state: Tensor<4>,
+) -> (Tensor<4>, Tensor<4>) {
+    let [b, h, n, _, _] = values.dims();
     let take = |x: &Tensor<5>, i: usize| {
         let [_, _, _, rows, cols] = x.dims();
         x.clone().narrow(2, i, 1).reshape([b, h, rows, cols])
@@ -215,9 +281,7 @@ pub fn delta_rule_chunked(
         let keep = carry.clone().narrow(2, i, 1).reshape([b, h, 1, 1]);
         state = state * keep + take(&k_out, i).swap_dims(2, 3).matmul(fresh);
     }
-    let out = Tensor::cat(outs, 2);
-    let out = if pad > 0 { out.narrow(2, 0, t) } else { out };
-    (out, state)
+    (Tensor::cat(outs, 2), state)
 }
 
 /// Decode state of one DeltaNet layer: the memory and the convolution's last inputs.

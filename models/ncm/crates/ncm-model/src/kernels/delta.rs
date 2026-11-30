@@ -319,3 +319,122 @@ pub(crate) fn delta_scan_kernel<F: Float>(
         kk += rows;
     }
 }
+
+/// The state recurrence of the trainable chunk scan (`crate::delta::delta_chunk_scan`): with
+/// `A_i = carry_i I - k_out_i^T w_i` and `B_i = k_out_i^T values_i` (chunk-parallel products),
+/// the states before and after every chunk follow `S_{i+1} = A_i S_i + B_i`. `a` `[BH, N, dk,
+/// dk]`, `b` `[BH, N, dk, dv]` and `state` `[BH, dk, dv]` are read through their strides; `out`
+/// `[BH, N + 1, dk, dv]` (contiguous) takes `S_0 ..= S_N`, which the backward reads again.
+///
+/// Like [`delta_scan_kernel`], one cube per (batch, head) and group of `g` state columns (the
+/// columns never mix); the state slice stays in f32 in shared memory, double-buffered so each
+/// chunk needs one barrier.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delta_states_kernel<F: Float>(
+    a: &Tensor<F>,
+    b: &Tensor<F>,
+    state: &Tensor<F>,
+    out: &mut Tensor<F>,
+    chunks: usize,
+    groups: usize,
+    #[comptime] dk: usize,
+    #[comptime] dv: usize,
+    #[comptime] g: usize,
+    #[define(F)] _dtype: ElemType,
+) {
+    let bh = CUBE_POS / groups;
+    let col0 = (CUBE_POS % groups) * g;
+    let tid = UNIT_POS as usize;
+    let col = tid % g;
+    let r0 = tid / g;
+    let rows = comptime!(SCAN_CUBE / g);
+    let span = comptime!(dk * g);
+    let mut s_sh = Shared::<[f32]>::new_slice(comptime!(2 * dk * g));
+    let o_bh = bh * (chunks + 1) * dk * dv;
+    let (st0, st1, st2) = (state.stride(0), state.stride(1), state.stride(2));
+    let mut kk = r0;
+    while kk < dk {
+        let x = f32::cast_from(state[bh * st0 + kk * st1 + (col0 + col) * st2]);
+        s_sh[kk * g + col] = x;
+        out[o_bh + kk * dv + col0 + col] = F::cast_from(x);
+        kk += rows;
+    }
+    sync_cube();
+    let (a0, a1, a2, a3) = (a.stride(0), a.stride(1), a.stride(2), a.stride(3));
+    let (b0, b1, b2, b3) = (b.stride(0), b.stride(1), b.stride(2), b.stride(3));
+    for i in 0..chunks {
+        let cur = (i % 2) * span;
+        let nxt = span - cur;
+        let mut kk = r0;
+        while kk < dk {
+            let ar = bh * a0 + i * a1 + kk * a2;
+            let mut acc = f32::cast_from(b[bh * b0 + i * b1 + kk * b2 + (col0 + col) * b3]);
+            for m in 0..dk {
+                acc += f32::cast_from(a[ar + m * a3]) * s_sh[cur + m * g + col];
+            }
+            s_sh[nxt + kk * g + col] = acc;
+            out[o_bh + ((i + 1) * dk + kk) * dv + col0 + col] = F::cast_from(acc);
+            kk += rows;
+        }
+        sync_cube();
+    }
+}
+
+/// The backward of [`delta_states_kernel`]: from the gradients `gs` `[BH, N + 1, dk, dv]` of
+/// the states `S_0 ..= S_N`, the adjoints `lam_N = gs_N` and, chunk by chunk in reverse,
+/// `lam_i = gs_i + A_i^T lam_{i+1}`, written to `lam` `[BH, N + 1, dk, dv]` (contiguous). The
+/// gradient of `B_i` is `lam_{i+1}`, of the initial state `lam_0`, and of `A_i`
+/// `lam_{i+1} S_i^T` (a chunk-parallel product the caller forms). Same layout and f32
+/// accumulation as the forward.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delta_states_bwd_kernel<F: Float>(
+    a: &Tensor<F>,
+    gs: &Tensor<F>,
+    lam: &mut Tensor<F>,
+    chunks: usize,
+    groups: usize,
+    #[comptime] dk: usize,
+    #[comptime] dv: usize,
+    #[comptime] g: usize,
+    #[define(F)] _dtype: ElemType,
+) {
+    let bh = CUBE_POS / groups;
+    let col0 = (CUBE_POS % groups) * g;
+    let tid = UNIT_POS as usize;
+    let col = tid % g;
+    let r0 = tid / g;
+    let rows = comptime!(SCAN_CUBE / g);
+    let span = comptime!(dk * g);
+    let mut l_sh = Shared::<[f32]>::new_slice(comptime!(2 * dk * g));
+    let o_bh = bh * (chunks + 1) * dk * dv;
+    let (g0, g1, g2, g3) = (gs.stride(0), gs.stride(1), gs.stride(2), gs.stride(3));
+    let mut kk = r0;
+    while kk < dk {
+        let x = f32::cast_from(gs[bh * g0 + chunks * g1 + kk * g2 + (col0 + col) * g3]);
+        l_sh[kk * g + col] = x;
+        lam[o_bh + (chunks * dk + kk) * dv + col0 + col] = F::cast_from(x);
+        kk += rows;
+    }
+    sync_cube();
+    let (a0, a1, a2, a3) = (a.stride(0), a.stride(1), a.stride(2), a.stride(3));
+    for step in 0..chunks {
+        let i = chunks - 1 - step;
+        let cur = (step % 2) * span;
+        let nxt = span - cur;
+        let mut kk = r0;
+        while kk < dk {
+            // Column kk of A_i: A_i^T's row kk.
+            let ac = bh * a0 + i * a1 + kk * a3;
+            let mut acc = f32::cast_from(gs[bh * g0 + i * g1 + kk * g2 + (col0 + col) * g3]);
+            for m in 0..dk {
+                acc += f32::cast_from(a[ac + m * a2]) * l_sh[cur + m * g + col];
+            }
+            l_sh[nxt + kk * g + col] = acc;
+            lam[o_bh + (i * dk + kk) * dv + col0 + col] = F::cast_from(acc);
+            kk += rows;
+        }
+        sync_cube();
+    }
+}
