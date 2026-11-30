@@ -185,13 +185,20 @@ impl Memory {
     /// (`true` hides).
     fn seq_mask(&self, windows: &[(usize, usize)], q: usize, device: &Device) -> Tensor<2, Bool> {
         let n = self.seq.as_ref().map_or(0, |s| s.dims()[1]);
-        let mut hidden = Vec::with_capacity(self.nb * q * n);
-        for &(lo, hi) in windows {
-            for _ in 0..q {
-                hidden.extend((0..n).map(|i| i < lo || i >= hi));
-            }
-        }
-        Tensor::from_data(TensorData::new(hidden, [self.nb * q, n]), device)
+        let nb = self.nb;
+        // Built on the device from the (static) window bounds and an index range: no
+        // `nb * q * N` host mask.
+        let bounds = |pick: fn(&(usize, usize)) -> usize| {
+            let v: Vec<i64> = windows.iter().map(|w| pick(w) as i64).collect();
+            Tensor::<3, Int>::from_data(TensorData::new(v, [nb, 1, 1]), device)
+        };
+        let (lo, hi) = (bounds(|w| w.0), bounds(|w| w.1));
+        let idx = Tensor::<1, Int>::arange(0..n as i64, device).reshape([1, 1, n]);
+        let hidden = idx
+            .clone()
+            .lower(lo.expand([nb, 1, n]))
+            .bool_or(idx.greater_equal(hi.expand([nb, 1, n])));
+        hidden.expand([nb, q, n]).reshape([nb * q, n])
     }
 }
 

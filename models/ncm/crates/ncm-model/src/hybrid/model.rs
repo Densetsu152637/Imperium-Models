@@ -799,15 +799,35 @@ impl HybridLm {
         let l = self.h.block;
         assert!(n.is_multiple_of(l) && n >= l, "sequences are whole blocks of {l} tokens");
         let nb = n / l;
-        let rows = b * nb;
-        assert_eq!(codes.dims()[0], rows, "codes for every block");
+        assert_eq!(codes.dims()[0], b * nb, "codes for every block");
         let device = tokens.device();
-        let d = self.local_dim;
-        let host: Vec<i32> =
-            tokens.clone().into_data().convert::<i32>().try_to_vec::<i32>().expect("int tokens");
 
         // Encoder, pooling, backbone; block b is conditioned on the backbone after block b - 1.
-        let states = self.encoder.forward(self.emb.forward(tokens.clone()), None);
+        let (states, pooled, cond) = self.encode_blocks(tokens.clone(), b, nb);
+
+        // Memories: built on the device, batched over the blocks (no host round trip).
+        let seq_next = shifted_tokens(tokens.clone());
+        let entries = self.batched_entries(&tokens, &seq_next, &states, pooled, cond, plan);
+        let (windows, copy_windows) = self.block_windows(nb);
+        let build = |with_known: bool| {
+            let mut m =
+                entries.memory(with_known, &states, &windows, &copy_windows, &seq_next, &device);
+            m.chunk_blocks = self.h.memory_chunk;
+            m
+        };
+        let (gen_memory, dec_memory) = (build(true), build(false));
+        self.forward_tail(tokens, plan, gen_memory, dec_memory, full)
+    }
+
+    /// Encoder states `[B, N, d]`, backbone inputs `[B, nb, bb]` and the blocks' conditions
+    /// `[B, nb, bb]`.
+    fn encode_blocks(
+        &self,
+        tokens: Tensor<2, Int>,
+        b: usize,
+        nb: usize,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        let states = self.encoder.forward(self.emb.forward(tokens), None);
         let pooled = self.pool_blocks(states.clone());
         let h = self.backbone.forward(pooled.clone(), None);
         let cond = if nb > 1 {
@@ -815,56 +835,160 @@ impl HybridLm {
         } else {
             self.start_condition(b)
         };
+        (states, pooled, cond)
+    }
 
-        // Memories.
-        let pooled_host = rows_of(pooled, b, nb);
-        let cond_host = rows_of(cond.clone(), b, nb);
-        let known_states = states.clone().reshape([b, nb, l, d]).narrow(2, 0, l - 1);
-        let mut per_block = Vec::with_capacity(nb);
-        for blk in 0..nb {
-            let retrieved: Vec<(Vec<i32>, Vec<i32>)> = (0..b)
-                .map(|row| {
-                    let seq = &host[row * n..(row + 1) * n];
-                    let pooled = &pooled_host[row * nb..(row + 1) * nb];
-                    let picked = self.select_retrieved(&cond_host[row * nb + blk], pooled, blk);
-                    retrieved_tokens(seq, &picked, l)
-                })
-                .collect();
-            let lens: Vec<usize> = (0..b).map(|row| plan.known[row * nb + blk]).collect();
-            let known = known_states.clone().narrow(1, blk, 1).reshape([b, l - 1, d]);
-            let c = cond.clone().narrow(1, blk, 1);
-            per_block.push(self.block_entries(c, &retrieved, Some((known, &lens)), blk * l));
-        }
+    /// Per block, the visible range of the token states and the range the copy head may point
+    /// into.
+    #[allow(clippy::type_complexity)]
+    fn block_windows(&self, nb: usize) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+        let l = self.h.block;
         let windows: Vec<(usize, usize)> =
             (0..nb).map(|blk| (blk * l - (blk * l).min(self.h.recent), blk * l)).collect();
-        let copy_windows: Vec<(usize, usize)> =
+        let copy_windows =
             windows.iter().map(|&(lo, hi)| (lo, hi.saturating_sub(1).max(lo))).collect();
-        let next: Vec<i32> =
-            (0..b * n).map(|i| if (i + 1) % n == 0 { 0 } else { host[i + 1] }).collect();
-        let seq_next = Tensor::<2, Int>::from_data(TensorData::new(next, [b, n]), &device);
-        let gen_memory = Entries::memory(
-            &per_block,
-            true,
-            Some(states.clone()),
-            0,
-            &windows,
-            &copy_windows,
-            Some(seq_next.clone()),
-            &device,
-        );
-        let mut dec_memory = Entries::memory(
-            &per_block,
-            false,
-            Some(states),
-            0,
-            &windows,
-            &copy_windows,
-            Some(seq_next),
-            &device,
-        );
-        let mut gen_memory = gen_memory;
-        gen_memory.chunk_blocks = self.h.memory_chunk;
-        dec_memory.chunk_blocks = self.h.memory_chunk;
+        (windows, copy_windows)
+    }
+
+    /// The retrieval of every block of every row at once, on the device: per (row, block) the
+    /// `retrieved_blocks` earlier blocks (among those entirely before the recent window) with
+    /// the largest dot product of the block's condition `cond` `[B, nb, bb]` with their
+    /// backbone inputs `pooled` `[B, nb, bb]`, ties to the lower block, in stream order.
+    /// Returns the picked block indices `[B, nb, R]` (0 where none) and which slots are missing
+    /// `[B, nb, R]` (`true`: fewer candidates than `R`; the missing ones come last). The same
+    /// choice as [`Self::select_retrieved`]. A choice of indices: no gradient flows through it.
+    pub(crate) fn select_retrieved_batched(
+        &self,
+        cond: Tensor<3>,
+        pooled: Tensor<3>,
+    ) -> (Tensor<3, Int>, Tensor<3, Bool>) {
+        let [b, nb, _] = cond.dims();
+        let (l, recent, count) = (self.h.block, self.h.recent, self.h.retrieved_blocks);
+        assert!(count > 0, "retrieval needs retrieved_blocks > 0");
+        let device = cond.device();
+        let scores = cond.detach().matmul(pooled.detach().swap_dims(1, 2)); // [B, blk, j]
+        let idx = Tensor::<1, Int>::arange(0..nb as i64, &device);
+        // Blocks j < last(blk) are candidates: (blk * L - recent) / L, none while blk * L <
+        // recent.
+        let last = idx
+            .clone()
+            .mul_scalar(l as i64)
+            .sub_scalar(recent as i64)
+            .clamp_min(0)
+            .div_scalar(l as i64)
+            .reshape([1, nb, 1]);
+        let valid = idx.clone().reshape([1, 1, nb]).lower(last).expand([b, nb, nb]); // [B, blk, j]
+        // Rank of each candidate: the valid candidates that beat it (a higher score, or an
+        // equal score and a lower index).
+        let sj = scores.clone().reshape([b, nb, nb, 1]);
+        let sk = scores.reshape([b, nb, 1, nb]);
+        let k_before_j = idx
+            .clone()
+            .reshape([1, 1, 1, nb])
+            .lower(idx.clone().reshape([1, 1, nb, 1]))
+            .expand([b, nb, nb, nb]);
+        let beats = sk.clone().greater(sj.clone()).bool_or(sk.equal(sj).bool_and(k_before_j));
+        let valid_k = valid.clone().reshape([b, nb, 1, nb]).expand([b, nb, nb, nb]);
+        let rank = beats.bool_and(valid_k).int().sum_dim(3).reshape([b, nb, nb]);
+        let picked = rank.lower_elem(count as i64).bool_and(valid); // [B, blk, j]
+        // Ascending order: slot `r` holds the picked block with `r` picked blocks before it.
+        let order = picked.clone().int().cumsum(2).sub_scalar(1);
+        let slot = Tensor::<1, Int>::arange(0..count as i64, &device).reshape([1, 1, count, 1]);
+        let at = picked
+            .reshape([b, nb, 1, nb])
+            .expand([b, nb, count, nb])
+            .bool_and(
+                order
+                    .reshape([b, nb, 1, nb])
+                    .expand([b, nb, count, nb])
+                    .equal(slot.expand([b, nb, count, nb])),
+            )
+            .int();
+        let picks = (at.clone() * idx.reshape([1, 1, 1, nb])).sum_dim(3).reshape([b, nb, count]);
+        let missing = at.sum_dim(3).reshape([b, nb, count]).equal_elem(0);
+        (picks, missing)
+    }
+
+    /// Per (row, block) the picked blocks' token ids and the token following each
+    /// `[B, nb, R * L]` ([`retrieved_tokens`] on the device), 0 in the missing slots.
+    fn gather_retrieved(
+        &self,
+        tokens: &Tensor<2, Int>,
+        seq_next: &Tensor<2, Int>,
+        picks: Tensor<3, Int>,
+        missing: Tensor<3, Bool>,
+    ) -> (Tensor<3, Int>, Tensor<3, Int>) {
+        let [b, nb, r] = picks.dims();
+        let l = self.h.block;
+        let device = tokens.device();
+        let within = Tensor::<1, Int>::arange(0..l as i64, &device).reshape([1, 1, 1, l]);
+        let at =
+            (picks.mul_scalar(l as i64).reshape([b, nb, r, 1]) + within).reshape([b, nb * r * l]);
+        let missing = missing.reshape([b, nb, r, 1]).expand([b, nb, r, l]).reshape([b, nb, r * l]);
+        let ids = tokens.clone().gather(1, at.clone()).reshape([b, nb, r * l]);
+        let next = seq_next.clone().gather(1, at).reshape([b, nb, r * l]);
+        (ids.mask_fill(missing.clone(), 0), next.mask_fill(missing, 0))
+    }
+
+    /// All blocks' memory entries at once ([`Self::block_entries`] for every block): `tokens`
+    /// `[B, N]`, `seq_next` their successors, encoder `states` `[B, N, d]`, `pooled` and `cond`
+    /// `[B, nb, bb]`.
+    fn batched_entries(
+        &self,
+        tokens: &Tensor<2, Int>,
+        seq_next: &Tensor<2, Int>,
+        states: &Tensor<3>,
+        pooled: Tensor<3>,
+        cond: Tensor<3>,
+        plan: &TrainPlan,
+    ) -> BatchedEntries {
+        let [b, nb, _] = cond.dims();
+        let device = tokens.device();
+        let (d, l, s) = (self.local_dim, self.h.block, self.h.slots);
+        let blocks = self.h.retrieved_blocks;
+        let rt = blocks * l;
+        let retrieved = (rt > 0).then(|| {
+            let (picks, missing) = self.select_retrieved_batched(cond.clone(), pooled);
+            let (ids, next) = self.gather_retrieved(tokens, seq_next, picks, missing.clone());
+            let hidden =
+                missing.reshape([b, nb, blocks, 1]).expand([b, nb, blocks, l]).reshape([b, nb, rt]);
+            let pos_emb = self
+                .retrieved_pos
+                .val()
+                .reshape([1, 1, l, d])
+                .expand([1, blocks, l, d])
+                .reshape([1, 1, rt, d])
+                .expand([b, nb, rt, d]);
+            let vectors =
+                self.emb.forward(ids.reshape([b, nb * rt])).reshape([b, nb, rt, d]) + pos_emb;
+            (vectors, next, hidden)
+        });
+        let slots = self.slots.forward(cond).reshape([b, nb, s, d]);
+        let known = states.clone().reshape([b, nb, l, d]).narrow(2, 0, l - 1)
+            + self.known_seg.val().reshape([1, 1, 1, d]);
+        let lens: Vec<i64> = plan.known.iter().map(|&k| k as i64).collect();
+        let lens = Tensor::<3, Int>::from_data(TensorData::new(lens, [b, nb, 1]), &device);
+        let known_hidden = Tensor::<1, Int>::arange(0..(l - 1) as i64, &device)
+            .reshape([1, 1, l - 1])
+            .greater_equal(lens.expand([b, nb, l - 1]));
+        BatchedEntries { slots, retrieved, known, known_hidden, block: l }
+    }
+
+    /// The generator and token decoder over the memories (the rest of the training forward).
+    fn forward_tail(
+        &self,
+        tokens: Tensor<2, Int>,
+        plan: &TrainPlan,
+        gen_memory: Memory,
+        dec_memory: Memory,
+        full: bool,
+    ) -> (Vec<Tensor<3>>, DecoderOut, Memory) {
+        let [b, n] = tokens.dims();
+        let l = self.h.block;
+        let nb = n / l;
+        let rows = b * nb;
+        let device = tokens.device();
+        let d = self.local_dim;
 
         // Generator: all levels in one pass, block-diagonal between levels.
         let depth = self.h.depth();
@@ -1011,11 +1135,85 @@ pub fn retrieved_tokens(seq: &[i32], picked: &[usize], l: usize) -> (Vec<i32>, V
     (ids, next)
 }
 
-/// Host rows of `x` `[B, nb, w]`: `B * nb` vectors.
-fn rows_of(x: Tensor<3>, b: usize, nb: usize) -> Vec<Vec<f32>> {
-    let w = x.dims()[2];
-    let v: Vec<f32> = x.into_data().convert::<f32>().try_to_vec::<f32>().expect("float");
-    (0..b * nb).map(|r| v[r * w..(r + 1) * w].to_vec()).collect()
+/// The tokens following each of `tokens` `[B, N]` (0 after a row's last): the copy head's
+/// targets.
+fn shifted_tokens(tokens: Tensor<2, Int>) -> Tensor<2, Int> {
+    let [b, n] = tokens.dims();
+    let device = tokens.device();
+    if n == 1 {
+        return Tensor::<2, Int>::zeros([b, 1], &device);
+    }
+    Tensor::cat(vec![tokens.narrow(1, 1, n - 1), Tensor::<2, Int>::zeros([b, 1], &device)], 1)
+}
+
+/// Every block's memory entries of a training batch, batched over the blocks
+/// ([`HybridLm::batched_entries`]): the same entries [`HybridLm::block_entries`] builds per
+/// block, as tensors `[B, nb, ..]` built without leaving the device.
+pub(crate) struct BatchedEntries {
+    /// Backbone slots `[B, nb, S, d]`.
+    slots: Tensor<4>,
+    /// Retrieved-token vectors `[B, nb, Rt, d]`, the token following each `[B, nb, Rt]` and
+    /// which are missing `[B, nb, Rt]`.
+    retrieved: Option<(Tensor<4>, Tensor<3, Int>, Tensor<3, Bool>)>,
+    /// The known prefix's encoder states `[B, nb, L - 1, d]` and which are hidden.
+    known: Tensor<4>,
+    known_hidden: Tensor<3, Bool>,
+    block: usize,
+}
+
+impl BatchedEntries {
+    /// The memory of all blocks, with the known prefix (generator) or without (token decoder),
+    /// over the token states `states` `[B, N, d]` and the tokens following them `seq_next`.
+    fn memory(
+        &self,
+        with_known: bool,
+        states: &Tensor<3>,
+        windows: &[(usize, usize)],
+        copy_windows: &[(usize, usize)],
+        seq_next: &Tensor<2, Int>,
+        device: &Device,
+    ) -> Memory {
+        let [b, nb, s, _] = self.slots.dims();
+        let l = self.block;
+        let mut vectors = vec![self.slots.clone()];
+        let mut hidden = vec![Tensor::<3, Int>::zeros([b, nb, s], device).bool()];
+        let mut shared = s;
+        let mut copy = None;
+        if let Some((v, next, h)) = &self.retrieved {
+            let rt = v.dims()[2];
+            vectors.push(v.clone());
+            hidden.push(h.clone());
+            copy = Some((s, rt, next.clone()));
+            shared += rt;
+        }
+        // Positions (static): slots and retrieved tokens at the block's start, the known
+        // prefix at `start + i`.
+        let mut pos = Vec::with_capacity(nb * (shared + l));
+        for blk in 0..nb {
+            let start = blk * l;
+            pos.extend(std::iter::repeat_n(start, shared));
+            if with_known {
+                pos.extend((0..l - 1).map(|i| start + i));
+            }
+        }
+        if with_known {
+            vectors.push(self.known.clone());
+            hidden.push(self.known_hidden.clone());
+        }
+        Memory {
+            chunk_blocks: 0,
+            nb,
+            seq: Some(states.clone()),
+            seq_start: 0,
+            windows: windows.to_vec(),
+            copy_windows: copy_windows.to_vec(),
+            seq_next: Some(seq_next.clone()),
+            extra: Tensor::cat(vectors, 2),
+            extra_pos: pos,
+            extra_hidden: Tensor::cat(hidden, 2),
+            copy_extra: copy,
+        }
+    }
 }
 
 /// One block's per-block memory entries ([`HybridLm::block_entries`]): vectors `[B, 1, E_i,
@@ -1089,5 +1287,220 @@ impl Entries {
             extra_hidden,
             copy_extra,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The batched, on-device training memory against the per-block host construction it
+    //! replaced ([`HybridLm::select_retrieved`], [`HybridLm::block_entries`],
+    //! [`Entries::memory`]).
+    use super::*;
+    use crate::{tiny_hybrid, tiny_v2};
+
+    /// The tests share the CPU device's random stream (weight init), so they run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn model() -> (HybridLm, NcmConfig, Device) {
+        let device = Device::flex();
+        let cfg = tiny_hybrid(tiny_v2(2, 2, 4));
+        device.seed(5);
+        (HybridLm::new(&cfg, &device), cfg, device)
+    }
+
+    fn ints<const D: usize>(t: Tensor<D, Int>) -> Vec<i64> {
+        t.into_data().convert::<i64>().try_to_vec::<i64>().expect("ints")
+    }
+
+    fn flags(t: Tensor<3, Bool>) -> Vec<bool> {
+        ints(t.int()).iter().map(|&v| v != 0).collect()
+    }
+
+    /// The old host construction of both passes' memories.
+    fn memories_host(
+        m: &HybridLm,
+        tokens: &Tensor<2, Int>,
+        states: &Tensor<3>,
+        pooled: Tensor<3>,
+        cond: Tensor<3>,
+        plan: &TrainPlan,
+    ) -> (Memory, Memory) {
+        let [b, n] = tokens.dims();
+        let (l, d) = (m.h.block, m.local_dim);
+        let nb = n / l;
+        let device = tokens.device();
+        let host: Vec<i32> =
+            tokens.clone().into_data().convert::<i32>().try_to_vec::<i32>().unwrap();
+        let rows_of = |x: Tensor<3>| -> Vec<Vec<f32>> {
+            let w = x.dims()[2];
+            let v: Vec<f32> = x.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+            (0..b * nb).map(|r| v[r * w..(r + 1) * w].to_vec()).collect()
+        };
+        let pooled_host = rows_of(pooled);
+        let cond_host = rows_of(cond.clone());
+        let known_states = states.clone().reshape([b, nb, l, d]).narrow(2, 0, l - 1);
+        let mut per_block = Vec::with_capacity(nb);
+        for blk in 0..nb {
+            let retrieved: Vec<(Vec<i32>, Vec<i32>)> = (0..b)
+                .map(|row| {
+                    let seq = &host[row * n..(row + 1) * n];
+                    let pooled = &pooled_host[row * nb..(row + 1) * nb];
+                    let picked = m.select_retrieved(&cond_host[row * nb + blk], pooled, blk);
+                    retrieved_tokens(seq, &picked, l)
+                })
+                .collect();
+            let lens: Vec<usize> = (0..b).map(|row| plan.known[row * nb + blk]).collect();
+            let known = known_states.clone().narrow(1, blk, 1).reshape([b, l - 1, d]);
+            let c = cond.clone().narrow(1, blk, 1);
+            per_block.push(m.block_entries(c, &retrieved, Some((known, &lens)), blk * l));
+        }
+        let (windows, copy_windows) = m.block_windows(nb);
+        let next: Vec<i32> =
+            (0..b * n).map(|i| if (i + 1) % n == 0 { 0 } else { host[i + 1] }).collect();
+        let seq_next = Tensor::<2, Int>::from_data(TensorData::new(next, [b, n]), &device);
+        let build = |with_known| {
+            let mut mem = Entries::memory(
+                &per_block,
+                with_known,
+                Some(states.clone()),
+                0,
+                &windows,
+                &copy_windows,
+                Some(seq_next.clone()),
+                &device,
+            );
+            mem.chunk_blocks = m.h.memory_chunk;
+            mem
+        };
+        (build(true), build(false))
+    }
+
+    fn batch(cfg: &NcmConfig, device: &Device, b: usize, nb: usize, seed: u64) -> Tensor<2, Int> {
+        let l = cfg.hybrid.as_ref().unwrap().block;
+        let mut state = seed;
+        let toks: Vec<i32> = (0..b * nb * l)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 33) as usize % cfg.vocab_size) as i32
+            })
+            .collect();
+        Tensor::<2, Int>::from_data(TensorData::new(toks, [b, nb * l]), device)
+    }
+
+    fn plan_for(m: &HybridLm, codes: Tensor<2, Int>) -> TrainPlan {
+        let mut state = 0.37f64;
+        let mut uniform = || {
+            state = (state * 991.0 + 0.13).fract();
+            state
+        };
+        TrainPlan::sample(&m.h, codes, &mut uniform)
+    }
+
+    /// Exact ties (repeated blocks) and blocks with fewer candidates than `retrieved_blocks`:
+    /// the device selection is `select_retrieved` per row and block.
+    #[test]
+    fn batched_selection_matches_select_retrieved() {
+        let _serial = serial();
+        let (m, cfg, device) = model();
+        let (b, nb, bb) = (3, 14, cfg.bb_dim);
+        let mut state = 17u64;
+        let mut small = |modulo: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % modulo) as f32
+        };
+        // Integer values from a tiny set so scores tie exactly; every second block repeats
+        // its predecessor.
+        let mut pooled = vec![0f32; b * nb * bb];
+        for row in 0..b {
+            for blk in 0..nb {
+                for k in 0..bb {
+                    pooled[(row * nb + blk) * bb + k] =
+                        if blk % 2 == 1 { pooled[(row * nb + blk - 1) * bb + k] } else { small(2) };
+                }
+            }
+        }
+        let cond: Vec<f32> = (0..b * nb * bb).map(|_| small(3)).collect();
+        let pooled_t =
+            Tensor::<3>::from_data(TensorData::new(pooled.clone(), [b, nb, bb]), &device);
+        let cond_t = Tensor::<3>::from_data(TensorData::new(cond.clone(), [b, nb, bb]), &device);
+        let (picks, missing) = m.select_retrieved_batched(cond_t, pooled_t);
+        let (picks, missing) = (ints(picks), flags(missing));
+        let r = m.h.retrieved_blocks;
+        let (mut few, mut ties) = (0, 0);
+        for row in 0..b {
+            let rows: Vec<Vec<f32>> = (0..nb)
+                .map(|j| pooled[(row * nb + j) * bb..(row * nb + j + 1) * bb].to_vec())
+                .collect();
+            for blk in 0..nb {
+                let c = &cond[(row * nb + blk) * bb..(row * nb + blk + 1) * bb];
+                let want = m.select_retrieved(c, &rows, blk);
+                few += (want.len() < r) as usize;
+                // Blocks 2k and 2k + 1 are equal, so their scores tie exactly.
+                ties += want.iter().any(|j| j % 2 == 0 && want.contains(&(j + 1))) as usize;
+                let at = (row * nb + blk) * r;
+                let got: Vec<usize> =
+                    (0..r).filter(|&i| !missing[at + i]).map(|i| picks[at + i] as usize).collect();
+                assert_eq!(got, want, "row {row} block {blk}");
+                for i in want.len()..r {
+                    assert!(
+                        missing[at + i] && picks[at + i] == 0,
+                        "row {row} block {blk} slot {i}"
+                    );
+                }
+            }
+        }
+        assert!(few > 0, "some blocks have fewer candidates than retrieved_blocks");
+        assert!(ties > 0, "some selections involve tied scores");
+    }
+
+    /// The batched memories equal the per-block host ones, and the training loss with them
+    /// equals the loss with the host construction.
+    #[test]
+    fn batched_memory_and_loss_match_the_host_construction() {
+        let _serial = serial();
+        let (m, cfg, device) = model();
+        let (b, nb) = (2, 9);
+        let l = m.h.block;
+        let tokens = batch(&cfg, &device, b, nb, 3);
+        let codes = m.tokenizer().encode(tokens.clone().reshape([b * nb, l]));
+        let plan = plan_for(&m, codes.clone());
+        assert!(plan.known.iter().any(|&k| k > 0), "some known prefixes");
+
+        let (states, pooled, cond) = m.encode_blocks(tokens.clone(), b, nb);
+        let seq_next = shifted_tokens(tokens.clone());
+        let entries =
+            m.batched_entries(&tokens, &seq_next, &states, pooled.clone(), cond.clone(), &plan);
+        let (windows, copy_windows) = m.block_windows(nb);
+        let (host_gen, host_dec) = memories_host(&m, &tokens, &states, pooled, cond, &plan);
+        for (with_known, host) in [(true, host_gen), (false, host_dec)] {
+            let got =
+                entries.memory(with_known, &states, &windows, &copy_windows, &seq_next, &device);
+            assert_eq!(got.extra_pos, host.extra_pos);
+            assert_eq!(flags(got.extra_hidden.clone()), flags(host.extra_hidden.clone()));
+            let diff: f32 = (got.extra.clone() - host.extra.clone()).abs().max().into_scalar();
+            assert!(diff == 0.0, "entries differ by {diff}");
+            let (go, gl, gn) = got.copy_extra.clone().expect("copy");
+            let (ho, hl, hn) = host.copy_extra.clone().expect("copy");
+            assert_eq!((go, gl), (ho, hl));
+            assert_eq!(ints(gn), ints(hn));
+            assert_eq!(ints(got.seq_next.clone().unwrap()), ints(host.seq_next.clone().unwrap()));
+        }
+
+        // The whole loss.
+        let (states, pooled, cond) = m.encode_blocks(tokens.clone(), b, nb);
+        let (host_gen, host_dec) = memories_host(&m, &tokens, &states, pooled, cond, &plan);
+        let (code_logits, token, _) =
+            m.forward_tail(tokens.clone(), &plan, host_gen, host_dec, false);
+        let DecoderOut::Targets(logp) = token else { unreachable!() };
+        let loss = m.losses(&code_logits, logp, tokens.clone(), codes.clone(), &plan);
+        let host: f32 = (loss.code + loss.token).into_scalar();
+        let out = m.forward_train_targets(tokens.clone(), codes.clone(), &plan);
+        let new = m.loss_targets(&out, tokens.clone(), codes.clone(), &plan);
+        let new: f32 = (new.code + new.token).into_scalar();
+        assert!(((new - host) / host.abs().max(1e-6)).abs() < 1e-4, "batched {new} host {host}");
     }
 }
