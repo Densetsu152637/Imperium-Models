@@ -12,6 +12,21 @@ fn max_abs<const D: usize>(t: Tensor<D>) -> f32 {
     t.abs().max().into_scalar()
 }
 
+/// The fused-kernel switch is process-wide and some tests flip it, so the tests of this file run
+/// one at a time; the guard also turns the kernels back on if a test panics with them off.
+fn serial() -> Serial {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    Serial(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+struct Serial(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        ncm_model::fused::set_fused_kernels(true);
+    }
+}
+
 fn device() -> Device {
     Device::cuda(0).autodiff()
 }
@@ -82,27 +97,32 @@ fn check_scan(b: usize, h: usize, n: usize, c: usize, dk: usize, dv: usize) {
 
 #[test]
 fn trainable_scan_matches_the_eager_loop() {
+    let _serial = serial();
     check_scan(2, 3, 4, 16, 32, 32);
 }
 
 #[test]
 fn trainable_scan_one_chunk() {
+    let _serial = serial();
     check_scan(1, 2, 1, 8, 16, 16);
 }
 
 #[test]
 fn trainable_scan_keys_wider_than_values() {
+    let _serial = serial();
     // dv = 12: column groups of 4.
     check_scan(1, 2, 5, 8, 24, 12);
 }
 
 #[test]
 fn trainable_scan_values_wider_than_keys() {
+    let _serial = serial();
     check_scan(1, 1, 3, 16, 16, 40);
 }
 
 #[test]
 fn trainable_scan_at_model_shapes() {
+    let _serial = serial();
     // The 250M hybrid's heads: dk = dv = 64, 64-token chunks, 4k tokens.
     check_scan(1, 2, 64, 64, 64, 64);
 }
@@ -164,17 +184,20 @@ fn check_rule(b: usize, h: usize, t: usize, dk: usize, dv: usize, chunk: usize) 
 
 #[test]
 fn bf16_rule_matches_f32_reference() {
+    let _serial = serial();
     check_rule(2, 2, 96, 32, 32, 32);
 }
 
 #[test]
 fn bf16_rule_padded_tail() {
+    let _serial = serial();
     // 70 tokens in chunks of 32: the third chunk is 6 tokens and 26 padding rows; dk != dv.
     check_rule(1, 2, 70, 32, 16, 32);
 }
 
 #[test]
 fn bf16_rule_single_chunk() {
+    let _serial = serial();
     check_rule(1, 1, 20, 16, 16, 64);
 }
 
@@ -182,6 +205,7 @@ fn bf16_rule_single_chunk() {
 /// and the fused and eager paths give the same gradient norms.
 #[test]
 fn gradients_reach_every_input() {
+    let _serial = serial();
     let device = device();
     device.seed(5);
     let (b, h, t, d) = (1, 2, 64, 16);

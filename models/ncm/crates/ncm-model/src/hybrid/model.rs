@@ -866,7 +866,11 @@ impl HybridLm {
         let (l, recent, count) = (self.h.block, self.h.recent, self.h.retrieved_blocks);
         assert!(count > 0, "retrieval needs retrieved_blocks > 0");
         let device = cond.device();
-        let scores = cond.detach().matmul(pooled.detach().swap_dims(1, 2)); // [B, blk, j]
+        // Scored in f32 even for bf16 activations, so rounding makes few ties the host's f32 sums
+        // would not. (Not bit-exact with the host: CUDA f32 matmuls run on TF32. Retrieval is a
+        // ranking heuristic, so a near-tie may resolve either way.)
+        let f32 = |x: Tensor<3>| x.detach().cast(burn::tensor::FloatDType::F32);
+        let scores = f32(cond).matmul(f32(pooled).swap_dims(1, 2)); // [B, blk, j]
         let idx = Tensor::<1, Int>::arange(0..nb as i64, &device);
         // Blocks j < last(blk) are candidates: (blk * L - recent) / L, none while blk * L <
         // recent.
