@@ -125,10 +125,10 @@ pub fn delta_rule_chunked(
     state: Tensor<4>,
     chunk: usize,
 ) -> (Tensor<4>, Tensor<4>) {
-    #[cfg(feature = "cuda")]
-    if crate::fused::active(&q.device()) && q.dtype() != burn::tensor::DType::F32 {
-        // The triangular inverse by repeated squaring loses most of its accuracy in bf16, so
-        // the fused path runs the chunk algebra in f32 and rounds only the results.
+    if q.dtype() != burn::tensor::DType::F32 {
+        // The triangular inverse by block doubling loses most of its accuracy in bf16, so the
+        // chunk algebra always runs in f32 (training included: the casts are differentiable)
+        // and only the results are rounded.
         let dtype = q.dtype();
         let f32 = |x: Tensor<4>| x.cast(FloatDType::F32);
         let f32_3 = |x: Tensor<3>| x.cast(FloatDType::F32);
@@ -506,5 +506,57 @@ impl GatedDeltaNet {
         cache.length += t;
         // The kernel has applied the gate.
         crate::layers::MixOut { x: out, gate: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::{DType, Distribution};
+
+    fn max_abs<const D: usize>(t: Tensor<D>) -> f32 {
+        t.abs().max().into_scalar()
+    }
+
+    /// bf16 inputs run the chunk algebra in f32: the result is the f32 result on the same
+    /// (rounded) inputs, rounded once. Near-identical keys and strong writes make `I + A` badly
+    /// conditioned, where a bf16 block-doubling inverse goes far off.
+    #[test]
+    fn bf16_inputs_match_the_f32_chunk_algebra() {
+        let device = Device::flex();
+        device.seed(11);
+        let (b, h, t, dk, dv, chunk) = (1, 2, 70, 16, 8, 64);
+        let normal = Distribution::Normal(0.0, 1.0);
+        let base = Tensor::<4>::random([b, h, 1, dk], normal, &device).expand([b, h, t, dk]);
+        let k =
+            l2_normalize(base + Tensor::random([b, h, t, dk], normal, &device).mul_scalar(0.02));
+        let q = l2_normalize(Tensor::random([b, h, t, dk], normal, &device));
+        let v = Tensor::<4>::random([b, h, t, dv], normal, &device);
+        let g = Tensor::<3>::random([b, h, t], Distribution::Uniform(-0.05, 0.0), &device);
+        let beta = sigmoid(Tensor::<3>::random([b, h, t], normal, &device).add_scalar(3.0));
+        let s0 = Tensor::<4>::random([b, h, dk, dv], normal, &device);
+        let bf = |x: Tensor<4>| x.cast(FloatDType::BF16);
+        let bf3 = |x: Tensor<3>| x.cast(FloatDType::BF16);
+        let (q, k, v, g, beta, s0) = (bf(q), bf(k), bf(v), bf3(g), bf3(beta), bf(s0));
+        assert_eq!(q.dtype(), DType::BF16);
+        let (out, state) = delta_rule_chunked(
+            q.clone(),
+            k.clone(),
+            v.clone(),
+            g.clone(),
+            beta.clone(),
+            s0.clone(),
+            chunk,
+        );
+        assert_eq!(out.dtype(), DType::BF16);
+        let f = |x: Tensor<4>| x.cast(FloatDType::F32);
+        let f3 = |x: Tensor<3>| x.cast(FloatDType::F32);
+        let (want_out, want_state) =
+            delta_rule_chunked(f(q), f(k), f(v), f3(g), f3(beta), f(s0), chunk);
+        let out_err = max_abs(f(out) - want_out.clone()) / max_abs(want_out).max(1.0);
+        let state_err = max_abs(f(state) - want_state.clone()) / max_abs(want_state).max(1.0);
+        // One bf16 rounding of the results (a bf16 inverse lands near 1e-2).
+        assert!(out_err < 5e-3, "output: relative error {out_err}");
+        assert!(state_err < 5e-3, "state: relative error {state_err}");
     }
 }
