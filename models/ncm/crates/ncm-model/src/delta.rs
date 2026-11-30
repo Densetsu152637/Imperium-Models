@@ -17,7 +17,7 @@
 use burn::module::{Module, Param};
 use burn::nn::{Initializer, RmsNorm};
 use burn::tensor::activation::{sigmoid, silu, softplus};
-use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 
 use crate::layers::{linear, rms_norm};
 use crate::quant::QLinear as Linear;
@@ -88,27 +88,20 @@ fn pad_time<const D: usize>(x: Tensor<D>, pad: usize) -> Tensor<D> {
     Tensor::cat(vec![x, zeros], 2)
 }
 
-/// `[C, C]` mask, `true` where the column is after the row (`j > i`), or at or after it when
-/// `include_diagonal`.
-fn upper_mask(c: usize, include_diagonal: bool, device: &Device) -> Tensor<2, Bool> {
-    let data: Vec<bool> = (0..c * c)
+/// `[C, C]` codes from which every mask of the chunk algebra derives, built once per call (one
+/// small upload instead of one per mask): `-2` above the diagonal (`j > i`), `-1` on it, and below
+/// it the round of block doubling that reads the entry. Entry `(i, j)`, `j < i`, lies in the
+/// lower-left `s x s` block of a `2s x 2s` diagonal block exactly when `s` is the highest bit
+/// where `i` and `j` differ, so the code there is that bit's index.
+fn chunk_codes(c: usize, device: &Device) -> Tensor<2, Int> {
+    let data: Vec<i32> = (0..c * c)
         .map(|n| {
             let (i, j) = (n / c, n % c);
-            j > i || (include_diagonal && j == i)
-        })
-        .collect();
-    Tensor::from_data(TensorData::new(data, [c, c]), device)
-}
-
-/// `true` outside the lower-left `s x s` block of each `2s x 2s` diagonal block of a `c x c`
-/// matrix (the entries block doubling's step `s` does not read).
-fn off_block_mask(c: usize, s: usize, device: &Device) -> Tensor<2, Bool> {
-    let data: Vec<bool> = (0..c * c)
-        .map(|n| {
-            let (i, j) = (n / c, n % c);
-            let same_pair = i / (2 * s) == j / (2 * s);
-            let lower_left = (i / s) % 2 == 1 && (j / s) % 2 == 0;
-            !(same_pair && lower_left)
+            match i.cmp(&j) {
+                std::cmp::Ordering::Less => -2,
+                std::cmp::Ordering::Equal => -1,
+                std::cmp::Ordering::Greater => (usize::BITS - 1 - (i ^ j).leading_zeros()) as i32,
+            }
         })
         .collect();
     Tensor::from_data(TensorData::new(data, [c, c]), device)
@@ -151,12 +144,15 @@ pub fn delta_rule_chunked(
     // Cumulative log decay inside each chunk: gamma_i = sum_{j <= i} g_j.
     let gamma = pad_time(g, pad).reshape([b, h, n, c]).cumsum(3);
     // decay[i, j] = exp(gamma_i - gamma_j) for j <= i, else 0.
-    let future = upper_mask(c, false, &device).reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
+    let codes = chunk_codes(c, &device);
+    let mask =
+        |m: Tensor<2, burn::tensor::Bool>| m.reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
+    let future = mask(codes.clone().equal_elem(-2));
     let diff = gamma.clone().unsqueeze_dim::<5>(4) - gamma.clone().unsqueeze_dim::<5>(3);
     let decay = diff.mask_fill(future, f32::NEG_INFINITY).exp();
     // u = (I + A)^-1 (beta v - beta Gamma K S0) with A[i, j] = beta_i decay[i, j] k_i.k_j, j < i.
     let kb = k.clone() * beta.clone();
-    let not_below = upper_mask(c, true, &device).reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
+    let not_below = mask(codes.clone().lower_elem(0));
     let neg_a = (kb.clone().matmul(k.clone().swap_dims(3, 4)) * decay.clone())
         .mask_fill(not_below, 0.0)
         .neg();
@@ -169,13 +165,13 @@ pub fn delta_rule_chunked(
     let eye =
         Tensor::<2>::eye(c, &device).cast(FloatDType::from(q.dtype())).reshape([1, 1, 1, c, c]);
     let mut inverse = eye.expand([b, h, n, c, c]);
-    let mut s = 1;
-    while s < c {
-        let off = off_block_mask(c, s, &device).reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
-        // A . M_s, with A = -neg_a.
+    let mut round = 0;
+    while (1 << round) < c {
+        // A . M_s with s = 2^round, A = -neg_a.
+        let off = mask(codes.clone().not_equal_elem(round));
         let a_off = neg_a.clone().neg().mask_fill(off, 0.0);
         inverse = inverse.clone() - inverse.clone().matmul(a_off).matmul(inverse);
-        s *= 2;
+        round += 1;
     }
     let gamma_exp = gamma.clone().exp().unsqueeze_dim::<5>(4);
     let values = inverse.clone().matmul(v * beta);
