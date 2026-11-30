@@ -1672,6 +1672,15 @@ fn states_group(dv: usize) -> usize {
 /// dk]`, `b` `[BH, N, dk, dv]` and the initial `state` `[BH, dk, dv]`.
 fn delta_states_forward(a: &CubeTensor, b: &CubeTensor, state: &CubeTensor) -> CubeTensor {
     let [bh, n, dk, dv] = b.meta.shape().dims::<4>();
+    // The kernels launch unchecked and the output takes `state`'s dtype: a mismatch would be
+    // misread, not rejected.
+    assert!(
+        a.dtype == b.dtype && b.dtype == state.dtype,
+        "delta_states: one dtype for a, b, state"
+    );
+    assert!(bh > 0 && n > 0 && dk > 0 && dv > 0, "delta_states: empty dimension");
+    assert_eq!(a.meta.shape().dims::<4>(), [bh, n, dk, dk], "delta_states: a is [BH, N, dk, dk]");
+    assert_eq!(state.meta.shape().dims::<3>(), [bh, dk, dv], "delta_states: state is [BH, dk, dv]");
     let g = states_group(dv);
     let out = empty_like(state, vec![bh, n + 1, dk, dv]);
     unsafe {
