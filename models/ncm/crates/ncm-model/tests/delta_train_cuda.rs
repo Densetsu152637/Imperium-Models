@@ -215,23 +215,17 @@ fn gradients_reach_every_input() {
         let n = x.clone().square().sum_dim(3).sqrt();
         x / n
     };
-    let q = unit(x.clone());
-    let k = unit(x.clone().flip([2]));
-    let v = x.clone().mul_scalar(0.5);
-    let g = x.clone().sum_dim(3).squeeze_dim::<3>(3).tanh().mul_scalar(0.5).sub_scalar(0.5);
-    let beta = sigmoid(x.clone().mean_dim(3).squeeze_dim::<3>(3));
     let s0 = Tensor::<4>::zeros([b, h, d, d], &device);
+    // Each run builds its inputs from `x` afresh: a backward consumes the graph it walks, so the
+    // two runs must not share intermediate nodes.
     let run = |fused: bool| {
+        let q = unit(x.clone());
+        let k = unit(x.clone().flip([2]));
+        let v = x.clone().mul_scalar(0.5);
+        let g = x.clone().sum_dim(3).squeeze_dim::<3>(3).tanh().mul_scalar(0.5).sub_scalar(0.5);
+        let beta = sigmoid(x.clone().mean_dim(3).squeeze_dim::<3>(3));
         ncm_model::fused::set_fused_kernels(fused);
-        let (o, s) = delta_rule_chunked(
-            q.clone(),
-            k.clone(),
-            v.clone(),
-            g.clone(),
-            beta.clone(),
-            s0.clone(),
-            16,
-        );
+        let (o, s) = delta_rule_chunked(q, k, v, g, beta, s0.clone(), 16);
         ncm_model::fused::set_fused_kernels(true);
         let grads = (o.square().sum() + s.sum()).backward();
         x.grad(&grads).expect("the graph reaches the input")
