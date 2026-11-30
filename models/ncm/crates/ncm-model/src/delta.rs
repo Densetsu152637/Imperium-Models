@@ -17,7 +17,7 @@
 use burn::module::{Module, Param};
 use burn::nn::{Initializer, RmsNorm};
 use burn::tensor::activation::{sigmoid, silu, softplus};
-use burn::tensor::{Bool, Device, FloatDType, Tensor, TensorData};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 
 use crate::layers::{linear, rms_norm};
 use crate::quant::QLinear as Linear;
@@ -88,27 +88,20 @@ fn pad_time<const D: usize>(x: Tensor<D>, pad: usize) -> Tensor<D> {
     Tensor::cat(vec![x, zeros], 2)
 }
 
-/// `[C, C]` mask, `true` where the column is after the row (`j > i`), or at or after it when
-/// `include_diagonal`.
-fn upper_mask(c: usize, include_diagonal: bool, device: &Device) -> Tensor<2, Bool> {
-    let data: Vec<bool> = (0..c * c)
+/// `[C, C]` codes from which every mask of the chunk algebra derives, built once per call (one
+/// small upload instead of one per mask): `-2` above the diagonal (`j > i`), `-1` on it, and below
+/// it the round of block doubling that reads the entry. Entry `(i, j)`, `j < i`, lies in the
+/// lower-left `s x s` block of a `2s x 2s` diagonal block exactly when `s` is the highest bit
+/// where `i` and `j` differ, so the code there is that bit's index.
+fn chunk_codes(c: usize, device: &Device) -> Tensor<2, Int> {
+    let data: Vec<i32> = (0..c * c)
         .map(|n| {
             let (i, j) = (n / c, n % c);
-            j > i || (include_diagonal && j == i)
-        })
-        .collect();
-    Tensor::from_data(TensorData::new(data, [c, c]), device)
-}
-
-/// `true` outside the lower-left `s x s` block of each `2s x 2s` diagonal block of a `c x c`
-/// matrix (the entries block doubling's step `s` does not read).
-fn off_block_mask(c: usize, s: usize, device: &Device) -> Tensor<2, Bool> {
-    let data: Vec<bool> = (0..c * c)
-        .map(|n| {
-            let (i, j) = (n / c, n % c);
-            let same_pair = i / (2 * s) == j / (2 * s);
-            let lower_left = (i / s) % 2 == 1 && (j / s) % 2 == 0;
-            !(same_pair && lower_left)
+            match i.cmp(&j) {
+                std::cmp::Ordering::Less => -2,
+                std::cmp::Ordering::Equal => -1,
+                std::cmp::Ordering::Greater => (usize::BITS - 1 - (i ^ j).leading_zeros()) as i32,
+            }
         })
         .collect();
     Tensor::from_data(TensorData::new(data, [c, c]), device)
@@ -125,10 +118,10 @@ pub fn delta_rule_chunked(
     state: Tensor<4>,
     chunk: usize,
 ) -> (Tensor<4>, Tensor<4>) {
-    #[cfg(feature = "cuda")]
-    if crate::fused::active(&q.device()) && q.dtype() != burn::tensor::DType::F32 {
-        // The triangular inverse by repeated squaring loses most of its accuracy in bf16, so
-        // the fused path runs the chunk algebra in f32 and rounds only the results.
+    if q.dtype() != burn::tensor::DType::F32 {
+        // The triangular inverse by block doubling loses most of its accuracy in bf16, so the
+        // chunk algebra always runs in f32 (training included: the casts are differentiable)
+        // and only the results are rounded.
         let dtype = q.dtype();
         let f32 = |x: Tensor<4>| x.cast(FloatDType::F32);
         let f32_3 = |x: Tensor<3>| x.cast(FloatDType::F32);
@@ -151,12 +144,15 @@ pub fn delta_rule_chunked(
     // Cumulative log decay inside each chunk: gamma_i = sum_{j <= i} g_j.
     let gamma = pad_time(g, pad).reshape([b, h, n, c]).cumsum(3);
     // decay[i, j] = exp(gamma_i - gamma_j) for j <= i, else 0.
-    let future = upper_mask(c, false, &device).reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
+    let codes = chunk_codes(c, &device);
+    let mask =
+        |m: Tensor<2, burn::tensor::Bool>| m.reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
+    let future = mask(codes.clone().equal_elem(-2));
     let diff = gamma.clone().unsqueeze_dim::<5>(4) - gamma.clone().unsqueeze_dim::<5>(3);
     let decay = diff.mask_fill(future, f32::NEG_INFINITY).exp();
     // u = (I + A)^-1 (beta v - beta Gamma K S0) with A[i, j] = beta_i decay[i, j] k_i.k_j, j < i.
     let kb = k.clone() * beta.clone();
-    let not_below = upper_mask(c, true, &device).reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
+    let not_below = mask(codes.clone().lower_elem(0));
     let neg_a = (kb.clone().matmul(k.clone().swap_dims(3, 4)) * decay.clone())
         .mask_fill(not_below, 0.0)
         .neg();
@@ -169,13 +165,13 @@ pub fn delta_rule_chunked(
     let eye =
         Tensor::<2>::eye(c, &device).cast(FloatDType::from(q.dtype())).reshape([1, 1, 1, c, c]);
     let mut inverse = eye.expand([b, h, n, c, c]);
-    let mut s = 1;
-    while s < c {
-        let off = off_block_mask(c, s, &device).reshape([1, 1, 1, c, c]).expand([b, h, n, c, c]);
-        // A . M_s, with A = -neg_a.
+    let mut round = 0;
+    while (1 << round) < c {
+        // A . M_s with s = 2^round, A = -neg_a.
+        let off = mask(codes.clone().not_equal_elem(round));
         let a_off = neg_a.clone().neg().mask_fill(off, 0.0);
         inverse = inverse.clone() - inverse.clone().matmul(a_off).matmul(inverse);
-        s *= 2;
+        round += 1;
     }
     let gamma_exp = gamma.clone().exp().unsqueeze_dim::<5>(4);
     let values = inverse.clone().matmul(v * beta);
@@ -207,6 +203,72 @@ pub fn delta_rule_chunked(
         return (out, state.reshape([b, h, dk, dv]));
     }
 
+    let (out, state) = delta_chunk_scan(values, w, qk, qg, k_out, carry, state);
+    let out = if pad > 0 { out.narrow(2, 0, t) } else { out };
+    (out, state)
+}
+
+/// The chunk-to-chunk part of [`delta_rule_chunked`] over `[B, H, N, C, *]` chunk tensors
+/// (`values` `[.., dv]`; `w`, `qg`, `k_out` `[.., dk]`; `qk` `[.., C]`), the per-chunk state decay
+/// `carry` `[B, H, N, 1]` and the initial `state` `[B, H, dk, dv]`: per chunk `i`
+///
+/// ```text
+/// fresh = values_i - w_i S
+/// out_i = qg_i S + qk_i fresh
+/// S     = carry_i S + k_out_i^T fresh
+/// ```
+///
+/// Returns the outputs `[B, H, N C, dv]` and the final state. On CUDA with the fused kernels on
+/// (training included) the states come from one trainable scan kernel
+/// ([`crate::kernels::delta_states`], with `S_{i+1} = (carry_i I - k_out_i^T w_i) S_i +
+/// k_out_i^T values_i`) and the rest is chunk-parallel products; elsewhere it is
+/// [`delta_chunk_scan_eager`].
+pub fn delta_chunk_scan(
+    values: Tensor<5>,
+    w: Tensor<5>,
+    qk: Tensor<5>,
+    qg: Tensor<5>,
+    k_out: Tensor<5>,
+    carry: Tensor<4>,
+    state: Tensor<4>,
+) -> (Tensor<4>, Tensor<4>) {
+    #[cfg(feature = "cuda")]
+    if crate::fused::trainable_active(&state.device()) {
+        let [b, h, n, c, dk] = w.dims();
+        let dv = values.dims()[4];
+        let device = state.device();
+        let kt = k_out.swap_dims(3, 4);
+        let eye = Tensor::<2>::eye(dk, &device)
+            .cast(FloatDType::from(w.dtype()))
+            .reshape([1, 1, 1, dk, dk]);
+        let a = eye * carry.unsqueeze_dim::<5>(4) - kt.clone().matmul(w.clone());
+        let input = kt.matmul(values.clone());
+        let states = crate::kernels::delta_states(
+            a.reshape([b * h, n, dk, dk]),
+            input.reshape([b * h, n, dk, dv]),
+            state.reshape([b * h, dk, dv]),
+        )
+        .reshape([b, h, n + 1, dk, dv]);
+        let prev = states.clone().narrow(2, 0, n);
+        let last = states.narrow(2, n, 1).reshape([b, h, dk, dv]);
+        let fresh = values - w.matmul(prev.clone());
+        let out = qg.matmul(prev) + qk.matmul(fresh);
+        return (out.reshape([b, h, n * c, dv]), last);
+    }
+    delta_chunk_scan_eager(values, w, qk, qg, k_out, carry, state)
+}
+
+/// [`delta_chunk_scan`] as a loop over the chunks, a few small ops each: the reference.
+pub fn delta_chunk_scan_eager(
+    values: Tensor<5>,
+    w: Tensor<5>,
+    qk: Tensor<5>,
+    qg: Tensor<5>,
+    k_out: Tensor<5>,
+    carry: Tensor<4>,
+    state: Tensor<4>,
+) -> (Tensor<4>, Tensor<4>) {
+    let [b, h, n, _, _] = values.dims();
     let take = |x: &Tensor<5>, i: usize| {
         let [_, _, _, rows, cols] = x.dims();
         x.clone().narrow(2, i, 1).reshape([b, h, rows, cols])
@@ -219,9 +281,7 @@ pub fn delta_rule_chunked(
         let keep = carry.clone().narrow(2, i, 1).reshape([b, h, 1, 1]);
         state = state * keep + take(&k_out, i).swap_dims(2, 3).matmul(fresh);
     }
-    let out = Tensor::cat(outs, 2);
-    let out = if pad > 0 { out.narrow(2, 0, t) } else { out };
-    (out, state)
+    (Tensor::cat(outs, 2), state)
 }
 
 /// Decode state of one DeltaNet layer: the memory and the convolution's last inputs.
@@ -506,5 +566,57 @@ impl GatedDeltaNet {
         cache.length += t;
         // The kernel has applied the gate.
         crate::layers::MixOut { x: out, gate: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::{DType, Distribution};
+
+    fn max_abs<const D: usize>(t: Tensor<D>) -> f32 {
+        t.abs().max().into_scalar()
+    }
+
+    /// bf16 inputs run the chunk algebra in f32: the result is the f32 result on the same
+    /// (rounded) inputs, rounded once. Near-identical keys and strong writes make `I + A` badly
+    /// conditioned, where a bf16 block-doubling inverse goes far off.
+    #[test]
+    fn bf16_inputs_match_the_f32_chunk_algebra() {
+        let device = Device::flex();
+        device.seed(11);
+        let (b, h, t, dk, dv, chunk) = (1, 2, 70, 16, 8, 64);
+        let normal = Distribution::Normal(0.0, 1.0);
+        let base = Tensor::<4>::random([b, h, 1, dk], normal, &device).expand([b, h, t, dk]);
+        let k =
+            l2_normalize(base + Tensor::random([b, h, t, dk], normal, &device).mul_scalar(0.02));
+        let q = l2_normalize(Tensor::random([b, h, t, dk], normal, &device));
+        let v = Tensor::<4>::random([b, h, t, dv], normal, &device);
+        let g = Tensor::<3>::random([b, h, t], Distribution::Uniform(-0.05, 0.0), &device);
+        let beta = sigmoid(Tensor::<3>::random([b, h, t], normal, &device).add_scalar(3.0));
+        let s0 = Tensor::<4>::random([b, h, dk, dv], normal, &device);
+        let bf = |x: Tensor<4>| x.cast(FloatDType::BF16);
+        let bf3 = |x: Tensor<3>| x.cast(FloatDType::BF16);
+        let (q, k, v, g, beta, s0) = (bf(q), bf(k), bf(v), bf3(g), bf3(beta), bf(s0));
+        assert_eq!(q.dtype(), DType::BF16);
+        let (out, state) = delta_rule_chunked(
+            q.clone(),
+            k.clone(),
+            v.clone(),
+            g.clone(),
+            beta.clone(),
+            s0.clone(),
+            chunk,
+        );
+        assert_eq!(out.dtype(), DType::BF16);
+        let f = |x: Tensor<4>| x.cast(FloatDType::F32);
+        let f3 = |x: Tensor<3>| x.cast(FloatDType::F32);
+        let (want_out, want_state) =
+            delta_rule_chunked(f(q), f(k), f(v), f3(g), f3(beta), f(s0), chunk);
+        let out_err = max_abs(f(out) - want_out.clone()) / max_abs(want_out).max(1.0);
+        let state_err = max_abs(f(state) - want_state.clone()) / max_abs(want_state).max(1.0);
+        // One bf16 rounding of the results (a bf16 inverse lands near 1e-2).
+        assert!(out_err < 5e-3, "output: relative error {out_err}");
+        assert!(state_err < 5e-3, "state: relative error {state_err}");
     }
 }
