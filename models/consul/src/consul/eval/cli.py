@@ -71,6 +71,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--thinking", choices=["on", "off"])
     parser.add_argument(
+        "--imperium-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="one more argument for `imperium run` (repeat it; write a flag as "
+        "--imperium-arg=--model-alias); it may not change the permission mode or sandbox",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -94,6 +102,22 @@ def model_answer(model: OpenAICompatModel):
         return model.complete(messages, []).content or ""
 
     return answer
+
+
+def imperium_settings_of(args: argparse.Namespace, name: str) -> ImperiumSettings:
+    """The Imperium backend's settings from the command line. Raises ValueError for an
+    `--imperium-arg` that would widen the run."""
+    return ImperiumSettings(
+        exe=args.imperium,
+        root_model=args.root_model or args.base_url,
+        model_id=name,
+        harness=args.harness,
+        permission_mode=args.permission_mode,
+        thinking=args.thinking,
+        context_tokens=CONTEXT_TIERS[args.context_tier],
+        persona=not args.no_persona,
+        extra_args=tuple(args.imperium_arg),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,16 +165,11 @@ def main(argv: list[str] | None = None) -> int:
         if not args.imperium:
             print("eval: --backend imperium needs --imperium <executable>", file=sys.stderr)
             return 2
-        settings = ImperiumSettings(
-            exe=args.imperium,
-            root_model=args.root_model or args.base_url,
-            model_id=name,
-            harness=args.harness,
-            permission_mode=args.permission_mode,
-            thinking=args.thinking,
-            context_tokens=CONTEXT_TIERS[args.context_tier],
-            persona=not args.no_persona,
-        )
+        try:
+            settings = imperium_settings_of(args, name)
+        except ValueError as e:
+            print(f"eval: {e}", file=sys.stderr)
+            return 2
         imperium_settings = settings_record(settings)
         # The held-out set is seeded; its file hash pins exactly which tasks ran.
         imperium_settings["tasks_file"] = str(args.tasks)
