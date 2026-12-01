@@ -13,6 +13,6 @@ Training data for the token-based Emperor and Consul (Qwen3.5-4B LoRA students),
 
 Each model's `models/<name>/data/` directory is now empty. The token-era pipeline still reads from there, so to rerun it, move or link the archived directory back first.
 
-The teacher traces stay useful: the NCM models reuse them as sequence-level distillation and fine-tuning data. See the NCM research docs in Imperium-Research (`docs/next-concept-modelling/`).
+The teacher traces stay useful: the NCM models reuse them as sequence-level distillation and fine-tuning data.
 
 Runs, outputs and weights for the token-era models were not moved; they stay under each `models/<name>/` folder.
