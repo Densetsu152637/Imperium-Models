@@ -12,7 +12,7 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-# The plan's mix: ~45% hosted, ~30% research planning, ~15% Nemotron, ~10% OpenThoughts.
+# The mix: ~45% hosted, ~30% research planning, ~15% Nemotron, ~10% OpenThoughts.
 TARGET_SHARES = {"hosted": 0.45, "research": 0.30, "nemotron": 0.15, "openthoughts": 0.10}
 ANCHOR = "hosted"
 

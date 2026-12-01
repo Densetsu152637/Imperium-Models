@@ -1,7 +1,6 @@
 # Guided harness pilot
 
-A small pilot that measures Qwen3.5-4B (bf16 GGUF, thinking off) with and without Imperium's agent loop (a baseline for the guided reasoning harness proposed in `Imperium-Research/docs/human-reasoning-models/harness-proposal.md`. The write-up with
-results is `Imperium-Research/docs/human-reasoning-models/experiments/guided-harness-pilot.md`.
+A small pilot that measures Qwen3.5-4B (bf16 GGUF, thinking off) with and without Imperium's agent loop (a baseline for a guided reasoning harness).
 
 The suite (135 items, 9 categories, fictional-world knowledge base) was authored by Claude. It is evaluation data,
 not training data. Scoring is deterministic; there is no LLM judge.

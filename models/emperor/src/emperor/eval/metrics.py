@@ -1,7 +1,7 @@
 """Metric scorers. Each scores one transcript against its task's expectations (or reports that
 it does not apply) and aggregates the per-task results into one score with its goal target.
 
-Judgements that the plan gives to a judge model (G4's self-containment, G10's rubric) use
+Judgements that call for a judge model (G4's self-containment, G10's rubric) use
 deterministic heuristics here, recorded as `"judge": "heuristic"` in the report; stage 3 can
 swap in a judge model without changing the report shape.
 """

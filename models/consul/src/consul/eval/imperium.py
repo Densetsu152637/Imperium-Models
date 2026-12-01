@@ -1,6 +1,6 @@
 """Imperium backend for `uv run eval`: Consul answers through Imperium's headless agent loop.
 
-This is the R5 eval H2 (Imperium-Research `docs/emperor-consul-harnesses/design.md`). Each
+This is the R5 eval H2. Each
 held-out task runs as one `imperium run --headless --json` turn:
 - The task's artifact and sources go in the user message, exactly as `prompts.user_message`
   builds them.

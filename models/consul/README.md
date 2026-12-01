@@ -13,8 +13,7 @@ teacher's reasoning as `reasoning_content` on the assistant turn (Emperor's trai
 as the `<think>` block), and the eval removes the thinking before it scores the answer.
 
 > **Status:** the data, training and evaluation pipeline is implemented and tested without a
-> GPU. Nothing has been trained or evaluated on a model yet. The plan is
-> [`docs/plans/consul.md`](docs/plans/consul.md).
+> GPU. Nothing has been trained or evaluated on a model yet.
 
 ## Layout
 

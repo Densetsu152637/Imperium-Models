@@ -7,7 +7,6 @@ Each family is a seeded generator `make(seed, held) -> Task`. A task is a scratc
 `held=True` draws from the held-out quarter of every vocabulary list, so held-out tasks carry
 names the dev tasks never have (the Consul generator's rule).
 
-Design: Imperium-Research docs/emperor-consul-harnesses/evals.md, "H1c families".
 Python 3.13, standard library only.
 """
 

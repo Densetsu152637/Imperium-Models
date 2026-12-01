@@ -1,6 +1,6 @@
 # H1c: the delegation set
 
-H1c is eval R5's multi-step set. It covers work where planning, delegation and checking should pay off, and it is where Emperor has to beat the stock loop (Imperium-Research `docs/emperor-consul-harnesses/evals.md`, H1). There are 4 families × 8 tasks in each split, so 32 dev tasks and 32 held-out tasks. Python 3.13, standard library only.
+H1c is eval R5's multi-step set. It covers work where planning, delegation and checking should pay off, and it is where Emperor has to beat the stock loop. There are 4 families × 8 tasks in each split, so 32 dev tasks and 32 held-out tasks. Python 3.13, standard library only.
 
 Claude wrote the generators. This is evaluation data, not training data. Scoring is deterministic and never asks a model.
 
