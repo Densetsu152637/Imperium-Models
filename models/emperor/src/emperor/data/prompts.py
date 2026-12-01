@@ -27,7 +27,7 @@ CLASSES = {
     "long_input": 8,
     "quick_answer": 4,
 }
-# Context budgets the traces are written for (K tokens), with weights; see the plan's tiers.
+# Context budgets the traces are written for (K tokens), with weights.
 CONTEXT_BUDGETS_K = {32: 2, 64: 5, 96: 2, 128: 3, 192: 1, 256: 1}
 
 SLOTS: dict[str, list[str]] = {
