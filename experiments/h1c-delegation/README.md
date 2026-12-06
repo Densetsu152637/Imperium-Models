@@ -1,6 +1,6 @@
 # H1c: the delegation set
 
-H1c is eval R5's multi-step set. It covers work where planning, delegation and checking should pay off, and it is where Emperor has to beat the stock loop. There are 4 families × 8 tasks in each split, so 32 dev tasks and 32 held-out tasks. Python 3.13, standard library only.
+H1c is a multi-step evaluation set. It covers work where planning, delegation and checking should pay off, and it is where Emperor has to beat the stock loop. There are 4 families × 8 tasks in each split, so 32 dev tasks and 32 held-out tasks. Python 3.13, standard library only.
 
 Claude wrote the generators. This is evaluation data, not training data. Scoring is deterministic and never asks a model.
 
@@ -34,7 +34,7 @@ Claude wrote the generators. This is evaluation data, not training data. Scoring
 
 ## Sandbox only
 
-These tasks edit files and run tests, and plan mode refuses both. They therefore run only inside the R1 headless sandbox, per the user's sandbox-only rule. Imperium Implementation is building it.
+These tasks edit files and run tests, and plan mode refuses both. They therefore run only inside Imperium's headless sandbox.
 
 `run.py` has no default for either sandbox setting and refuses to start without both:
 - `--imperium-args`: the flags that put the agent's run in the sandbox.
