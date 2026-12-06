@@ -1,4 +1,4 @@
-"""Self-test of the H1c set and its checkers, with no model and no Imperium.
+"""Self-test of the delegation set and its checkers, with no model and no Imperium.
 
 For every task, dev and held-out:
 - the untouched workspace fails, so no task passes by doing nothing;

@@ -1,4 +1,4 @@
-//! Stage 2 data pipeline for the NCM models: fetch the pinned open sources, build the
+//! Data pipeline for the NCM models: fetch the pinned open sources, build the
 //! tokenizer-training sample, train the shared byte-level BPE, tokenise into shards, report.
 
 pub mod chat;

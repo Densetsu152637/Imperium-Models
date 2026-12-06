@@ -2,8 +2,8 @@
 it does not apply) and aggregates the per-task results into one score with its goal target.
 
 Judgements that call for a judge model (G4's self-containment, G10's rubric) use
-deterministic heuristics here, recorded as `"judge": "heuristic"` in the report; stage 3 can
-swap in a judge model without changing the report shape.
+deterministic heuristics here, recorded as `"judge": "heuristic"` in the report; a judge model can
+be swapped in later without changing the report shape.
 """
 
 import re
@@ -165,7 +165,7 @@ def score_task_success(task: Task, transcript: Transcript) -> TaskScore | None:
 
 def aggregate_task_success(results: list[tuple[Task, TaskScore]], tier: str) -> dict:
     score = _mean([s.score for _, s in results])
-    # G3 is relative: within 5 points of a frontier root on the same suite (stage 3 measures it).
+    # G3 is relative: within 5 points of a frontier root on the same suite (measured separately).
     return {"score": score, "target": None, "passed": None}
 
 

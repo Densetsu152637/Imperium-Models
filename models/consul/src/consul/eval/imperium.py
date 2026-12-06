@@ -1,6 +1,6 @@
 """Imperium backend for `uv run eval`: Consul answers through Imperium's headless agent loop.
 
-This is the R5 eval H2. Each
+This is the held-out critic eval. Each
 held-out task runs as one `imperium run --headless --json` turn:
 - The task's artifact and sources go in the user message, exactly as `prompts.user_message`
   builds them.
@@ -13,8 +13,8 @@ sit outside it. The agent runs in `plan` permission mode, the only mode this run
 In plan mode Imperium's policy (`imperium-policy` `decide_call`) refuses every edit, every
 command, and every tool that would ask: only reads run.
 
-No run executes a command on the host, as the user's sandbox-only rule for headless runs
-requires. `extra_args` may not set the permission mode or a sandbox flag; that would need a
+No run executes a command on the host, as sandbox-only headless runs
+require. `extra_args` may not set the permission mode or a sandbox flag; that would need a
 sandboxed build and a new rule here.
 
 **Harness.** The Consul harness is chosen with `harness` (`--harness <profile>`) once Imperium
@@ -66,7 +66,7 @@ class ImperiumSettings:
     thinking: str | None = None  # "on" | "off" | None (leave the model's default)
     context_tokens: int | None = None
     timeout_s: int = DEFAULT_TIMEOUT_S
-    persona: bool = True  # the Consul harness's persona slot (eval H2 runs both)
+    persona: bool = True  # the Consul harness's persona slot (the eval runs both arms)
     extra_args: Sequence[str] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:

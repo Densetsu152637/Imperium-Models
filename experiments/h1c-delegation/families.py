@@ -1,4 +1,4 @@
-"""The four H1c task families: multi-step work where planning, delegation and checks should pay.
+"""The four delegation task families: multi-step work where planning, delegation and checks should pay.
 
 Each family is a seeded generator `make(seed, held) -> Task`. A task is a scratch workspace
 (`files`), the prompt the agent gets, the reference workspace a correct solution leaves
