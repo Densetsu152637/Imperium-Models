@@ -53,6 +53,22 @@ bash models/emperor/scripts/check.sh    # Python (uv): ruff, pytest, CLI smoke t
 bash models/consul/scripts/check.sh
 ```
 
+A change that only edits documentation takes a fast path in CI. The `changes` job runs
+`.github/scripts/docs-only.sh` (on a pull request, the copy at the base revision, so a pull
+request cannot change its own classification). The model checks are skipped only when every
+changed file is an added or modified file on its allow-list (this `README.md`,
+`archive/README.md`, `experiments/**/*.md`, `models/*/docs/**/*.md`, `models/ncm/README.md` and
+`models/ncm/runtime/README.md`, which no build or test reads) and `checks.yml` passed on the base
+commit (the pull request's merge base, or the commit before a push). A base run that finished with
+any other result, cancellation aside, means every check runs. Only when no run on the base has
+finished, or every finished one was cancelled, do the checks of the pull request merged as the
+base, judged on its final head, decide instead. The Emperor and Consul READMEs are not on the
+list because their packages include them. The `CI gate` job accepts skipped checks only on the
+fast path and is the one check to require. Any other change or any error in the decision runs
+every check. `.github/scripts/docs-only-test.sh` tests the script and runs in the `changes` job.
+Before adding a path to the allow-list, check with `git grep` that nothing embeds, reads or
+packages it.
+
 To try the server with random weights (CPU):
 
 ```sh

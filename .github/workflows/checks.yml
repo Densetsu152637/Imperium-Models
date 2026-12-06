@@ -9,7 +9,59 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # The documentation fast path (.github/scripts/docs-only.sh): a change that touches only
+  # allow-listed documentation, on a base commit whose checks passed, skips the model checks.
+  # Anything undetermined runs them all.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.decide.outputs.docs_only }}
+      base_green: ${{ steps.decide.outputs.base_green }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The decision script's own tests, as changed by this pull request. A failure fails this
+      # job, which runs the full CI and fails the CI gate.
+      - name: Test the decision script
+        run: bash .github/scripts/docs-only-test.sh
+      - name: Documentation only, on a green base?
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          CI_WORKFLOW: checks.yml
+          GH_TOKEN: ${{ github.token }}
+        # On a pull request the base revision's script decides, so a pull request cannot change
+        # its own classification; a base without the script runs the full CI.
+        run: |
+          script=.github/scripts/docs-only.sh
+          if [ "$EVENT_NAME" = pull_request ]; then
+            dir="$(mktemp -d)"
+            if mb="$(git merge-base "$PR_BASE" "$PR_HEAD")" && git show "$mb:$script" > "$dir/docs-only.sh"; then
+              script="$dir/docs-only.sh"
+            else
+              echo "no $script at the base: full CI"
+              echo "docs_only=false" >> "$GITHUB_OUTPUT"
+              echo "base_green=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          bash "$script"
+
   checks:
+    needs: changes
+    # Runs unless the fast path applies; also runs when `changes` failed (empty outputs).
+    if: ${{ !cancelled() && (needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.base_green != 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -28,3 +80,38 @@ jobs:
       - name: Project checks
         shell: bash
         run: bash models/${{ matrix.model }}/scripts/check.sh
+
+  # The one check to require. Heavy jobs may be skipped only by the documentation fast path;
+  # any other skip, a failure or a cancellation fails the gate.
+  gate:
+    name: CI gate
+    if: always()
+    needs: [changes, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FAST_PATH: ${{ needs.changes.outputs.docs_only == 'true' && needs.changes.outputs.base_green == 'true' }}
+      HEAVY: checks=${{ needs.checks.result }}
+      ALWAYS: changes=${{ needs.changes.result }}
+    steps:
+      - name: Fail if any check failed
+        run: |
+          status=0
+          for job in $HEAVY; do
+            case "${job#*=}" in
+              success) ;;
+              skipped)
+                if [ "$FAST_PATH" != true ]; then
+                  echo "::error::${job%%=*} was skipped outside the documentation fast path"
+                  status=1
+                fi ;;
+              *) echo "::error::${job%%=*}: ${job#*=}"; status=1 ;;
+            esac
+          done
+          for job in $ALWAYS; do
+            if [ "${job#*=}" != success ]; then
+              echo "::error::${job%%=*}: ${job#*=}"
+              status=1
+            fi
+          done
+          exit "$status"
