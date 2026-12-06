@@ -9,7 +9,40 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # The documentation fast path (.github/scripts/docs-only.sh): a change that touches only
+  # allow-listed documentation, on a base commit whose checks passed, skips the model checks.
+  # Anything undetermined runs them all.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.decide.outputs.docs_only }}
+      base_green: ${{ steps.decide.outputs.base_green }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Documentation only, on a green base?
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          CI_WORKFLOW: checks.yml
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/docs-only.sh
+
   checks:
+    needs: changes
+    # Runs unless the fast path applies; also runs when `changes` failed (empty outputs).
+    if: ${{ !cancelled() && (needs.changes.outputs.docs_only != 'true' || needs.changes.outputs.base_green != 'true') }}
     strategy:
       fail-fast: false
       matrix:
