@@ -1,6 +1,6 @@
 # ncm-server
 
-An OpenAI-compatible HTTP server over the NCM and the token baseline (`ncm-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It is stage 8 of the NCM plan, started early: it works today with random weights and loads trained weights once they exist.
+An OpenAI-compatible HTTP server over the NCM and the token baseline (`ncm-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It works today with random weights and loads trained weights once they exist.
 
 ```bash
 # CPU (what CI builds)
@@ -42,7 +42,7 @@ One safetensors file, written by `ncm_model::weights::save_weights` and read by 
 
 ## Chat format
 
-Identical to `ncm-sft`'s `format.rs` (stage 3), which the models are fine-tuned on:
+Identical to `ncm-sft`'s `format.rs`, which the models are fine-tuned on:
 
 ```text
 <|im_start|>system
@@ -84,7 +84,7 @@ Tool definitions go in the system turn (one compact `{"name","description","para
 
 Every response has llama-server's `timings` object: `prompt_n`, `prompt_ms`, `prompt_per_second` (prompt processing) and `predicted_n`, `predicted_ms`, `predicted_per_second` (decoding), timed separately with a device sync, plus `cache_bytes`. Tokens are reference-tokenizer tokens (the NCM's `k` per pass are counted individually). `predicted_per_second` excludes the token baseline's first token, which comes out of the prompt pass. The streaming finish chunk carries `timings` and the usage chunk (with `include_usage`) repeats them.
 
-## Grammar-constrained tool calls (R2.4)
+## Grammar-constrained tool calls
 
 The hook is `constrain::Constraint`: `allows(token)` is asked for the candidates the sampler tries, best logit first, and `advance(token)` follows each choice; no vocabulary-sized mask is built. `ToolCallGuard` is on whenever a request has tools: free text is unconstrained, and after `<tool_call>` every token must keep the text a prefix of one JSON object (a byte-level parser, `JsonState`), `</tool_call>` is allowed only once the object is closed, and special tokens and long runs of whitespace outside the object are refused, so a tool call is always syntactically valid JSON. With constraints active sampling looks at the top 256 allowed candidates. TODO: schema enforcement (a `JsonState` that also tracks the tool name, required keys and value types from the request's `tools`), `tool_choice: "required"` and a named tool (force `<tool_call>` first), and `response_format`.
 

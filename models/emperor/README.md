@@ -1,5 +1,10 @@
 # Emperor
 
+> **Retired line.** Emperor is no longer a separate model. It is now a harness profile (the
+> root profile) running over Princeps, Imperium's one local model; see the
+> [top-level README](../../README.md). This project is the earlier Qwen3.5 LoRA pipeline, kept as
+> history, and its eval harness is shared with the other projects.
+
 Training, evaluation, and export for **Emperor**, an open-weight model built to be the root
 agent of an [Imperium](https://github.com/Densetsu152637/Imperium-AI) session on a 16 GB GPU:
 it plans, writes compact briefs, and delegates the work to hosted and local subagents through
