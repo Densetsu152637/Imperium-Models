@@ -1,4 +1,4 @@
-"""Runs H1c through Imperium's headless agent loop and checks each result.
+"""Runs the delegation set through Imperium's headless agent loop and checks each result.
 
 Each task:
 1. Its workspace is written into a fresh scratch folder.
@@ -8,10 +8,10 @@ Each task:
    skipped.
 
 **Sandbox only.** These tasks edit files and run tests, which plan mode refuses, so the agent
-must run in the R1 headless sandbox (the user's sandbox-only rule). The runner refuses to start
+must run in the headless sandbox. The runner refuses to start
 without both of these:
-- `--imperium-args`: the flags that put the run in the sandbox. Imperium Implementation is
-  building the sandbox and will give the exact flags.
+- `--imperium-args`: the flags that put the run in the sandbox, as Imperium's headless
+  sandbox defines them.
 - `--checker-sandbox`: a command prefix that runs the checker's test commands sandboxed. The
   multi-file-fix and refactor checks run the agent's code.
 

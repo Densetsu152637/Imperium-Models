@@ -1,4 +1,4 @@
-"""Command line for the evaluation harness (plan stage 2b).
+"""Command line for the evaluation harness.
 
 `--dry-run` replays every task with a scripted fake model that plays the task's reference
 turns, so it needs no model server and still emits every metric. Without it, the model behind an

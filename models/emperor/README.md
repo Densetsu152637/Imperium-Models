@@ -323,4 +323,4 @@ from the new commit and update `SOURCE`.
 
 ## Licence
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](../../LICENSE)

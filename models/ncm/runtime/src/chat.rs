@@ -1,7 +1,7 @@
 //! The NCM chat format: rendering conversations to the text the models were fine-tuned on, and
 //! parsing generated output back into reasoning, content and tool calls.
 //!
-//! The format is rendered by the shared `ncm_model::chat` (stage 3 defines it):
+//! The format is rendered by the shared `ncm_model::chat` (the fine-tuning format defines it):
 //!
 //! ```text
 //! <|im_start|>system
