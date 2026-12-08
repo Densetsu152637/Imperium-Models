@@ -18,7 +18,7 @@
 //! one would.
 
 use burn::module::{Module, Param};
-use burn::tensor::{Device, FloatDType, Int, Tensor};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 use ncm_model::hybrid::{HybridLm, TrainHooks, TrainPlan, TrainTargets, patch_average};
 use ncm_model::weights::load_weights;
 use ncm_model::{Config, NcmConfig};
@@ -95,6 +95,25 @@ impl HybridOut {
     pub fn sparse_logp(&self) -> Option<&Tensor<3>> {
         self.sparse.as_ref()
     }
+
+    /// The vocabulary the model embeds.
+    pub fn vocab(&self) -> usize {
+        self.lm.embedding().dims()[0]
+    }
+
+    /// With a block-subset mask (8j): `[B, N, 1]`, 1 at the positions of selected blocks.
+    pub fn selected_positions(&self) -> Option<Tensor<3>> {
+        let select = self.plan.select.as_ref()?;
+        let [b, n] = self.tokens.dims();
+        let l = self.lm.config().block;
+        let flags: Vec<f32> = (0..b * n)
+            .map(|i| {
+                let (row, t) = (i / n, i % n);
+                f32::from(u8::from(select[row * (n / l) + t / l]))
+            })
+            .collect();
+        Some(Tensor::from_data(TensorData::new(flags, [b, n, 1]), &self.tokens.device()))
+    }
 }
 
 fn ncm_config(cfg: &RunConfig) -> Result<NcmConfig> {
@@ -130,7 +149,7 @@ impl TrainKind for HybridKind {
         Ok(ncm_config(cfg)?.vocab_size)
     }
 
-    fn forward(model: &HybridTrain, batch: &Batch, _mask: Option<&BlockMask>) -> HybridOut {
+    fn forward(model: &HybridTrain, batch: &Batch, mask: Option<&BlockMask>) -> HybridOut {
         let lm = &model.lm;
         let h = lm.config().clone();
         let [b, n] = batch.input.dims();
@@ -138,10 +157,22 @@ impl TrainKind for HybridKind {
         let codes = lm.tokenizer().encode(tokens.clone().reshape([b * n / h.block, h.block]));
         let mut rng = Rng::from_state(hash2(0x9E37_79B9, batch.first_sequence));
         let mut plan = TrainPlan::sample(&h, codes.clone(), &mut || rng.uniform());
+        // The block-subset mask (8j) `[B, nb]`: the token decoder and its head run on the selected
+        // blocks only, through the hooked forward.
+        if let Some(mask) = mask {
+            let select =
+                mask.clone().into_data().convert::<bool>().try_to_vec::<bool>().expect("bools");
+            assert_eq!(select.len(), codes.dims()[0], "a mask entry per block");
+            plan = plan.with_select(select);
+        }
+        let vocab = lm.embedding().dims()[0];
         let mut sparse = None;
         let targets = match (batch.patch, &batch.sparse_ids) {
-            (1, None) => lm.forward_train_targets(tokens.clone(), codes.clone(), &plan),
-            // The patch phase (8e) and the sparse gather (8i) take the hooked forward.
+            (1, None) if plan.select.is_none() => {
+                lm.forward_train_targets(tokens.clone(), codes.clone(), &plan)
+            }
+            // The patch phase (8e), the sparse gather (8i) and the block subset (8j) take the
+            // hooked forward.
             (k, ids) => {
                 // A group must not straddle a block, or a block's states would carry the next
                 // block's first tokens.
@@ -158,7 +189,8 @@ impl TrainKind for HybridKind {
                 let average = move |x: Tensor<3>| patch_average(x, k);
                 let hooks = TrainHooks {
                     input_transform: (k > 1).then_some(&average as &dyn Fn(Tensor<3>) -> Tensor<3>),
-                    sparse_ids: ids.clone(),
+                    // Burn's gather does not check its indices: ids stay inside the vocabulary.
+                    sparse_ids: ids.as_ref().map(|t| t.clone().clamp(0, vocab as i32 - 1)),
                     ..TrainHooks::default()
                 };
                 let out = lm.forward_train_hooked(tokens.clone(), codes.clone(), &plan, &hooks);

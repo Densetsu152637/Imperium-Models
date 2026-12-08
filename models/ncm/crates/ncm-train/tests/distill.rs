@@ -228,7 +228,7 @@ fn the_sparse_kl_equals_the_dense_kl() {
         let q_t = Tensor::<3>::from_data(TensorData::new(q.clone(), [b, n, k]), &device);
         let hooks = TrainHooks { sparse_ids: Some(id_t), ..TrainHooks::default() };
         let out = lm.forward_train_hooked(toks.clone(), codes.clone(), &plan, &hooks);
-        let got = sparse_kl(out.sparse_logp.expect("gathered"), q_t).into_scalar::<f32>();
+        let got = sparse_kl(out.sparse_logp.expect("gathered"), q_t, None).into_scalar::<f32>();
         let want = dense_kl(&dense_host, &ids, &q, b * n, v, k);
         assert!((f64::from(got) - want).abs() < 1e-5, "{selection:?}: sparse {got}, dense {want}");
     }
@@ -278,9 +278,20 @@ fn cache_for(
     selection: Selection,
     sequences: u64,
 ) -> std::path::PathBuf {
+    cache_with(cfg, root, selection, sequences, 256)
+}
+
+/// [`cache_for`] with a teacher of `vocab` entries.
+fn cache_with(
+    cfg: &RunConfig,
+    root: &Path,
+    selection: Selection,
+    sequences: u64,
+    vocab: usize,
+) -> std::path::PathBuf {
     let device = ncm_train::trainer::base_device(cfg.float_dtype().unwrap());
     device.seed(11);
-    let tok = tiny_tok(8);
+    let tok = ncm_model::TokConfig { vocab_size: vocab, ..tiny_tok(8) };
     let teacher_path = root.join("teacher.safetensors");
     let model = TokenLm::new(&tok, &device);
     save_weights(&model, &Config::Tok(tok), &teacher_path).unwrap();
@@ -413,4 +424,102 @@ fn the_mode_is_registered_for_the_hybrid_only() {
     let modes = |name: &str| (kinds.iter().find(|k| k.name == name).unwrap().modes)();
     assert!(modes("hybrid").contains(&"distill"));
     assert!(!modes("tok").contains(&"distill"));
+}
+
+/// The cache is aligned with the student: the hybrid's token decoder at position i predicts
+/// token i from tokens before it, which is the teacher's distribution after `input[..i]` (the
+/// teacher's output at position i - 1). Position 0 has no context and carries no weight.
+#[test]
+fn the_cache_is_aligned_with_the_students_positions() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = run_config(dir.path(), "a", 1 << 30);
+    let cache = cache_for(&cfg, dir.path(), Selection::TopK, 3);
+    let device = ncm_train::trainer::base_device(cfg.float_dtype().unwrap());
+    let (teacher, _) =
+        load_teacher(&dir.path().join("teacher.safetensors"), &device, cfg.float_dtype().unwrap())
+            .unwrap();
+    let corpus = Corpus::open(&cfg.data).unwrap();
+    let rows = corpus.read_train(cfg.seed, 0, 3).unwrap();
+    let mut reader = CacheReader::open(&cache).unwrap();
+    for (s, row) in rows.iter().enumerate() {
+        let rec = reader.read(s as u64).unwrap();
+        let k = reader.header().k;
+        assert!(rec.weights[..k].iter().all(|&w| w == 0.0), "position 0 carries no weight");
+        for i in 1..12 {
+            // The teacher run on input[..i]: its last position predicts token i.
+            let prefix: Vec<i32> = row[..i].iter().map(|&t| t as i32).collect();
+            let prefix = Tensor::<2, Int>::from_data(TensorData::new(prefix, [1, i]), &device);
+            let logits = teacher.forward(prefix, None);
+            let last = logits.narrow(1, i - 1, 1).reshape([1, 256]);
+            let argmax = last.argmax(1).into_data().convert::<i32>().try_into_vec::<i32>().unwrap();
+            assert_eq!(i32::from(rec.ids[i * k]), argmax[0], "sequence {s}, position {i}");
+            // The top-1 entry is the heaviest.
+            let top = rec.weights[i * k..(i + 1) * k].iter().cloned().fold(0.0f32, f32::max);
+            assert_eq!(rec.weights[i * k], top);
+        }
+        // Where the student's distribution is the cached one, the KL is zero.
+        let q = Tensor::<3>::from_data(TensorData::new(rec.weights.clone(), [1, SEQ, k]), &device);
+        let logp = q.clone().clamp_min(1e-30).log();
+        assert!(sparse_kl(logp, q, None).into_scalar::<f32>().abs() < 1e-6);
+    }
+}
+
+/// With a selection mask only the selected positions count, and the mean is over them.
+#[test]
+fn the_selected_positions_average_only_themselves() {
+    let device = Device::flex();
+    let (b, n, k) = (2usize, 6usize, 3usize);
+    let logp = Tensor::<3>::random([b, n, k], Distribution::Normal(-2.0, 0.5), &device);
+    let q = log_softmax(Tensor::<3>::random([b, n, k], Distribution::Normal(0.0, 1.0), &device), 2)
+        .exp();
+    let flags: Vec<f32> = (0..b * n).map(|i| f32::from(u8::from(i % 3 == 0))).collect();
+    let sel = Tensor::<3>::from_data(TensorData::new(flags.clone(), [b, n, 1]), &device);
+    let got = sparse_kl(logp.clone(), q.clone(), Some(sel)).into_scalar::<f32>();
+    let (lp, qq): (Vec<f32>, Vec<f32>) = (
+        logp.into_data().convert::<f32>().try_into_vec().unwrap(),
+        q.into_data().convert::<f32>().try_into_vec().unwrap(),
+    );
+    let (mut sum, mut count) = (0.0f64, 0.0f64);
+    for (p, f) in flags.iter().enumerate() {
+        if *f > 0.0 {
+            count += 1.0;
+            for j in 0..k {
+                let (qv, lv) = (f64::from(qq[p * k + j]), f64::from(lp[p * k + j]));
+                sum += qv * (qv.ln() - lv);
+            }
+        }
+    }
+    assert!((f64::from(got) - sum / count).abs() < 1e-5);
+}
+
+/// A cache from a teacher of another vocabulary stops the run (its ids may be out of range for
+/// the student; the forward clamps them so the gather stays in bounds, and the mode refuses).
+#[test]
+fn a_cache_of_another_vocabulary_is_refused() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = run_config(dir.path(), "v", 1 << 30);
+    let cache = cache_with(&cfg, dir.path(), Selection::TopK, 4, 300);
+    let device = ncm_train::trainer::base_device(cfg.float_dtype().unwrap());
+    let model = HybridKind::build(&cfg, &device).unwrap();
+    let rows = Corpus::open(&cfg.data).unwrap().read_train(cfg.seed, 0, 2).unwrap();
+    let batch = Batch::from_windows(&rows, &device, 0, 0);
+    let mut mode = DistillMode::open(&cache, 1.0).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut rng = Rng::new(0);
+        let mut cx = ModeCx { step: 0, progress: 0.0, tokens: 0, rng: &mut rng, device: &device };
+        let batch = TrainMode::<HybridKind>::transform_inputs(&mut mode, &mut cx, batch);
+        let out = HybridKind::forward(&model, &batch, None);
+        TrainMode::<HybridKind>::extra_loss(&mut mode, &mut cx, &out, &batch)
+    }));
+    let message = result.err().map(|e| {
+        e.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+    });
+    assert!(
+        message.flatten().is_some_and(|m| m.contains("vocabulary")),
+        "the forward must survive and the mode must name the vocabulary"
+    );
 }

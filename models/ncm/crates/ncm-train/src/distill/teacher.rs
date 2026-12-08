@@ -155,6 +155,15 @@ pub fn build_cache(job: &CacheJob<'_>, device: &Device, out: &Path) -> Result<Ca
                 ids.extend(i);
                 weights.extend(w);
             }
+            // The teacher's output at position t is the distribution of token t + 1; the
+            // student's token decoder at position t predicts token t (it reads token t - 1). So
+            // the student's position t takes the teacher's position t - 1, and position 0 (no
+            // teacher context) carries k zero-weight entries.
+            let k = job.k;
+            ids.splice(0..0, std::iter::repeat_n(0u16, k));
+            weights.splice(0..0, std::iter::repeat_n(0.0f32, k));
+            ids.truncate(positions * k);
+            weights.truncate(positions * k);
             let input: Vec<i32> = window[..job.seq].iter().map(|&t| t as i32).collect();
             writer.push(&Record { fingerprint: fingerprint(&input), ids, weights })?;
         }

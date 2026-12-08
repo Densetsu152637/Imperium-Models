@@ -4,6 +4,7 @@
 //! later kinds add their own).
 
 pub mod patch;
+pub mod select;
 
 use crate::kinds::fallback::FallbackKind;
 use crate::kinds::hybrid::HybridKind;
@@ -22,4 +23,5 @@ pub fn register_fallback(_reg: &mut ModeRegistry<FallbackKind>) {}
 pub fn register_hybrid(reg: &mut ModeRegistry<HybridKind>) {
     reg.register("patch", patch::ctor::<HybridKind>);
     reg.register("distill", crate::distill::mode::ctor);
+    reg.register("select", select::ctor);
 }

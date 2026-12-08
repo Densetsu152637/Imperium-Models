@@ -59,14 +59,25 @@ pub fn ctor(params: &toml::Table) -> Result<Box<dyn TrainMode<HybridKind>>> {
 
 /// `mean over positions of Σ_k q_k (ln q_k - logp_k)` for the student's log-probabilities
 /// `logp` `[B, N, k]` at the cached ids and the cached distribution `q` `[B, N, k]` (zero
-/// weights, the padding of repeated draws, contribute nothing). The KL of `q` against the
-/// student's distribution, whose other tokens carry `q = 0`.
-pub fn sparse_kl(logp: Tensor<3>, q: Tensor<3>) -> Tensor<1> {
+/// weights, the padding of repeated draws and of position 0, contribute nothing). The KL of `q`
+/// against the student's distribution, whose other tokens carry `q = 0`. With `selected`
+/// (`[B, N, 1]`, 1 at the positions the student trains on, 8j) only those positions count and
+/// the mean is over them.
+///
+/// The `q ln q` term is constant in the student; for `sampled` entries it is the empirical
+/// entropy of the draws, so the logged KL of a sampled cache is shifted by it (the gradient is
+/// not).
+pub fn sparse_kl(logp: Tensor<3>, q: Tensor<3>, selected: Option<Tensor<3>>) -> Tensor<1> {
     let logp = logp.cast(FloatDType::F32);
     let q = q.cast(FloatDType::F32);
-    let term = q.clone() * (q.clamp_min(1e-30).log() - logp);
+    let mut term = q.clone() * (q.clamp_min(1e-30).log() - logp);
     let [b, n, _] = term.dims();
-    term.sum().div_scalar((b * n) as f32)
+    let mut count = (b * n) as f32;
+    if let Some(sel) = selected {
+        count = sel.clone().sum().into_scalar::<f32>().max(1.0);
+        term = term * sel;
+    }
+    term.sum().div_scalar(count)
 }
 
 impl TrainMode<HybridKind> for DistillMode {
@@ -114,8 +125,14 @@ impl TrainMode<HybridKind> for DistillMode {
         _batch: &Batch,
     ) -> Option<Tensor<1>> {
         let q = self.pending.take().expect("transform_inputs ran before the forward pass");
+        let vocab = self.reader.header().vocab;
+        assert!(
+            out.vocab() == vocab,
+            "distill: the cache's teacher has a vocabulary of {vocab}, the model's is {}",
+            out.vocab()
+        );
         let logp = out.sparse_logp().expect("the forward pass gathered the cached ids");
-        Some(sparse_kl(logp.clone(), q) * self.weight)
+        Some(sparse_kl(logp.clone(), q, out.selected_positions()) * self.weight)
     }
 
     fn step_fields(&self) -> Option<Value> {

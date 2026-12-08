@@ -303,3 +303,47 @@ The `*_cuda` test files serialise their tests with a mutex, so one test binary n
 jobs in flight. The tokenizer pilot's smoke test runs about 1.5M tokens at 4 sequences of 512;
 the 10M-token acceptance run (with the 90% token-accuracy check) is `#[ignore]` and runs with
 `-- --ignored`.
+
+## Block-selective supervision (`select` mode, arm 8j)
+
+`[mode] name = "select"` on the hybrid kind (best with `[hybrid] block_ar = true`). Each
+micro-batch the mode returns a `[b, seq / block]` block mask through `TrainMode::block_mask`; the
+hybrid kind turns it into `TrainPlan::select`, so the token decoder, its memory attention and
+the head run on the selected blocks and the token loss averages over them. The encoder, the
+backbone and (without block-AR) the generator still run on every block. Code:
+`src/modes/select.rs`; the kind change is the mask branch of `HybridKind::forward`.
+
+```toml
+[mode]
+name = "select"
+[mode.params]
+fraction = 0.6          # f in (0, 1]; 1 selects every block
+strategy = "stats"      # random | stats | reference
+block = 32              # tokens per block
+seed = 0
+# reference only: a token-baseline weight file (save_weights, config in the header)
+# reference_weights = "runs/tok-20m/best/reference.safetensors"
+# reference_dtype = "bf16"   # or f32
+# prefer = "surprising"      # or predictable
+```
+
+- `random`: a hash of (seed, first sequence, block index): the arm's control.
+- `stats`: CPU only. A block seen before (in the micro-batch or among the last 4,096 blocks) is a
+  duplicate and ranks last; the rest rank by mean bigram surprisal under running unigram and
+  hashed-bigram counts (scored before the block's own counts are added), highest first.
+- `reference`: a reference token model scores each block's mean cross-entropy on a plain
+  (`valid()`) copy loaded lazily on the first batch, one sequence at a time, one host read per
+  micro-batch; the highest-loss blocks are kept (`prefer = "predictable"` flips it). Keep the
+  reference on bf16 to leave memory for training.
+
+The count per micro-batch carries its rounding: after `seen` blocks exactly `round(f * seen)` are
+selected (at least one per micro-batch), so the run's share is within one block of f. Every draw is
+a pure function of the batch and the mode's state, which is checkpointed (counts, recent hashes,
+the carry), so a resume selects what an uninterrupted run would. The logged `step` lines carry
+`select_fraction`, the share selected so far. Evaluate on all tokens (the eval module does: it
+never applies a mask).
+
+Tests: `cargo test -p ncm-train --test select` (f = 1 selects all, determinism per seed, the share
+within 1%, duplicates last, state restore, the reference strategy, the kind's masked loss, a
+registry run) and, on the GPU, `--features cuda,train --test select_cuda` (20 block-AR steps at
+f = 0.6).
