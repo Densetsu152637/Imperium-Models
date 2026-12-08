@@ -1343,3 +1343,48 @@ pub fn rope_tables_match(device: &Device, tol: f32) {
         assert_close(&what, &values(got), &values(want.clone()), &values(want), tol);
     }
 }
+
+/// Rows with nothing to pick (all NaN, all -inf) name a valid index from every sampler path
+/// (plain, top-k, top-p), never the kernel's internal sentinel that a later gather would index.
+pub fn sampler_degenerate_rows_stay_in_range(device: &Device) {
+    use ncm_model::sample::{SampleParams, sample};
+    let v = 300usize;
+    let mut data = vec![0.0f32; 3 * v];
+    data[..v].fill(f32::NAN);
+    data[v..2 * v].fill(f32::NEG_INFINITY);
+    data[2 * v + 17] = 5.0;
+    let x = Tensor::<2>::from_data(TensorData::new(data, [3, v]), device);
+    let params = SampleParams::new(device);
+    for (top_k, top_p) in [(0, 1.0), (5, 1.0), (0, 0.5), (40, 0.9)] {
+        params.set(SampleSettings { temperature: 1.0, top_k, top_p, seed: 5, counter: 0 });
+        let drawn = ints(sample(x.clone(), &params, 0));
+        assert!(
+            drawn.iter().all(|&i| (0..v as i64).contains(&i)),
+            "top_k {top_k} top_p {top_p}: {drawn:?}"
+        );
+    }
+}
+
+/// Stray codes (negative, past the book) in the level-tail kernel read a valid entry (entry 0)
+/// instead of addressing outside the codebook: the output equals that of all-zero codes.
+pub fn level_tail_clamps_stray_codes(device: &Device) {
+    let cfg = ncm_model::tiny_hybrid(ncm_model::tiny_v2(2, 2, 4));
+    let h = cfg.hybrid.clone().expect("hybrid");
+    device.seed(6);
+    let tok = ncm_model::hybrid::BlockTokenizer::new(
+        &h,
+        cfg.vocab_size,
+        cfg.local_dim,
+        cfg.norm_eps,
+        device,
+    );
+    let r = tok.resampler(device);
+    let n = h.levels[0];
+    let codes =
+        |v: i32| Tensor::<2, Int>::from_data(TensorData::new(vec![v; 2 * n], [2, n]), device);
+    let want = values(tok.add_contribution(0, codes(0), &r, None));
+    for stray in [-1, h.codebook as i32, 1_000_000, i32::MIN] {
+        let got = values(tok.add_contribution(0, codes(stray), &r, None));
+        assert_eq!(got, want, "stray code {stray}");
+    }
+}

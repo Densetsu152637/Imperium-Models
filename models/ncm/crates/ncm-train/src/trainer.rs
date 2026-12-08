@@ -352,7 +352,7 @@ impl<K: TrainKind> Trainer<K> {
     /// step's host time is just its enqueue until the device queue backs up.
     fn flush(&mut self, clock: &dyn Clock) -> Result<()> {
         if self.unsynced > 0 {
-            self.guard.end_step(self.state.step, true, &self.device)?;
+            self.guard.flush(self.state.step, &self.device)?;
             self.settle(clock);
         }
         if let Some(l) = self.pending_loss.take() {

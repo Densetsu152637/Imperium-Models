@@ -3,6 +3,10 @@
 //! restores its state exactly (weights, optimiser, codebook EMA state perturbed so a lost state
 //! shows) and tracks the uninterrupted runs within their own run-to-run spread (see the test).
 //!
+//! The run-to-run noise band the resume check compares against comes from one A/B pair of
+//! uninterrupted runs, so it is a single measurement, not a distribution: the 2x factor and the
+//! 1e-3 relative floor are what absorb that.
+//!
 //! `cargo test -p ncm-train --features cuda,train --test kinds_cuda`
 //!
 //! Uses the stage 2 shards at `NCM_TOKENS_DIR` (default: the Imperium-Models checkout's

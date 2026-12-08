@@ -211,3 +211,15 @@ fn rope_tables_match_reference_bf16() {
     let (device, _lock) = setup(DTYPE);
     rope_tables_match(&device, TOL);
 }
+
+#[test]
+fn sampler_degenerate_rows_stay_in_range_bf16() {
+    let (device, _lock) = setup(DTYPE);
+    sampler_degenerate_rows_stay_in_range(&device);
+}
+
+#[test]
+fn level_tail_clamps_stray_codes_bf16() {
+    let (device, _lock) = setup(DTYPE);
+    level_tail_clamps_stray_codes(&device);
+}

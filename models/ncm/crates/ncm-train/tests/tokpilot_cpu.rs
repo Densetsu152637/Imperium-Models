@@ -107,3 +107,54 @@ fn step_time_stays_flat_over_a_long_run() {
         }
     }
 }
+
+/// The EMA swaps the codebooks every step, but each codebook parameter keeps its id: the
+/// optimiser's state is keyed by id, so a fresh id per step would add a state entry per step
+/// (VRAM growing with the step count). Over several steps the ids are unchanged and the
+/// optimiser holds a constant number of state tensors.
+#[test]
+fn codebook_param_ids_survive_the_ema_swap_and_optimiser_state_stays_constant() {
+    use burn::module::{Module, ModuleVisitor, Param};
+    use burn::optim::{AdamWConfig, GradientsParams};
+    use burn::tensor::{Int, Tensor, TensorData};
+    use ncm_model::hybrid::{Ema, tokenizer_loss};
+    use ncm_train::tokpilot::PilotModel;
+
+    struct Ids(Vec<String>);
+    impl ModuleVisitor for Ids {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.0.push(format!("{:?}", param.id));
+        }
+    }
+    let ids = |m: &PilotModel| {
+        let mut v = Ids(Vec::new());
+        m.visit(&mut v);
+        v.0
+    };
+
+    let arch = tiny_hybrid(tiny_v2(2, 2, 4));
+    let h = arch.hybrid.clone().unwrap();
+    let device = ncm_model::hybrid::train::training_device(&Device::flex(), false);
+    device.seed(3);
+    let mut model = PilotModel::new(&arch, &device);
+    let mut ema = Ema::new(model.tokenizer(), h.ema_decay);
+    let mut optim = AdamWConfig::new().init();
+    let before = ids(&model);
+    let mut counts = Vec::new();
+    for step in 0..4u32 {
+        let data: Vec<i32> = (0..4 * h.block)
+            .map(|i| ((i as u32 * 7 + step * 5) % arch.vocab_size as u32) as i32)
+            .collect();
+        let tokens = Tensor::<2, Int>::from_data(TensorData::new(data, [4, h.block]), &device);
+        let out = model.tokenizer().forward_train(tokens.clone(), None, model.embedding());
+        let loss = tokenizer_loss(&out, tokens);
+        let grads = GradientsParams::from_grads(loss.backward(), &model);
+        model = optim.step(1e-3, model, grads);
+        ema.update(&out.quantised);
+        model = model.map_tokenizer(|t| t.with_codebooks(&ema));
+        assert_eq!(ids(&model), before, "ids unchanged after step {step}");
+        counts.push(optim.to_record().len());
+    }
+    assert!(counts[0] > 0);
+    assert!(counts.iter().all(|&c| c == counts[0]), "optimiser state grew: {counts:?}");
+}

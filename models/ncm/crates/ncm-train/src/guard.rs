@@ -5,7 +5,9 @@
 //!
 //! The checks must not stall the GPU, so none of them reads a device value per step. The loss and
 //! code checks accumulate two flags on the device ([`Guard::record_loss`],
-//! [`Guard::record_codes`]); every `NCM_CHECK_EVERY` steps ([`Guard::end_step`]) the flags are read
+//! [`Guard::record_codes`], used by the tokenizer pilot; the hybrid kind instead range-checks the
+//! codes `TrainPlan::sample` already reads to the host each step and reports them here, and
+//! that path syncs once per step by itself); every `NCM_CHECK_EVERY` steps ([`Guard::end_step`]) the flags are read
 //! (one small sync), the window's wall time is compared with the step limit and the VRAM pool
 //! with its cap. A bad value is therefore caught at most that many steps late, which is early
 //! enough: the codes check guards the next step's indexing only on a run that has already
@@ -219,6 +221,26 @@ impl Guard {
         self.since_check += 1;
         if !force && self.since_check < self.cfg.check_every {
             return Ok(false);
+        }
+        self.check(step, device)
+    }
+
+    /// Closes the open window without a new step: for a caller about to read device state
+    /// (an evaluation, a checkpoint, the end of the run). A no-op when no step is open.
+    pub fn flush(&mut self, step: u64, device: &Device) -> Result<bool> {
+        if self.since_check == 0 {
+            return Ok(false);
+        }
+        self.check(step, device)
+    }
+
+    fn check(&mut self, step: u64, device: &Device) -> Result<bool> {
+        // Codes the hybrid's training draws found outside their codebook (already on the host
+        // there, so this costs nothing).
+        if ncm_model::hybrid::take_stray_codes() {
+            return Err(guard_err(format!(
+                "the hybrid's training draws saw codes outside their codebook by step {step}                  (non-finite activations leave the nearest-entry search no valid answer)"
+            )));
         }
         let flags = match self.flags.take() {
             Some(f) => f.into_data().convert::<f32>().try_to_vec::<f32>().unwrap_or_default(),

@@ -180,7 +180,7 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         }
         if cfg.log.eval_every > 0 && step.is_multiple_of(cfg.log.eval_every) {
             if unsynced > 0 {
-                guard.end_step(step, true, &device)?;
+                guard.flush(step, &device)?;
                 seconds += clock.now() - window_t0;
                 unsynced = 0;
             }
@@ -201,7 +201,7 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
     }
 
     if unsynced > 0 {
-        guard.end_step(step, true, &device)?;
+        guard.flush(step, &device)?;
         seconds += clock.now() - window_t0;
     }
     let mut slices = BTreeMap::new();

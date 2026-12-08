@@ -201,6 +201,14 @@ impl HybridParts {
     }
 }
 
+static STRAY_CODES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`TrainPlan::sample`] has seen a code outside its codebook since the last call;
+/// clears the flag. The training guard turns it into an error.
+pub fn take_stray_codes() -> bool {
+    STRAY_CODES.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Random draws of one training batch: per block (row-major `[B][nb]`) the known-prefix
 /// length and whether the token decoder trains without ẑ, and the corrupted conditioning codes
 /// `[B * nb, Σℓ]`.
@@ -243,6 +251,16 @@ impl TrainPlan {
             codes.into_data().convert::<i64>().try_to_vec::<i64>().expect("int codes");
         let depth = h.depth();
         let entries = h.codebook as i64;
+        // The codes are on the host here already, so range-checking them is free: a code outside
+        // the codebook (a NaN-driven nearest-entry search) sets the process-wide flag the
+        // trainer's guard reads ([`take_stray_codes`]) and is clamped so the kernels that index
+        // with it stay in bounds meanwhile.
+        if values.iter().any(|&c| c < 0 || c >= entries) {
+            STRAY_CODES.store(true, std::sync::atomic::Ordering::SeqCst);
+            for c in &mut values {
+                *c = (*c).clamp(0, entries - 1);
+            }
+        }
         for row in 0..n {
             for k in 0..depth {
                 let t = if depth > 1 { k as f64 / (depth - 1) as f64 } else { 0.0 };

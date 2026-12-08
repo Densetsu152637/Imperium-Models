@@ -1088,3 +1088,29 @@ fn ema_scatter_update_matches_the_one_hot_form() {
     let want = sums / smoothed.reshape([entries, 1]);
     assert_close(&values(ema.codebook(0)), &values(want), 1e-5, 1e-4);
 }
+
+/// `TrainPlan::sample` range-checks the codes it already reads to the host: a stray code sets
+/// the flag the trainer's guard reads and is clamped into the codebook; valid codes leave the
+/// flag alone.
+#[test]
+fn train_plan_flags_and_clamps_stray_codes() {
+    use ncm_model::hybrid::{TrainPlan, take_stray_codes};
+    let _serial = serial();
+    let device = device();
+    let (_, h) = tiny_cfg();
+    let per = h.codes_per_block();
+    let _ = take_stray_codes();
+    let good = Tensor::<2, Int>::from_data(TensorData::new(vec![1i32; 2 * per], [2, per]), &device);
+    let mut never = || 1.0;
+    let plan = TrainPlan::sample(&h, good, &mut never);
+    assert_eq!(plan.cond_codes.dims(), [2, per]);
+    assert!(!take_stray_codes());
+    let mut codes = vec![1i32; 2 * per];
+    codes[0] = -3;
+    codes[per + 1] = h.codebook as i32 + 40;
+    let bad = Tensor::<2, Int>::from_data(TensorData::new(codes, [2, per]), &device);
+    let plan = TrainPlan::sample(&h, bad, &mut never);
+    assert!(take_stray_codes());
+    assert!(!take_stray_codes(), "taking clears the flag");
+    assert!(ints(plan.cond_codes).iter().all(|&c| (0..h.codebook as i64).contains(&c)));
+}

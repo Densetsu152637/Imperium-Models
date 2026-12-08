@@ -386,6 +386,9 @@ mod kernel {
             for p in 0..PLANES {
                 pick = u32::min(pick, ids[p]);
             }
+            // A row with nothing to pick (all -inf or NaN) leaves the sentinel: name index 0
+            // instead, which is always in range for the gather that consumes it.
+            let pick = select(pick == u32::new(0x7FFF_FFFF), u32::new(0), pick);
             out[row] = i32::cast_from(pick);
         }
     }

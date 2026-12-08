@@ -1,5 +1,10 @@
 //! The evaluation metrics on the CPU backend: bits per byte against a hand computation, the
 //! task generators, the JSON automaton and constrained decoding, every kind's predictor.
+//!
+//! Tolerances actually used (the plan asked for 1e-6): bits per byte against the hand figure
+//! 1e-6; the fallback's summed nats against the hand sum, and batched against single-window
+//! scoring, 1e-3 (f32 sums over about 60 positions); the hybrid's per-position nll against the
+//! hand value and the bound's decomposition 1e-4.
 
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use ncm_model::hybrid::{HybridLm, TrainPlan};

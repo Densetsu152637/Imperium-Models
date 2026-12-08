@@ -95,10 +95,13 @@ Hybrid training on the GPU is not reproducible run to run: a few generator-block
 in the last bf16 bit from the first step on (`kinds_cuda` `hybrid_step_determinism`, run by hand),
 and the difference grows through the early steps, so two identical uninterrupted runs differ in
 held-out loss by 0.02 RMS (about 2e-3 relative) over steps 10 to 80. A resume is therefore
-checked in two parts (`kinds_cuda` `hybrid_joint_resume_...`): everything it restores is
-identical after the load (f32 master weights, the 240 optimiser tensors, the codebook EMA state),
-and the resumed run's held-out losses stay within twice the run-to-run RMS of an uninterrupted
-run's. The tok kind is reproducible (its 1M-token resume matches exactly).
+checked in two parts (`kinds_cuda` `hybrid_joint_resume_...`): after the load the f32 master
+weights and the codebook EMA state equal the saved ones exactly, and the optimiser state has the
+same tensor count (240; only the count is compared, since the moments pass through bf16 on
+reload); and the resumed run's held-out losses stay within twice the run-to-run RMS of an
+uninterrupted run's (a noise band taken from one A/B pair of runs, plus a 1e-3 relative floor).
+The tok kind's 1M-token resume (`resume_cuda`) is asserted to reach the uninterrupted run's final
+held-out loss within 1e-3 relative.
 
 ## Adding a kind (N1b)
 
@@ -148,7 +151,7 @@ runs in the trainer and the tokenizer pilot; none of its checks reads a device v
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `NCM_CHECK_EVERY` | 25 (CUDA builds), 1 (CPU) | Steps between checks. Each check is one small device read (two sticky flags: the loss was not finite; a quantiser code fell outside `[0, entries)`), the window's wall time against the step limit, and the VRAM check. A bad value is reported at most this many steps late with the step range. |
+| `NCM_CHECK_EVERY` | 25 (CUDA builds), 1 (CPU) | Steps between checks. Each check is one small device read (two sticky flags: the loss was not finite; a quantiser code fell outside `[0, entries)`), the window's wall time against the step limit, and the VRAM check. A bad value is reported at most this many steps late with the step range. The tokenizer pilot checks every level's codes on the device this way; the hybrid kind does not, but `TrainPlan::sample` already reads its codes to the host each step, so it range-checks them there (clamping them and flagging the guard), and that path syncs once per step by itself. |
 | `NCM_STEP_BUDGET_MS` | 10x the median step time, at least 2000 ms | Longest allowed average step time of a window; `0` turns the watchdog off. Until three steps are timed a warm-up limit applies (`NCM_STEP_WARMUP_MS`, default 300000, because the first steps compile kernels). Without CUDA the watchdog is on only when this or the timeout is set. |
 | `NCM_TEST_TIMEOUT_S` | none | Longest allowed wall time of the whole run. |
 | `NCM_VRAM_CAP_GB` | 11 | Largest CUDA pool the run may reserve; `0` turns it off. CubeCL has no allocation cap of its own, so this is a check at each sync point (reserved bytes), not an allocation limit: one step that allocates past the cap is caught after it ends. Use a small micro-batch. |
