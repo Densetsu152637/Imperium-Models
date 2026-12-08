@@ -1409,6 +1409,21 @@ impl HybridLm {
     }
 }
 
+/// The patch-level input of the local encoder (8e) for [`TrainHooks::input_transform`]: every
+/// group of `k` consecutive embeddings `[B, N, d]` replaced by its mean (the same value at each
+/// of the group's `k` positions), so the encoder keeps one position per token and the backbone
+/// one per block. `N` must be a multiple of `k`; groups then never straddle a block when `k`
+/// divides the block length. `k = 1` is the identity.
+pub fn patch_average(x: Tensor<3>, k: usize) -> Tensor<3> {
+    if k == 1 {
+        return x;
+    }
+    let [b, n, d] = x.dims();
+    assert!(n.is_multiple_of(k), "{n} positions are not groups of {k}");
+    let mean = x.reshape([b, n / k, k, d]).mean_dim(2);
+    mean.expand([b, n / k, k, d]).reshape([b, n, d])
+}
+
 /// `logsumexp` over the last dimension of `logits` `[B, N, V]` `[B, N]`, with the exponentials
 /// taken over chunks of `chunk` vocabulary entries (the maximum, detached, is shared) so only
 /// `[B, N, chunk]` temporaries exist beyond the logits.

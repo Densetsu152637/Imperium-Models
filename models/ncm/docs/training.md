@@ -121,6 +121,37 @@ micro-batch `transform_inputs`, `block_mask`, the kind's forward, the kind's los
 `loss_override`, plus `extra_loss`). `state`/`restore` carry mode state through checkpoints.
 `none` runs no mode; `noop` runs a mode with no overrides.
 
+The loss override is asked first: a mode that changes the shape of the forward's output (patches)
+returns the loss itself, and the kind's own loss is not computed. `Batch::patch` (tokens per input
+patch, 1 = token level) is how a mode tells the kind's forward which input path to take, and
+`step_fields` adds fields to the logged `step` lines.
+
+## Patch mode (N5, arm 8e)
+
+`[mode] name = "patch"`, `[mode.params] k = 4, share = 0.6667` (kinds `tok` and `hybrid`; the
+block-AR hybrid is `hybrid` with `[hybrid] block_ar = true`). For the first `share` of the budget
+every `k` consecutive token embeddings are averaged into one input position; then training goes
+on at token level with the same weights, the optimiser reset and the schedule restarted
+(`PhaseAction::RESET_BOTH`, logged as a `phase` event). `k = 1` has no patch phase.
+
+- **Token baseline.** `TokenLm::forward_patched` embeds, averages groups of `k` and runs the
+  stack on `T / k` positions. Patch p is scored against the `k` tokens of patch p + 1 with one
+  distribution (`next_patch_loss`): the mean of the `k` cross-entropies, a per-token figure
+  comparable to the token-level loss; patches without a complete next patch are not scored; `k = 1`
+  is `next_token_loss` exactly.
+- **Hybrid.** The averaging enters at the local encoder's input through the training forward's
+  input hook (`TrainHooks::input_transform`, `patch_average`): each group is replaced by its mean at
+  all `k` of its positions, so the encoder keeps one position per token and the backbone one per
+  block. The loss is the kind's own (the token decoder predicts the block's tokens). `k` must divide
+  the block length. One known leak: inside the generator's known prefix a group that straddles the
+  prefix boundary shows the encoder the group's later tokens; the effect is confined to the patch
+  phase and to the generator's input.
+- **Metrics.** `step` lines carry `phase` (`patch` or `token`), `patch_k` and `tok_s`: the patch
+  phase's tokens per second are the lines with `phase = "patch"`. Evaluation always runs at token
+  level.
+- **Resume.** The mode's state `{switched}` is in the checkpoint; a run resumed after the switch
+  does not switch again.
+
 ## Checkpoints
 
 `out_dir/last` (every `log.ckpt_every` steps and at every stop) and `out_dir/best` (on

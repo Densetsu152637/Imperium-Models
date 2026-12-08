@@ -83,6 +83,22 @@ impl TokenLm {
         self.stack.forward(self.emb.forward(tokens), caches)
     }
 
+    /// Patch inputs `[B, T / k, d]`: each `k` consecutive token embeddings averaged into one
+    /// position (a trailing partial patch is dropped). `k = 1` is the plain embeddings.
+    pub fn patched_embeddings(&self, tokens: Tensor<2, Int>, k: usize) -> Tensor<3> {
+        let [b, t] = tokens.dims();
+        let (p, d) = (t / k, self.emb.weight.dims()[1]);
+        let x = self.emb.forward(tokens.narrow(1, 0, p * k));
+        if k == 1 { x } else { x.reshape([b, p, k, d]).mean_dim(2).reshape([b, p, d]) }
+    }
+
+    /// Logits `[B, T / k, V]` of the patch-level forward (8e): patch p, the average of tokens
+    /// `pk..(p + 1)k`, gives one distribution over the vocabulary, scored against the next
+    /// patch's `k` tokens. `k = 1` equals [`Self::forward`] without caches.
+    pub fn forward_patched(&self, tokens: Tensor<2, Int>, k: usize) -> Tensor<3> {
+        self.logits(self.stack.forward(self.patched_embeddings(tokens, k), None))
+    }
+
     /// Logits `[B, T, V]`; position t predicts token t + 1.
     pub fn forward(&self, tokens: Tensor<2, Int>, caches: Option<&mut [LayerCache]>) -> Tensor<3> {
         self.logits(self.hidden(tokens, caches))
@@ -531,6 +547,36 @@ pub fn tok_cache_bytes(
     batch: usize,
 ) -> usize {
     tok_spec(cfg).cache_bytes(max_tokens, itemsize, index_itemsize, batch)
+}
+
+/// The next-patch loss (8e): `logits` `[B, P, V]` of a patch-level forward over `input` `[B, n]`
+/// (patches of `k` tokens), `target` `[B, n]` the input shifted by one. Patch p is scored against
+/// the `k` tokens of patch p + 1 (tokens `(p + 1)k..(p + 2)k` of the stream), each with the
+/// same distribution: the mean of `k` cross-entropies, so a per-token figure comparable to the
+/// token-level loss; `k = 1` is [`next_token_loss`]. Patches without a complete next patch (the
+/// last ones) are not scored.
+pub fn next_patch_loss(
+    logits: Tensor<3>,
+    input: Tensor<2, Int>,
+    target: Tensor<2, Int>,
+    k: usize,
+) -> Tensor<1> {
+    let [b, n] = input.dims();
+    assert!(n + 1 >= 2 * k, "a sequence of {n} tokens has no patch pair of {k}");
+    let scored = (n + 1 - 2 * k) / k + 1;
+    let stream = Tensor::cat(vec![input, target.narrow(1, n - 1, 1)], 1);
+    let next = stream.narrow(1, k, scored * k).reshape([b, scored, k]);
+    let logits = logits.narrow(1, 0, scored);
+    let mut total: Option<Tensor<1>> = None;
+    for j in 0..k {
+        let t = next.clone().narrow(2, j, 1).reshape([b, scored]);
+        let l = next_token_loss(logits.clone(), t);
+        total = Some(match total {
+            Some(s) => s + l,
+            None => l,
+        });
+    }
+    total.expect("k >= 1") / k as f32
 }
 
 /// Mean next-token cross-entropy of `logits` `[B, T, V]` against `targets` `[B, T]` (the

@@ -34,7 +34,7 @@ pub use fast::{
 pub use memory::{Memory, RopeTables};
 pub use model::{
     HybridLm, HybridLoss, HybridParts, TrainHooked, TrainHooks, TrainOut, TrainPlan, TrainTargets,
-    chunked_logsumexp, take_stray_codes,
+    chunked_logsumexp, patch_average, take_stray_codes,
 };
 pub use vq::{BlockTokenizer, Ema, Quantised, TokenizerOut, sample_keep, tokenizer_loss};
 

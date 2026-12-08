@@ -435,14 +435,15 @@ impl<K: TrainKind> Trainer<K> {
                     mask = mode.block_mask(&mut cx, &batch);
                 }
                 let out = K::forward(compute.as_ref().unwrap_or(&weights), &batch, mask.as_ref());
-                let mut l = K::loss(&out, &batch);
-                if let Some(mode) = self.mode.as_mut() {
-                    if let Some(over) = mode.loss_override(&mut cx, &out, &batch) {
-                        l = over;
-                    }
-                    if let Some(extra) = mode.extra_loss(&mut cx, &out, &batch) {
-                        l = l + extra;
-                    }
+                // The override is asked first: a mode that changes the forward's output shape
+                // (patches) has an output the kind's own loss cannot read.
+                let over =
+                    self.mode.as_mut().and_then(|mode| mode.loss_override(&mut cx, &out, &batch));
+                let mut l = over.unwrap_or_else(|| K::loss(&out, &batch));
+                if let Some(mode) = self.mode.as_mut()
+                    && let Some(extra) = mode.extra_loss(&mut cx, &out, &batch)
+                {
+                    l = l + extra;
                 }
                 loss = l;
             }
@@ -481,15 +482,19 @@ impl<K: TrainKind> Trainer<K> {
         }
         if let Some(loss) = value.filter(|_| log_now) {
             let seconds = self.guard.last_window_seconds().max(1e-9);
-            self.metrics.write(
-                "step",
-                json!({
-                    "step": self.state.step, "tokens": self.state.tokens,
-                    "seconds": self.state.seconds, "lr": lr, "loss": loss,
-                    "progress": progress,
-                    "tok_s": cfg.tokens_per_step() as f64 / seconds,
-                }),
-            )?;
+            let mut fields = json!({
+                "step": self.state.step, "tokens": self.state.tokens,
+                "seconds": self.state.seconds, "lr": lr, "loss": loss,
+                "progress": progress,
+                "tok_s": cfg.tokens_per_step() as f64 / seconds,
+            });
+            if let (Some(extra), Some(map)) =
+                (self.mode.as_ref().and_then(|m| m.step_fields()), fields.as_object_mut())
+                && let Some(extra) = extra.as_object()
+            {
+                map.extend(extra.clone());
+            }
+            self.metrics.write("step", fields)?;
         }
         Ok(value)
     }

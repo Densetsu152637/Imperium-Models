@@ -193,7 +193,7 @@ fn an_unknown_mode_is_refused_with_the_choices() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(dir.path(), "d", tokens(STEP_TOKENS));
-    cfg.mode.name = "patch".into();
+    cfg.mode.name = "nosuch".into();
     let err = ncm_train::registry::run(&cfg, &RunOptions::default(), &SystemClock::new())
         .unwrap_err()
         .to_string();
