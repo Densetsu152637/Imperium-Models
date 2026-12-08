@@ -798,6 +798,21 @@ impl SparseRetrieval {
                 // The keys rounded as an 8-bit cache would store them, so a forward pass and
                 // cached decoding select alike.
                 let keys = ScoreKeys::fresh(index_k, self.index_8bit);
+                #[cfg(feature = "cuda")]
+                if crate::fused::flash_active(&q_nope.device())
+                    && crate::kernels::flash_attention_fits(dn + dr, dv)
+                {
+                    // No gradient reaches the indexer through the top-k choice: the selection
+                    // is computed outside the graph, so none of its `[T, S]` scores is kept.
+                    let index = Indexer { q: index.q.detach(), w: index.w.detach() };
+                    let keys = ScoreKeys {
+                        keys: keys.keys.detach(),
+                        scales: keys.scales.map(|s| s.detach()),
+                    };
+                    let selected = self.selected_blocks(&index, keys, start, t);
+                    let out = self.attend_flash(q_nope, q_rope, entry, selected, start);
+                    return MixOut::heads(out, Some(sigmoid(gate)));
+                }
                 let hidden = self.hidden_mask(&index, keys, start, t);
                 self.attend_expanded(q_nope, q_rope, entry, hidden)
             }
@@ -948,9 +963,37 @@ impl SparseRetrieval {
         let queries = queries.reshape([t, 1]);
         let age = queries.clone() - Tensor::<1, Int>::arange(0..s as i64, &device).reshape([1, s]);
         let causal = age.clone().lower_elem(0).unsqueeze_dim::<3>(0).expand([b, t, s]);
-        if self.dense || candidates(start + t - 1, block, local) == 0 {
+        let Some(selected) = self.selected_blocks(index, keys, start, t) else {
             return causal;
+        };
+        let nb = s.div_ceil(block);
+        let selected = selected
+            .unsqueeze_dim::<4>(3)
+            .expand([b, t, nb, block])
+            .reshape([b, t, nb * block])
+            .narrow(2, 0, s);
+        let old = age.greater_equal_elem(local as i64).unsqueeze_dim::<3>(0).expand([b, t, s]);
+        causal.bool_or(old.bool_and(selected.bool_not()))
+    }
+
+    /// The blocks `[B, T, nb]` each query at `start + i` selected (`true`): its top `ret_topk`
+    /// candidate blocks by indexer score. None when every query sees its whole causal context
+    /// (the dense warm-up, or no query has a candidate yet).
+    fn selected_blocks(
+        &self,
+        index: &Indexer,
+        keys: ScoreKeys,
+        start: usize,
+        t: usize,
+    ) -> Option<Tensor<3, Bool>> {
+        let [b, s, _] = keys.keys.dims();
+        let device = keys.keys.device();
+        let (block, local) = (self.block, self.local);
+        if self.dense || candidates(start + t - 1, block, local) == 0 {
+            return None;
         }
+        let queries = Tensor::<1, Int>::arange(start as i64..(start + t) as i64, &device);
+        let queries = queries.reshape([t, 1]);
         let nb = s.div_ceil(block);
         let scores = self.block_scores(self.index_scores(index, keys));
         // A block is a candidate when it starts at least `local` positions before the query.
@@ -972,13 +1015,33 @@ impl SparseRetrieval {
             .any_dim(2)
             .reshape([b, t, nb])
             .bool_and(candidate);
-        let selected = selected
-            .unsqueeze_dim::<4>(3)
-            .expand([b, t, nb, block])
-            .reshape([b, t, nb * block])
-            .narrow(2, 0, s);
-        let old = age.greater_equal_elem(local as i64).unsqueeze_dim::<3>(0).expand([b, t, s]);
-        causal.bool_or(old.bool_and(selected.bool_not()))
+        Some(selected)
+    }
+
+    /// [`Self::attend_expanded`] with the selection `selected` (`[B, T, nb]`, None: causal
+    /// only) as one memory-efficient operation ([`crate::kernels::flash_attention`]): no
+    /// `[T, S]` score or mask is built, forward or backward.
+    #[cfg(feature = "cuda")]
+    fn attend_flash(
+        &self,
+        q_nope: Tensor<4>,
+        q_rope: Tensor<4>,
+        entry: Tensor<3>,
+        selected: Option<Tensor<3, Bool>>,
+        start: usize,
+    ) -> Tensor<4> {
+        let [b, h, _, _] = q_nope.dims();
+        let s = entry.dims()[1];
+        let (dn, dr, dv, l) = (self.nope_dim, self.rope_dim, self.v_dim, self.latent);
+        let latent = entry.clone().narrow(2, 0, l);
+        let rope_key = entry.narrow(2, l, dr).unsqueeze_dim::<4>(1).expand([b, h, s, dr]);
+        let k_nope = self.uk.forward(latent.clone()).reshape([b, s, h, dn]).swap_dims(1, 2);
+        let v = self.uv.forward(latent).reshape([b, s, h, dv]).swap_dims(1, 2);
+        let q = Tensor::cat(vec![q_nope, q_rope], 3);
+        let k = Tensor::cat(vec![k_nope, rope_key], 3);
+        let mask =
+            crate::kernels::FlashMask { start, window: 0, local: self.local, block: self.block };
+        crate::kernels::flash_attention(q, k, v, selected.map(|s| s.int()), mask, self.scale())
     }
 
     /// Attention with keys and values expanded per head from the latent (training form).

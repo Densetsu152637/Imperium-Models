@@ -491,6 +491,18 @@ impl Attention {
         let (gate, q, k, v) = self.project_from(input, rope);
         let out = match cache {
             None => {
+                // Training (and uncached passes) on CUDA: one memory-efficient operation with the
+                // causal window computed in the kernels, no `[T, T]` score or mask.
+                #[cfg(feature = "cuda")]
+                if t > 1
+                    && crate::fused::flash_active(&device)
+                    && crate::kernels::flash_attention_fits(self.head_dim, self.head_dim)
+                {
+                    let mask = crate::kernels::FlashMask::causal(0, self.window);
+                    let scale = 1.0 / (self.head_dim as f64).sqrt();
+                    let out = crate::kernels::flash_attention(q, k, v, None, mask, scale);
+                    return MixOut::heads(out, gate);
+                }
                 let pos: Vec<i32> = (0..t as i32).collect();
                 let mask = (t > 1).then(|| build_mask(&device, &pos, &pos, self.window));
                 attend(q, k, v, mask)
@@ -1451,6 +1463,8 @@ impl Stack {
             let cache = caches.as_mut().map(|c| &mut c[i]);
             let step = steps.and_then(|s| s[i].as_ref());
             (x, pending) = block.forward(x, pending, start, ropes, cache, step);
+            #[cfg(feature = "cuda")]
+            crate::kernels::probe_memory(&format!("layer {i}"), &x.device());
         }
         norm_after(&self.norm, x, pending).1
     }

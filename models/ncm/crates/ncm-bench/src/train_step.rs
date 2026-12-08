@@ -59,6 +59,10 @@ pub struct TrainStepCli {
     /// is a little slower).
     #[arg(long)]
     pub phases: bool,
+    /// Run uncached attention as masked matmul, softmax and matmul instead of the
+    /// memory-efficient kernels (A/B runs).
+    #[arg(long)]
+    pub no_flash: bool,
     /// Also write the result as JSON.
     #[arg(long)]
     pub json: Option<std::path::PathBuf>,
@@ -86,6 +90,7 @@ fn random_tokens(vocab: usize, n: usize, seed: u64) -> Vec<i32> {
 }
 
 pub fn run(cli: &TrainStepCli) -> Value {
+    ncm_model::fused::set_flash_attention(!cli.no_flash);
     if cli.model == "tok" { run_tok(cli) } else { run_hybrid(cli) }
 }
 
@@ -108,6 +113,22 @@ fn peak_gib(base: &Device) -> Option<f64> {
         let _ = base;
         None
     }
+}
+
+/// Under `--phases`, prints the CUDA pool's memory in use and reserved after a sync.
+fn report_memory(cli: &TrainStepCli, base: &Device, what: &str) {
+    #[cfg(feature = "cuda")]
+    if cli.phases {
+        base.sync().ok();
+        let (used, reserved, allocs) = ncm_model::kernels::memory_usage(base);
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        println!(
+            "    memory {what}: {:.2} GiB in use, {:.2} GiB reserved, {allocs} allocations",
+            gib(used),
+            gib(reserved)
+        );
+    }
+    let _ = (cli, base, what);
 }
 
 /// The token baseline's step: logits, next-token cross-entropy, backward, AdamW.
@@ -139,19 +160,26 @@ fn run_tok(cli: &TrainStepCli) -> Value {
         let toks = Tensor::<2, Int>::from_data(TensorData::new(toks, [b, n + 1]), &ad);
         let input = toks.clone().narrow(1, 0, n);
         let target = toks.narrow(1, 1, n).unsqueeze_dim::<3>(2);
+        report_memory(cli, &base, "before forward");
         base.sync().ok();
         let t0 = Instant::now();
         let logits = model.forward(input, None);
+        #[cfg(feature = "cuda")]
+        ncm_model::kernels::probe_memory("logits", &base);
         let loss = log_softmax(logits, 2).gather(2, target).neg().mean();
+        #[cfg(feature = "cuda")]
+        ncm_model::kernels::probe_memory("loss", &base);
         if cli.phases {
             base.sync().ok();
         }
         let t1 = Instant::now();
+        report_memory(cli, &base, "after forward + loss");
         let grads = GradientsParams::from_grads(loss.backward(), &model);
         if cli.phases {
             base.sync().ok();
         }
         let t2 = Instant::now();
+        report_memory(cli, &base, "after backward");
         model = optim.step(1e-4, model, grads);
         base.sync().ok();
         let t3 = Instant::now();
@@ -203,6 +231,7 @@ fn summarise(
         "micro_batch": b,
         "dtype": cli.dtype,
         "checkpointing": cli.checkpointing,
+        "flash": !cli.no_flash,
         "memory_chunk": memory_chunk,
         "step_s_median": median,
         "step_s": times,
@@ -237,20 +266,7 @@ fn run_hybrid(cli: &TrainStepCli) -> Value {
     let l = h.block;
     assert_eq!(cli.seq % l, 0, "--seq must be a multiple of the block length {l}");
     let ad = training_device(&base, cli.checkpointing);
-    let mem = |what: &str| {
-        #[cfg(feature = "cuda")]
-        if cli.phases {
-            base.sync().ok();
-            let (used, reserved, allocs) = ncm_model::kernels::memory_usage(&base);
-            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-            println!(
-                "    memory {what}: {:.2} GiB in use, {:.2} GiB reserved, {allocs} allocations",
-                gib(used),
-                gib(reserved)
-            );
-        }
-        let _ = what;
-    };
+    let mem = |what: &str| report_memory(cli, &base, what);
     base.seed(0);
     let mut model = HybridLm::new(&cfg, &ad);
     let params = model.num_params();

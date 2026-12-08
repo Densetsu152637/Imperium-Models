@@ -15,6 +15,7 @@ static FUSED_KERNELS: AtomicBool = AtomicBool::new(true);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 static CUDA_GRAPHS: AtomicBool = AtomicBool::new(true);
 static FUSED_MLP: AtomicBool = AtomicBool::new(true);
+static FLASH_ATTENTION: AtomicBool = AtomicBool::new(true);
 
 /// Allow (the default) or forbid the fused MLP kernels ([`crate::mlp_fused`]: the norm folded
 /// into the gate/up GEMV, SwiGLU and the residual add into its epilogues); without them the MLP
@@ -74,6 +75,20 @@ pub fn active(device: &Device) -> bool {
 #[cfg(feature = "cuda")]
 pub(crate) fn trainable_active(device: &Device) -> bool {
     FUSED_KERNELS.load(Ordering::Relaxed) && on_cuda(&device.clone().without_autodiff())
+}
+
+/// Allow (the default) or forbid the memory-efficient attention of uncached passes and training
+/// ([`crate::kernels::flash_attention`]: sparse retrieval and windowed attention without a
+/// `[T, S]` score or mask); without it they run as masked matmul, softmax and matmul.
+/// Process-wide, for A/B runs; [`set_fused_kernels`] off also turns it off.
+pub fn set_flash_attention(on: bool) {
+    FLASH_ATTENTION.store(on, Ordering::Relaxed);
+}
+
+/// Whether uncached attention on `device` takes [`crate::kernels::flash_attention`] now.
+#[cfg(feature = "cuda")]
+pub(crate) fn flash_active(device: &Device) -> bool {
+    FLASH_ATTENTION.load(Ordering::Relaxed) && trainable_active(device)
 }
 
 #[cfg(feature = "cuda")]

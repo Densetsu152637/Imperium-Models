@@ -9,6 +9,7 @@ mod argmax;
 mod assign;
 mod attend;
 mod delta;
+mod flash;
 mod gemv;
 pub mod hybrid;
 mod memattn;
@@ -1236,6 +1237,31 @@ pub fn memory_usage(device: &burn::tensor::Device) -> (u64, u64, u64) {
     (get(0), get(1), get(2))
 }
 
+/// Diagnostics: with the environment variable `NCM_MEM_PROBE` set, syncs `device` (autodiff or
+/// not) and prints the memory in use with `label` and the time since the previous probe;
+/// otherwise nothing. For locating activation memory in a training forward.
+pub fn probe_memory(label: &str, device: &burn::tensor::Device) {
+    use std::sync::{Mutex, OnceLock};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("NCM_MEM_PROBE").is_some()) {
+        return;
+    }
+    let base = device.clone().without_autodiff();
+    base.sync().ok();
+    let (used, reserved, _) = memory_usage(&base);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let ms = last.map_or(0.0, |t| (now - t).as_secs_f64() * 1e3);
+    *last = Some(now);
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    println!(
+        "      probe {label}: {:.0} MiB in use, {:.0} MiB reserved, +{ms:.1} ms",
+        mib(used),
+        mib(reserved)
+    );
+}
+
 /// Whether [`attend_decode`] takes `rows` query rows per key/value head of width `d` against
 /// `keys` cached positions.
 pub fn attend_decode_fits(rows: usize, d: usize, keys: usize) -> bool {
@@ -1656,6 +1682,22 @@ pub trait NcmTrainKernels: Backend {
         b: FloatTensor<Self>,
         state: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
+
+    /// See [`flash_attention`]. `sel` is ignored (any i32 tensor) unless `has_sel`.
+    #[allow(clippy::too_many_arguments)]
+    fn ncm_flash_attention(
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        sel: IntTensor<Self>,
+        groups: usize,
+        start: usize,
+        window: usize,
+        local: usize,
+        block: usize,
+        has_sel: bool,
+        scale: f32,
+    ) -> FloatTensor<Self>;
 }
 
 /// Column group of the trainable state scan for value width `dv`: up to
@@ -1906,6 +1948,201 @@ fn mem_attn_backward(
     [dq, dsk, dsv, dek, dev]
 }
 
+/// Dimensions and masking of one flash-attention call ([`flash`]).
+#[derive(Clone, Copy, Debug)]
+struct FlashDims {
+    b: usize,
+    kvh: usize,
+    groups: usize,
+    t: usize,
+    keys: usize,
+    dq: usize,
+    dv: usize,
+    start: usize,
+    window: usize,
+    local: usize,
+    block: usize,
+    has_sel: bool,
+    scale: f32,
+}
+
+impl FlashDims {
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        q: &CubeTensor,
+        k: &CubeTensor,
+        v: &CubeTensor,
+        sel: &CubeTensor,
+        groups: usize,
+        start: usize,
+        window: usize,
+        local: usize,
+        block: usize,
+        has_sel: bool,
+        scale: f32,
+    ) -> Self {
+        let [b, kvh, rows, dq] = q.meta.shape().dims::<4>();
+        let [kb, kk, keys, kd] = k.meta.shape().dims::<4>();
+        let [vb, vk, vkeys, dv] = v.meta.shape().dims::<4>();
+        // The kernels launch unchecked: shapes and dtypes are checked here.
+        assert!(q.dtype == k.dtype && k.dtype == v.dtype, "flash_attention: one dtype for q, k, v");
+        assert_eq!(sel.dtype, DType::I32, "flash_attention: sel is i32");
+        assert!(groups > 0 && rows.is_multiple_of(groups), "flash_attention: rows / groups");
+        assert_eq!([kb, kk, kd], [b, kvh, dq], "flash_attention: k is [B, KVH, S, dq]");
+        assert_eq!([vb, vk, vkeys], [b, kvh, keys], "flash_attention: v is [B, KVH, S, dv]");
+        assert!(flash_attention_fits(dq, dv), "flash_attention: head widths {dq}, {dv}");
+        let t = rows / groups;
+        assert!(t > 0 && keys > 0, "flash_attention: empty dimension");
+        if has_sel {
+            let [sb, st, nb] = sel.meta.shape().dims::<3>();
+            assert!(block > 0, "flash_attention: block");
+            assert_eq!([sb, st], [b, t], "flash_attention: sel is [B, T, nb]");
+            assert!(nb >= keys.div_ceil(block), "flash_attention: sel covers every block");
+        }
+        Self { b, kvh, groups, t, keys, dq, dv, start, window, local, block, has_sel, scale }
+    }
+
+    fn row_cubes(&self) -> usize {
+        self.b * self.kvh * self.groups * self.t.div_ceil(flash::TQ)
+    }
+
+    fn rows(&self) -> usize {
+        self.groups * self.t
+    }
+}
+
+/// The forward: the output `[B, KVH, R, dv]` and the rows' log-sum-exp `[B KVH R]` (f32).
+fn flash_forward(
+    q: &CubeTensor,
+    k: &CubeTensor,
+    v: &CubeTensor,
+    sel: &CubeTensor,
+    f: FlashDims,
+) -> (CubeTensor, CubeTensor) {
+    let out = empty_like(q, vec![f.b, f.kvh, f.rows(), f.dv]);
+    let lse = scratch(q, vec![f.b * f.kvh * f.rows()], DType::F32);
+    unsafe {
+        flash::flash_fwd_kernel::launch_unchecked(
+            &q.client,
+            CubeCount::Static(f.row_cubes() as u32, 1, 1),
+            CubeDim::new_1d(flash::CUBE as u32),
+            q.clone().into_tensor_arg(),
+            k.clone().into_tensor_arg(),
+            v.clone().into_tensor_arg(),
+            sel.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            lse.clone().into_tensor_arg(),
+            f.kvh,
+            f.groups,
+            f.t,
+            f.keys,
+            f.start,
+            f.window,
+            f.local,
+            f.block.max(1),
+            f.has_sel as u32,
+            f.scale,
+            f.dq,
+            f.dv,
+            elem(q.dtype),
+        );
+    }
+    (out, lse)
+}
+
+/// The backward: gradients of `q`, `k`, `v` from the output's gradient `dout`.
+#[cfg(feature = "train")]
+#[allow(clippy::too_many_arguments)]
+fn flash_backward(
+    q: &CubeTensor,
+    k: &CubeTensor,
+    v: &CubeTensor,
+    sel: &CubeTensor,
+    out: &CubeTensor,
+    lse: &CubeTensor,
+    dout: CubeTensor,
+    f: FlashDims,
+) -> [CubeTensor; 3] {
+    let dout = burn_cubecl::kernel::into_contiguous(dout);
+    let dtype = elem(q.dtype);
+    let count = f.b * f.kvh * f.rows();
+    let dd = scratch(q, vec![count], DType::F32);
+    let dq = empty_like(q, vec![f.b, f.kvh, f.rows(), f.dq]);
+    let dk = empty_like(q, vec![f.b, f.kvh, f.keys, f.dq]);
+    let dv = empty_like(q, vec![f.b, f.kvh, f.keys, f.dv]);
+    let client = q.client.clone();
+    let block = f.block.max(1);
+    let has_sel = f.has_sel as u32;
+    unsafe {
+        memattn::mem_attn_rowdot_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(count.div_ceil(memattn::CUBE) as u32, 1, 1),
+            CubeDim::new_1d(memattn::CUBE as u32),
+            dout.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            dd.clone().into_tensor_arg(),
+            count,
+            f.dv,
+            dtype,
+        );
+        flash::flash_dq_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(f.row_cubes() as u32, 1, 1),
+            CubeDim::new_1d(flash::CUBE as u32),
+            q.clone().into_tensor_arg(),
+            k.clone().into_tensor_arg(),
+            v.clone().into_tensor_arg(),
+            sel.clone().into_tensor_arg(),
+            dout.clone().into_tensor_arg(),
+            lse.clone().into_tensor_arg(),
+            dd.clone().into_tensor_arg(),
+            dq.clone().into_tensor_arg(),
+            f.kvh,
+            f.groups,
+            f.t,
+            f.keys,
+            f.start,
+            f.window,
+            f.local,
+            block,
+            has_sel,
+            f.scale,
+            f.dq,
+            f.dv,
+            dtype,
+        );
+        let cubes = f.b * f.kvh * f.keys.div_ceil(flash::TK);
+        flash::flash_dkv_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(cubes as u32, 1, 1),
+            CubeDim::new_1d(flash::CUBE as u32),
+            q.clone().into_tensor_arg(),
+            k.clone().into_tensor_arg(),
+            v.clone().into_tensor_arg(),
+            sel.clone().into_tensor_arg(),
+            dout.into_tensor_arg(),
+            lse.clone().into_tensor_arg(),
+            dd.into_tensor_arg(),
+            dk.clone().into_tensor_arg(),
+            dv.clone().into_tensor_arg(),
+            f.kvh,
+            f.groups,
+            f.t,
+            f.keys,
+            f.start,
+            f.window,
+            f.local,
+            block,
+            has_sel,
+            f.scale,
+            f.dq,
+            f.dv,
+            dtype,
+        );
+    }
+    [dq, dk, dv]
+}
+
 impl NcmTrainKernels for CubeBackend {
     fn ncm_memory_attention(
         q: CubeTensor,
@@ -1924,6 +2161,24 @@ impl NcmTrainKernels for CubeBackend {
 
     fn ncm_delta_states(a: CubeTensor, b: CubeTensor, state: CubeTensor) -> CubeTensor {
         delta_states_forward(&a, &b, &state)
+    }
+
+    fn ncm_flash_attention(
+        q: CubeTensor,
+        k: CubeTensor,
+        v: CubeTensor,
+        sel: CubeTensor,
+        groups: usize,
+        start: usize,
+        window: usize,
+        local: usize,
+        block: usize,
+        has_sel: bool,
+        scale: f32,
+    ) -> CubeTensor {
+        let f =
+            FlashDims::of(&q, &k, &v, &sel, groups, start, window, local, block, has_sel, scale);
+        flash_forward(&q, &k, &v, &sel, f).0
     }
 }
 
@@ -2040,6 +2295,71 @@ mod train_autodiff {
                 OpsKind::UnTracked(prep) => prep.finish(out),
             }
         }
+
+        fn ncm_flash_attention(
+            q: FloatTensor<Self>,
+            k: FloatTensor<Self>,
+            v: FloatTensor<Self>,
+            sel: IntTensor<Self>,
+            groups: usize,
+            start: usize,
+            window: usize,
+            local: usize,
+            block: usize,
+            has_sel: bool,
+            scale: f32,
+        ) -> FloatTensor<Self> {
+            let prep =
+                FlashAttn.prepare::<C>([q.node(), k.node(), v.node()]).compute_bound().stateful();
+            let (qp, kp, vp) =
+                (q.primitive().clone(), k.primitive().clone(), v.primitive().clone());
+            let f = FlashDims::of(
+                &qp, &kp, &vp, &sel, groups, start, window, local, block, has_sel, scale,
+            );
+            let (out, lse) = flash_forward(&qp, &kp, &vp, &sel, f);
+            match prep {
+                OpsKind::Tracked(prep) => prep.finish(
+                    FlashState { q: qp, k: kp, v: vp, sel, out: out.clone(), lse, dims: f },
+                    out,
+                ),
+                OpsKind::UnTracked(prep) => prep.finish(out),
+            }
+        }
+    }
+
+    /// What the flash attention's backward needs: the inputs, the output and the log-sum-exp.
+    #[derive(Clone, Debug)]
+    struct FlashState {
+        q: CubeTensor,
+        k: CubeTensor,
+        v: CubeTensor,
+        sel: CubeTensor,
+        out: CubeTensor,
+        lse: CubeTensor,
+        dims: FlashDims,
+    }
+
+    #[derive(Debug)]
+    struct FlashAttn;
+
+    impl Backward<CubeBackend, 3> for FlashAttn {
+        type State = FlashState;
+
+        fn backward(
+            self,
+            ops: Ops<Self::State, 3>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let s = ops.state;
+            let dout = grads.consume::<CubeBackend>(&ops.node);
+            let gradients = flash_backward(&s.q, &s.k, &s.v, &s.sel, &s.out, &s.lse, dout, s.dims);
+            for (parent, grad) in ops.parents.into_iter().zip(gradients) {
+                if let Some(node) = parent {
+                    grads.register::<CubeBackend>(node.id, grad);
+                }
+            }
+        }
     }
 
     /// What the state scan's backward needs: the transitions and the states.
@@ -2109,6 +2429,74 @@ pub fn memory_attention(
 /// Whether [`memory_attention`] takes heads of width `d`.
 pub fn memory_attention_fits(d: usize) -> bool {
     d.is_multiple_of(16) && d <= 64
+}
+
+/// Masking of a [`flash_attention`] call: query `i` sits at position `start + i`, key `j` at
+/// `j`. `window` 0 means none; with a selection, keys at least `local` positions old are
+/// visible only in selected blocks of `block` positions.
+#[derive(Clone, Copy, Debug)]
+pub struct FlashMask {
+    pub start: usize,
+    pub window: usize,
+    pub local: usize,
+    pub block: usize,
+}
+
+impl FlashMask {
+    /// Causal attention from position `start`, optionally over a sliding `window`.
+    pub fn causal(start: usize, window: Option<usize>) -> Self {
+        Self { start, window: window.unwrap_or(0), local: 0, block: 1 }
+    }
+}
+
+/// Causal masked attention in one memory-efficient operation (CUDA), flash-attention style:
+/// `q` `[B, H, T, dq]`, `k` `[B, KVH, S, dq]`, `v` `[B, KVH, S, dv]` (`H` a multiple of `KVH`:
+/// grouped query heads), `softmax(scale q k^T + mask) v` `[B, H, T, dv]` with the mask of
+/// `mask` computed in the kernels; `sel` `[B, T, nb]` (nonzero: selected) is the per-query
+/// block selection of sparse retrieval, or None. Neither scores nor mask are stored: with
+/// `Autodiff` the backward recomputes them tile by tile ([`NcmTrainKernels`]). Accumulation is
+/// in f32. `dq` and `dv` must pass [`flash_attention_fits`].
+pub fn flash_attention(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
+    sel: Option<Tensor<3, Int>>,
+    mask: FlashMask,
+    scale: f64,
+) -> Tensor<4> {
+    let [b, h, t, dq] = q.dims();
+    let kvh = k.dims()[1];
+    let dv = v.dims()[3];
+    assert!(h.is_multiple_of(kvh), "flash_attention: query heads per KV head");
+    let groups = h / kvh;
+    let q = q.reshape([b, kvh, groups * t, dq]);
+    let has_sel = sel.is_some();
+    let sel = match sel {
+        Some(s) => s.cast(burn::tensor::IntDType::I32),
+        None => Tensor::<3, Int>::zeros([1, 1, 1], &q.device()).cast(burn::tensor::IntDType::I32),
+    };
+    let out = <Dispatch as NcmTrainKernels>::ncm_flash_attention(
+        q.into_dispatch(),
+        k.into_dispatch(),
+        v.into_dispatch(),
+        sel.into_dispatch(),
+        groups,
+        mask.start,
+        mask.window,
+        mask.local,
+        mask.block,
+        has_sel,
+        scale as f32,
+    );
+    Tensor::<4>::from_dispatch(out).reshape([b, h, t, dv])
+}
+
+/// Whether [`flash_attention`] takes heads of widths `dq` (queries and keys) and `dv`
+/// (values): multiples of 16 whose tiles fit the 48 KiB of shared memory of a cube.
+pub fn flash_attention_fits(dq: usize, dv: usize) -> bool {
+    use flash::{TK, TQ};
+    let tiles = (TQ + TK) * (dq + 1 + dv + 1) + 2 * TQ * (TK + 1) + TQ * TK + 4 * TQ;
+    dq > 0 && dv > 0 && dq.is_multiple_of(16) && dv.is_multiple_of(16) && tiles * 4 <= 48 * 1024
 }
 
 /// The state recurrence of the chunked gated delta rule for training, one kernel each way
