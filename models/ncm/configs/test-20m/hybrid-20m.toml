@@ -1,0 +1,77 @@
+# Local test step 8: the NCM hybrid at about 20M trained parameters (everything but the frozen
+# tokenizer). The [hybrid] tokenizer shape (block, levels, codebook, latent, phi, tok_*) is the
+# 250M design's, which is what the step 7 pilot trains; the pilot's weights are loaded with
+# `[kind_params] tokenizer_weights`.
+model = "ncm"
+attention = "v2"
+vocab_size = 32000
+k = 4
+head_dim = 64
+local_dim = 256
+enc_layers = 2
+enc_heads = 4
+enc_kv_heads = 2
+enc_ff_dim = 768
+enc_window = 256
+dec_layers = 2
+dec_heads = 4
+dec_kv_heads = 2
+dec_ff_dim = 768
+draft_layers = 0
+bb_dim = 384
+bb_layers = 3
+bb_ff_dim = 896
+rope_base = 10000.0
+rope_base_full = 1000000.0
+rope_scale = 1.0
+rope_scale_full = 1.0
+norm_eps = 1e-6
+
+[v2]
+dn_head_dim = 64
+dn_conv = 4
+dn_chunk = 64
+ret_heads = 6
+ret_nope_dim = 64
+ret_rope_dim = 32
+ret_v_dim = 64
+ret_latent = 128
+idx_heads = 2
+idx_dim = 64
+ret_block = 16
+ret_topk = 8
+ret_local = 128
+ret_dense = false
+idx_8bit = true
+ret_yarn_factor = 1.0
+ret_yarn_original = 128
+
+[hybrid]
+block = 32
+levels = [1, 2, 4, 8, 12, 16, 24, 32]
+codebook = 4096
+latent = 256
+phi_ratio = 0.5
+phi_count = 4
+ema_decay = 0.99
+commitment = 0.25
+nested_dropout = 0.5
+tok_heads = 4
+tok_head_dim = 64
+tok_ff_dim = 768
+gen_layers = 2
+gen_heads = 4
+gen_kv_heads = 4
+gen_ff_dim = 512
+slots = 4
+recent = 256
+retrieved_blocks = 4
+copy_dim = 128
+pool_heads = 4
+corrupt_first = 0.75
+corrupt_last = 0.25
+zero_share = 0.3
+known_share = 0.5
+level_alpha = 1.0
+redecode_min = 20
+tau = 0.5
