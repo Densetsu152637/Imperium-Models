@@ -1,0 +1,130 @@
+//! The tokenizer pilot's smoke run (plan node N3): a 10M-token run of the block VQ-VAE at stage
+//! 3a's shape reports every step 7 metric (token accuracy, exact-block rate, codebook use per
+//! level; overall and on the code and JSON slices), reaches at least 90% token accuracy (a
+//! working-pipeline check, not step 7's pass mark), and its frozen export reloads with
+//! identical reconstructions.
+//!
+//! Runs on the stage 2 shards when they are at `NCM_TOKENS_DIR` (default: the Imperium-Models
+//! checkout's `models/ncm/data/tokens`); otherwise on synthetic shards of the same vocabulary and
+//! source names. `NCM_PILOT_TOKENS` overrides the budget.
+//!
+//! `cargo test -p ncm-train --features cuda,train --test tokenizer_cuda -- --nocapture`
+
+#![cfg(all(feature = "cuda", feature = "train"))]
+
+use std::path::{Path, PathBuf};
+
+use burn::tensor::FloatDType;
+use ncm_train::data::testing::{Source, write};
+use ncm_train::schedule::{Budget, SystemClock};
+use ncm_train::tokpilot::{self, PilotConfig, PilotModel};
+
+const SEQ: usize = 512;
+const BUDGET: u64 = 10_000_000;
+const HYBRID: &str = include_str!("../../../configs/ncm-250m-hybrid.toml");
+
+fn tokens_dir(scratch: &Path) -> PathBuf {
+    let dir = std::env::var_os("NCM_TOKENS_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from("D:/Git Repositories/Imperium-Models/models/ncm/data/tokens")
+    });
+    if dir.join("index.json").exists() {
+        return dir;
+    }
+    let synthetic = scratch.join("tokens");
+    let source = |name| Source {
+        name,
+        phase: "main",
+        train_tokens: 4_000_000,
+        val_tokens: 400_000,
+    };
+    write(
+        &synthetic,
+        &[source("fineweb-edu"), source("stack-edu"), source("nemotron-tools")],
+        32_000,
+        1 << 20,
+        true,
+    );
+    synthetic
+}
+
+fn config(scratch: &Path) -> PilotConfig {
+    let mut cfg = PilotConfig::parse(&format!(
+        "out_dir = {:?}\nseed = 3\n[budget]\n",
+        scratch.join("pilot").to_string_lossy()
+    ))
+    .unwrap();
+    cfg.arch = Some(toml::from_str(HYBRID).unwrap());
+    cfg.budget = Budget { tokens: std::env::var("NCM_PILOT_TOKENS").ok().map_or(Some(BUDGET), |v| v.parse().ok()), seconds: None };
+    cfg.data.dir = tokens_dir(scratch);
+    cfg.data.seq = SEQ;
+    cfg.batch.sequences = 32;
+    cfg.schedule.peak = 1e-3;
+    cfg.log.log_every = 20;
+    // Larger slices than the defaults, so codebook use reads on thousands of blocks.
+    for s in &mut cfg.data.heldout.slices {
+        s.windows = match s.name.as_str() {
+            "overall" => 256,
+            "code" | "json" => 128,
+            _ => s.windows,
+        };
+    }
+    cfg
+}
+
+#[test]
+fn a_10m_token_pilot_reports_every_metric_and_exports_a_faithful_tokenizer() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cfg = config(scratch.path());
+    let (trained, summary) = tokpilot::run_keeping(&cfg, &SystemClock::new()).unwrap();
+    assert!(summary.tokens >= cfg.budget.tokens.unwrap());
+
+    for name in ["overall", "code", "json"] {
+        let r = summary.slices.get(name).unwrap_or_else(|| panic!("no report for {name}"));
+        println!(
+            "{name}: {} blocks, token accuracy {:.4}, exact blocks {:.4}",
+            r.blocks, r.token_accuracy, r.exact_block_rate
+        );
+        for c in &r.codebooks {
+            println!(
+                "  level {} ({} codes/block): used {}/{} ({:.3}), perplexity {:.3}",
+                c.level, c.codes_per_block, c.used, c.entries, c.use_fraction, c.perplexity_fraction
+            );
+        }
+        assert_eq!(r.codebooks.len(), 8, "one codebook report per level");
+        assert!(r.blocks > 0 && (0.0..=1.0).contains(&r.exact_block_rate));
+        assert!(r.codebooks.iter().all(|c| c.used > 0 && c.perplexity_fraction > 0.0));
+    }
+    let overall = &summary.slices["overall"];
+    assert!(overall.token_accuracy >= 0.90, "token accuracy {}", overall.token_accuracy);
+
+    // The report file is what step 7 reads.
+    let report = std::fs::read_to_string(cfg.out_dir.join(tokpilot::REPORT_FILE)).unwrap();
+    assert!(report.contains("exact_block_rate") && report.contains("perplexity_fraction"));
+
+    // The export reloads with identical reconstructions on blocks of the code slice.
+    let device = burn::tensor::Device::cuda(0);
+    let (reloaded, arch) =
+        tokpilot::load_pilot(&summary.export, &device, FloatDType::F32).unwrap();
+    assert_eq!(arch.hybrid.as_ref().unwrap().levels, vec![1, 2, 4, 8, 12, 16, 24, 32]);
+    let corpus = ncm_train::data::Corpus::open(&cfg.data).unwrap();
+    let held = ncm_train::data::HeldOut::build(&corpus, &cfg.data.heldout);
+    let slice = held.slice("code").unwrap();
+    let rows = corpus.read_windows(&slice.windows[..8]).unwrap();
+    let blocks = tokpilot::eval::blocks_of(&rows, SEQ, 32, &device);
+    let ints = |t: burn::tensor::Tensor<2, burn::tensor::Int>| {
+        t.into_data().convert::<i64>().try_to_vec::<i64>().unwrap()
+    };
+    let (codes_a, tokens_a) = trained.reconstruct_tokens(blocks.clone());
+    let (codes_b, tokens_b) = reloaded.reconstruct_tokens(blocks);
+    assert_eq!(ints(codes_a.clone()), ints(codes_b.clone()), "the same codes");
+    assert_eq!(ints(tokens_a), ints(tokens_b), "the same reconstructed tokens");
+    let latents = |m: &PilotModel, codes| {
+        m.tokenizer().reconstruct(codes).into_data().convert::<f32>().try_to_vec::<f32>().unwrap()
+    };
+    let (za, zb) = (latents(&trained, codes_a), latents(&reloaded, codes_b));
+    assert!(za.iter().zip(&zb).all(|(a, b)| a == b), "bit-identical reconstructed latents");
+
+    // The scores recomputed from the file equal the report's.
+    let again = tokpilot::evaluate_slice(&reloaded, &corpus, slice, 0, 32, &device).unwrap().unwrap();
+    assert_eq!(&again, &summary.slices["code"]);
+}
