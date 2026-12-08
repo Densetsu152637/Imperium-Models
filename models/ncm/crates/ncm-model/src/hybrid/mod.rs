@@ -32,7 +32,10 @@ pub use fast::{
     ar_pass_slots, block_pass_slots,
 };
 pub use memory::{Memory, RopeTables};
-pub use model::{HybridLm, HybridLoss, HybridParts, TrainOut, TrainPlan, TrainTargets};
+pub use model::{
+    HybridLm, HybridLoss, HybridParts, TrainHooked, TrainHooks, TrainOut, TrainPlan, TrainTargets,
+    chunked_logsumexp,
+};
 pub use vq::{BlockTokenizer, Ema, Quantised, TokenizerOut, sample_keep, tokenizer_loss};
 
 use crate::config::NcmConfig;

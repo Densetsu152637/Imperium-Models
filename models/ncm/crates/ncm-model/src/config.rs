@@ -185,6 +185,10 @@ pub struct HybridConfig {
     /// Training: gradient checkpointing (recompute memory-bound activations in the backward
     /// pass; see [`crate::hybrid::train::training_device`]).
     pub checkpointing: bool,
+    /// Training test mode: block-autoregressive. The generator is skipped (no code loss, no
+    /// generator memory) and the token decoder trains with ẑ = 0 on every block, whatever the
+    /// plan's `zero` says. For the arms that compare the hybrid with its own AR path.
+    pub block_ar: bool,
 }
 
 impl Default for HybridConfig {
@@ -220,6 +224,7 @@ impl Default for HybridConfig {
             tau: 0.5,
             memory_chunk: 4,
             checkpointing: false,
+            block_ar: false,
         }
     }
 }
