@@ -32,3 +32,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+ncm-model = { path = "../ncm-model", features = ["checked-launch"] }

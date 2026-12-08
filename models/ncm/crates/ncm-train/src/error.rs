@@ -14,6 +14,8 @@ pub enum Error {
     Data(String),
     #[error("checkpoint: {0}")]
     Checkpoint(String),
+    #[error("guard: {0}")]
+    Guard(String),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
 }

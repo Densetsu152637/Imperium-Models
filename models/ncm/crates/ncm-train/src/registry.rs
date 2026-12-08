@@ -4,6 +4,8 @@
 use crate::config::RunConfig;
 use crate::error::{Error, Result};
 use crate::kind::TrainKind;
+use crate::kinds::fallback::FallbackKind;
+use crate::kinds::hybrid::HybridKind;
 use crate::kinds::tok::TokKind;
 use crate::mode::ModeRegistry;
 use crate::schedule::Clock;
@@ -30,8 +32,19 @@ fn modes_of<K: TrainKind>() -> Vec<&'static str> {
 }
 
 /// Every kind, in the order `ncm-train kinds` lists them.
-pub const KINDS: &[KindEntry] =
-    &[KindEntry { name: TokKind::NAME, run: run_kind::<TokKind>, modes: modes_of::<TokKind> }];
+pub const KINDS: &[KindEntry] = &[
+    KindEntry { name: TokKind::NAME, run: run_kind::<TokKind>, modes: modes_of::<TokKind> },
+    KindEntry {
+        name: FallbackKind::NAME,
+        run: run_kind::<FallbackKind>,
+        modes: modes_of::<FallbackKind>,
+    },
+    KindEntry {
+        name: HybridKind::NAME,
+        run: run_kind::<HybridKind>,
+        modes: modes_of::<HybridKind>,
+    },
+];
 
 /// Trains the kind `cfg.kind` names.
 pub fn run(cfg: &RunConfig, opts: &RunOptions, clock: &dyn Clock) -> Result<Summary> {

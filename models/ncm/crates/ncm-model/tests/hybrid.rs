@@ -194,6 +194,32 @@ fn ema_with_no_memory_moves_entries_to_their_means() {
 }
 
 #[test]
+fn reviving_dead_entries_resets_them_to_batch_inputs() {
+    let _serial = serial();
+    let device = device();
+    device.seed(6);
+    let (cfg, h) = tiny_cfg();
+    let tok = BlockTokenizer::new(&h, cfg.vocab_size, cfg.local_dim, cfg.norm_eps, &device);
+    let blocks = tokens(&device, cfg.vocab_size, 4, h.block, 9);
+    let q = tok.quantise(tok.encode_latents(blocks));
+    // With no memory the counts are the batch's: most of the 16 entries are unused.
+    let mut ema = Ema::new(&tok, 0.0);
+    ema.update(&q);
+    let mut state = 0.5f64;
+    let mut uniform = || {
+        state = (state * 997.0 + 0.1).fract();
+        state
+    };
+    let revived = ema.revive(&q, 0.5, &mut uniform);
+    assert!(revived > 0, "unused entries exist");
+    for k in 0..h.depth() {
+        assert!(values(ema.codebook(k)).iter().all(|v| v.is_finite()));
+    }
+    // Nothing is below a zero threshold.
+    assert_eq!(ema.revive(&q, 0.0, &mut uniform), 0);
+}
+
+#[test]
 fn nested_dropout_never_drops_everything() {
     let _serial = serial();
     let mut state = 0.123f64;
@@ -1015,4 +1041,76 @@ fn batched_hybrid_prefill_matches_single() {
     assert_close(&values(sa.condition()), &values(one.condition()), 1e-4, 1e-3);
     let open = a[3 * l..].to_vec();
     assert_close(&sa.ar_logprobs(&model, &open), &one.ar_logprobs(&model, &open), 1e-4, 1e-3);
+}
+
+/// The scatter-add EMA update against the dense one-hot formulation it replaced: the same
+/// codebooks after several updates, with repeated codes in a batch and entries never chosen.
+#[test]
+fn ema_scatter_update_matches_the_one_hot_form() {
+    use burn::tensor::TensorData;
+    use ncm_model::hybrid::Quantised;
+    use ncm_model::hybrid::vq::Level;
+    let _serial = serial();
+    let device = device();
+    device.seed(9);
+    let (cfg, h) = tiny_cfg();
+    let tok = BlockTokenizer::new(&h, cfg.vocab_size, cfg.local_dim, cfg.norm_eps, &device);
+    let decay = 0.9;
+    let mut ema = Ema::new(&tok, decay);
+    let entries = h.codebook;
+    let c = tok.codebook(0).dims()[1];
+    let (mut counts, mut sums) = (Tensor::<1>::ones([entries], &device), tok.codebook(0));
+    for round in 0..3u32 {
+        let (b, n) = (3usize, 4usize);
+        // Few distinct codes, so entries repeat within the batch.
+        let codes: Vec<i32> = (0..b * n)
+            .map(|i| ((i as u32 * 7 + round * 3) % 5.min(entries as u32)) as i32)
+            .collect();
+        let codes = Tensor::<2, Int>::from_data(TensorData::new(codes, [b, n]), &device);
+        let inputs =
+            Tensor::<3>::random([b, n, c], burn::tensor::Distribution::Normal(0.0, 1.0), &device);
+        let q = Quantised {
+            levels: vec![Level {
+                codes: codes.clone(),
+                contribution: Tensor::zeros([1, 1, 1], &device),
+                inputs: inputs.clone(),
+            }],
+            loss: Tensor::zeros([1], &device),
+        };
+        ema.update(&q);
+        let onehot: Tensor<2> = codes.reshape([b * n]).one_hot::<2>(entries).float();
+        counts = counts * decay + onehot.clone().sum_dim(0).reshape([entries]) * (1.0 - decay);
+        sums = sums * decay + onehot.transpose().matmul(inputs.reshape([b * n, c])) * (1.0 - decay);
+    }
+    let eps = 1e-5;
+    let total = counts.clone().sum();
+    let smoothed = (counts + eps) / (total.clone() + entries as f64 * eps) * total;
+    let want = sums / smoothed.reshape([entries, 1]);
+    assert_close(&values(ema.codebook(0)), &values(want), 1e-5, 1e-4);
+}
+
+/// `TrainPlan::sample` range-checks the codes it already reads to the host: a stray code sets
+/// the flag the trainer's guard reads and is clamped into the codebook; valid codes leave the
+/// flag alone.
+#[test]
+fn train_plan_flags_and_clamps_stray_codes() {
+    use ncm_model::hybrid::{TrainPlan, take_stray_codes};
+    let _serial = serial();
+    let device = device();
+    let (_, h) = tiny_cfg();
+    let per = h.codes_per_block();
+    let _ = take_stray_codes();
+    let good = Tensor::<2, Int>::from_data(TensorData::new(vec![1i32; 2 * per], [2, per]), &device);
+    let mut never = || 1.0;
+    let plan = TrainPlan::sample(&h, good, &mut never);
+    assert_eq!(plan.cond_codes.dims(), [2, per]);
+    assert!(!take_stray_codes());
+    let mut codes = vec![1i32; 2 * per];
+    codes[0] = -3;
+    codes[per + 1] = h.codebook as i32 + 40;
+    let bad = Tensor::<2, Int>::from_data(TensorData::new(codes, [2, per]), &device);
+    let plan = TrainPlan::sample(&h, bad, &mut never);
+    assert!(take_stray_codes());
+    assert!(!take_stray_codes(), "taking clears the flag");
+    assert!(ints(plan.cond_codes).iter().all(|&c| (0..h.codebook as i64).contains(&c)));
 }

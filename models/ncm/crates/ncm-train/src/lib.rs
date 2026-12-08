@@ -10,10 +10,14 @@
 //!   next). [`registry`] maps names to kinds.
 //! - [`mode`], [`modes`]: the [`mode::TrainMode`] hooks arms use to change a step, the mode
 //!   registry, and the arms' modes.
+//! - [`eval`]: the held-out and task metrics the arms are scored by, and the seed-spread report.
 //! - [`checkpoint`]: weights, optimiser, schedule position, data cursor and RNG, written from
 //!   host memory and read back to resume.
 //! - [`trainer`]: the loop (accumulation, AdamW, evaluation, checkpoints, JSONL metrics).
 //! - [`config`]: the run file.
+//! - [`guard`]: the per-step finite check, code range check, step watchdog, timeout and VRAM cap
+//!   (`NCM_STEP_BUDGET_MS`, `NCM_TEST_TIMEOUT_S`, `NCM_VRAM_CAP_GB`).
+//! - [`tokpilot`]: the tokenizer pilot (step 7): train, report and freeze the block VQ-VAE.
 //!
 //! See `docs/training.md` in the crate's workspace for the layout and how a kind or a mode plugs
 //! in.
@@ -22,14 +26,18 @@ pub mod checkpoint;
 pub mod config;
 pub mod data;
 pub mod error;
+pub mod eval;
+pub mod guard;
 pub mod kind;
 pub mod kinds;
 pub mod metrics;
 pub mod mode;
 pub mod modes;
+pub mod precision;
 pub mod registry;
 pub mod rng;
 pub mod schedule;
+pub mod tokpilot;
 pub mod trainer;
 
 pub use config::RunConfig;

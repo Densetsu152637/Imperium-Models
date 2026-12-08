@@ -169,7 +169,23 @@ pub fn linear<const D: usize>(x: Tensor<D>, w: Tensor<2>) -> Tensor<D> {
             return crate::kernels::gemm_small(x, w);
         }
     }
-    burn::tensor::module::linear(x, w, None)
+    linear_flat(x, w)
+}
+
+/// Burn's `linear` over the flattened rows: a 3-D input is reshaped to `[rows, K]` for the matmul
+/// and back after. Burn's batched form broadcasts `w` over the batch, and its backward then
+/// builds a `[batch, K, N]` weight-gradient transient before summing it (for the tied logits,
+/// `[blocks, d, vocab]`, several GB); the flat form writes one `[K, N]` gradient.
+pub fn linear_flat<const D: usize>(x: Tensor<D>, w: Tensor<2>) -> Tensor<D> {
+    if D <= 2 {
+        return burn::tensor::module::linear(x, w, None);
+    }
+    let mut dims = x.dims();
+    let rows = dims[..D - 1].iter().product::<usize>();
+    let flat = x.reshape([rows, dims[D - 1]]);
+    let y = burn::tensor::module::linear(flat, w, None);
+    dims[D - 1] = y.dims()[1];
+    y.reshape(dims)
 }
 
 /// `x W^T` for the tied embedding `emb` `[V, d]` (the logits), through [`linear`].

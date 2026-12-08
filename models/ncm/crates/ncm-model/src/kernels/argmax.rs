@@ -10,7 +10,8 @@ pub(crate) const CUBE: usize = 256;
 
 /// `out[r]` is the index of the largest value of row `r` of `x` `[rows, n]` (the first one on
 /// ties, as Burn's `argmax`).
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn argmax_kernel<F: Float>(
     x: &Tensor<F>,
     out: &mut Tensor<i32>,
@@ -24,7 +25,8 @@ pub(crate) fn argmax_kernel<F: Float>(
     let base = row * x.stride(0);
     let xs = x.stride(1);
     let mut best = f32::new(-3.0e38f32);
-    let mut at = u32::new(u32::MAX as i64);
+    // Start at 0, never a sentinel: a row of NaN or -inf keeps this and still names a valid index.
+    let mut at = u32::new(0);
     let mut i = tid;
     while i < n {
         let v = f32::cast_from(x[base + i * xs]);

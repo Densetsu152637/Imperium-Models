@@ -3,7 +3,9 @@
 //! ```text
 //! ncm-train run --config run.toml [--resume] [--mode NAME] [--stop-after-tokens N]
 //! ncm-train kinds
+//! ncm-train tokenizer-pilot --config pilot.toml [--seed N] [--out-dir DIR]
 //! ncm-train slices --config run.toml
+//! ncm-train spread report.json... [--markdown]
 //! ```
 
 use std::path::PathBuf;
@@ -44,8 +46,27 @@ enum Cmd {
         #[arg(long)]
         stop_after_tokens: Option<u64>,
     },
+    /// Step 7: train the block VQ-VAE, report reconstruction and codebook use per held-out
+    /// slice, and freeze it to `out_dir/tokenizer.safetensors`.
+    TokenizerPilot {
+        #[arg(long)]
+        config: PathBuf,
+        /// Seed, overriding the pilot file's.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Output directory, overriding the pilot file's.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
     /// List the kinds and their modes.
     Kinds,
+    /// The seed-spread report over saved `EvalReport` JSON files (one per arm and seed).
+    Spread {
+        reports: Vec<PathBuf>,
+        /// A Markdown table instead of JSON.
+        #[arg(long)]
+        markdown: bool,
+    },
     /// Print the held-out slices a run file defines (windows per slice).
     Slices {
         #[arg(long)]
@@ -68,6 +89,32 @@ fn real_main() -> ncm_train::Result<()> {
         Cmd::Kinds => {
             for k in KINDS {
                 println!("{}: modes none, {}", k.name, (k.modes)().join(", "));
+            }
+        }
+        Cmd::TokenizerPilot { config, seed, out_dir } => {
+            let mut cfg = ncm_train::tokpilot::PilotConfig::load(&config)?;
+            if let Some(seed) = seed {
+                cfg.seed = seed;
+            }
+            if let Some(dir) = out_dir {
+                cfg.out_dir = dir;
+            }
+            let summary = ncm_train::tokpilot::run(&cfg, &SystemClock::new())?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Cmd::Spread { reports, markdown } => {
+            let mut all = Vec::new();
+            for path in &reports {
+                let text = std::fs::read_to_string(path).map_err(|source| {
+                    ncm_train::Error::Io { context: format!("reading {}", path.display()), source }
+                })?;
+                all.push(serde_json::from_str::<ncm_train::eval::report::EvalReport>(&text)?);
+            }
+            let report = ncm_train::eval::report::seed_spread(&all);
+            if markdown {
+                print!("{}", report.to_markdown());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         }
         Cmd::Slices { config } => {

@@ -170,7 +170,8 @@ fn rope_value<F: Float>(
 /// first slice also writes the RoPE part). Cubes after them, three per batch row: its cache
 /// entry each. `p` `[B, 1, W]` is the layer's input projection, `cos`/`sin` `[1, 1, 1, dr]`
 /// the RoPE tables of position `pos`, `wuk` `[l, heads * dn]`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ret_prep_kernel<F: Float>(
     p: &Tensor<F>,
@@ -380,7 +381,8 @@ pub(crate) fn ret_prep_kernel<F: Float>(
 
 /// One cube per (batch row, candidate block): `scores[b, blk]` is the largest indexer score
 /// `sum_j w_j relu(q_j . k_s) / sqrt(hi di)` over the block's positions.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ret_index_kernel<F: Float>(
     p: &Tensor<F>,
@@ -490,7 +492,8 @@ fn order_key(x: f32) -> u32 {
 /// unit takes a contiguous range of blocks, counts its keys above `T` and equal to it, and two
 /// prefix sums over the units give every unit its share of the tied keys (the lowest blocks
 /// first) and where its picks go. About `4 + 2` reads of each score instead of one per pair.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn ret_topk_kernel(
     scores: &Tensor<f32>,
     picked: &mut Tensor<u32>,
@@ -617,7 +620,8 @@ pub(crate) fn ret_topk_kernel(
 /// one lane per slot, a running max carried from tile to tile. Weighted sums: each unit owns
 /// latent columns, one cached value feeding every head. Several tiles per cube at long contexts
 /// keep the partials the combine merges few.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ret_attend_kernel<F: Float>(
     q_lat: &Tensor<f32>,
@@ -825,7 +829,8 @@ pub(crate) fn ret_attend_kernel<F: Float>(
 /// cube-wide reduction), each unit merges latent columns over the chunks (four per round, the
 /// loads overlapping), and the projection gives each unit a column and every
 /// `COMBINE_CUBE / COMBINE_COLS`-th latent row (two rows of contiguous columns per plane load).
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ret_combine_kernel<F: Float>(
     p: &Tensor<F>,
@@ -965,7 +970,8 @@ pub(crate) const PREFILL_TILE: usize = PREFILL_LANES;
 /// weights. A query's block scores go to its row of the scratch `blocks` `[B, q, nb]`; then
 /// `picked[b, t, ..]` gets its top `k` candidate blocks (ties to the lower block) or, with at
 /// most `k` candidates, all of them, and `count[b, t]` how many.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ret_select_kernel<F: Float>(
     raw: &Tensor<F>,
@@ -1103,7 +1109,8 @@ pub(crate) const PREFILL_HEAD_GROUP: usize = 8;
 /// registers (one query value and one cached value feed many products, the loads unrolled so
 /// they overlap). The weighted sums: each unit owns latent columns of every head. The tile is
 /// a plane wide, so the softmax update is one lane per position.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ret_prefill_attend_kernel<F: Float>(
     q: &Tensor<F>,

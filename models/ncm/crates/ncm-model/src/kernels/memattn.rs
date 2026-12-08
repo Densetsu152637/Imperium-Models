@@ -26,19 +26,24 @@ pub(crate) const TK: usize = 32;
 /// A score that stands for a hidden key.
 const HIDDEN: f32 = -3.0e38;
 
-/// The key range of `blk`'s rows in source `src` (0: the sequence window, 1: its entries).
+/// The key range of `blk`'s rows in source `src` (0: the sequence window, 1: its entries),
+/// clamped to the `limit` keys the source tensor holds: a window from device memory that points
+/// past it reads nothing instead of addressing outside the tensor.
 #[cube]
-fn key_range(win: &Tensor<i32>, blk: usize, e: usize, src: u32) -> (usize, usize) {
+fn key_range(win: &Tensor<i32>, blk: usize, e: usize, src: u32, limit: usize) -> (usize, usize) {
     let seq = src == 0u32;
     let lo = select(seq, usize::cast_from(win[2 * blk]), blk * e);
     let hi = select(seq, usize::cast_from(win[2 * blk + 1]), blk * e + e);
+    let hi = select(hi < limit, hi, limit);
+    let lo = select(lo < hi, lo, hi);
     (lo, hi)
 }
 
 /// The forward: one cube per (batch row, KV head, query head of the group, block, tile of `TQ`
 /// rows). Writes `out` `[B, KVH, R, d]` and `lse` `[B KVH R]` (f32; `3e38` for a row that
 /// sees nothing, so the backward's weights are 0 there).
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mem_attn_fwd_kernel<F: Float>(
     q: &Tensor<F>,
@@ -110,7 +115,8 @@ pub(crate) fn mem_attn_fwd_kernel<F: Float>(
     sync_cube();
 
     for src in 0..2u32 {
-        let (lo, hi) = key_range(win, blk, e, src);
+        let limit = select(src == 0u32, sk.shape(2), ek.shape(2));
+        let (lo, hi) = key_range(win, blk, e, src, limit);
         let mut s0 = lo;
         while s0 < hi {
             let kn = select(hi - s0 < TK, hi - s0, TK);
@@ -211,7 +217,8 @@ pub(crate) fn mem_attn_fwd_kernel<F: Float>(
 }
 
 /// `dd[r] = sum_c dout[r, c] out[r, c]` (f32), one unit per row of `count`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn mem_attn_rowdot_kernel<F: Float>(
     dout: &Tensor<F>,
     out: &Tensor<F>,
@@ -234,7 +241,8 @@ pub(crate) fn mem_attn_rowdot_kernel<F: Float>(
 
 /// The query gradient, tiled as the forward: `dq` `[B, KVH, R, d]`. `dout` and `out` are
 /// contiguous `[B, KVH, R, d]`; `lse`, `dd` `[B KVH R]`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mem_attn_dq_kernel<F: Float>(
     q: &Tensor<F>,
@@ -317,7 +325,8 @@ pub(crate) fn mem_attn_dq_kernel<F: Float>(
     sync_cube();
 
     for src in 0..2u32 {
-        let (lo, hi) = key_range(win, blk, e, src);
+        let limit = select(src == 0u32, sk.shape(2), ek.shape(2));
+        let (lo, hi) = key_range(win, blk, e, src, limit);
         let mut s0 = lo;
         while s0 < hi {
             let kn = select(hi - s0 < TK, hi - s0, TK);
@@ -397,7 +406,8 @@ pub(crate) fn mem_attn_dq_kernel<F: Float>(
 /// The key and value gradients of one source (`src` 0: the sequence, 1: the entries): one cube
 /// per (batch row, KV head, tile of `TK` keys), looping over the row tiles that see the tile.
 /// Writes `dk`, `dv` `[B, KVH, S, d]` (contiguous, S the source's keys).
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mem_attn_dkv_kernel<F: Float>(
     q: &Tensor<F>,
@@ -482,7 +492,7 @@ pub(crate) fn mem_attn_dkv_kernel<F: Float>(
     let blk_hi = select(entries, (j0 + kn - 1) / e + 1, nb);
     let tiles = qp.div_ceil(TQ);
     for blk in blk_lo..blk_hi {
-        let (lo, hi) = key_range(win, blk, e, src);
+        let (lo, hi) = key_range(win, blk, e, src, k.shape(2));
         if lo < j0 + kn && hi > j0 {
             for g in 0..groups {
                 for tt in 0..tiles {

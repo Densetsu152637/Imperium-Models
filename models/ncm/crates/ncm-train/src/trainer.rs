@@ -21,9 +21,11 @@ use crate::checkpoint::{HostCheckpoint, RunState};
 use crate::config::RunConfig;
 use crate::data::{Corpus, HeldOut};
 use crate::error::{Error, IoContext, Result};
+use crate::guard::Guard;
 use crate::kind::TrainKind;
 use crate::metrics::Metrics;
 use crate::mode::{Batch, ModeCx, ModeRegistry, PhaseAction, TrainMode};
+use crate::precision::{MasterAdamW, cast_module, grads_to_f32};
 use crate::rng::Rng;
 use crate::schedule::{Clock, Schedule};
 
@@ -70,15 +72,17 @@ pub fn base_device(dtype: FloatDType) -> Device {
 }
 
 pub fn build_optim(cfg: &RunConfig) -> ModuleOptimizer {
-    let mut optim = AdamWConfig::new()
+    let adamw = AdamWConfig::new()
         .with_beta_1(cfg.optim.beta1)
         .with_beta_2(cfg.optim.beta2)
         .with_epsilon(cfg.optim.eps)
-        .with_weight_decay(cfg.optim.weight_decay);
+        .with_weight_decay(cfg.optim.weight_decay)
+        .build();
+    let mut optim = ModuleOptimizer::from(MasterAdamW(adamw));
     if let Some(clip) = cfg.optim.grad_clip {
-        optim = optim.with_grad_clipping(Some(GradientClippingConfig::Norm(clip)));
+        optim = optim.with_grad_clipping(GradientClippingConfig::Norm(clip).init());
     }
-    optim.init()
+    optim
 }
 
 fn scalar(t: Tensor<1>) -> f64 {
@@ -100,8 +104,9 @@ impl StepLoss {
         });
     }
 
-    fn mean(self, n: usize) -> f64 {
-        scalar(self.sum.expect("a step has a micro-batch")) / n as f64
+    /// The step's mean loss, still on the device.
+    fn mean(self, n: usize) -> Tensor<1> {
+        self.sum.expect("a step has a micro-batch") / n as f32
     }
 }
 
@@ -110,7 +115,11 @@ pub struct Trainer<K: TrainKind> {
     corpus: Corpus,
     heldout: HeldOut,
     device: Device,
-    model: Option<K::Model>,
+    /// The weights the optimiser updates: the f32 master weights under mixed precision, else
+    /// the model itself.
+    weights: Option<K::Model>,
+    /// The bf16 copy the forward and backward passes run on (mixed precision only).
+    compute: Option<K::Model>,
     optim: ModuleOptimizer,
     mode: Option<Box<dyn TrainMode<K>>>,
     state: RunState,
@@ -118,6 +127,12 @@ pub struct Trainer<K: TrainKind> {
     rng: Rng,
     metrics: Metrics,
     last_loss: Option<f64>,
+    /// The last step's loss, on the device until something needs the number.
+    pending_loss: Option<Tensor<1>>,
+    guard: Guard,
+    /// When the open sync window began (the clock's seconds), and the steps queued in it.
+    window_t0: f64,
+    unsynced: u64,
 }
 
 impl<K: TrainKind> Trainer<K> {
@@ -141,7 +156,11 @@ impl<K: TrainKind> Trainer<K> {
         let base = base_device(cfg.float_dtype()?);
         base.seed(cfg.seed);
         let device = training_device(&base, cfg.precision.checkpointing);
+        let mixed = cfg.mixed_precision()?;
         let mut model = K::build(cfg, &device)?;
+        if mixed {
+            model = cast_module(model, FloatDType::F32);
+        }
         let mut optim = build_optim(cfg);
         let mut registry = ModeRegistry::<K>::default();
         K::register_modes(&mut registry);
@@ -187,7 +206,8 @@ impl<K: TrainKind> Trainer<K> {
             corpus,
             heldout,
             device,
-            model: Some(model),
+            compute: mixed.then(|| cast_module(model.clone(), FloatDType::BF16)),
+            weights: Some(model),
             optim,
             mode,
             state,
@@ -195,6 +215,10 @@ impl<K: TrainKind> Trainer<K> {
             rng,
             metrics,
             last_loss: None,
+            pending_loss: None,
+            guard: Guard::from_env(),
+            window_t0: 0.0,
+            unsynced: 0,
         })
     }
 
@@ -215,8 +239,19 @@ impl<K: TrainKind> Trainer<K> {
         &self.corpus
     }
 
+    /// The model the forward pass runs: the bf16 copy under mixed precision.
     pub fn model(&self) -> &K::Model {
-        self.model.as_ref().expect("the model is present between steps")
+        self.compute.as_ref().or(self.weights.as_ref()).expect("the model is present")
+    }
+
+    /// Tensors in the optimiser's state (moments of every parameter that has had a step).
+    pub fn optimiser_len(&self) -> usize {
+        self.optim.to_record().len()
+    }
+
+    /// The weights the optimiser updates and checkpoints save.
+    pub fn weights(&self) -> &K::Model {
+        self.weights.as_ref().expect("the weights are present between steps")
     }
 
     /// Runs to the budget (or `stop_after_tokens`), checkpointing as configured.
@@ -230,6 +265,7 @@ impl<K: TrainKind> Trainer<K> {
                 "step": self.state.step, "tokens": self.state.tokens,
                 "seconds": self.state.seconds,
                 "params": self.model().num_params(),
+                "master_weights": cfg.mixed_precision()?,
                 "train_mix": self.corpus.train_mix(),
                 "heldout": self.heldout.slices.iter()
                     .map(|s| json!({"name": s.name, "windows": s.len()})).collect::<Vec<_>>(),
@@ -244,15 +280,24 @@ impl<K: TrainKind> Trainer<K> {
                 stopped_early = true;
                 break;
             }
-            self.step(clock)?;
+            self.step_inner(clock, false, None)?;
             let step = self.state.step;
-            if cfg.log.eval_every > 0 && step.is_multiple_of(cfg.log.eval_every) {
+            let evaluate = cfg.log.eval_every > 0 && step.is_multiple_of(cfg.log.eval_every);
+            let checkpoint = cfg.log.ckpt_every > 0 && step.is_multiple_of(cfg.log.ckpt_every);
+            if evaluate || checkpoint {
+                self.flush(clock)?;
+            }
+            if evaluate {
                 self.evaluate_and_track()?;
             }
-            if cfg.log.ckpt_every > 0 && step.is_multiple_of(cfg.log.ckpt_every) {
+            if checkpoint {
                 self.save("last")?;
             }
+            if evaluate || checkpoint {
+                self.window_t0 = clock.now();
+            }
         }
+        self.flush(clock)?;
         let mut eval = BTreeMap::new();
         if !stopped_early {
             eval = self.evaluate_and_track()?;
@@ -283,9 +328,53 @@ impl<K: TrainKind> Trainer<K> {
         self.cfg.budget.progress(self.state.tokens, self.state.seconds)
     }
 
-    /// One optimiser step.
+    /// One optimiser step; returns its mean loss (read from the device, which syncs).
     pub fn step(&mut self, clock: &dyn Clock) -> Result<f64> {
-        let cfg = &self.cfg;
+        Ok(self.step_inner(clock, true, None)?.expect("the loss was read"))
+    }
+
+    /// One optimiser step on `rows` (windows of `seq + 1` tokens) in every micro-batch instead
+    /// of the training stream: a fixed batch, for tests that need a loss to fall on one input.
+    pub fn step_fixed(&mut self, clock: &dyn Clock, rows: &[Vec<u16>]) -> Result<f64> {
+        Ok(self.step_inner(clock, true, Some(rows))?.expect("the loss was read"))
+    }
+
+    /// Replaces the weights through `f` and refreshes the compute copy: for tests that set
+    /// state a run would not (a perturbed EMA).
+    pub fn edit_weights(&mut self, f: impl FnOnce(K::Model) -> K::Model) {
+        let weights = f(self.weights.take().expect("the weights are present between steps"));
+        self.compute = self.compute.take().map(|_| cast_module(weights.clone(), FloatDType::BF16));
+        self.weights = Some(weights);
+    }
+
+    /// Closes the open sync window: one device read of the guard's flags, and the window's wall
+    /// time goes into the run's seconds. Run time is counted at sync points only, since a
+    /// step's host time is just its enqueue until the device queue backs up.
+    fn flush(&mut self, clock: &dyn Clock) -> Result<()> {
+        if self.unsynced > 0 {
+            self.guard.flush(self.state.step, &self.device)?;
+            self.settle(clock);
+        }
+        if let Some(l) = self.pending_loss.take() {
+            self.last_loss = Some(scalar(l));
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self, clock: &dyn Clock) {
+        let now = clock.now();
+        self.state.seconds += now - self.window_t0;
+        self.window_t0 = now;
+        self.unsynced = 0;
+    }
+
+    fn step_inner(
+        &mut self,
+        clock: &dyn Clock,
+        read: bool,
+        fixed: Option<&[Vec<u16>]>,
+    ) -> Result<Option<f64>> {
+        let cfg = self.cfg.clone();
         let progress = self.progress();
         if let Some(mode) = self.mode.as_mut() {
             let mut cx = ModeCx {
@@ -297,7 +386,7 @@ impl<K: TrainKind> Trainer<K> {
             };
             let action: PhaseAction = mode.on_phase_switch(&mut cx);
             if action.reset_optimiser {
-                self.optim = build_optim(cfg);
+                self.optim = build_optim(&cfg);
             }
             if action.restart_schedule {
                 self.schedule.restart(progress);
@@ -316,13 +405,20 @@ impl<K: TrainKind> Trainer<K> {
         let lr = self.schedule.lr(progress);
         let micro = cfg.batch.micro_batch;
         let accum = cfg.batch.accum;
-        let t0 = clock.now();
-        let mut model = self.model.take().expect("the model is present between steps");
+        if self.unsynced == 0 {
+            self.window_t0 = clock.now();
+        }
+        self.guard.begin_step(self.state.step + 1)?;
+        let mut weights = self.weights.take().expect("the weights are present between steps");
+        let compute = self.compute.take();
         let mut grads = GradientsAccumulator::<K::Model>::new();
         let mut total = StepLoss { sum: None };
         for m in 0..accum {
             let first = self.state.cursor + (m * micro) as u64;
-            let rows = self.corpus.read_train(cfg.seed, first, micro)?;
+            let rows = match fixed {
+                Some(rows) => rows.to_vec(),
+                None => self.corpus.read_train(cfg.seed, first, micro)?,
+            };
             let mut batch = Batch::from_windows(&rows, &self.device, first, self.state.step);
             let loss;
             {
@@ -338,7 +434,7 @@ impl<K: TrainKind> Trainer<K> {
                     batch = mode.transform_inputs(&mut cx, batch);
                     mask = mode.block_mask(&mut cx, &batch);
                 }
-                let out = K::forward(&model, &batch, mask.as_ref());
+                let out = K::forward(compute.as_ref().unwrap_or(&weights), &batch, mask.as_ref());
                 let mut l = K::loss(&out, &batch);
                 if let Some(mode) = self.mode.as_mut() {
                     if let Some(over) = mode.loss_override(&mut cx, &out, &batch) {
@@ -352,30 +448,50 @@ impl<K: TrainKind> Trainer<K> {
             }
             total.add(&loss);
             let scaled = loss.mul_scalar(1.0 / accum as f32);
-            let g = GradientsParams::from_grads(scaled.backward(), &model);
-            grads.accumulate(&model, g);
+            let g = match &compute {
+                Some(c) => grads_to_f32(GradientsParams::from_grads(scaled.backward(), c), c),
+                None => GradientsParams::from_grads(scaled.backward(), &weights),
+            };
+            grads.accumulate(&weights, g);
         }
-        model = self.optim.step(lr, model, grads.grads());
-        self.model = Some(model);
+        weights = self.optim.step(lr, weights, grads.grads());
+        self.compute = compute.map(|_| cast_module(weights.clone(), FloatDType::BF16));
+        self.weights = Some(weights);
         let loss = total.mean(accum);
-        let seconds = clock.now() - t0;
-        self.state.seconds += seconds;
+        self.guard.record_loss(&loss);
         self.state.tokens += cfg.tokens_per_step();
         self.state.cursor += cfg.sequences_per_step();
         self.state.step += 1;
-        self.last_loss = Some(loss);
-        if cfg.log.log_every > 0 && self.state.step.is_multiple_of(cfg.log.log_every) {
+        self.unsynced += 1;
+        let log_now = cfg.log.log_every > 0 && self.state.step.is_multiple_of(cfg.log.log_every);
+        // A read of the loss syncs, so the logged steps (and a caller that wants the number)
+        // close the window too.
+        let sync = read || log_now;
+        if self.guard.end_step(self.state.step, sync, &self.device)? {
+            self.settle(clock);
+        }
+        let mut value = None;
+        if sync {
+            let v = scalar(loss.clone());
+            self.last_loss = Some(v);
+            self.pending_loss = None;
+            value = Some(v);
+        } else {
+            self.pending_loss = Some(loss);
+        }
+        if let Some(loss) = value.filter(|_| log_now) {
+            let seconds = self.guard.last_window_seconds().max(1e-9);
             self.metrics.write(
                 "step",
                 json!({
                     "step": self.state.step, "tokens": self.state.tokens,
                     "seconds": self.state.seconds, "lr": lr, "loss": loss,
                     "progress": progress,
-                    "tok_s": cfg.tokens_per_step() as f64 / seconds.max(1e-9),
+                    "tok_s": cfg.tokens_per_step() as f64 / seconds,
                 }),
             )?;
         }
-        Ok(loss)
+        Ok(value)
     }
 
     /// The mean next-token loss of up to `limit` windows (all when 0) of a held-out slice, in
@@ -389,12 +505,15 @@ impl<K: TrainKind> Trainer<K> {
         if n == 0 {
             return Ok(None);
         }
-        let micro = self.cfg.batch.micro_batch;
+        let micro = self.cfg.log.eval_batch.max(1);
+        // No autograd graph during evaluation: a plain copy of the model on the plain device.
+        let model = self.model().valid();
+        let device = self.device.clone().without_autodiff();
         let mut sum = 0.0;
         for (c, chunk) in slice.windows[..n].chunks(micro).enumerate() {
             let rows = self.corpus.read_windows(chunk)?;
-            let batch = Batch::from_windows(&rows, &self.device, (c * micro) as u64, 0);
-            let out = K::forward(self.model(), &batch, None);
+            let batch = Batch::from_windows(&rows, &device, (c * micro) as u64, 0);
+            let out = K::forward(&model, &batch, None);
             let loss = scalar(K::loss(&out, &batch).detach());
             sum += loss * chunk.len() as f64;
         }
@@ -434,7 +553,7 @@ impl<K: TrainKind> Trainer<K> {
         state.schedule_origin = self.schedule.origin;
         state.mode_state = self.mode.as_ref().and_then(|m| m.state());
         let dir = self.cfg.out_dir.join(name);
-        HostCheckpoint::capture(self.model(), &self.optim, state)?.write(&dir)?;
+        HostCheckpoint::capture(self.weights(), &self.optim, state)?.write(&dir)?;
         let fields: Value = json!({
             "name": name, "step": self.state.step, "tokens": self.state.tokens,
         });

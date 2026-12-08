@@ -185,7 +185,8 @@ mod kernel {
     /// `add`, the residual sum `[rows, k]` at `rows * n` (written by cube (0, 0)). With splits,
     /// `part` takes f32 partials `[splits, rows, 2, n]` and the last cube of each tile to
     /// arrive (counted in `counters[tile]`, which it resets) adds them in split order.
-    #[cube(launch_unchecked)]
+    #[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+    #[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dense_kernel<F: Float, L: Size>(
         x: &Tensor<F>,
@@ -421,7 +422,8 @@ mod kernel {
     /// (with `glu`, from packed features `f` and `f + n`). The rows are staged in shared memory
     /// `tile_k` inputs at a time (skewed as in `kernels::quant`; `tile_k` is all of `k_len` or a
     /// multiple of 512), normed with `norm`; `out` as for `dense_kernel`.
-    #[cube(launch_unchecked)]
+    #[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+    #[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn quant_kernel<F: Float, Q: Size>(
         x: &Tensor<F>,
@@ -639,7 +641,8 @@ mod kernel {
     /// residual) runs here; with several, f32 partials go to `part` `[splits, m, 2, n]` for
     /// [`tile_finish_kernel`]. `out` as for `dense_kernel` (the sum written by the column-0
     /// cubes of every split, each for its `K` range).
-    #[cube(launch_unchecked)]
+    #[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+    #[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tile_kernel<F: Float>(
         x: &Tensor<F>,
@@ -814,7 +817,8 @@ mod kernel {
 
     /// Adds [`tile_kernel`]'s split partials in split order and runs the epilogue: unit `i` of
     /// `m * n` outputs.
-    #[cube(launch_unchecked)]
+    #[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+    #[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tile_finish_kernel<F: Float>(
         part: &Tensor<f32>,
@@ -967,7 +971,7 @@ impl NcmFusedMlp for CubeBackend {
         let bits = if quant { f.bits } else { 8 };
         let group_words = f.group_words.max(1);
         unsafe {
-            kernel::tile_kernel::launch_unchecked(
+            launch_kernel!(kernel::tile_kernel;
                 &client,
                 CubeCount::Static(tiles as u32, splits as u32, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -1002,7 +1006,7 @@ impl NcmFusedMlp for CubeBackend {
             );
             if splits > 1 {
                 let count = m * n;
-                kernel::tile_finish_kernel::launch_unchecked(
+                launch_kernel!(kernel::tile_finish_kernel;
                     &client,
                     CubeCount::Static(count.div_ceil(CUBE) as u32, 1, 1),
                     CubeDim::new_1d(CUBE as u32),
@@ -1060,7 +1064,7 @@ impl NcmFusedMlp for CubeBackend {
         );
         let dtype = elem(x.dtype);
         unsafe {
-            kernel::dense_kernel::launch_unchecked(
+            launch_kernel!(kernel::dense_kernel;
                 &client,
                 CubeCount::Static(tiles as u32, splits as u32, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -1112,7 +1116,7 @@ impl NcmFusedMlp for CubeBackend {
         let client = x.client.clone();
         let dtype = elem(x.dtype);
         unsafe {
-            kernel::quant_kernel::launch_unchecked(
+            launch_kernel!(kernel::quant_kernel;
                 &client,
                 CubeCount::Static(f.n.div_ceil(PLANES) as u32, 1, 1),
                 CubeDim::new_2d(PLANE as u32, PLANES as u32),

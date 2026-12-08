@@ -22,7 +22,7 @@ use burn::module::{Module, Param};
 use burn::nn::conv::{Conv1d, Conv1dConfig};
 use burn::nn::{Embedding, EmbeddingConfig, PaddingConfig1d, RmsNorm};
 use burn::tensor::activation::log_softmax;
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, IndexingUpdateOp, Int, Tensor, TensorData};
 
 use crate::config::HybridConfig;
 use crate::layers::{Attention, Mlp, Rope, init_normal, linear, rms_norm};
@@ -372,7 +372,13 @@ impl BlockTokenizer {
     /// The codebooks replaced by `ema`'s (after [`Ema::update`]).
     pub fn with_codebooks(mut self, ema: &Ema) -> Self {
         for (k, book) in self.codebooks.iter_mut().enumerate() {
-            *book = Param::from_tensor(ema.codebook(k));
+            // Keep the parameter's id: a fresh id each step (`Param::from_tensor`) makes the
+            // optimiser start a new state entry per step and keep the old ones, so VRAM grows
+            // with the step count.
+            let id = book.id;
+            let mut param = Param::from_tensor(ema.codebook(k).detach());
+            param.id = id;
+            *book = param;
         }
         self
     }
@@ -536,19 +542,77 @@ impl Ema {
     }
 
     /// One update from a batch's quantisation: `counts = d counts + (1 - d) n_batch`,
-    /// `sums = d sums + (1 - d) onehot^T inputs`.
+    /// `sums = d sums + (1 - d) onehot^T inputs`. The batch's counts and sums are scatter-adds
+    /// over the codes, with no dense one-hot and no host read (Burn's `one_hot` checks its
+    /// indices on the host, which drains the device queue).
     pub fn update(&mut self, quantised: &Quantised) {
         let d = self.decay;
         for (k, level) in quantised.levels.iter().enumerate() {
             let [b, n, c] = level.inputs.dims();
             let entries = self.counts[k].dims()[0];
-            let onehot: Tensor<2> =
-                level.codes.clone().reshape([b * n]).one_hot::<2>(entries).float();
-            let batch_counts = onehot.clone().sum_dim(0).reshape([entries]);
-            let batch_sums = onehot.transpose().matmul(level.inputs.clone().reshape([b * n, c]));
-            self.counts[k] = self.counts[k].clone() * d + batch_counts * (1.0 - d);
-            self.sums[k] = self.sums[k].clone() * d + batch_sums * (1.0 - d);
+            let device = self.counts[k].device();
+            let codes = level.codes.clone().reshape([b * n]);
+            let inputs = level.inputs.clone().detach().reshape([b * n, c]);
+            let batch_counts = Tensor::<1>::zeros([entries], &device).select_assign(
+                0,
+                codes.clone(),
+                Tensor::ones([b * n], &device),
+                IndexingUpdateOp::Add,
+            );
+            let batch_sums = Tensor::<2>::zeros([entries, c], &device).select_assign(
+                0,
+                codes,
+                inputs,
+                IndexingUpdateOp::Add,
+            );
+            // Detached each step: on an autodiff device every op otherwise keeps its parents, so
+            // the state's history grows with the run and each step gets slower.
+            self.counts[k] = (self.counts[k].clone() * d + batch_counts * (1.0 - d)).detach();
+            self.sums[k] = (self.sums[k].clone() * d + batch_sums * (1.0 - d)).detach();
         }
+    }
+
+    /// Dead-entry revival (the usual remedy for codebook collapse; not in the paper's recipe, so
+    /// opt-in): every entry whose smoothed count is below `below` is reset to a random vector of
+    /// the batch's level inputs, with count 1. `uniform()` draws from [0, 1). Returns the number
+    /// of entries revived.
+    pub fn revive(
+        &mut self,
+        quantised: &Quantised,
+        below: f64,
+        uniform: &mut dyn FnMut() -> f64,
+    ) -> usize {
+        let mut revived = 0;
+        for (k, level) in quantised.levels.iter().enumerate() {
+            let [b, n, c] = level.inputs.dims();
+            let entries = self.counts[k].dims()[0];
+            let counts: Vec<f32> = self.counts[k]
+                .clone()
+                .cast(burn::tensor::FloatDType::F32)
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("f32 counts");
+            let dead: Vec<f32> =
+                counts.iter().map(|&x| if (x as f64) < below { 1.0 } else { 0.0 }).collect();
+            let count = dead.iter().filter(|&&d| d > 0.0).count();
+            if count == 0 {
+                continue;
+            }
+            revived += count;
+            let pick: Vec<i32> = (0..entries)
+                .map(|_| ((uniform() * (b * n) as f64) as usize).min(b * n - 1) as i32)
+                .collect();
+            let device = self.counts[k].device();
+            let idx = Tensor::<1, Int>::from_data(TensorData::new(pick, [entries]), &device);
+            let mask = Tensor::<1>::from_data(TensorData::new(dead, [entries]), &device);
+            let chosen = level.inputs.clone().detach().reshape([b * n, c]).select(0, idx);
+            let keep = mask.clone().neg() + 1.0;
+            self.sums[k] = (self.sums[k].clone() * keep.clone().reshape([entries, 1])
+                + chosen * mask.clone().reshape([entries, 1]))
+            .detach();
+            self.counts[k] = (self.counts[k].clone() * keep + mask).detach();
+        }
+        revived
     }
 
     /// Level `k`'s codebook: the sums over Laplace-smoothed counts.

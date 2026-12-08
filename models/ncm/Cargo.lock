@@ -4376,6 +4376,7 @@ dependencies = [
  "burn-cubecl",
  "cubecl-cuda",
  "cubecl-runtime",
+ "ncm-model",
  "serde",
  "serde_json",
  "tempfile",

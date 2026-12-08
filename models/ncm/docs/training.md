@@ -58,6 +58,51 @@ let code = held.slice("code").unwrap();            // Slice { name, windows: Vec
 let rows: Vec<Vec<u16>> = corpus.read_windows(&code.windows)?;   // each seq + 1 tokens
 ```
 
+## Kinds
+
+| Kind | Model | Loss | Arch |
+| ---- | ----- | ---- | ---- |
+| `tok` | `TokenLm` | next-token cross-entropy | `model = "tok"` |
+| `fallback` | `NcmLm` (k = 4) | cross-entropy over input tokens `k..seq` | `model = "ncm"`, no `[hybrid]` |
+| `hybrid` | `HybridTrain` (`HybridLm` + codebook EMA state) | code loss + token loss | `model = "ncm"` with `[hybrid]` |
+
+`hybrid` trains jointly over a frozen block tokenizer: `[kind_params] tokenizer_weights =
+"pilot.safetensors"` loads the step 7 pilot (a `BlockTokenizer` saved with
+`weights::save_weights`); without it the random tokenizer stays, frozen. The EMA counts and sums
+of the codebooks are frozen module parameters, so checkpoints carry them; nothing updates them
+while the tokenizer is frozen. The training draws (known prefixes, zero-z blocks, code
+corruption) come from a generator seeded by the micro-batch's first sequence number, so a
+resumed run draws what the uninterrupted one would.
+
+20M configs: `configs/test-20m/` (`tok-20m`, `fallback-20m`, `hybrid-20m`, and the two 8h
+splits `hybrid-20m-wide-backbone`, `hybrid-20m-wide-decoder`). Decision (owner, 2026-12-09):
+the 20M budget counts parameters trained. For the hybrid that is everything but the frozen
+tokenizer (about 20.7M); the inference total, which adds the tokenizer's codebooks, phi and
+decoder, is about 30.8M. `kinds::hybrid::param_counts` returns both.
+
+## Precision
+
+`dtype = "bf16"` with `master_weights = true` (default): parameters and AdamW moments are f32,
+the forward and backward passes run on a bf16 copy, gradients are cast to f32 (and accumulated
+there), and the copy is refreshed from the master weights after each step (`src/precision.rs`).
+Checkpoints hold the f32 master weights and moments. `master_weights = false` trains the bf16
+parameters directly (the N1a behaviour). Burn rebuilds a loaded optimiser state in the device's
+default dtype, so `MasterAdamW` casts the moments back to f32 on the first step after a resume
+(they pass through bf16 once). The loss is a bf16 number, so training-time evaluation scores
+windows in batches of `log.eval_batch` (default 1) and the hybrid sums its two losses in f32.
+
+Hybrid training on the GPU is not reproducible run to run: a few generator-block gradients differ
+in the last bf16 bit from the first step on (`kinds_cuda` `hybrid_step_determinism`, run by hand),
+and the difference grows through the early steps, so two identical uninterrupted runs differ in
+held-out loss by 0.02 RMS (about 2e-3 relative) over steps 10 to 80. A resume is therefore
+checked in two parts (`kinds_cuda` `hybrid_joint_resume_...`): after the load the f32 master
+weights and the codebook EMA state equal the saved ones exactly, and the optimiser state has the
+same tensor count (240; only the count is compared, since the moments pass through bf16 on
+reload); and the resumed run's held-out losses stay within twice the run-to-run RMS of an
+uninterrupted run's (a noise band taken from one A/B pair of runs, plus a 1e-3 relative floor).
+The tok kind's 1M-token resume (`resume_cuda`) is asserted to reach the uninterrupted run's final
+held-out loss within 1e-3 relative.
+
 ## Adding a kind (N1b)
 
 Implement `TrainKind` (`type Model: Module`, `type Out`, `build`, `vocab_size`, `forward`,
@@ -98,3 +143,45 @@ token and belongs to the evaluation node.
 loss accounting, held-out disjointness and stability, resume equality) and
 `cargo test -p ncm-train --features cuda,train --test resume_cuda` (1M-token run resumed at
 half; local GPU, under the hardware lock).
+
+## GPU safeguards
+
+Training on a GPU that also drives the display must not fault or exhaust it. `ncm_train::guard`
+runs in the trainer and the tokenizer pilot; none of its checks reads a device value per step.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `NCM_CHECK_EVERY` | 25 (CUDA builds), 1 (CPU) | Steps between checks. Each check is one small device read (two sticky flags: the loss was not finite; a quantiser code fell outside `[0, entries)`), the window's wall time against the step limit, and the VRAM check. A bad value is reported at most this many steps late with the step range. The tokenizer pilot checks every level's codes on the device this way; the hybrid kind does not, but `TrainPlan::sample` already reads its codes to the host each step, so it range-checks them there (clamping them and flagging the guard), and that path syncs once per step by itself. |
+| `NCM_STEP_BUDGET_MS` | 10x the median step time, at least 2000 ms | Longest allowed average step time of a window; `0` turns the watchdog off. Until three steps are timed a warm-up limit applies (`NCM_STEP_WARMUP_MS`, default 300000, because the first steps compile kernels). Without CUDA the watchdog is on only when this or the timeout is set. |
+| `NCM_TEST_TIMEOUT_S` | none | Longest allowed wall time of the whole run. |
+| `NCM_VRAM_CAP_GB` | 11 | Largest CUDA pool the run may reserve; `0` turns it off. CubeCL has no allocation cap of its own, so this is a check at each sync point (reserved bytes), not an allocation limit: one step that allocates past the cap is caught after it ends. Use a small micro-batch. |
+
+A background thread on a host heartbeat ends the process (exit code 86 for a step window, 87 for
+the timeout) when a window overruns its limit by a wide margin, which covers a hung device call
+that never returns to the loop. The run's seconds (`Summary.seconds`, `tok_s`) are measured over
+the sync windows, not per enqueued step, so they are the real device time.
+
+Related safeguards in `ncm-model`:
+
+- The `argmax` kernel never emits a sentinel: a row of NaN or -inf returns index 0.
+- The cross-entropy kernel reads a logit only for a target in `[0, vocab)` (otherwise the row's
+  loss is NaN), the codebook-gather kernel clamps codes, and the memory-attention key windows are
+  clamped to the tensors they index.
+- Tests build every kernel with CubeCL's checked `launch` instead of `launch_unchecked` (bounds
+  checked): the `checked-launch` feature, enabled automatically for test builds through a self
+  dev-dependency (and under `cfg(test)`). Production builds are unchanged.
+- `fused::linear` flattens batched inputs to `[rows, K]` before the matmul, so the backward does
+  not build a `[blocks, K, N]` weight-gradient transient.
+- `Ema::update` scatter-adds instead of building a dense one-hot, with no host read.
+
+## Test builds and the GPU tests
+
+`models/ncm/Cargo.toml` optimises dependencies (Burn, CubeCL, cudarc) in the `dev` and `test`
+profiles (`opt-level = 3`); a step is dominated by host dispatch, which is several times slower
+at opt-level 0. This workspace's own crates stay unoptimised and debuggable. For the fastest GPU
+runs use `cargo test --release`.
+
+The `*_cuda` test files serialise their tests with a mutex, so one test binary never has two GPU
+jobs in flight. The tokenizer pilot's smoke test runs about 1.5M tokens at 4 sequences of 512;
+the 10M-token acceptance run (with the 90% token-accuracy check) is `#[ignore]` and runs with
+`-- --ignored`.

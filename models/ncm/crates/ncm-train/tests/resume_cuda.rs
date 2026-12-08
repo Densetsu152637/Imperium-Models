@@ -86,7 +86,7 @@ fn config(scratch: &Path, name: &str) -> RunConfig {
     cfg.schedule.peak = 1e-3;
     cfg.log.log_every = 20;
     cfg.log.ckpt_every = 100;
-    cfg.log.eval_windows = 32;
+    cfg.log.eval_windows = 64;
     cfg
 }
 

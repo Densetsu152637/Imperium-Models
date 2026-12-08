@@ -54,7 +54,8 @@ fn cube_sum(red: &mut Shared<[f32]>, v: f32) -> f32 {
 /// `[splits, B KVH R, d + 2]` for [`attend_combine_kernel`] (split-KV with an online-softmax
 /// merge, so any number of keys runs). Scores: one unit per key; weighted sum: each unit owns a
 /// column and every `CUBE / d`-th key, the groups added in shared memory.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attend_decode_kernel<F: Float>(
     q: &Tensor<F>,
@@ -156,7 +157,8 @@ pub(crate) fn attend_decode_kernel<F: Float>(
 /// Merges the key splits of [`attend_decode_kernel`]: unit `i` of `count = B KVH R d` outputs
 /// rescales each split's sum and total by `exp(max_s - max)` and writes their ratio into
 /// `out` `[B, KVH, R, d]`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn attend_combine_kernel<F: Float>(
     part: &Tensor<f32>,
     out: &mut Tensor<F>,

@@ -66,7 +66,8 @@ fn head_sum(red: &mut Shared<[f32]>, v: f32) -> f32 {
 /// `r * hd / STEP_SPLIT ..` of column `j` in registers for the whole run, and the column's partial
 /// products meet by plane shuffles. The first unit of each column owns its convolution channels
 /// and its outputs. The state is read once and written once per call.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn delta_step_kernel<F: Float>(
     proj: &Tensor<F>,
@@ -227,7 +228,8 @@ pub(crate) const SCAN_COLUMNS: usize = 8;
 /// `[BH, N C, *]` (`qk` `[BH, N C, C]`, `carry` `[BH, N]`, `state` `[BH, dk, dv]`), read through
 /// their strides. `out` `[BH, N C + dk, dv]` (contiguous) takes the chunk outputs in its first
 /// `N C` rows and the final state in the last `dk`. The state stays in f32 between chunks.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn delta_scan_kernel<F: Float>(
     values: &Tensor<F>,
@@ -329,7 +331,8 @@ pub(crate) fn delta_scan_kernel<F: Float>(
 /// Like [`delta_scan_kernel`], one cube per (batch, head) and group of `g` state columns (the
 /// columns never mix); the state slice stays in f32 in shared memory, double-buffered so each
 /// chunk needs one barrier.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn delta_states_kernel<F: Float>(
     a: &Tensor<F>,
@@ -387,7 +390,8 @@ pub(crate) fn delta_states_kernel<F: Float>(
 /// gradient of `B_i` is `lam_{i+1}`, of the initial state `lam_0`, and of `A_i`
 /// `lam_{i+1} S_i^T` (a chunk-parallel product the caller forms). Same layout and f32
 /// accumulation as the forward.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn delta_states_bwd_kernel<F: Float>(
     a: &Tensor<F>,

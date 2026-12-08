@@ -153,6 +153,46 @@ impl Memory {
         (memory, lo, hi)
     }
 
+    /// The memory of the `blocks` (ascending block indices) of the batch rows `rows_idx` only:
+    /// the per-block entries and windows of those blocks over the token states of those rows.
+    /// `blocks_idx` is `blocks` as a tensor. Unchunked
+    /// ([`Self::chunk_blocks`] 0). The block subset of selective training.
+    pub fn select(
+        &self,
+        rows_idx: Tensor<1, Int>,
+        blocks: &[usize],
+        blocks_idx: Tensor<1, Int>,
+    ) -> Memory {
+        assert!(!blocks.is_empty(), "a selection of at least one block");
+        let e = self.extra_len();
+        let rows_of = |t: Tensor<2, Int>| t.select(0, rows_idx.clone());
+        let pick = |ws: &[(usize, usize)]| -> Vec<(usize, usize)> {
+            blocks.iter().map(|&i| ws[i]).collect()
+        };
+        Memory {
+            nb: blocks.len(),
+            seq: self.seq.as_ref().map(|s| s.clone().select(0, rows_idx.clone())),
+            seq_start: self.seq_start,
+            windows: pick(&self.windows),
+            copy_windows: pick(&self.copy_windows),
+            seq_next: self.seq_next.clone().map(rows_of),
+            extra: self.extra.clone().select(0, rows_idx.clone()).select(1, blocks_idx.clone()),
+            extra_pos: blocks
+                .iter()
+                .flat_map(|&i| self.extra_pos[i * e..(i + 1) * e].to_vec())
+                .collect(),
+            extra_hidden: self
+                .extra_hidden
+                .clone()
+                .select(0, rows_idx.clone())
+                .select(1, blocks_idx.clone()),
+            copy_extra: self.copy_extra.as_ref().map(|(o, l, n)| {
+                (*o, *l, n.clone().select(0, rows_idx.clone()).select(1, blocks_idx.clone()))
+            }),
+            chunk_blocks: 0,
+        }
+    }
+
     /// The chunks of blocks [`Self::chunk_blocks`] asks for, or None to attend at once.
     fn chunks(&self) -> Option<Vec<(usize, usize)>> {
         let c = self.chunk_blocks;

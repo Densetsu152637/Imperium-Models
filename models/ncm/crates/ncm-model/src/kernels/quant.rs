@@ -37,7 +37,8 @@ pub(crate) const DEQUANT_CUBE: usize = 256;
 /// `l` takes words `(l + 32 i) * v .. + v` of the tile, which share one scale unless
 /// `straddle` (the group length not a multiple of `v`: then each word its own). `QPLANES`
 /// features per cube share the staged `x`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qgemv_vec_kernel<F: Float, N: Size>(
     x: &Tensor<F>,
@@ -182,7 +183,8 @@ pub(crate) fn staged_tile(rows: usize, k_len: usize, capacity: usize) -> usize {
 
 /// Decodes `packed` `[n_len, words]` with `scales` into `out` `[k_len, n_len]` (contiguous):
 /// one unit per (feature, word), features fastest so the writes coalesce.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dequant_kernel<F: Float>(
     packed: &Tensor<i32>,
@@ -236,7 +238,8 @@ pub(crate) const QGEMM_ROWS: usize = 64;
 /// contiguously, once per cube), then every unit accumulates its feature of `rows_per` rows in
 /// registers. With one split it writes `y` `[m, n]` at the run dtype, otherwise f32 partials
 /// `part` `[splits, m, n]` for `gemv::gemv_sum_kernel`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qgemm_small_kernel<F: Float>(
     x: &Tensor<F>,
