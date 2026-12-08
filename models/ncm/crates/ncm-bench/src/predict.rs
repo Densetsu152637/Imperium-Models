@@ -18,6 +18,20 @@
 //!   autoregressive fill at one check pass per token. Acceptance is geometric: each draft token
 //!   agrees with probability p, and block times are expectations over that process.
 //!
+//! **Histogram mode.** `--histogram acceptance.json` replaces the geometric assumption with
+//! measured acceptance ([`Histograms`], written by `ncm-train`'s decode metrics): the first-pass
+//! histogram of where each block's first rejection falls, and, per first-rejection position, the
+//! second pass's histogram after a re-decode. The block time is the same expectation as the
+//! geometric one with those empirical probabilities, so a geometric histogram reproduces the
+//! geometric result. `--sweep` prices every re-decode threshold from 8 to the block length minus
+//! one, and "never", on the measured histogram. A position with no second-pass data is priced as
+//! an autoregressive fill (the re-decode is not paid for). Beside each sweep row `predict`
+//! prints how many first-rejection positions the threshold re-decodes, how many of those rest
+//! on no second-pass data (priced as fill), and the second-pass sample size
+//! ([`SweepPoint`]); a threshold whose positions are mostly fill or whose sample is small is
+//! not evidence. Sweep input must come from `generated` or `generated_free` cells, never
+//! `teacher` ones.
+//!
 //! Weight bytes per parameter: bf16 2, q8 1 (one scale per output channel, negligible), q4
 //! 0.5 plus one 2-byte scale per 64 inputs.
 
@@ -44,6 +58,12 @@ pub struct PredictCli {
     /// The hybrid's per-token agreement rates.
     #[arg(long, num_args = 1.., default_values_t = [1.0, 0.986, 0.967, 0.950])]
     pub p: Vec<f64>,
+    /// Measured acceptance histograms (JSON, see the module docs): adds rows priced on them.
+    #[arg(long)]
+    pub histogram: Option<std::path::PathBuf>,
+    /// With `--histogram`: price every re-decode threshold (8 to block length - 1, and never).
+    #[arg(long)]
+    pub sweep: bool,
     /// Also write the predictions as JSON.
     #[arg(long)]
     pub json: Option<std::path::PathBuf>,
@@ -61,9 +81,9 @@ fn context_ms(context: usize, retrieval_layers: usize) -> f64 {
 
 /// One unit of work: passes and parameters read.
 #[derive(Clone, Copy, Default)]
-struct Cost {
-    passes: f64,
-    params: f64,
+pub struct Cost {
+    pub passes: f64,
+    pub params: f64,
 }
 
 impl Cost {
@@ -98,19 +118,19 @@ fn ncm_rate(c: &NcmConfig, cli: &PredictCli, bytes: f64, context: usize) -> f64 
 }
 
 /// The hybrid's costs per block part.
-struct HybridCosts {
-    backbone: Cost,
-    memory: Cost,
-    generator: Cost,
-    draft: Cost,
-    check: Cost,
-    encoder: Cost,
-    l: usize,
-    redecode_min: usize,
-    retrieval: usize,
+pub struct HybridCosts {
+    pub backbone: Cost,
+    pub memory: Cost,
+    pub generator: Cost,
+    pub draft: Cost,
+    pub check: Cost,
+    pub encoder: Cost,
+    pub l: usize,
+    pub redecode_min: usize,
+    pub retrieval: usize,
 }
 
-fn hybrid_costs(c: &NcmConfig) -> HybridCosts {
+pub fn hybrid_costs(c: &NcmConfig) -> HybridCosts {
     let device = burn::tensor::Device::flex();
     let h = c.hybrid.as_ref().expect("a hybrid config");
     let p = HybridLm::new(c, &device).parts();
@@ -169,7 +189,7 @@ fn remaining_ms(
     e
 }
 
-fn hybrid_rate(
+pub fn hybrid_rate(
     h: &HybridCosts,
     cli: &PredictCli,
     bytes: f64,
@@ -188,6 +208,188 @@ fn hybrid_rate(
     1000.0 * h.l as f64 / block
 }
 
+/// Measured acceptance of the hybrid's generator (bins are counts or weights).
+///
+/// - `first[a]`, `a < block`: blocks whose first check pass accepted `a` draft tokens and then
+///   rejected one (the first rejection is at position `a`); `first[block]`: blocks accepted
+///   whole (no rejection). Length `block + 1`.
+/// - `second[a][b]`: of the blocks rejected first at `a`, those whose second pass (after a
+///   re-decode of the `block - a - 1` remaining positions) accepted `b` tokens (`b` equal to the
+///   remaining count: all accepted). Optional; rows may be shorter or empty.
+///
+/// JSON: `{"block": 32, "first": [...], "second": [[...], ...]}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Histograms {
+    pub block: usize,
+    pub first: Vec<f64>,
+    pub second: Option<Vec<Vec<f64>>>,
+}
+
+impl Histograms {
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let nums = |v: &Value, what: &str| -> Result<Vec<f64>, String> {
+            v.as_array()
+                .ok_or_else(|| format!("{what} is not an array"))?
+                .iter()
+                .map(|x| {
+                    x.as_f64()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or(format!("{what}: a bin is not a count"))
+                })
+                .collect()
+        };
+        let block = v["block"].as_u64().ok_or("block is missing")? as usize;
+        let first = nums(&v["first"], "first")?;
+        if first.len() != block + 1 || first.iter().sum::<f64>() <= 0.0 {
+            return Err(format!("first needs block + 1 = {} bins with some weight", block + 1));
+        }
+        let second = match v.get("second").filter(|s| !s.is_null()) {
+            None => None,
+            Some(rows) => {
+                let rows = rows.as_array().ok_or("second is not an array")?;
+                if rows.len() > block {
+                    return Err("second has more rows than positions".into());
+                }
+                Some(rows.iter().map(|r| nums(r, "second")).collect::<Result<Vec<_>, _>>()?)
+            }
+        };
+        Ok(Self { block, first, second })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "block": self.block, "first": self.first, "second": self.second })
+    }
+
+    /// The histograms of the geometric process (agreement `p` per token) at block length `l`,
+    /// as probabilities; with `second`, the second pass after a re-decode likewise.
+    pub fn geometric(l: usize, p: f64, with_second: bool) -> Self {
+        let dist = |n: usize| -> Vec<f64> {
+            let mut v: Vec<f64> = (0..n).map(|a| p.powi(a as i32) * (1.0 - p)).collect();
+            v.push(p.powi(n as i32));
+            v
+        };
+        let second = with_second.then(|| (0..l).map(|a| dist(l - a - 1)).collect());
+        Self { block: l, first: dist(l), second }
+    }
+}
+
+/// Expected time after the first check pass, from measured histograms: the counterpart of
+/// [`remaining_ms`] with empirical probabilities.
+fn remaining_ms_hist(hist: &Histograms, redecode_ms: f64, ar_ms: f64, min: usize) -> f64 {
+    let l = hist.block;
+    let total: f64 = hist.first.iter().sum();
+    let mut e = 0.0;
+    for a in 0..l {
+        let w = hist.first[a] / total;
+        if w == 0.0 {
+            continue;
+        }
+        let left = l - (a + 1);
+        let row =
+            hist.second.as_ref().and_then(|s| s.get(a)).filter(|r| r.iter().sum::<f64>() > 0.0);
+        let next = match row {
+            Some(row) if left >= min && left > 0 => {
+                let sum: f64 = row.iter().sum();
+                let fill: f64 = row
+                    .iter()
+                    .enumerate()
+                    .take(left)
+                    .map(|(b, n)| n / sum * (left - (b + 1)) as f64 * ar_ms)
+                    .sum();
+                redecode_ms + fill
+            }
+            _ => left as f64 * ar_ms,
+        };
+        e += w * next;
+    }
+    e
+}
+
+/// Tokens per second of the hybrid on measured histograms, re-decoding when at least `min`
+/// positions remain (`min > block`: never).
+pub fn hybrid_rate_hist(
+    h: &HybridCosts,
+    cli: &PredictCli,
+    bytes: f64,
+    context: usize,
+    hist: &Histograms,
+    min: usize,
+) -> f64 {
+    let ms = |c: Cost| c.ms(cli, bytes);
+    let fixed = ms(h.backbone) + ms(h.memory) + ms(h.encoder) + context_ms(context, h.retrieval);
+    let pass = ms(h.generator) + ms(h.draft) + ms(h.check);
+    let redecode = pass + ms(h.memory);
+    let block = fixed + pass + remaining_ms_hist(hist, redecode, ms(h.check), min);
+    1000.0 * h.l as f64 / block
+}
+
+/// What a sweep threshold's price rests on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweepPoint {
+    /// `Some(min)`: re-decode when at least `min` positions remain; `None`: never.
+    pub min: Option<usize>,
+    pub rate: f64,
+    /// First-rejection positions that would re-decode at this threshold and were observed.
+    pub eligible_rows: usize,
+    /// Of those, rows with no second-pass count, priced as an autoregressive fill (the
+    /// re-decode is not paid for and gains nothing): the price is then optimistic about cost
+    /// and blind to the gain.
+    pub fill_rows: usize,
+    /// Second-pass samples behind the eligible rows (blocks, in the histogram's own units).
+    pub second_samples: f64,
+}
+
+/// The re-decode threshold sweep on measured histograms: `(Some(min), tok/s)` for `min` from 8
+/// to the block length minus one, then `(None, tok/s)` for never.
+pub fn redecode_sweep(
+    h: &HybridCosts,
+    cli: &PredictCli,
+    bytes: f64,
+    context: usize,
+    hist: &Histograms,
+) -> Vec<(Option<usize>, f64)> {
+    redecode_sweep_detail(h, cli, bytes, context, hist)
+        .into_iter()
+        .map(|p| (p.min, p.rate))
+        .collect()
+}
+
+/// [`redecode_sweep`] with each threshold's data support ([`SweepPoint`]).
+pub fn redecode_sweep_detail(
+    h: &HybridCosts,
+    cli: &PredictCli,
+    bytes: f64,
+    context: usize,
+    hist: &Histograms,
+) -> Vec<SweepPoint> {
+    let mins = (8..h.l).map(Some).chain(std::iter::once(None));
+    mins.map(|min| {
+        let at = min.unwrap_or(h.l + 1);
+        let (mut eligible_rows, mut fill_rows, mut second_samples) = (0, 0, 0.0);
+        for a in 0..hist.block {
+            let left = hist.block - a - 1;
+            if hist.first[a] <= 0.0 || left < at || left == 0 {
+                continue;
+            }
+            eligible_rows += 1;
+            let n: f64 =
+                hist.second.as_ref().and_then(|s| s.get(a)).map_or(0.0, |r| r.iter().sum());
+            second_samples += n;
+            if n <= 0.0 {
+                fill_rows += 1;
+            }
+        }
+        SweepPoint {
+            min,
+            rate: hybrid_rate_hist(h, cli, bytes, context, hist, at),
+            eligible_rows,
+            fill_rows,
+            second_samples,
+        }
+    })
+    .collect()
+}
+
 /// Prints and returns the predictions.
 pub fn run(cli: &PredictCli) -> Value {
     println!(
@@ -201,20 +403,33 @@ pub fn run(cli: &PredictCli) -> Value {
     .into_iter()
     .filter(|(s, ..)| cli.size == "both" || cli.size == *s)
     .collect();
+    let measured = cli.histogram.as_ref().map(|path| {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let v: Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Histograms::from_json(&v).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    });
     let mut rows = Vec::new();
     for (size, tok, ncm, hybrid) in &sizes {
         let costs = hybrid_costs(hybrid);
         for (format, bytes) in FORMATS {
             for &context in &cli.context {
-                let mut row = |model: String, rate: f64| {
+                let mut row_with = |model: String, rate: f64, note: String, extra: Value| {
                     println!(
-                        "  {size:<5} {format:<5} ctx {context:>7}  {model:<28} {rate:>8.0} tok/s"
+                        "  {size:<5} {format:<5} ctx {context:>7}  {model:<28} {rate:>8.0} tok/s{note}"
                     );
-                    rows.push(json!({
+                    let mut r = json!({
                         "size": size, "format": format, "context": context,
                         "model": model, "tok_s": rate,
-                    }));
+                    });
+                    if let (Some(base), Value::Object(more)) = (r.as_object_mut(), extra) {
+                        base.extend(more);
+                    }
+                    rows.push(r);
                 };
+                let mut row =
+                    |model: String, rate: f64| row_with(model, rate, String::new(), Value::Null);
                 row("token baseline".into(), tok_rate(tok, cli, bytes, context));
                 row("ncm k=4".into(), ncm_rate(ncm, cli, bytes, context));
                 row("hybrid, AR path only".into(), hybrid_rate(&costs, cli, bytes, context, None));
@@ -223,6 +438,30 @@ pub fn run(cli: &PredictCli) -> Value {
                         format!("hybrid, p = {p}"),
                         hybrid_rate(&costs, cli, bytes, context, Some(p)),
                     );
+                }
+                if let Some(hist) = measured.as_ref().filter(|m| m.block == costs.l) {
+                    let min = costs.redecode_min;
+                    let rate = hybrid_rate_hist(&costs, cli, bytes, context, hist, min);
+                    row(format!("hybrid, measured histogram (min {min})"), rate);
+                    if cli.sweep {
+                        for pt in redecode_sweep_detail(&costs, cli, bytes, context, hist) {
+                            let label = pt.min.map_or("never".to_string(), |m| m.to_string());
+                            let note = format!(
+                                "  [{} positions, {} priced as fill, {} second-pass samples]",
+                                pt.eligible_rows, pt.fill_rows, pt.second_samples
+                            );
+                            row_with(
+                                format!("hybrid, measured, redecode min {label}"),
+                                pt.rate,
+                                note,
+                                json!({
+                                    "eligible_rows": pt.eligible_rows,
+                                    "fill_rows": pt.fill_rows,
+                                    "second_samples": pt.second_samples,
+                                }),
+                            );
+                        }
+                    }
                 }
             }
         }

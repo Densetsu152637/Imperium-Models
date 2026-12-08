@@ -33,6 +33,9 @@ pub struct EvalReport {
     pub retrieval: Option<RetrievalScore>,
     pub json: Option<JsonReport>,
     pub gen_ppl: Option<GenPpl>,
+    /// The hybrid's decode metrics ([`super::decode::run`]), when run.
+    #[serde(default)]
+    pub decode: Option<super::decode::DecodeReport>,
 }
 
 impl EvalReport {
@@ -66,6 +69,9 @@ impl EvalReport {
         if let Some(g) = &self.gen_ppl {
             m.insert("gen_ppl/greedy".into(), g.greedy);
             m.insert("gen_ppl/sampled".into(), g.sampled);
+        }
+        if let Some(d) = &self.decode {
+            m.extend(d.flatten());
         }
         m
     }
