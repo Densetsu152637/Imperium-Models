@@ -13,6 +13,9 @@ publish.workspace = true
 cuda = ["burn/cuda", "burn/extension", "dep:burn-cubecl", "dep:cubecl-cuda", "dep:cubecl-runtime"]
 # Training helpers that need autodiff devices (`hybrid::train`).
 train = ["burn/autodiff"]
+# Burn's kernel autotuning on CUDA (matmul and the other tunable ops benchmark their variants
+# on first use and cache the pick). Off by default; for A/B runs of training throughput.
+autotune = ["cuda", "burn-cubecl/autotune"]
 
 [dependencies]
 burn = { workspace = true, features = ["store", "safetensors"] }

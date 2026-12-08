@@ -18,6 +18,8 @@ path = "src/main.rs"
 # The CPU backend is always built; CUDA and wgpu are opt-in (CI has neither).
 cuda = ["burn/cuda", "ncm-model/cuda"]
 wgpu = ["burn/wgpu"]
+# Burn's kernel autotuning (ncm-model's `autotune`), for A/B runs.
+autotune = ["cuda", "ncm-model/autotune"]
 
 [dependencies]
 ncm-model = { path = "../ncm-model", features = ["train"] }

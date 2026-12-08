@@ -270,7 +270,7 @@ impl burn::module::ModuleVisitor for Collect<'_> {
 }
 
 /// Timing at the token baseline's training shape (1 x 8 heads x 4,096, 192/128 wide, blocks of
-/// 64, 1,024 recent, a third of the blocks selected): forward, and forward plus backward, in
+/// 64, 1,024 recent, two thirds of the blocks selected): forward, and forward plus backward, in
 /// bf16. `cargo test --release --features cuda,train --test flash_attention_cuda -- --ignored
 /// --nocapture`.
 #[test]
@@ -281,9 +281,11 @@ fn time_token_baseline_shape() {
     base.configure(FloatDType::BF16).ok();
     let device = base.clone().autodiff();
     let (b, h, t, dq, dv, local, block) = (1, 8, 4096, 192, 128, 1024, 64);
-    let c = Case { b, h, kvh: h, t, dq, dv, window: 0, retrieval: Some((local, block)) };
     let nb = t / block;
-    let sel = selection(&c).expect("selection");
+    // Two thirds of the blocks selected: about what top-32 of up to 48 candidates picks.
+    let sel: Vec<i32> = (0..b * t * nb)
+        .map(|i| i32::from((i.wrapping_mul(2_654_435_761) >> 7) % 3 != 0))
+        .collect();
     let sel = Tensor::<3, Int>::from_data(TensorData::new(sel, [b, t, nb]), &device);
     let rand = |s: [usize; 4]| {
         Tensor::<4>::random(s, Distribution::Normal(0.0, 1.0), &device).require_grad()

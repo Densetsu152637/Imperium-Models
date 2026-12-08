@@ -64,6 +64,9 @@ pub struct TrainStepCli {
     /// memory-efficient kernels (A/B runs).
     #[arg(long)]
     pub no_flash: bool,
+    /// Keep the delta rule's chunk algebra for the backward instead of recomputing it (A/B).
+    #[arg(long)]
+    pub no_recompute: bool,
     /// Also write the result as JSON.
     #[arg(long)]
     pub json: Option<std::path::PathBuf>,
@@ -92,6 +95,7 @@ fn random_tokens(vocab: usize, n: usize, seed: u64) -> Vec<i32> {
 
 pub fn run(cli: &TrainStepCli) -> Value {
     ncm_model::fused::set_flash_attention(!cli.no_flash);
+    ncm_model::fused::set_delta_recompute(!cli.no_recompute);
     if cli.model == "tok" { run_tok(cli) } else { run_hybrid(cli) }
 }
 
@@ -233,6 +237,7 @@ fn summarise(
         "dtype": cli.dtype,
         "checkpointing": cli.checkpointing,
         "flash": !cli.no_flash,
+        "delta_recompute": !cli.no_recompute,
         "memory_chunk": memory_chunk,
         "step_s_median": median,
         "step_s": times,
