@@ -16,6 +16,7 @@ mod memattn;
 mod norm;
 pub(crate) mod quant;
 mod retrieval;
+mod xent;
 
 use burn::backend::tensor::{BoolTensor, FloatTensor, IntTensor};
 use burn::backend::{Backend, Dispatch, backend_extension};
@@ -1683,6 +1684,19 @@ pub trait NcmTrainKernels: Backend {
         state: FloatTensor<Self>,
     ) -> FloatTensor<Self>;
 
+    /// See [`cross_entropy_rows`].
+    fn ncm_cross_entropy(logits: FloatTensor<Self>, targets: IntTensor<Self>) -> FloatTensor<Self>;
+
+    /// See [`delta_rule_recompute`].
+    fn ncm_delta_rule_recompute(
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        g: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        chunk: usize,
+    ) -> FloatTensor<Self>;
+
     /// See [`flash_attention`]. `sel` is ignored (any i32 tensor) unless `has_sel`.
     #[allow(clippy::too_many_arguments)]
     fn ncm_flash_attention(
@@ -2143,6 +2157,90 @@ fn flash_backward(
     [dq, dk, dv]
 }
 
+/// [`crate::delta::delta_rule_chunked`] from a zero state: the outputs `[B, H, T, dv]`.
+fn delta_rule_zero_state(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
+    g: Tensor<3>,
+    beta: Tensor<3>,
+    chunk: usize,
+) -> Tensor<4> {
+    let [b, h, _, dk] = q.dims();
+    let dv = v.dims()[3];
+    let dtype = burn::tensor::FloatDType::from(q.dtype());
+    let state = Tensor::<4>::zeros([b, h, dk, dv], &q.device()).cast(dtype);
+    crate::delta::delta_rule_chunked(q, k, v, g, beta, state, chunk).0
+}
+
+/// The forward of [`delta_rule_recompute`] on plain CUDA tensors: no graph, so none of the
+/// chunk algebra's intermediates outlives the call.
+fn delta_recompute_forward(
+    q: &CubeTensor,
+    k: &CubeTensor,
+    v: &CubeTensor,
+    g: &CubeTensor,
+    beta: &CubeTensor,
+    chunk: usize,
+) -> CubeTensor {
+    let t4 = |x: &CubeTensor| Tensor::<4>::from_primitive::<CubeBackend>(x.clone());
+    let t3 = |x: &CubeTensor| Tensor::<3>::from_primitive::<CubeBackend>(x.clone());
+    let out = delta_rule_zero_state(t4(q), t4(k), t4(v), t3(g), t3(beta), chunk);
+    out.try_into_primitive::<CubeBackend>().expect("a CUDA tensor")
+}
+
+/// Per-row cross-entropy and log-sum-exp `[N]` (f32 both) of `logits` `[N, V]` against
+/// `targets` `[N]` (i32).
+fn xent_forward(logits: &CubeTensor, targets: &CubeTensor) -> (CubeTensor, CubeTensor) {
+    let [n, vocab] = logits.meta.shape().dims::<2>();
+    assert_eq!(targets.meta.shape().dims::<1>(), [n], "cross_entropy: one target per row");
+    assert_eq!(targets.dtype, DType::I32, "cross_entropy: i32 targets");
+    let loss = scratch(logits, vec![n], DType::F32);
+    let lse = scratch(logits, vec![n], DType::F32);
+    unsafe {
+        xent::xent_fwd_kernel::launch_unchecked(
+            &logits.client,
+            CubeCount::Static(n as u32, 1, 1),
+            CubeDim::new_1d(xent::CUBE as u32),
+            logits.clone().into_tensor_arg(),
+            targets.clone().into_tensor_arg(),
+            loss.clone().into_tensor_arg(),
+            lse.clone().into_tensor_arg(),
+            vocab,
+            elem(logits.dtype),
+        );
+    }
+    (loss, lse)
+}
+
+/// The logits' gradient of [`xent_forward`] from the rows' incoming gradient `dloss` `[N]` (f32).
+#[cfg(feature = "train")]
+fn xent_backward(
+    logits: &CubeTensor,
+    targets: &CubeTensor,
+    lse: &CubeTensor,
+    dloss: CubeTensor,
+) -> CubeTensor {
+    let [n, vocab] = logits.meta.shape().dims::<2>();
+    assert_eq!(dloss.dtype, DType::F32, "cross_entropy: f32 loss gradient");
+    let dlogits = empty_like(logits, vec![n, vocab]);
+    unsafe {
+        xent::xent_bwd_kernel::launch_unchecked(
+            &logits.client,
+            CubeCount::Static(n as u32, 1, 1),
+            CubeDim::new_1d(xent::CUBE as u32),
+            logits.clone().into_tensor_arg(),
+            targets.clone().into_tensor_arg(),
+            lse.clone().into_tensor_arg(),
+            dloss.into_tensor_arg(),
+            dlogits.clone().into_tensor_arg(),
+            vocab,
+            elem(logits.dtype),
+        );
+    }
+    dlogits
+}
+
 impl NcmTrainKernels for CubeBackend {
     fn ncm_memory_attention(
         q: CubeTensor,
@@ -2161,6 +2259,21 @@ impl NcmTrainKernels for CubeBackend {
 
     fn ncm_delta_states(a: CubeTensor, b: CubeTensor, state: CubeTensor) -> CubeTensor {
         delta_states_forward(&a, &b, &state)
+    }
+
+    fn ncm_cross_entropy(logits: CubeTensor, targets: CubeTensor) -> CubeTensor {
+        xent_forward(&logits, &targets).0
+    }
+
+    fn ncm_delta_rule_recompute(
+        q: CubeTensor,
+        k: CubeTensor,
+        v: CubeTensor,
+        g: CubeTensor,
+        beta: CubeTensor,
+        chunk: usize,
+    ) -> CubeTensor {
+        delta_recompute_forward(&q, &k, &v, &g, &beta, chunk)
     }
 
     fn ncm_flash_attention(
@@ -2296,6 +2409,40 @@ mod train_autodiff {
             }
         }
 
+        fn ncm_cross_entropy(
+            logits: FloatTensor<Self>,
+            targets: IntTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let prep = Xent.prepare::<C>([logits.node()]).compute_bound().stateful();
+            let lp = logits.primitive().clone();
+            let (loss, lse) = xent_forward(&lp, &targets);
+            match prep {
+                OpsKind::Tracked(prep) => prep.finish(XentState { logits: lp, targets, lse }, loss),
+                OpsKind::UnTracked(prep) => prep.finish(loss),
+            }
+        }
+
+        fn ncm_delta_rule_recompute(
+            q: FloatTensor<Self>,
+            k: FloatTensor<Self>,
+            v: FloatTensor<Self>,
+            g: FloatTensor<Self>,
+            beta: FloatTensor<Self>,
+            chunk: usize,
+        ) -> FloatTensor<Self> {
+            let prep = DeltaRecompute
+                .prepare::<C>([q.node(), k.node(), v.node(), g.node(), beta.node()])
+                .compute_bound()
+                .stateful();
+            let inputs = [q, k, v, g, beta].map(|x| x.primitive().clone());
+            let [qp, kp, vp, gp, bp] = &inputs;
+            let out = delta_recompute_forward(qp, kp, vp, gp, bp, chunk);
+            match prep {
+                OpsKind::Tracked(prep) => prep.finish(DeltaRecomputeState { inputs, chunk }, out),
+                OpsKind::UnTracked(prep) => prep.finish(out),
+            }
+        }
+
         fn ncm_flash_attention(
             q: FloatTensor<Self>,
             k: FloatTensor<Self>,
@@ -2323,6 +2470,103 @@ mod train_autodiff {
                     out,
                 ),
                 OpsKind::UnTracked(prep) => prep.finish(out),
+            }
+        }
+    }
+
+    /// What the cross-entropy's backward needs: the logits, targets and log-sum-exp.
+    #[derive(Clone, Debug)]
+    struct XentState {
+        logits: CubeTensor,
+        targets: CubeTensor,
+        lse: CubeTensor,
+    }
+
+    #[derive(Debug)]
+    struct Xent;
+
+    impl Backward<CubeBackend, 1> for Xent {
+        type State = XentState;
+
+        fn backward(
+            self,
+            ops: Ops<Self::State, 1>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let s = ops.state;
+            let dloss = grads.consume::<CubeBackend>(&ops.node);
+            let dlogits = xent_backward(&s.logits, &s.targets, &s.lse, dloss);
+            if let [Some(node)] = ops.parents {
+                grads.register::<CubeBackend>(node.id, dlogits);
+            }
+        }
+    }
+
+    /// What the recomputed delta rule's backward needs: its inputs only.
+    #[derive(Clone, Debug)]
+    struct DeltaRecomputeState {
+        inputs: [CubeTensor; 5],
+        chunk: usize,
+    }
+
+    #[derive(Debug)]
+    struct DeltaRecompute;
+
+    impl Backward<CubeBackend, 5> for DeltaRecompute {
+        type State = DeltaRecomputeState;
+
+        /// Runs the forward again on fresh leaves with a graph of its own, and that graph's
+        /// backward from the incoming gradient (Burn runs an inner backward inside a step).
+        fn backward(
+            self,
+            ops: Ops<Self::State, 5>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let s = ops.state;
+            let dout = grads.consume::<CubeBackend>(&ops.node);
+            let [q, k, v, g, beta] = s.inputs;
+            let leaf4 = |x: CubeTensor| {
+                Tensor::<4>::from_primitive::<CubeBackend>(x).autodiff().require_grad()
+            };
+            let leaf3 = |x: CubeTensor| {
+                Tensor::<3>::from_primitive::<CubeBackend>(x).autodiff().require_grad()
+            };
+            let (q, k, v, g, beta) = (leaf4(q), leaf4(k), leaf4(v), leaf3(g), leaf3(beta));
+            let out = delta_rule_zero_state(
+                q.clone(),
+                k.clone(),
+                v.clone(),
+                g.clone(),
+                beta.clone(),
+                s.chunk,
+            );
+            let dout = Tensor::<4>::from_primitive::<CubeBackend>(dout);
+            let inner = (out * dout).sum().backward();
+            let prim = |x: Option<Tensor<4>>| {
+                x.expect("a delta-rule input gradient")
+                    .inner()
+                    .try_into_primitive::<CubeBackend>()
+                    .expect("a CUDA tensor")
+            };
+            let prim3 = |x: Option<Tensor<3>>| {
+                x.expect("a delta-rule input gradient")
+                    .inner()
+                    .try_into_primitive::<CubeBackend>()
+                    .expect("a CUDA tensor")
+            };
+            let gradients = [
+                prim(q.grad(&inner)),
+                prim(k.grad(&inner)),
+                prim(v.grad(&inner)),
+                prim3(g.grad(&inner)),
+                prim3(beta.grad(&inner)),
+            ];
+            for (parent, grad) in ops.parents.into_iter().zip(gradients) {
+                if let Some(node) = parent {
+                    grads.register::<CubeBackend>(node.id, grad);
+                }
             }
         }
     }
@@ -2429,6 +2673,43 @@ pub fn memory_attention(
 /// Whether [`memory_attention`] takes heads of width `d`.
 pub fn memory_attention_fits(d: usize) -> bool {
     d.is_multiple_of(16) && d <= 64
+}
+
+/// Cross-entropy of each row of `logits` `[N, V]` (any float dtype; bf16 is read as is, never
+/// copied to f32) against `targets` `[N]`: `logsumexp(x_r) - x_r,t` `[N]` (f32), on CUDA in one
+/// pass per row. With `Autodiff` the backward writes `softmax - onehot` straight into the
+/// logits' gradient; only the logits and each row's log-sum-exp are kept.
+pub fn cross_entropy_rows(logits: Tensor<2>, targets: Tensor<1, Int>) -> Tensor<1> {
+    let targets = targets.cast(burn::tensor::IntDType::I32);
+    let out = <Dispatch as NcmTrainKernels>::ncm_cross_entropy(
+        logits.into_dispatch(),
+        targets.into_dispatch(),
+    );
+    Tensor::from_dispatch(out)
+}
+
+/// The chunked gated delta rule from a zero state ([`crate::delta::delta_rule_chunked`]) as one
+/// operation that keeps nothing of its chunk algebra for the backward pass (CUDA): the forward
+/// runs without a graph, and with `Autodiff` the backward runs it again with one and
+/// backpropagates through that (segment recomputation). `q`, `k` `[B, H, T, dk]`, `v`
+/// `[B, H, T, dv]`, `g`, `beta` `[B, H, T]`; returns the outputs `[B, H, T, dv]`.
+pub fn delta_rule_recompute(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
+    g: Tensor<3>,
+    beta: Tensor<3>,
+    chunk: usize,
+) -> Tensor<4> {
+    let out = <Dispatch as NcmTrainKernels>::ncm_delta_rule_recompute(
+        q.into_dispatch(),
+        k.into_dispatch(),
+        v.into_dispatch(),
+        g.into_dispatch(),
+        beta.into_dispatch(),
+        chunk,
+    );
+    Tensor::from_dispatch(out)
 }
 
 /// Masking of a [`flash_attention`] call: query `i` sits at position `start + i`, key `j` at

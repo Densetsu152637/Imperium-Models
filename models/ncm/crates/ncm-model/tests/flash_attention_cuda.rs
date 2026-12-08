@@ -263,7 +263,7 @@ impl burn::module::ModuleVisitor for Collect<'_> {
     fn visit_float<const D: usize>(&mut self, param: &burn::module::Param<Tensor<D>>) {
         let g = param.val().grad(self.grads);
         let flat = g.map_or_else(Vec::new, |g| {
-            g.cast(FloatDType::F32).into_data().to_vec::<f32>().expect("f32 gradient")
+            g.cast(FloatDType::F32).into_data().try_to_vec::<f32>().expect("f32 gradient")
         });
         self.out.push(flat);
     }

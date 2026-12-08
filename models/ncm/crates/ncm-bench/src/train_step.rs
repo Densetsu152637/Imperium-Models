@@ -10,12 +10,13 @@ use std::time::Instant;
 
 use burn::module::Module;
 use burn::optim::{AdamWConfig, GradientsParams};
-use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 use clap::Parser;
 use ncm_model::hybrid::train::training_device;
 use ncm_model::hybrid::{HybridLm, TrainPlan};
-use ncm_model::{Design, TokenLm, ncm_250m_hybrid, ncm_hybrid_1b, tok_1b, tok_250m_of};
+use ncm_model::{
+    Design, TokenLm, ncm_250m_hybrid, ncm_hybrid_1b, next_token_loss, tok_1b, tok_250m_of,
+};
 use serde_json::{Value, json};
 
 #[derive(Parser, Debug, Clone)]
@@ -159,14 +160,14 @@ fn run_tok(cli: &TrainStepCli) -> Value {
         let toks = random_tokens(vocab, b * (n + 1), step as u64 + 1);
         let toks = Tensor::<2, Int>::from_data(TensorData::new(toks, [b, n + 1]), &ad);
         let input = toks.clone().narrow(1, 0, n);
-        let target = toks.narrow(1, 1, n).unsqueeze_dim::<3>(2);
+        let target = toks.narrow(1, 1, n);
         report_memory(cli, &base, "before forward");
         base.sync().ok();
         let t0 = Instant::now();
         let logits = model.forward(input, None);
         #[cfg(feature = "cuda")]
         ncm_model::kernels::probe_memory("logits", &base);
-        let loss = log_softmax(logits, 2).gather(2, target).neg().mean();
+        let loss = next_token_loss(logits, target);
         #[cfg(feature = "cuda")]
         ncm_model::kernels::probe_memory("loss", &base);
         if cli.phases {

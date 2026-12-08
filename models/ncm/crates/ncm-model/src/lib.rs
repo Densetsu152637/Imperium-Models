@@ -41,7 +41,7 @@ pub use config::{
 };
 pub use ncm::{NcmCache, NcmLm, NcmParts, ncm_cache_bytes};
 pub use speculative::{Acceptance, DraftLoss, SpecStats, Speculator, draft_loss, speculate_slots};
-pub use tok::{TokParts, TokenLm, tok_cache_bytes};
+pub use tok::{TokParts, TokenLm, next_token_loss, tok_cache_bytes};
 
 /// Bytes per indexer-key value in the v2 design: 8-bit keys, as in DeepSeek-V3.2, with one scale
 /// per position at the run dtype (`V2Config::idx_8bit`).

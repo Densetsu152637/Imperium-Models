@@ -234,3 +234,58 @@ fn gradients_reach_every_input() {
     assert!(max_abs(a.clone()) > 0.0, "zero gradient");
     assert_close("x", a, r, 1e-2);
 }
+
+/// The recomputed delta rule ([`ncm_model::kernels::delta_rule_recompute`]: no intermediates
+/// kept, the forward rerun in the backward pass) against [`delta_rule_chunked`] with its graph:
+/// outputs and the gradients of every input, f32 and bf16.
+fn check_recompute(dtype: FloatDType, b: usize, h: usize, t: usize, dk: usize, dv: usize) {
+    let device = device();
+    device.seed((t * 7 + dk + dv) as u64);
+    let normal = Distribution::Normal(0.0, 1.0);
+    let unit = |x: Tensor<4>| {
+        let n = x.clone().square().sum_dim(3).sqrt();
+        x / n
+    };
+    let q = unit(Tensor::random([b, h, t, dk], normal, &device)).detach().require_grad();
+    let k = unit(Tensor::random([b, h, t, dk], normal, &device)).detach().require_grad();
+    let v = Tensor::<4>::random([b, h, t, dv], normal, &device).require_grad();
+    let g =
+        Tensor::<3>::random([b, h, t], Distribution::Uniform(-1.0, 0.0), &device).require_grad();
+    let beta = sigmoid(Tensor::<3>::random([b, h, t], normal, &device)).detach().require_grad();
+    let c4 = |x: &Tensor<4>| x.clone().cast(dtype);
+    let c3 = |x: &Tensor<3>| x.clone().cast(dtype);
+    let chunk = 32;
+    let got =
+        ncm_model::kernels::delta_rule_recompute(c4(&q), c4(&k), c4(&v), c3(&g), c3(&beta), chunk);
+    let s0 = Tensor::<4>::zeros([b, h, dk, dv], &device).cast(dtype);
+    let (want, _) = delta_rule_chunked(c4(&q), c4(&k), c4(&v), c3(&g), c3(&beta), s0, chunk);
+    let f = |x: Tensor<4>| x.cast(FloatDType::F32);
+    assert_close("out", f(got.clone()), f(want.clone()), 1e-2);
+    let w = Tensor::<4>::random([b, h, t, dv], normal, &device).cast(dtype);
+    let g_got = (got * w.clone()).sum().backward();
+    let g_want = (want * w).sum().backward();
+    for (name, x) in [("q", &q), ("k", &k), ("v", &v)] {
+        let a = x.grad(&g_got).unwrap_or_else(|| panic!("no {name} gradient"));
+        let r = x.grad(&g_want).expect("reference gradient");
+        assert_close(name, f(a), f(r), 2e-2);
+    }
+    for (name, x) in [("g", &g), ("beta", &beta)] {
+        let a = x.grad(&g_got).unwrap_or_else(|| panic!("no {name} gradient"));
+        let r = x.grad(&g_want).expect("reference gradient");
+        assert_close(name, a.cast(FloatDType::F32), r.cast(FloatDType::F32), 2e-2);
+    }
+}
+
+#[test]
+fn recomputed_rule_matches_the_graph_f32() {
+    let _serial = serial();
+    check_recompute(FloatDType::F32, 2, 2, 96, 32, 32);
+    // A padded tail and dk != dv.
+    check_recompute(FloatDType::F32, 1, 2, 70, 32, 16);
+}
+
+#[test]
+fn recomputed_rule_matches_the_graph_bf16() {
+    let _serial = serial();
+    check_recompute(FloatDType::BF16, 2, 2, 96, 32, 32);
+}

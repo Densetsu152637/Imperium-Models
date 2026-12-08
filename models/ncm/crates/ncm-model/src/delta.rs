@@ -530,6 +530,14 @@ impl GatedDeltaNet {
         let rate = self.a_log.val().exp().reshape([1, 1, h]);
         let g =
             (softplus(a + self.dt_bias.val().reshape([1, 1, h]), 1.0) * rate).neg().swap_dims(1, 2);
+        #[cfg(feature = "cuda")]
+        if cache.is_none() && t > 1 && crate::fused::delta_recompute_active(&device) {
+            // Training from a zero state: the chunk algebra is recomputed in the backward pass
+            // instead of kept (several hundred MB a layer at 4k tokens).
+            let out = crate::kernels::delta_rule_recompute(q, k, v, g, beta, self.chunk);
+            let out = self.norm.forward(out).swap_dims(1, 2).reshape([b, t, h * hd]);
+            return crate::layers::MixOut { x: out, gate: Some(sigmoid(gate)) };
+        }
         let (out, state) = if t == 1 {
             delta_rule_step(q, k, v, g, beta, state)
         } else {

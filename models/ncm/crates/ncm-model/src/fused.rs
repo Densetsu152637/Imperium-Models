@@ -16,6 +16,7 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 static CUDA_GRAPHS: AtomicBool = AtomicBool::new(true);
 static FUSED_MLP: AtomicBool = AtomicBool::new(true);
 static FLASH_ATTENTION: AtomicBool = AtomicBool::new(true);
+static DELTA_RECOMPUTE: AtomicBool = AtomicBool::new(true);
 
 /// Allow (the default) or forbid the fused MLP kernels ([`crate::mlp_fused`]: the norm folded
 /// into the gate/up GEMV, SwiGLU and the residual add into its epilogues); without them the MLP
@@ -89,6 +90,20 @@ pub fn set_flash_attention(on: bool) {
 #[cfg(feature = "cuda")]
 pub(crate) fn flash_active(device: &Device) -> bool {
     FLASH_ATTENTION.load(Ordering::Relaxed) && trainable_active(device)
+}
+
+/// Allow (the default) or forbid recomputing the gated delta rule's chunk algebra in the
+/// backward pass of training ([`crate::kernels::delta_rule_recompute`]); without it the graph
+/// keeps every intermediate. Process-wide, for A/B runs; [`set_fused_kernels`] off also turns
+/// it off.
+pub fn set_delta_recompute(on: bool) {
+    DELTA_RECOMPUTE.store(on, Ordering::Relaxed);
+}
+
+/// Whether a training pass (autodiff) on `device` recomputes the delta rule now.
+#[cfg(feature = "cuda")]
+pub(crate) fn delta_recompute_active(device: &Device) -> bool {
+    DELTA_RECOMPUTE.load(Ordering::Relaxed) && device.is_autodiff() && trainable_active(device)
 }
 
 #[cfg(feature = "cuda")]

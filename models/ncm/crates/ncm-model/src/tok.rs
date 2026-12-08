@@ -532,3 +532,22 @@ pub fn tok_cache_bytes(
 ) -> usize {
     tok_spec(cfg).cache_bytes(max_tokens, itemsize, index_itemsize, batch)
 }
+
+/// Mean next-token cross-entropy of `logits` `[B, T, V]` against `targets` `[B, T]` (the
+/// training loss). On CUDA one fused operation reads the logits at their own dtype and writes
+/// their gradient directly ([`crate::kernels::cross_entropy_rows`]); elsewhere `log_softmax`
+/// and `gather`.
+pub fn next_token_loss(logits: Tensor<3>, targets: Tensor<2, Int>) -> Tensor<1> {
+    let [b, t, v] = logits.dims();
+    #[cfg(feature = "cuda")]
+    if crate::fused::trainable_active(&logits.device()) {
+        let rows = crate::kernels::cross_entropy_rows(
+            logits.reshape([b * t, v]),
+            targets.reshape([b * t]),
+        );
+        return rows.mean();
+    }
+    let _ = v;
+    let targets = targets.reshape([b, t, 1]);
+    burn::tensor::activation::log_softmax(logits, 2).gather(2, targets).neg().mean()
+}
