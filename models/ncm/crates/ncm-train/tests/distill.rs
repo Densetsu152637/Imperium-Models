@@ -365,6 +365,8 @@ fn the_mode_trains_and_logs_its_fields() {
     cfg.mode.name = "distill".into();
     cfg.mode.params.insert("cache".into(), cache.to_string_lossy().to_string().into());
     cfg.mode.params.insert("weight".into(), 0.7.into());
+    // The run is 3 steps: log every step so the mode's fields reach a step line.
+    cfg.log.log_every = 1;
     let summary = Trainer::<HybridKind>::new(&cfg, &RunOptions::default())
         .unwrap()
         .run(&RunOptions::default(), &SystemClock::new())

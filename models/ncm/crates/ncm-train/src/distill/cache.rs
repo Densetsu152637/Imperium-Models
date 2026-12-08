@@ -210,11 +210,9 @@ impl CacheReader {
         self.file.read_exact(&mut bytes).ctx(&ctx)?;
         let fingerprint = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
         let ids =
-            bytes[8..8 + 2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let weights = bytes[8 + 2 * n..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
+            bytes[8..8 + 2 * n].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        let weights =
+            bytes[8 + 2 * n..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         Ok(Record { fingerprint, ids, weights })
     }
 }
