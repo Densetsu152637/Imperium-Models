@@ -189,6 +189,10 @@ pub struct HybridConfig {
     /// generator memory) and the token decoder trains with ẑ = 0 on every block, whatever the
     /// plan's `zero` says. For the arms that compare the hybrid with its own AR path.
     pub block_ar: bool,
+    /// Self-drafting (arm 8f): the rank of the token decoder's draft adapter, active only at
+    /// mask positions (with the mask embedding). 0: no adapter and no mask embedding, so the
+    /// model has exactly the parameters it had without the arm.
+    pub draft_rank: usize,
 }
 
 impl Default for HybridConfig {
@@ -225,6 +229,7 @@ impl Default for HybridConfig {
             memory_chunk: 4,
             checkpointing: false,
             block_ar: false,
+            draft_rank: 0,
         }
     }
 }
