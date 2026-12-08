@@ -56,4 +56,12 @@ the export reloads with bit-identical codes, reconstructed latents and tokens. R
 
 - No resume: the pilot is one short run. A crashed run restarts.
 - The slice named `json` is the proxy the main driver defines (`nemotron-tools`).
-- Dead codebook entries are reported (`used`, `perplexity_fraction`) but not revived.
+- Dead entries are revived (`[revive] every`, `below`; `Ema::revive`): plain EMA codebooks
+  collapse early (a 1M-token run used 216 of 4,096 finest-level entries and stayed near 25%
+  token accuracy). Revival is not in the paper's recipe; `revive.every = 0` turns it off.
+- Memory: a step of 8 sequences of 512 tokens (128 blocks) failed to allocate 8.4 GB on the
+  16 GB card (about 1 GB per sequence in one buffer, 16x the logits' size; not traced), so the
+  GPU smoke test defaults to 4 sequences per step. A non-finite loss now stops the run.
+- Not yet shown on the GPU: the 10M-token run reaching 90% (a 4M-token run with revival was at
+  34% train accuracy at step 1,620 of 1,953 when it died; see the report).
+- CPU test: `cargo test -p ncm-train --test tokpilot_cpu` (tiny model, whole pipeline).

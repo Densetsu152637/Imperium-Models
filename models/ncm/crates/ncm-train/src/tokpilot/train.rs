@@ -127,12 +127,18 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         let log_now = cfg.log.log_every > 0 && (step + 1).is_multiple_of(cfg.log.log_every);
         let train_stats = log_now.then(|| {
             let hits = out.logits.clone().detach().argmax(2).reshape([n_blocks, block]);
-            let acc: f32 = hits.equal(input.clone()).float().mean().cast(FloatDType::F32).into_scalar();
+            let acc: f32 =
+                hits.equal(input.clone()).float().mean().cast(FloatDType::F32).into_scalar();
             (scalar(loss.clone().detach()), scalar(out.quantised.loss.clone().detach()), acc as f64)
         });
         let grads = GradientsParams::from_grads(loss.backward(), &model);
         model = optim.step(lr, model, grads);
         ema.update(&out.quantised);
+        let revived = if cfg.revive.every > 0 && (step + 1).is_multiple_of(cfg.revive.every) {
+            ema.revive(&out.quantised, cfg.revive.below, &mut || rng.uniform())
+        } else {
+            0
+        };
         model = model.map_tokenizer(|t| t.with_codebooks(&ema));
         let dt = clock.now() - t0;
         seconds += dt;
@@ -140,13 +146,18 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         cursor += sequences as u64;
         step += 1;
         if let Some((total, quant, acc)) = train_stats {
+            if !total.is_finite() || !quant.is_finite() {
+                return Err(Error::Config(format!(
+                    "the loss went non-finite at step {step} (loss {total}, quantiser {quant}); lower the learning rate"
+                )));
+            }
             last_loss = Some(total);
             metrics.write(
                 "step",
                 json!({
                     "step": step, "tokens": tokens, "seconds": seconds, "lr": lr,
                     "loss": total, "quantiser_loss": quant, "train_token_accuracy": acc,
-                    "progress": progress, "tok_s": cfg.tokens_per_step() as f64 / dt.max(1e-9),
+                    "revived_last": revived, "progress": progress, "tok_s": cfg.tokens_per_step() as f64 / dt.max(1e-9),
                 }),
             )?;
         }

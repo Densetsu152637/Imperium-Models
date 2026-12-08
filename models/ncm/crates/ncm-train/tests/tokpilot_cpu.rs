@@ -1,0 +1,85 @@
+//! The tokenizer pilot end to end on the CPU backend, on a tiny model and synthetic shards: it
+//! trains, reports every metric per slice, exports, and the export reloads with bit-identical
+//! codes, reconstructed latents and tokens. (The 250M-shape smoke run is `tokenizer_cuda`.)
+//!
+//! `cargo test -p ncm-train --test tokpilot_cpu`
+
+#![cfg(not(feature = "cuda"))]
+
+use burn::tensor::{Device, FloatDType};
+use ncm_model::{Config, tiny_hybrid, tiny_v2};
+use ncm_train::data::testing::{Source, write};
+use ncm_train::data::{Corpus, HeldOut};
+use ncm_train::schedule::{Budget, ManualClock};
+use ncm_train::tokpilot::{self, PilotConfig};
+
+fn config(scratch: &std::path::Path) -> PilotConfig {
+    let arch = tiny_hybrid(tiny_v2(2, 2, 4));
+    let source = |name| Source { name, phase: "main", train_tokens: 40_000, val_tokens: 8_000 };
+    write(
+        &scratch.join("tokens"),
+        &[source("fineweb-edu"), source("stack-edu"), source("nemotron-tools")],
+        arch.vocab_size as u64,
+        1 << 16,
+        true,
+    );
+    let mut cfg = PilotConfig::parse(&format!(
+        "out_dir = {:?}\nseed = 5\n[budget]\n",
+        scratch.join("pilot").to_string_lossy()
+    ))
+    .unwrap();
+    cfg.arch = Some(toml::from_str(&Config::Ncm(arch).to_toml()).unwrap());
+    cfg.budget = Budget { tokens: Some(16 * 8 * 30), seconds: None };
+    cfg.data.dir = scratch.join("tokens");
+    cfg.data.seq = 16;
+    cfg.batch.sequences = 8;
+    cfg.schedule.peak = 3e-3;
+    cfg.revive.every = 5;
+    cfg.revive.below = 0.5;
+    cfg.log.log_every = 5;
+    for s in &mut cfg.data.heldout.slices {
+        s.windows = 12;
+    }
+    cfg
+}
+
+#[test]
+fn a_tiny_pilot_trains_reports_and_exports_a_faithful_tokenizer() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cfg = config(scratch.path());
+    let (trained, summary) = tokpilot::run_keeping(&cfg, &ManualClock::new(0.01)).unwrap();
+    assert_eq!(summary.steps, 30);
+    assert!(summary.final_train_loss.is_some_and(f64::is_finite));
+    for name in ["overall", "code", "json"] {
+        let r = &summary.slices[name];
+        assert_eq!(r.codebooks.len(), 4, "a report per level");
+        assert!((0.0..=1.0).contains(&r.token_accuracy));
+        assert!((0.0..=1.0).contains(&r.exact_block_rate));
+        assert!(r.codebooks.iter().all(|c| c.used > 0 && c.entries == 16));
+        assert_eq!(r.tokens, r.blocks * 8);
+    }
+    assert!(cfg.out_dir.join(tokpilot::REPORT_FILE).exists());
+
+    let device = Device::flex();
+    let (reloaded, arch) = tokpilot::load_pilot(&summary.export, &device, FloatDType::F32).unwrap();
+    assert_eq!(arch.hybrid.as_ref().unwrap().levels, vec![1, 2, 4, 8]);
+    let corpus = Corpus::open(&cfg.data).unwrap();
+    let held = HeldOut::build(&corpus, &cfg.data.heldout);
+    let slice = held.slice("code").unwrap();
+    let rows = corpus.read_windows(&slice.windows[..6]).unwrap();
+    let blocks = tokpilot::eval::blocks_of(&rows, 16, 8, &device);
+    let ints = |t: burn::tensor::Tensor<2, burn::tensor::Int>| {
+        t.into_data().convert::<i64>().try_to_vec::<i64>().unwrap()
+    };
+    let (codes_a, tokens_a) = trained.reconstruct_tokens(blocks.clone());
+    let (codes_b, tokens_b) = reloaded.reconstruct_tokens(blocks);
+    assert_eq!(ints(codes_a.clone()), ints(codes_b.clone()));
+    assert_eq!(ints(tokens_a), ints(tokens_b));
+    let latents = |m: &tokpilot::PilotModel, c| {
+        m.tokenizer().reconstruct(c).into_data().convert::<f32>().try_to_vec::<f32>().unwrap()
+    };
+    assert_eq!(latents(&trained, codes_a), latents(&reloaded, codes_b));
+    let again =
+        tokpilot::evaluate_slice(&reloaded, &corpus, slice, 0, 4, &device).unwrap().unwrap();
+    assert_eq!(&again, &summary.slices["code"]);
+}

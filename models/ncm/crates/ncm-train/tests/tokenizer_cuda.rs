@@ -31,12 +31,8 @@ fn tokens_dir(scratch: &Path) -> PathBuf {
         return dir;
     }
     let synthetic = scratch.join("tokens");
-    let source = |name| Source {
-        name,
-        phase: "main",
-        train_tokens: 4_000_000,
-        val_tokens: 400_000,
-    };
+    let source =
+        |name| Source { name, phase: "main", train_tokens: 4_000_000, val_tokens: 400_000 };
     write(
         &synthetic,
         &[source("fineweb-edu"), source("stack-edu"), source("nemotron-tools")],
@@ -54,11 +50,19 @@ fn config(scratch: &Path) -> PilotConfig {
     ))
     .unwrap();
     cfg.arch = Some(toml::from_str(HYBRID).unwrap());
-    cfg.budget = Budget { tokens: std::env::var("NCM_PILOT_TOKENS").ok().map_or(Some(BUDGET), |v| v.parse().ok()), seconds: None };
+    cfg.budget = Budget {
+        tokens: std::env::var("NCM_PILOT_TOKENS").ok().map_or(Some(BUDGET), |v| v.parse().ok()),
+        seconds: None,
+    };
+    if let Some(out) = std::env::var_os("NCM_PILOT_OUT") {
+        cfg.out_dir = PathBuf::from(out);
+    }
     cfg.data.dir = tokens_dir(scratch);
     cfg.data.seq = SEQ;
-    cfg.batch.sequences = 32;
-    cfg.schedule.peak = 1e-3;
+    cfg.batch.sequences =
+        std::env::var("NCM_PILOT_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    cfg.schedule.peak =
+        std::env::var("NCM_PILOT_LR").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-3);
     cfg.log.log_every = 20;
     // Larger slices than the defaults, so codebook use reads on thousands of blocks.
     for s in &mut cfg.data.heldout.slices {
@@ -87,7 +91,12 @@ fn a_10m_token_pilot_reports_every_metric_and_exports_a_faithful_tokenizer() {
         for c in &r.codebooks {
             println!(
                 "  level {} ({} codes/block): used {}/{} ({:.3}), perplexity {:.3}",
-                c.level, c.codes_per_block, c.used, c.entries, c.use_fraction, c.perplexity_fraction
+                c.level,
+                c.codes_per_block,
+                c.used,
+                c.entries,
+                c.use_fraction,
+                c.perplexity_fraction
             );
         }
         assert_eq!(r.codebooks.len(), 8, "one codebook report per level");
@@ -103,8 +112,7 @@ fn a_10m_token_pilot_reports_every_metric_and_exports_a_faithful_tokenizer() {
 
     // The export reloads with identical reconstructions on blocks of the code slice.
     let device = burn::tensor::Device::cuda(0);
-    let (reloaded, arch) =
-        tokpilot::load_pilot(&summary.export, &device, FloatDType::F32).unwrap();
+    let (reloaded, arch) = tokpilot::load_pilot(&summary.export, &device, FloatDType::F32).unwrap();
     assert_eq!(arch.hybrid.as_ref().unwrap().levels, vec![1, 2, 4, 8, 12, 16, 24, 32]);
     let corpus = ncm_train::data::Corpus::open(&cfg.data).unwrap();
     let held = ncm_train::data::HeldOut::build(&corpus, &cfg.data.heldout);
@@ -125,6 +133,7 @@ fn a_10m_token_pilot_reports_every_metric_and_exports_a_faithful_tokenizer() {
     assert!(za.iter().zip(&zb).all(|(a, b)| a == b), "bit-identical reconstructed latents");
 
     // The scores recomputed from the file equal the report's.
-    let again = tokpilot::evaluate_slice(&reloaded, &corpus, slice, 0, 32, &device).unwrap().unwrap();
+    let again =
+        tokpilot::evaluate_slice(&reloaded, &corpus, slice, 0, 32, &device).unwrap().unwrap();
     assert_eq!(&again, &summary.slices["code"]);
 }

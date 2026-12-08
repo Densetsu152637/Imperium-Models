@@ -25,11 +25,11 @@ use std::path::{Path, PathBuf};
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig};
 use burn::tensor::{Device, FloatDType, Int, Tensor};
+use ncm_model::Config;
 use ncm_model::config::NcmConfig;
 use ncm_model::hybrid::BlockTokenizer;
 use ncm_model::layers::init_normal;
 use ncm_model::weights::{load_weights, save_weights};
-use ncm_model::Config;
 use serde::{Deserialize, Serialize};
 
 use crate::data::DataConfig;
@@ -90,6 +90,22 @@ pub struct PilotLog {
     pub eval_slices: Vec<String>,
 }
 
+/// Dead-codebook-entry revival (`Ema::revive`), against the collapse EMA codebooks show early.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PilotRevive {
+    /// Check every this many steps; 0 turns revival off.
+    pub every: u64,
+    /// An entry whose smoothed count is below this is dead.
+    pub below: f64,
+}
+
+impl Default for PilotRevive {
+    fn default() -> Self {
+        Self { every: 10, below: 0.01 }
+    }
+}
+
 impl Default for PilotLog {
     fn default() -> Self {
         Self {
@@ -147,6 +163,8 @@ pub struct PilotConfig {
     pub budget: Budget,
     #[serde(default)]
     pub log: PilotLog,
+    #[serde(default)]
+    pub revive: PilotRevive,
 }
 
 fn default_dtype() -> String {
@@ -184,7 +202,9 @@ impl PilotConfig {
         };
         match Config::parse(&text).map_err(|e| Error::Config(e.to_string()))? {
             Config::Ncm(c) if c.hybrid.is_some() => Ok(c),
-            _ => Err(Error::Config("the pilot needs a `model = \"ncm\"` arch with [hybrid]".into())),
+            _ => {
+                Err(Error::Config("the pilot needs a `model = \"ncm\"` arch with [hybrid]".into()))
+            }
         }
     }
 
@@ -274,7 +294,11 @@ pub fn export(model: &PilotModel, cfg: &NcmConfig, path: &Path) -> Result<()> {
 /// Loads an export into a fresh pilot of the shape its header names, cast to `dtype`. This is
 /// the entry the hybrid-joint kind uses for the frozen tokenizer (`tokenizer()` and
 /// `embedding()`).
-pub fn load_pilot(path: &Path, device: &Device, dtype: FloatDType) -> Result<(PilotModel, NcmConfig)> {
+pub fn load_pilot(
+    path: &Path,
+    device: &Device,
+    dtype: FloatDType,
+) -> Result<(PilotModel, NcmConfig)> {
     let cfg = ncm_model::weights::read_config(path)
         .map_err(|e| Error::Checkpoint(e.to_string()))?
         .and_then(|c| match c {
