@@ -1,0 +1,444 @@
+//! The training loop, generic over the model kind.
+//!
+//! One optimiser step reads `micro_batch * accum` sequences at the data cursor, runs `accum`
+//! forward and backward passes (each micro-batch's loss scaled by `1/accum`, gradients summed),
+//! and applies one AdamW update at the schedule's learning rate for the current progress. The
+//! logged `loss` is the mean over the step's micro-batches of the loss being optimised (each a
+//! per-token mean over equal token counts, so the token-weighted mean over the step); a test
+//! checks it against a direct computation.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use burn::module::Module;
+use burn::optim::grad_clipping::GradientClippingConfig;
+use burn::optim::{AdamWConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer};
+use burn::tensor::{Device, FloatDType, Tensor};
+use ncm_model::hybrid::train::training_device;
+use serde_json::{Value, json};
+
+use crate::checkpoint::{HostCheckpoint, RunState};
+use crate::config::RunConfig;
+use crate::data::{Corpus, HeldOut};
+use crate::error::{Error, IoContext, Result};
+use crate::kind::TrainKind;
+use crate::metrics::Metrics;
+use crate::mode::{Batch, ModeCx, ModeRegistry, PhaseAction, TrainMode};
+use crate::rng::Rng;
+use crate::schedule::{Clock, Schedule};
+
+/// How a run is started.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// Continue from `out_dir/last`.
+    pub resume: bool,
+    /// Stop (and checkpoint) once this many training tokens are consumed, before the budget is
+    /// spent; the schedule still follows the full budget. For interrupted-run tests.
+    pub stop_after_tokens: Option<u64>,
+}
+
+/// What a run ended with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    pub kind: String,
+    pub steps: u64,
+    pub tokens: u64,
+    pub seconds: f64,
+    /// The last step's training loss.
+    pub final_train_loss: Option<f64>,
+    /// The held-out loss (mean next-token cross-entropy, nats per token) of each evaluated slice
+    /// at the end; empty when the run stopped early.
+    pub eval: BTreeMap<String, f64>,
+    pub best_eval: Option<f64>,
+    /// Stopped by `stop_after_tokens` with budget left.
+    pub stopped_early: bool,
+}
+
+/// The float device for the run's dtype: CUDA when built with it, else the CPU backend. The
+/// dtype is fixed for the process by the first call.
+pub fn base_device(dtype: FloatDType) -> Device {
+    #[cfg(feature = "cuda")]
+    let mut device = Device::cuda(0);
+    #[cfg(not(feature = "cuda"))]
+    let mut device = Device::flex();
+    // A device's dtype is set once per process; a second run in the same process (tests, a
+    // sweep driver) keeps it, so every run of a process uses one dtype.
+    if let Err(e) = device.configure(dtype) {
+        assert!(format!("{e:?}").contains("AlreadyInitialized"), "the dtype: {e:?}");
+    }
+    device
+}
+
+pub fn build_optim(cfg: &RunConfig) -> ModuleOptimizer {
+    let mut optim = AdamWConfig::new()
+        .with_beta_1(cfg.optim.beta1)
+        .with_beta_2(cfg.optim.beta2)
+        .with_epsilon(cfg.optim.eps)
+        .with_weight_decay(cfg.optim.weight_decay);
+    if let Some(clip) = cfg.optim.grad_clip {
+        optim = optim.with_grad_clipping(Some(GradientClippingConfig::Norm(clip)));
+    }
+    optim.init()
+}
+
+fn scalar(t: Tensor<1>) -> f64 {
+    let v: f32 = t.cast(FloatDType::F32).into_scalar();
+    v as f64
+}
+
+/// A step's tensors that stay alive until the loss is read.
+struct StepLoss {
+    sum: Option<Tensor<1>>,
+}
+
+impl StepLoss {
+    fn add(&mut self, loss: &Tensor<1>) {
+        let l = loss.clone().detach().cast(FloatDType::F32);
+        self.sum = Some(match self.sum.take() {
+            Some(s) => s + l,
+            None => l,
+        });
+    }
+
+    fn mean(self, n: usize) -> f64 {
+        scalar(self.sum.expect("a step has a micro-batch")) / n as f64
+    }
+}
+
+pub struct Trainer<K: TrainKind> {
+    cfg: RunConfig,
+    corpus: Corpus,
+    heldout: HeldOut,
+    device: Device,
+    model: Option<K::Model>,
+    optim: ModuleOptimizer,
+    mode: Option<Box<dyn TrainMode<K>>>,
+    state: RunState,
+    schedule: Schedule,
+    rng: Rng,
+    metrics: Metrics,
+    last_loss: Option<f64>,
+}
+
+impl<K: TrainKind> Trainer<K> {
+    /// Builds the run: data, held-out windows, model, optimiser and mode, and loads `last` when
+    /// resuming.
+    pub fn new(cfg: &RunConfig, opts: &RunOptions) -> Result<Self> {
+        cfg.validate()?;
+        if cfg.kind != K::NAME {
+            return Err(Error::Config(format!("config kind `{}` run as `{}`", cfg.kind, K::NAME)));
+        }
+        std::fs::create_dir_all(&cfg.out_dir).ctx(format!("creating {}", cfg.out_dir.display()))?;
+        let corpus = Corpus::open(&cfg.data)?;
+        let vocab = K::vocab_size(cfg)?;
+        if corpus.vocab_size > vocab {
+            return Err(Error::Config(format!(
+                "the shards use a vocabulary of {} and the model embeds {vocab}",
+                corpus.vocab_size
+            )));
+        }
+        let heldout = HeldOut::build(&corpus, &cfg.data.heldout);
+        let base = base_device(cfg.float_dtype()?);
+        base.seed(cfg.seed);
+        let device = training_device(&base, cfg.precision.checkpointing);
+        let mut model = K::build(cfg, &device)?;
+        let mut optim = build_optim(cfg);
+        let mut registry = ModeRegistry::<K>::default();
+        K::register_modes(&mut registry);
+        let mut mode = registry.create(&cfg.mode.name, &cfg.mode.params)?;
+        let mut state = RunState::fresh(
+            K::NAME,
+            &cfg.mode.name,
+            cfg.seed,
+            cfg.data.seq,
+            cfg.sequences_per_step(),
+            Rng::new(cfg.seed).state(),
+        );
+        let last = cfg.out_dir.join("last");
+        if opts.resume {
+            let ckpt = HostCheckpoint::read(&last)?;
+            let saved = &ckpt.state;
+            let same = saved.kind == state.kind
+                && saved.mode == state.mode
+                && saved.seed == state.seed
+                && saved.seq == state.seq
+                && saved.sequences_per_step == state.sequences_per_step;
+            if !same {
+                return Err(Error::Checkpoint(format!(
+                    "{} was written by a different run (kind, mode, seed, seq or batch differ)",
+                    last.display()
+                )));
+            }
+            let (m, o, s) = ckpt.apply(model, optim)?;
+            (model, optim, state) = (m, o, s);
+            if let (Some(mode), Some(saved)) = (mode.as_mut(), state.mode_state.as_ref()) {
+                mode.restore(saved)?;
+            }
+        } else {
+            let snapshot = serde_json::to_string_pretty(cfg)?;
+            std::fs::write(cfg.out_dir.join("config.json"), snapshot).ctx("writing config.json")?;
+        }
+        let mut schedule = Schedule::new(cfg.schedule);
+        schedule.origin = state.schedule_origin;
+        let rng = Rng::from_state(state.rng);
+        let metrics = Metrics::open(&cfg.out_dir.join("metrics.jsonl"))?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            corpus,
+            heldout,
+            device,
+            model: Some(model),
+            optim,
+            mode,
+            state,
+            schedule,
+            rng,
+            metrics,
+            last_loss: None,
+        })
+    }
+
+    /// Replaces the mode (for a mode built in code rather than by name).
+    pub fn set_mode(&mut self, mode: Box<dyn TrainMode<K>>) {
+        self.mode = Some(mode);
+    }
+
+    pub fn state(&self) -> &RunState {
+        &self.state
+    }
+
+    pub fn heldout(&self) -> &HeldOut {
+        &self.heldout
+    }
+
+    pub fn corpus(&self) -> &Corpus {
+        &self.corpus
+    }
+
+    pub fn model(&self) -> &K::Model {
+        self.model.as_ref().expect("the model is present between steps")
+    }
+
+    /// Runs to the budget (or `stop_after_tokens`), checkpointing as configured.
+    pub fn run(&mut self, opts: &RunOptions, clock: &dyn Clock) -> Result<Summary> {
+        let cfg = self.cfg.clone();
+        let resumed = opts.resume;
+        self.metrics.write(
+            "start",
+            json!({
+                "kind": K::NAME, "mode": cfg.mode.name, "resumed": resumed, "seed": cfg.seed,
+                "step": self.state.step, "tokens": self.state.tokens,
+                "seconds": self.state.seconds,
+                "params": self.model().num_params(),
+                "train_mix": self.corpus.train_mix(),
+                "heldout": self.heldout.slices.iter()
+                    .map(|s| json!({"name": s.name, "windows": s.len()})).collect::<Vec<_>>(),
+            }),
+        )?;
+        let mut stopped_early = false;
+        loop {
+            if cfg.budget.exhausted(self.state.tokens, self.state.seconds) {
+                break;
+            }
+            if opts.stop_after_tokens.is_some_and(|stop| self.state.tokens >= stop) {
+                stopped_early = true;
+                break;
+            }
+            self.step(clock)?;
+            let step = self.state.step;
+            if cfg.log.eval_every > 0 && step.is_multiple_of(cfg.log.eval_every) {
+                self.evaluate_and_track()?;
+            }
+            if cfg.log.ckpt_every > 0 && step.is_multiple_of(cfg.log.ckpt_every) {
+                self.save("last")?;
+            }
+        }
+        let mut eval = BTreeMap::new();
+        if !stopped_early {
+            eval = self.evaluate_and_track()?;
+        }
+        self.save("last")?;
+        let summary = Summary {
+            kind: K::NAME.into(),
+            steps: self.state.step,
+            tokens: self.state.tokens,
+            seconds: self.state.seconds,
+            final_train_loss: self.last_loss,
+            eval,
+            best_eval: self.state.best_eval,
+            stopped_early,
+        };
+        self.metrics.write(
+            "end",
+            json!({
+                "step": summary.steps, "tokens": summary.tokens, "seconds": summary.seconds,
+                "train_loss": summary.final_train_loss, "eval": summary.eval,
+                "stopped_early": stopped_early,
+            }),
+        )?;
+        Ok(summary)
+    }
+
+    fn progress(&self) -> f64 {
+        self.cfg.budget.progress(self.state.tokens, self.state.seconds)
+    }
+
+    /// One optimiser step.
+    pub fn step(&mut self, clock: &dyn Clock) -> Result<f64> {
+        let cfg = &self.cfg;
+        let progress = self.progress();
+        if let Some(mode) = self.mode.as_mut() {
+            let mut cx = ModeCx {
+                step: self.state.step,
+                progress,
+                tokens: self.state.tokens,
+                rng: &mut self.rng,
+                device: &self.device,
+            };
+            let action: PhaseAction = mode.on_phase_switch(&mut cx);
+            if action.reset_optimiser {
+                self.optim = build_optim(cfg);
+            }
+            if action.restart_schedule {
+                self.schedule.restart(progress);
+            }
+            if action != PhaseAction::NONE {
+                self.metrics.write(
+                    "phase",
+                    json!({
+                        "step": self.state.step, "progress": progress,
+                        "reset_optimiser": action.reset_optimiser,
+                        "restart_schedule": action.restart_schedule,
+                    }),
+                )?;
+            }
+        }
+        let lr = self.schedule.lr(progress);
+        let micro = cfg.batch.micro_batch;
+        let accum = cfg.batch.accum;
+        let t0 = clock.now();
+        let mut model = self.model.take().expect("the model is present between steps");
+        let mut grads = GradientsAccumulator::<K::Model>::new();
+        let mut total = StepLoss { sum: None };
+        for m in 0..accum {
+            let first = self.state.cursor + (m * micro) as u64;
+            let rows = self.corpus.read_train(cfg.seed, first, micro)?;
+            let mut batch = Batch::from_windows(&rows, &self.device, first, self.state.step);
+            let loss;
+            {
+                let mut cx = ModeCx {
+                    step: self.state.step,
+                    progress,
+                    tokens: self.state.tokens,
+                    rng: &mut self.rng,
+                    device: &self.device,
+                };
+                let mut mask = None;
+                if let Some(mode) = self.mode.as_mut() {
+                    batch = mode.transform_inputs(&mut cx, batch);
+                    mask = mode.block_mask(&mut cx, &batch);
+                }
+                let out = K::forward(&model, &batch, mask.as_ref());
+                let mut l = K::loss(&out, &batch);
+                if let Some(mode) = self.mode.as_mut() {
+                    if let Some(over) = mode.loss_override(&mut cx, &out, &batch) {
+                        l = over;
+                    }
+                    if let Some(extra) = mode.extra_loss(&mut cx, &out, &batch) {
+                        l = l + extra;
+                    }
+                }
+                loss = l;
+            }
+            total.add(&loss);
+            let scaled = loss.mul_scalar(1.0 / accum as f32);
+            let g = GradientsParams::from_grads(scaled.backward(), &model);
+            grads.accumulate(&model, g);
+        }
+        model = self.optim.step(lr, model, grads.grads());
+        self.model = Some(model);
+        let loss = total.mean(accum);
+        let seconds = clock.now() - t0;
+        self.state.seconds += seconds;
+        self.state.tokens += cfg.tokens_per_step();
+        self.state.cursor += cfg.sequences_per_step();
+        self.state.step += 1;
+        self.last_loss = Some(loss);
+        if cfg.log.log_every > 0 && self.state.step.is_multiple_of(cfg.log.log_every) {
+            self.metrics.write(
+                "step",
+                json!({
+                    "step": self.state.step, "tokens": self.state.tokens,
+                    "seconds": self.state.seconds, "lr": lr, "loss": loss,
+                    "progress": progress,
+                    "tok_s": cfg.tokens_per_step() as f64 / seconds.max(1e-9),
+                }),
+            )?;
+        }
+        Ok(loss)
+    }
+
+    /// The mean next-token loss of up to `limit` windows (all when 0) of a held-out slice, in
+    /// micro-batches; `None` for an empty slice. The windows are the slice's fixed ones, in
+    /// order, so the figure is comparable across a run.
+    pub fn eval_slice(&self, name: &str, limit: usize) -> Result<Option<f64>> {
+        let Some(slice) = self.heldout.slice(name) else {
+            return Err(Error::Config(format!("no held-out slice `{name}`")));
+        };
+        let n = if limit == 0 { slice.len() } else { limit.min(slice.len()) };
+        if n == 0 {
+            return Ok(None);
+        }
+        let micro = self.cfg.batch.micro_batch;
+        let mut sum = 0.0;
+        for (c, chunk) in slice.windows[..n].chunks(micro).enumerate() {
+            let rows = self.corpus.read_windows(chunk)?;
+            let batch = Batch::from_windows(&rows, &self.device, (c * micro) as u64, 0);
+            let out = K::forward(self.model(), &batch, None);
+            let loss = scalar(K::loss(&out, &batch).detach());
+            sum += loss * chunk.len() as f64;
+        }
+        Ok(Some(sum / n as f64))
+    }
+
+    /// Evaluates the configured slices, writes an `eval` line, and keeps `best` for the first
+    /// slice.
+    fn evaluate_and_track(&mut self) -> Result<BTreeMap<String, f64>> {
+        let mut scores = BTreeMap::new();
+        let names = self.cfg.log.eval_slices.clone();
+        for name in &names {
+            if let Some(v) = self.eval_slice(name, self.cfg.log.eval_windows)? {
+                scores.insert(name.clone(), v);
+            }
+        }
+        self.metrics.write(
+            "eval",
+            json!({
+                "step": self.state.step, "tokens": self.state.tokens,
+                "seconds": self.state.seconds, "slices": scores,
+            }),
+        )?;
+        if let Some(first) = names.first().and_then(|n| scores.get(n)).copied()
+            && self.state.best_eval.is_none_or(|b| first < b)
+        {
+            self.state.best_eval = Some(first);
+            self.save("best")?;
+        }
+        Ok(scores)
+    }
+
+    /// Writes checkpoint `name` (`last` or `best`) under the run directory.
+    pub fn save(&mut self, name: &str) -> Result<PathBuf> {
+        let mut state = self.state.clone();
+        state.rng = self.rng.state();
+        state.schedule_origin = self.schedule.origin;
+        state.mode_state = self.mode.as_ref().and_then(|m| m.state());
+        let dir = self.cfg.out_dir.join(name);
+        HostCheckpoint::capture(self.model(), &self.optim, state)?.write(&dir)?;
+        let fields: Value = json!({
+            "name": name, "step": self.state.step, "tokens": self.state.tokens,
+        });
+        self.metrics.write("checkpoint", fields)?;
+        Ok(dir)
+    }
+}

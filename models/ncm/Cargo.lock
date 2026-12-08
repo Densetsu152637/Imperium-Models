@@ -4416,6 +4416,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ncm-train"
+version = "0.0.0"
+dependencies = [
+ "burn",
+ "clap",
+ "ncm-data",
+ "ncm-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "ndarray"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
