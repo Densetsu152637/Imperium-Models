@@ -153,8 +153,12 @@ fn hybrid_ar_path_scores_the_exact_likelihood_and_the_bound_adds_the_codes() {
     let tokens = ints(&windows, n, &device);
     let codes = model.tokenizer().encode(tokens.clone().reshape([2 * n / l, l]));
     let nb = n / l;
-    let plan =
-        TrainPlan { known: vec![0; 2 * nb], zero: vec![true; 2 * nb], cond_codes: codes.clone() };
+    let plan = TrainPlan {
+        known: vec![0; 2 * nb],
+        zero: vec![true; 2 * nb],
+        cond_codes: codes.clone(),
+        select: None,
+    };
     let out = model.forward_train(tokens.clone(), codes.clone(), &plan);
     let logp = host(out.token_logp);
     for (r, w) in windows.iter().enumerate() {

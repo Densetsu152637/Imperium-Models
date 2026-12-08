@@ -11,6 +11,12 @@
 
 #![cfg(all(feature = "cuda", feature = "train"))]
 
+/// The tests of this file run one at a time: a GPU test binary never has two GPU jobs in flight.
+fn gpu_serial() -> std::sync::MutexGuard<'static, ()> {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use std::path::{Path, PathBuf};
 
 use ncm_train::data::testing::{Source, write};
@@ -83,6 +89,7 @@ fn falls<K: TrainKind>(scratch: &Path, kind: &str, arch: &str) {
 
 #[test]
 fn every_kind_trains_on_a_fixed_batch() {
+    let _gpu = gpu_serial();
     let scratch = tempfile::tempdir().unwrap();
     falls::<TokKind>(scratch.path(), "tok", "tok-20m.toml");
     falls::<FallbackKind>(scratch.path(), "fallback", "fallback-20m.toml");
@@ -91,6 +98,7 @@ fn every_kind_trains_on_a_fixed_batch() {
 
 #[test]
 fn hybrid_joint_resume_matches_the_uninterrupted_run() {
+    let _gpu = gpu_serial();
     let scratch = tempfile::tempdir().unwrap();
     let budget = 163_840; // 40 steps of 2 x 2 x 512 tokens
     let clock = SystemClock::new();

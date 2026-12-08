@@ -301,7 +301,12 @@ pub struct HybridArPredictor<'a> {
 
 impl HybridArPredictor<'_> {
     fn plan(&self, b: usize, nb: usize, codes: Tensor<2, Int>) -> TrainPlan {
-        TrainPlan { known: vec![0; b * nb], zero: vec![true; b * nb], cond_codes: codes }
+        TrainPlan {
+            known: vec![0; b * nb],
+            zero: vec![true; b * nb],
+            cond_codes: codes,
+            select: None,
+        }
     }
 }
 
@@ -379,8 +384,12 @@ impl NextToken for HybridArNext<'_> {
         let tokens = inputs(&[&window], padded, &device);
         let codes = block_codes(&model, tokens.clone());
         let nb = padded / l;
-        let plan =
-            TrainPlan { known: vec![0; nb], zero: vec![true; nb], cond_codes: codes.clone() };
+        let plan = TrainPlan {
+            known: vec![0; nb],
+            zero: vec![true; nb],
+            cond_codes: codes.clone(),
+            select: None,
+        };
         let out = model.forward_train(tokens, codes, &plan);
         Ok(host_f32(out.token_logp.narrow(1, m, 1).reshape([self.vocab])))
     }
