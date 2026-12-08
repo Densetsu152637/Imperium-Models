@@ -3,6 +3,12 @@
 //! and a GPU; CI builds neither, so this file compiles to nothing there.
 #![cfg(all(feature = "cuda", feature = "train"))]
 
+/// The tests of this file run one at a time: a GPU test binary never has two GPU jobs in flight.
+fn gpu_serial() -> std::sync::MutexGuard<'static, ()> {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 mod grow_common;
 
 use burn::tensor::{Device, FloatDType};
@@ -36,6 +42,7 @@ fn run(dtype: FloatDType, noise: f32, new_bb: usize, new_ff: usize) -> (f32, f32
 
 #[test]
 fn the_loss_after_growth_is_within_bf16_tolerance() {
+    let _gpu = gpu_serial();
     if std::env::var_os(CHILD).is_none() {
         let exe = std::env::current_exe().expect("the test binary");
         let status = std::process::Command::new(exe)
@@ -55,6 +62,7 @@ fn the_loss_after_growth_is_within_bf16_tolerance() {
 
 #[test]
 fn the_loss_after_growth_is_the_same_in_f32_without_noise() {
+    let _gpu = gpu_serial();
     let (before, after) = run(FloatDType::F32, 0.0, 128, 256);
     assert!(
         (before - after).abs() <= 1e-5 * before.abs(),

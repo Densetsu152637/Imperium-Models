@@ -7,6 +7,28 @@
 //! Both models come in two attention designs, picked by the config's `attention` key: `v2`
 //! (gated DeltaNet and sparse retrieval, the adopted design) and `fallback` (sliding-window
 //! attention with periodic full layers). See `docs/attention.md`.
+#![cfg_attr(any(test, feature = "checked-launch"), allow(unused_unsafe))]
+
+/// Launches a CubeCL kernel by its module path: `launch_kernel!(module::kernel; client, ...)`.
+///
+/// Normally this is `launch_unchecked` (no bounds checks). Under `cfg(test)` or the
+/// `checked-launch` feature it is the checked `launch`, so an out-of-range index in a kernel
+/// reads zero or is skipped instead of faulting the GPU. The call sites keep their `unsafe`
+/// blocks for the unchecked form.
+#[cfg(feature = "cuda")]
+macro_rules! launch_kernel {
+    ($k:path; $($arg:tt)*) => {{
+        use $k as __kernel;
+        #[cfg(any(test, feature = "checked-launch"))]
+        {
+            __kernel::launch($($arg)*)
+        }
+        #[cfg(not(any(test, feature = "checked-launch")))]
+        {
+            __kernel::launch_unchecked($($arg)*)
+        }
+    }};
+}
 
 pub mod cache;
 pub mod chat;

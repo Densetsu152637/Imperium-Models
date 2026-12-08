@@ -98,10 +98,9 @@ fn tile_visibility(
     let u = tid / TK;
     let j = tid % TK;
     let mut on = f32::new(0.0f32);
-    if u < nrows && j < kn {
-        if visible(sel, b, i0 + u, s0 + j, start, window, local, block, has_sel) {
-            on = 1.0f32;
-        }
+    if u < nrows && j < kn && visible(sel, b, i0 + u, s0 + j, start, window, local, block, has_sel)
+    {
+        on = 1.0f32;
     }
     vis[tid] = on;
     sync_cube();
@@ -123,7 +122,8 @@ fn tile_visibility(
 /// The forward: one cube per (batch row, KV head, query head of the group, tile of `TQ` rows).
 /// Writes `out` `[B, KVH, R, dv]` and `lse` `[B KVH R]` (f32, of the scaled scores; `3e38` for
 /// a row that sees nothing, so the backward's weights are 0 there).
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_fwd_kernel<F: Float>(
     q: &Tensor<F>,
@@ -318,7 +318,8 @@ pub(crate) fn flash_fwd_kernel<F: Float>(
 
 /// The query gradient, tiled as the forward: `dq` `[B, KVH, R, dq]`. `dout` is contiguous
 /// `[B, KVH, R, dv]`; `lse`, `dd` (`sum_c dout out` per row) `[B KVH R]`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_dq_kernel<F: Float>(
     q: &Tensor<F>,
@@ -513,7 +514,8 @@ pub(crate) fn flash_dq_kernel<F: Float>(
 /// The key and value gradients: one cube per (batch row, KV head, tile of `TK` keys), looping
 /// over the query heads of the group and the row tiles that may see the tile. Writes `dko`
 /// `[B, KVH, S, dq]` and `dvo` `[B, KVH, S, dv]` (contiguous).
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_dkv_kernel<F: Float>(
     q: &Tensor<F>,

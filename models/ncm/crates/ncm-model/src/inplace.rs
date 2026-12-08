@@ -18,7 +18,8 @@ mod kernel {
     pub(super) const CUBE: usize = 256;
 
     /// `dst[.., at + i, ..] = src[.., i, ..]` along `axis` (any rank, both strided).
-    #[cube(launch_unchecked)]
+    #[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+    #[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
     pub(super) fn copy_kernel<N: Numeric>(
         dst: &mut Tensor<N>,
         src: &Tensor<N>,
@@ -67,7 +68,7 @@ fn copy(dst: CubeTensor, src: CubeTensor, axis: usize, at: usize) -> CubeTensor 
     let client = dst.client.clone();
     let dtype = elem(dst.dtype);
     unsafe {
-        kernel::copy_kernel::launch_unchecked(
+        launch_kernel!(kernel::copy_kernel;
             &client,
             CubeCount::Static(count.div_ceil(kernel::CUBE) as u32, 1, 1),
             CubeDim::new_1d(kernel::CUBE as u32),

@@ -14,6 +14,8 @@
 //!   host memory and read back to resume.
 //! - [`trainer`]: the loop (accumulation, AdamW, evaluation, checkpoints, JSONL metrics).
 //! - [`config`]: the run file.
+//! - [`guard`]: the per-step finite check, code range check, step watchdog, timeout and VRAM cap
+//!   (`NCM_STEP_BUDGET_MS`, `NCM_TEST_TIMEOUT_S`, `NCM_VRAM_CAP_GB`).
 //! - [`tokpilot`]: the tokenizer pilot (step 7): train, report and freeze the block VQ-VAE.
 //!
 //! See `docs/training.md` in the crate's workspace for the layout and how a kind or a mode plugs
@@ -23,6 +25,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod data;
 pub mod error;
+pub mod guard;
 pub mod kind;
 pub mod kinds;
 pub mod metrics;

@@ -21,6 +21,7 @@ use crate::checkpoint::{HostCheckpoint, RunState};
 use crate::config::RunConfig;
 use crate::data::{Corpus, HeldOut};
 use crate::error::{Error, IoContext, Result};
+use crate::guard::Guard;
 use crate::kind::TrainKind;
 use crate::metrics::Metrics;
 use crate::mode::{Batch, ModeCx, ModeRegistry, PhaseAction, TrainMode};
@@ -100,8 +101,9 @@ impl StepLoss {
         });
     }
 
-    fn mean(self, n: usize) -> f64 {
-        scalar(self.sum.expect("a step has a micro-batch")) / n as f64
+    /// The step's mean loss, still on the device.
+    fn mean(self, n: usize) -> Tensor<1> {
+        self.sum.expect("a step has a micro-batch") / n as f32
     }
 }
 
@@ -118,6 +120,12 @@ pub struct Trainer<K: TrainKind> {
     rng: Rng,
     metrics: Metrics,
     last_loss: Option<f64>,
+    /// The last step's loss, on the device until something needs the number.
+    pending_loss: Option<Tensor<1>>,
+    guard: Guard,
+    /// When the open sync window began (the clock's seconds), and the steps queued in it.
+    window_t0: f64,
+    unsynced: u64,
 }
 
 impl<K: TrainKind> Trainer<K> {
@@ -195,6 +203,10 @@ impl<K: TrainKind> Trainer<K> {
             rng,
             metrics,
             last_loss: None,
+            pending_loss: None,
+            guard: Guard::from_env(),
+            window_t0: 0.0,
+            unsynced: 0,
         })
     }
 
@@ -244,15 +256,24 @@ impl<K: TrainKind> Trainer<K> {
                 stopped_early = true;
                 break;
             }
-            self.step(clock)?;
+            self.step_inner(clock, false)?;
             let step = self.state.step;
-            if cfg.log.eval_every > 0 && step.is_multiple_of(cfg.log.eval_every) {
+            let evaluate = cfg.log.eval_every > 0 && step.is_multiple_of(cfg.log.eval_every);
+            let checkpoint = cfg.log.ckpt_every > 0 && step.is_multiple_of(cfg.log.ckpt_every);
+            if evaluate || checkpoint {
+                self.flush(clock)?;
+            }
+            if evaluate {
                 self.evaluate_and_track()?;
             }
-            if cfg.log.ckpt_every > 0 && step.is_multiple_of(cfg.log.ckpt_every) {
+            if checkpoint {
                 self.save("last")?;
             }
+            if evaluate || checkpoint {
+                self.window_t0 = clock.now();
+            }
         }
+        self.flush(clock)?;
         let mut eval = BTreeMap::new();
         if !stopped_early {
             eval = self.evaluate_and_track()?;
@@ -283,9 +304,34 @@ impl<K: TrainKind> Trainer<K> {
         self.cfg.budget.progress(self.state.tokens, self.state.seconds)
     }
 
-    /// One optimiser step.
+    /// One optimiser step; returns its mean loss (read from the device, which syncs).
     pub fn step(&mut self, clock: &dyn Clock) -> Result<f64> {
-        let cfg = &self.cfg;
+        Ok(self.step_inner(clock, true)?.expect("the loss was read"))
+    }
+
+    /// Closes the open sync window: one device read of the guard's flags, and the window's wall
+    /// time goes into the run's seconds. Run time is counted at sync points only, since a
+    /// step's host time is just its enqueue until the device queue backs up.
+    fn flush(&mut self, clock: &dyn Clock) -> Result<()> {
+        if self.unsynced > 0 {
+            self.guard.end_step(self.state.step, true, &self.device)?;
+            self.settle(clock);
+        }
+        if let Some(l) = self.pending_loss.take() {
+            self.last_loss = Some(scalar(l));
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self, clock: &dyn Clock) {
+        let now = clock.now();
+        self.state.seconds += now - self.window_t0;
+        self.window_t0 = now;
+        self.unsynced = 0;
+    }
+
+    fn step_inner(&mut self, clock: &dyn Clock, read: bool) -> Result<Option<f64>> {
+        let cfg = self.cfg.clone();
         let progress = self.progress();
         if let Some(mode) = self.mode.as_mut() {
             let mut cx = ModeCx {
@@ -297,7 +343,7 @@ impl<K: TrainKind> Trainer<K> {
             };
             let action: PhaseAction = mode.on_phase_switch(&mut cx);
             if action.reset_optimiser {
-                self.optim = build_optim(cfg);
+                self.optim = build_optim(&cfg);
             }
             if action.restart_schedule {
                 self.schedule.restart(progress);
@@ -316,7 +362,10 @@ impl<K: TrainKind> Trainer<K> {
         let lr = self.schedule.lr(progress);
         let micro = cfg.batch.micro_batch;
         let accum = cfg.batch.accum;
-        let t0 = clock.now();
+        if self.unsynced == 0 {
+            self.window_t0 = clock.now();
+        }
+        self.guard.begin_step(self.state.step + 1)?;
         let mut model = self.model.take().expect("the model is present between steps");
         let mut grads = GradientsAccumulator::<K::Model>::new();
         let mut total = StepLoss { sum: None };
@@ -358,24 +407,40 @@ impl<K: TrainKind> Trainer<K> {
         model = self.optim.step(lr, model, grads.grads());
         self.model = Some(model);
         let loss = total.mean(accum);
-        let seconds = clock.now() - t0;
-        self.state.seconds += seconds;
+        self.guard.record_loss(&loss);
         self.state.tokens += cfg.tokens_per_step();
         self.state.cursor += cfg.sequences_per_step();
         self.state.step += 1;
-        self.last_loss = Some(loss);
-        if cfg.log.log_every > 0 && self.state.step.is_multiple_of(cfg.log.log_every) {
+        self.unsynced += 1;
+        let log_now = cfg.log.log_every > 0 && self.state.step.is_multiple_of(cfg.log.log_every);
+        // A read of the loss syncs, so the logged steps (and a caller that wants the number)
+        // close the window too.
+        let sync = read || log_now;
+        if self.guard.end_step(self.state.step, sync, &self.device)? {
+            self.settle(clock);
+        }
+        let mut value = None;
+        if sync {
+            let v = scalar(loss.clone());
+            self.last_loss = Some(v);
+            self.pending_loss = None;
+            value = Some(v);
+        } else {
+            self.pending_loss = Some(loss);
+        }
+        if let Some(loss) = value.filter(|_| log_now) {
+            let seconds = self.guard.last_window_seconds().max(1e-9);
             self.metrics.write(
                 "step",
                 json!({
                     "step": self.state.step, "tokens": self.state.tokens,
                     "seconds": self.state.seconds, "lr": lr, "loss": loss,
                     "progress": progress,
-                    "tok_s": cfg.tokens_per_step() as f64 / seconds.max(1e-9),
+                    "tok_s": cfg.tokens_per_step() as f64 / seconds,
                 }),
             )?;
         }
-        Ok(loss)
+        Ok(value)
     }
 
     /// The mean next-token loss of up to `limit` windows (all when 0) of a held-out slice, in

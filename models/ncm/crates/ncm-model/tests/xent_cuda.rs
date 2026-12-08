@@ -3,6 +3,12 @@
 //! bf16 logits (read as bf16, never cast to f32 as a whole).
 #![cfg(all(feature = "cuda", feature = "train"))]
 
+/// The tests of this file run one at a time: a GPU test binary never has two GPU jobs in flight.
+fn gpu_serial() -> std::sync::MutexGuard<'static, ()> {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, Distribution, FloatDType, Int, Tensor, TensorData};
 use ncm_model::kernels::cross_entropy_rows;
@@ -37,6 +43,7 @@ fn check(n: usize, vocab: usize, dtype: FloatDType, tol: f32) {
 
 #[test]
 fn matches_log_softmax_f32() {
+    let _gpu = gpu_serial();
     // A vocabulary that is not a multiple of the cube, and the model's.
     check(37, 1000, FloatDType::F32, 1e-4);
     check(16, 32000, FloatDType::F32, 1e-4);
@@ -44,6 +51,7 @@ fn matches_log_softmax_f32() {
 
 #[test]
 fn matches_log_softmax_on_bf16_logits() {
+    let _gpu = gpu_serial();
     // Same bf16-exact logits on both sides; the fused gradient is rounded once to bf16.
     check(64, 32000, FloatDType::BF16, 1e-2);
 }

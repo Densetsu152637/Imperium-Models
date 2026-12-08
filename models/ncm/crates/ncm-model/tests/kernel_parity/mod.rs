@@ -46,6 +46,14 @@ pub fn argmax_matches(device: &Device) {
     let flat =
         Tensor::<3>::from_data(TensorData::new(vec![1.5f32; 2 * 1000], [2, 1, 1000]), device);
     assert_eq!(ints(argmax_last(flat)), vec![0, 0]);
+    // Rows of NaN and of -inf have no maximum: the pick is still a valid index (0), never a
+    // sentinel that a later kernel would use as an address.
+    let mut data = vec![0.0f32; 3 * 1000];
+    data[..1000].fill(f32::NAN);
+    data[1000..2000].fill(f32::NEG_INFINITY);
+    data[2000 + 7] = 2.0;
+    let bad = Tensor::<3>::from_data(TensorData::new(data, [1, 3, 1000]), device);
+    assert_eq!(ints(argmax_last(bad)), vec![0, 0, 7]);
 }
 
 /// The matrix-vector kernels against an f32 CPU matmul: the models' decode shapes (one row and a

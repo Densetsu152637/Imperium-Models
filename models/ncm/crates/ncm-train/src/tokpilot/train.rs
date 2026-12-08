@@ -16,6 +16,7 @@ use super::eval::{SliceReport, blocks_of, evaluate_slice};
 use super::{EXPORT_FILE, PilotConfig, PilotModel, REPORT_FILE, export};
 use crate::data::{Corpus, HeldOut};
 use crate::error::{Error, IoContext, Result};
+use crate::guard::Guard;
 use crate::metrics::Metrics;
 use crate::rng::{Rng, hash2};
 use crate::schedule::{Clock, Schedule};
@@ -112,18 +113,27 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         }),
     )?;
 
+    let mut guard = Guard::from_env();
+    // Run time is taken at sync points only (the guard's checks, the logged steps): a step's
+    // host time is just the enqueue until the device queue backs up.
+    let mut window_t0 = clock.now();
+    let mut unsynced = 0u64;
     let (mut step, mut tokens, mut seconds, mut cursor) = (0u64, 0u64, 0.0f64, 0u64);
     let mut last_loss = None;
     while !cfg.budget.exhausted(tokens, seconds) {
         let progress = cfg.budget.progress(tokens, seconds);
         let lr = schedule.lr(progress);
-        let t0 = clock.now();
+        guard.begin_step(step + 1)?;
         let rows = corpus.read_train(cfg.seed, cursor, sequences)?;
         let input = blocks_of(&rows, seq, block, &device);
         let n_blocks = input.dims()[0];
         let keep = sample_keep(n_blocks, depth, hybrid.nested_dropout, &mut || rng.uniform());
         let out = model.tokenizer().forward_train(input.clone(), Some(&keep), model.embedding());
         let loss = tokenizer_loss(&out, input.clone());
+        guard.record_loss(&loss);
+        for (k, level) in out.quantised.levels.iter().enumerate() {
+            guard.record_codes(&level.codes, model.tokenizer().codebook(k).dims()[0]);
+        }
         let log_now = cfg.log.log_every > 0 && (step + 1).is_multiple_of(cfg.log.log_every);
         let train_stats = log_now.then(|| {
             let hits = out.logits.clone().detach().argmax(2).reshape([n_blocks, block]);
@@ -140,11 +150,18 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
             0
         };
         model = model.map_tokenizer(|t| t.with_codebooks(&ema));
-        let dt = clock.now() - t0;
-        seconds += dt;
         tokens += cfg.tokens_per_step();
         cursor += sequences as u64;
         step += 1;
+        unsynced += 1;
+        // The logged steps read the loss (a sync) anyway, so they close the window too.
+        if guard.end_step(step, log_now, &device)? {
+            let now = clock.now();
+            seconds += now - window_t0;
+            window_t0 = now;
+            unsynced = 0;
+        }
+        let dt = if log_now { guard.last_window_seconds().max(1e-9) } else { f64::NAN };
         if let Some((total, quant, acc)) = train_stats {
             if !total.is_finite() || !quant.is_finite() {
                 return Err(Error::Config(format!(
@@ -157,11 +174,16 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
                 json!({
                     "step": step, "tokens": tokens, "seconds": seconds, "lr": lr,
                     "loss": total, "quantiser_loss": quant, "train_token_accuracy": acc,
-                    "revived_last": revived, "progress": progress, "tok_s": cfg.tokens_per_step() as f64 / dt.max(1e-9),
+                    "revived_last": revived, "progress": progress, "tok_s": cfg.tokens_per_step() as f64 / dt,
                 }),
             )?;
         }
         if cfg.log.eval_every > 0 && step.is_multiple_of(cfg.log.eval_every) {
+            if unsynced > 0 {
+                guard.end_step(step, true, &device)?;
+                seconds += clock.now() - window_t0;
+                unsynced = 0;
+            }
             let mut scores = BTreeMap::new();
             for name in &cfg.log.eval_slices {
                 let slice = heldout.slice(name).expect("checked");
@@ -174,9 +196,14 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
                 }
             }
             metrics.write("eval", json!({"step": step, "tokens": tokens, "slices": scores}))?;
+            window_t0 = clock.now();
         }
     }
 
+    if unsynced > 0 {
+        guard.end_step(step, true, &device)?;
+        seconds += clock.now() - window_t0;
+    }
     let mut slices = BTreeMap::new();
     for name in &cfg.log.eval_slices {
         let slice = heldout.slice(name).expect("checked");

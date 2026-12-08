@@ -22,7 +22,7 @@ use burn::module::{Module, Param};
 use burn::nn::conv::{Conv1d, Conv1dConfig};
 use burn::nn::{Embedding, EmbeddingConfig, PaddingConfig1d, RmsNorm};
 use burn::tensor::activation::log_softmax;
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, IndexingUpdateOp, Int, Tensor, TensorData};
 
 use crate::config::HybridConfig;
 use crate::layers::{Attention, Mlp, Rope, init_normal, linear, rms_norm};
@@ -536,16 +536,29 @@ impl Ema {
     }
 
     /// One update from a batch's quantisation: `counts = d counts + (1 - d) n_batch`,
-    /// `sums = d sums + (1 - d) onehot^T inputs`.
+    /// `sums = d sums + (1 - d) onehot^T inputs`. The batch's counts and sums are scatter-adds
+    /// over the codes, with no dense one-hot and no host read (Burn's `one_hot` checks its
+    /// indices on the host, which drains the device queue).
     pub fn update(&mut self, quantised: &Quantised) {
         let d = self.decay;
         for (k, level) in quantised.levels.iter().enumerate() {
             let [b, n, c] = level.inputs.dims();
             let entries = self.counts[k].dims()[0];
-            let onehot: Tensor<2> =
-                level.codes.clone().reshape([b * n]).one_hot::<2>(entries).float();
-            let batch_counts = onehot.clone().sum_dim(0).reshape([entries]);
-            let batch_sums = onehot.transpose().matmul(level.inputs.clone().reshape([b * n, c]));
+            let device = self.counts[k].device();
+            let codes = level.codes.clone().reshape([b * n]);
+            let inputs = level.inputs.clone().detach().reshape([b * n, c]);
+            let batch_counts = Tensor::<1>::zeros([entries], &device).select_assign(
+                0,
+                codes.clone(),
+                Tensor::ones([b * n], &device),
+                IndexingUpdateOp::Add,
+            );
+            let batch_sums = Tensor::<2>::zeros([entries, c], &device).select_assign(
+                0,
+                codes,
+                inputs,
+                IndexingUpdateOp::Add,
+            );
             self.counts[k] = self.counts[k].clone() * d + batch_counts * (1.0 - d);
             self.sums[k] = self.sums[k].clone() * d + batch_sums * (1.0 - d);
         }

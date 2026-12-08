@@ -42,7 +42,8 @@ fn lane_sum(red: &mut Shared<[f32]>, v: f32) -> f32 {
 /// Cube `(tile, split)`: columns `tile * COLS ..` over `k` in `split * k_split ..`. With one
 /// split it writes `y` `[rows, N]` at the run dtype, otherwise f32 partials `part`
 /// `[splits, rows, N]`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_cols_kernel<F: Float>(
     x: &Tensor<F>,
@@ -108,7 +109,8 @@ pub(crate) fn gemv_cols_kernel<F: Float>(
 }
 
 /// `y[i] = sum over splits of part[s, i]` for the `count` elements of `y` `[rows, N]`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn gemv_sum_kernel<F: Float>(
     part: &Tensor<f32>,
     y: &mut Tensor<F>,
@@ -129,7 +131,8 @@ pub(crate) fn gemv_sum_kernel<F: Float>(
 
 /// One plane per output column `n` (`CUBE / PLANE_DIM` per cube), its units striding `K`:
 /// `y[r, n] = sum_k x[r, k] W[k, n]` for a weight whose column `n` is contiguous over `k`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn gemv_rows_kernel<F: Float>(
     x: &Tensor<F>,
     w: &Tensor<F>,
@@ -214,7 +217,8 @@ fn vec_store<F: Float, L: Size>(
 /// `part` `[splits, rows, L]`, publishes them (a device fence) and counts its arrival in
 /// `counters[tile]`; the last cube of the tile to arrive adds the splits in order (as
 /// [`gemv_sum_kernel`] would) and resets the counter, so no second launch is needed.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_vec_kernel<F: Float, L: Size>(
     x: &Tensor<F>,
@@ -320,7 +324,8 @@ pub(crate) const GEMM_ROWS: usize = 64;
 /// weight value read once per cube, coalesced either way round), every unit accumulating its
 /// column of `rows_per` rows in registers. With one split it writes `y` `[m, N]` at the run
 /// dtype, otherwise f32 partials `part` `[splits, m, N]` for [`gemv_sum_kernel`].
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_small_kernel<F: Float>(
     x: &Tensor<F>,

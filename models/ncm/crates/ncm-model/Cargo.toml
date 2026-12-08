@@ -11,6 +11,10 @@ publish.workspace = true
 # Fused CubeCL kernels for v2 decode on CUDA devices (src/kernels). Local GPU builds only: CI has
 # no CUDA toolkit and never enables it; without it every device runs the reference path.
 cuda = ["burn/cuda", "burn/extension", "dep:burn-cubecl", "dep:cubecl-cuda", "dep:cubecl-runtime"]
+# Launch every kernel through CubeCL's checked `launch` (bounds-checked) instead of
+# `launch_unchecked`. `cfg(test)` of this crate does the same; the CUDA integration tests of this
+# and the dependent crates turn it on through a self dev-dependency.
+checked-launch = []
 # Training helpers that need autodiff devices (`hybrid::train`).
 train = ["burn/autodiff"]
 # Burn's kernel autotuning on CUDA (matmul and the other tunable ops benchmark their variants
@@ -33,3 +37,4 @@ cubecl-runtime = { version = "=0.11.4", optional = true }
 [dev-dependencies]
 burn = { workspace = true, features = ["flex"] }
 tempfile = "3"
+ncm-model = { path = ".", features = ["checked-launch"] }

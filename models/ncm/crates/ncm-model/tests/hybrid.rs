@@ -1042,3 +1042,49 @@ fn batched_hybrid_prefill_matches_single() {
     let open = a[3 * l..].to_vec();
     assert_close(&sa.ar_logprobs(&model, &open), &one.ar_logprobs(&model, &open), 1e-4, 1e-3);
 }
+
+/// The scatter-add EMA update against the dense one-hot formulation it replaced: the same
+/// codebooks after several updates, with repeated codes in a batch and entries never chosen.
+#[test]
+fn ema_scatter_update_matches_the_one_hot_form() {
+    use burn::tensor::TensorData;
+    use ncm_model::hybrid::Quantised;
+    use ncm_model::hybrid::vq::Level;
+    let _serial = serial();
+    let device = device();
+    device.seed(9);
+    let (cfg, h) = tiny_cfg();
+    let tok = BlockTokenizer::new(&h, cfg.vocab_size, cfg.local_dim, cfg.norm_eps, &device);
+    let decay = 0.9;
+    let mut ema = Ema::new(&tok, decay);
+    let entries = h.codebook;
+    let c = tok.codebook(0).dims()[1];
+    let (mut counts, mut sums) = (Tensor::<1>::ones([entries], &device), tok.codebook(0));
+    for round in 0..3u32 {
+        let (b, n) = (3usize, 4usize);
+        // Few distinct codes, so entries repeat within the batch.
+        let codes: Vec<i32> = (0..b * n)
+            .map(|i| ((i as u32 * 7 + round * 3) % 5.min(entries as u32)) as i32)
+            .collect();
+        let codes = Tensor::<2, Int>::from_data(TensorData::new(codes, [b, n]), &device);
+        let inputs =
+            Tensor::<3>::random([b, n, c], burn::tensor::Distribution::Normal(0.0, 1.0), &device);
+        let q = Quantised {
+            levels: vec![Level {
+                codes: codes.clone(),
+                contribution: Tensor::zeros([1, 1, 1], &device),
+                inputs: inputs.clone(),
+            }],
+            loss: Tensor::zeros([1], &device),
+        };
+        ema.update(&q);
+        let onehot: Tensor<2> = codes.reshape([b * n]).one_hot::<2>(entries).float();
+        counts = counts * decay + onehot.clone().sum_dim(0).reshape([entries]) * (1.0 - decay);
+        sums = sums * decay + onehot.transpose().matmul(inputs.reshape([b * n, c])) * (1.0 - decay);
+    }
+    let eps = 1e-5;
+    let total = counts.clone().sum();
+    let smoothed = (counts + eps) / (total.clone() + entries as f64 * eps) * total;
+    let want = sums / smoothed.reshape([entries, 1]);
+    assert_close(&values(ema.codebook(0)), &values(want), 1e-5, 1e-4);
+}

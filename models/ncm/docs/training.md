@@ -98,3 +98,45 @@ token and belongs to the evaluation node.
 loss accounting, held-out disjointness and stability, resume equality) and
 `cargo test -p ncm-train --features cuda,train --test resume_cuda` (1M-token run resumed at
 half; local GPU, under the hardware lock).
+
+## GPU safeguards
+
+Training on a GPU that also drives the display must not fault or exhaust it. `ncm_train::guard`
+runs in the trainer and the tokenizer pilot; none of its checks reads a device value per step.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `NCM_CHECK_EVERY` | 25 (CUDA builds), 1 (CPU) | Steps between checks. Each check is one small device read (two sticky flags: the loss was not finite; a quantiser code fell outside `[0, entries)`), the window's wall time against the step limit, and the VRAM check. A bad value is reported at most this many steps late with the step range. |
+| `NCM_STEP_BUDGET_MS` | 10x the median step time, at least 2000 ms | Longest allowed average step time of a window; `0` turns the watchdog off. Until three steps are timed a warm-up limit applies (`NCM_STEP_WARMUP_MS`, default 300000, because the first steps compile kernels). Without CUDA the watchdog is on only when this or the timeout is set. |
+| `NCM_TEST_TIMEOUT_S` | none | Longest allowed wall time of the whole run. |
+| `NCM_VRAM_CAP_GB` | 11 | Largest CUDA pool the run may reserve; `0` turns it off. CubeCL has no allocation cap of its own, so this is a check at each sync point (reserved bytes), not an allocation limit: one step that allocates past the cap is caught after it ends. Use a small micro-batch. |
+
+A background thread on a host heartbeat ends the process (exit code 86 for a step window, 87 for
+the timeout) when a window overruns its limit by a wide margin, which covers a hung device call
+that never returns to the loop. The run's seconds (`Summary.seconds`, `tok_s`) are measured over
+the sync windows, not per enqueued step, so they are the real device time.
+
+Related safeguards in `ncm-model`:
+
+- The `argmax` kernel never emits a sentinel: a row of NaN or -inf returns index 0.
+- The cross-entropy kernel reads a logit only for a target in `[0, vocab)` (otherwise the row's
+  loss is NaN), the codebook-gather kernel clamps codes, and the memory-attention key windows are
+  clamped to the tensors they index.
+- Tests build every kernel with CubeCL's checked `launch` instead of `launch_unchecked` (bounds
+  checked): the `checked-launch` feature, enabled automatically for test builds through a self
+  dev-dependency (and under `cfg(test)`). Production builds are unchanged.
+- `fused::linear` flattens batched inputs to `[rows, K]` before the matmul, so the backward does
+  not build a `[blocks, K, N]` weight-gradient transient.
+- `Ema::update` scatter-adds instead of building a dense one-hot, with no host read.
+
+## Test builds and the GPU tests
+
+`models/ncm/Cargo.toml` optimises dependencies (Burn, CubeCL, cudarc) in the `dev` and `test`
+profiles (`opt-level = 3`); a step is dominated by host dispatch, which is several times slower
+at opt-level 0. This workspace's own crates stay unoptimised and debuggable. For the fastest GPU
+runs use `cargo test --release`.
+
+The `*_cuda` test files serialise their tests with a mutex, so one test binary never has two GPU
+jobs in flight. The tokenizer pilot's smoke test runs about 1.5M tokens at 4 sequences of 512;
+the 10M-token acceptance run (with the 90% token-accuracy check) is `#[ignore]` and runs with
+`-- --ignored`.

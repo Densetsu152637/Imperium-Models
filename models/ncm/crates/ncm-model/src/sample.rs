@@ -115,7 +115,8 @@ mod kernel {
     /// `[seed_lo, seed_hi, counter]` (i32 bits); draw `counter + offset + row`. Writes the token to
     /// `out[row]`. With one such set per row (`params` of `4 * rows`, `state` of `3 * rows`),
     /// row r reads set r and draws `counter_r + offset`.
-    #[cube(launch_unchecked)]
+    #[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+    #[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
     pub(crate) fn sample_kernel<F: Float>(
         x: &Tensor<F>,
         params: &Tensor<f32>,
@@ -422,7 +423,7 @@ impl NcmSampling for CubeBackend {
         let dtype = elem(x.dtype);
         let client = x.client.clone();
         unsafe {
-            kernel::sample_kernel::launch_unchecked(
+            launch_kernel!(kernel::sample_kernel;
                 &client,
                 CubeCount::Static(rows as u32, 1, 1),
                 CubeDim::new_1d(kernel::CUBE as u32),

@@ -14,7 +14,8 @@ pub(crate) const MAX_UNITS: usize = 256;
 
 /// Row `CUBE_POS` of `x` `[rows, d]` (any strides) into the contiguous `out`: the normed row at
 /// `y_at + row * d`, and with `add` the sum `s = x + delta` at `row * d` first.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rms_norm_kernel<F: Float>(
     x: &Tensor<F>,

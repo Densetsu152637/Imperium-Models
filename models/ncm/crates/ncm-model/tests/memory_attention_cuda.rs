@@ -3,6 +3,12 @@
 //! sequence keys and values, and the block entries' keys and values.
 #![cfg(all(feature = "cuda", feature = "train"))]
 
+/// The tests of this file run one at a time: a GPU test binary never has two GPU jobs in flight.
+fn gpu_serial() -> std::sync::MutexGuard<'static, ()> {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use burn::tensor::{Device, Distribution, Int, Tensor, TensorData, activation::softmax};
 
 struct Case {
@@ -109,6 +115,7 @@ fn check(c: Case) {
 
 #[test]
 fn matches_dense_attention_small() {
+    let _gpu = gpu_serial();
     // Partial row tiles (5 of 16), entry tiles straddling blocks (7 per block), an empty window,
     // two query heads per KV head.
     check(Case {
@@ -126,6 +133,7 @@ fn matches_dense_attention_small() {
 
 #[test]
 fn matches_dense_attention_at_generator_shapes() {
+    let _gpu = gpu_serial();
     // The generator's 99 rows per block, 291 entries, windows over several key tiles.
     check(Case {
         b: 1,
@@ -142,6 +150,7 @@ fn matches_dense_attention_at_generator_shapes() {
 
 #[test]
 fn matches_dense_attention_narrow_heads() {
+    let _gpu = gpu_serial();
     check(Case {
         b: 1,
         kvh: 1,
@@ -159,6 +168,7 @@ fn matches_dense_attention_narrow_heads() {
 /// reference tensor code.
 #[test]
 fn the_training_loss_matches_the_reference_path() {
+    let _gpu = gpu_serial();
     use ncm_model::hybrid::{HybridLm, TrainPlan};
     use ncm_model::{tiny_hybrid, tiny_v2};
     let device = Device::cuda(0).autodiff();

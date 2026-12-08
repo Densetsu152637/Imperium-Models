@@ -29,7 +29,8 @@ mod kernel {
     /// Row `CUBE_POS` of `x` `[B, H, T, D]` (any strides) into the contiguous `out`: RMS-normed
     /// by `gamma` `[D]` with `norm`, then rotated by the tables `cos`, `sin` `[1, 1, T, D]` (or
     /// `[B, 1, T, D]`: per batch row).
-    #[cube(launch_unchecked)]
+    #[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+    #[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rope_kernel<F: Float>(
         x: &Tensor<F>,
@@ -138,7 +139,7 @@ impl NcmRope for CubeBackend {
         let client = x.client.clone();
         let dtype = elem(x.dtype);
         unsafe {
-            kernel::rope_kernel::launch_unchecked(
+            launch_kernel!(kernel::rope_kernel;
                 &client,
                 CubeCount::Static((b * h * t) as u32, 1, 1),
                 CubeDim::new_1d(kernel::UNITS as u32),

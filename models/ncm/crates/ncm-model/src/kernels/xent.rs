@@ -22,7 +22,8 @@ fn merge(m1: f32, s1: f32, m2: f32, s2: f32) -> (f32, f32) {
 
 /// Per row `r` of `logits` `[N, V]`: `lse[r] = log sum_j exp(x_rj)` and `loss[r] = lse[r] -
 /// x_r,t` with `t = targets[r]` (f32 both). One pass over the row.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn xent_fwd_kernel<F: Float>(
     logits: &Tensor<F>,
     targets: &Tensor<i32>,
@@ -63,14 +64,21 @@ pub(crate) fn xent_fwd_kernel<F: Float>(
     }
     if tid == 0 {
         let total = ms[0] + f32::ln(ss[0]);
-        let t = usize::cast_from(targets[r * targets.stride(0)]);
+        // A target outside [0, vocab) (an ignore index, padding, a vocabulary mismatch) must not
+        // address memory: read column 0 instead and make the row's loss NaN so callers see it.
+        let ti = targets[r * targets.stride(0)];
+        let ok = ti >= 0 && usize::cast_from(ti) < vocab;
+        let t = select(ok, usize::cast_from(ti), 0usize);
         lse[r] = total;
-        loss[r] = total - f32::cast_from(logits[base + t * step]);
+        let picked = total - f32::cast_from(logits[base + t * step]);
+        let nan = f32::new(0.0f32) / f32::new(0.0f32);
+        loss[r] = select(ok, picked, nan);
     }
 }
 
 /// The logits' gradient `[N, V]` (contiguous): `(exp(x_rj - lse[r]) - [j == t_r]) dloss[r]`.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn xent_bwd_kernel<F: Float>(
     logits: &Tensor<F>,
     targets: &Tensor<i32>,
@@ -84,6 +92,7 @@ pub(crate) fn xent_bwd_kernel<F: Float>(
     let tid = UNIT_POS as usize;
     let base = r * logits.stride(0);
     let step = logits.stride(1);
+    // An out-of-range target (see the forward) matches no column.
     let t = usize::cast_from(targets[r * targets.stride(0)]);
     let l = lse[r];
     let d = dloss[r * dloss.stride(0)];

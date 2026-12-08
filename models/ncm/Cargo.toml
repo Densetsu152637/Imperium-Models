@@ -16,3 +16,13 @@ toml = "0.9"
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
+
+# Burn, CubeCL and cudarc dominate the host time of a training step (hundreds of launches, most
+# of them tiny), and at opt-level 0 they leave the GPU idle between kernels. Test and dev builds
+# therefore optimise the dependencies and keep this workspace's crates debuggable. Release
+# builds (`cargo test --release`, the CLI) are unaffected.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test.package."*"]
+opt-level = 3

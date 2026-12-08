@@ -13,7 +13,8 @@ pub(crate) const CUBE: usize = 256;
 
 /// `dst[.., at + i, ..] = src[.., i, ..]` along axis `axis` (any rank, both strided): one unit
 /// per element of `src` (`count` of them).
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn assign_kernel<F: Numeric>(
     dst: &mut Tensor<F>,
     src: &Tensor<F>,
@@ -44,7 +45,8 @@ pub(crate) fn assign_kernel<F: Numeric>(
 
 /// [`assign_kernel`] at the offset held by the device tensor `at` (`[1]`, i32): the write lands
 /// where the host put the position before a replay, so one captured launch serves every step.
-#[cube(launch_unchecked)]
+#[cfg_attr(any(test, feature = "checked-launch"), cube(launch))]
+#[cfg_attr(not(any(test, feature = "checked-launch")), cube(launch_unchecked))]
 pub(crate) fn assign_at_kernel<F: Numeric>(
     dst: &mut Tensor<F>,
     src: &Tensor<F>,

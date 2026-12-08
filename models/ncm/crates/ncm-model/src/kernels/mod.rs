@@ -42,7 +42,7 @@ fn launch_rms_norm(
     let client = x.client.clone();
     let delta = delta.unwrap_or_else(|| x.clone());
     unsafe {
-        norm::rms_norm_kernel::launch_unchecked(
+        launch_kernel!(norm::rms_norm_kernel;
             &client,
             CubeCount::Static(rows as u32, 1, 1),
             CubeDim::new_1d(units as u32),
@@ -348,7 +348,7 @@ impl NcmKernels for CubeBackend {
         let splits = k.div_ceil(k_split);
         let part = scratch(&x, vec![if splits > 1 { splits * m * n } else { 1 }], DType::F32);
         unsafe {
-            gemv::gemm_small_kernel::launch_unchecked(
+            launch_kernel!(gemv::gemm_small_kernel;
                 &client,
                 CubeCount::Static(tiles as u32, splits as u32, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -367,7 +367,7 @@ impl NcmKernels for CubeBackend {
             );
             if splits > 1 {
                 let count = m * n;
-                gemv::gemv_sum_kernel::launch_unchecked(
+                launch_kernel!(gemv::gemv_sum_kernel;
                     &client,
                     CubeCount::Static(count.div_ceil(CUBE) as u32, 1, 1),
                     CubeDim::new_1d(CUBE as u32),
@@ -394,7 +394,7 @@ impl NcmKernels for CubeBackend {
             // Transposed weight: one plane per output column.
             let planes = CUBE / client.properties().hardware.plane_size_max as usize;
             unsafe {
-                gemv::gemv_rows_kernel::launch_unchecked(
+                launch_kernel!(gemv::gemv_rows_kernel;
                     &client,
                     CubeCount::Static(n.div_ceil(planes) as u32, 1, 1),
                     CubeDim::new_1d(CUBE as u32),
@@ -428,7 +428,7 @@ impl NcmKernels for CubeBackend {
             let part =
                 scratch(&x, vec![if splits > 1 { splits * rows * n } else { 1 }], DType::F32);
             unsafe {
-                gemv::gemv_vec_kernel::launch_unchecked(
+                launch_kernel!(gemv::gemv_vec_kernel;
                     &client,
                     CubeCount::Static(tiles as u32, splits as u32, 1),
                     CubeDim::new_1d(CUBE as u32),
@@ -459,7 +459,7 @@ impl NcmKernels for CubeBackend {
         let splits = k.div_ceil(k_split);
         let part = scratch(&x, vec![if splits > 1 { splits * rows * n } else { 1 }], DType::F32);
         unsafe {
-            gemv::gemv_cols_kernel::launch_unchecked(
+            launch_kernel!(gemv::gemv_cols_kernel;
                 &client,
                 CubeCount::Static(tiles as u32, splits as u32, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -476,7 +476,7 @@ impl NcmKernels for CubeBackend {
             );
             if splits > 1 {
                 let count = rows * n;
-                gemv::gemv_sum_kernel::launch_unchecked(
+                launch_kernel!(gemv::gemv_sum_kernel;
                     &client,
                     CubeCount::Static(count.div_ceil(CUBE) as u32, 1, 1),
                     CubeDim::new_1d(CUBE as u32),
@@ -513,7 +513,7 @@ impl NcmKernels for CubeBackend {
         // word) and any group length (per-word scales when vectors cross groups).
         let vec = quant::vector_words(bits, words, packed.meta.strides()[0]);
         unsafe {
-            quant::qgemv_vec_kernel::launch_unchecked(
+            launch_kernel!(quant::qgemv_vec_kernel;
                 &client,
                 CubeCount::Static(n_len.div_ceil(quant::QPLANES) as u32, 1, 1),
                 CubeDim::new_2d(PLANE as u32, quant::QPLANES as u32),
@@ -559,7 +559,7 @@ impl NcmKernels for CubeBackend {
         let splits = k.div_ceil(k_split);
         let part = scratch(&x, vec![if splits > 1 { splits * m * n } else { 1 }], DType::F32);
         unsafe {
-            quant::qgemm_small_kernel::launch_unchecked(
+            launch_kernel!(quant::qgemm_small_kernel;
                 &client,
                 CubeCount::Static(tiles as u32, splits as u32, 1),
                 CubeDim::new_1d(QGEMM_CUBE as u32),
@@ -581,7 +581,7 @@ impl NcmKernels for CubeBackend {
             );
             if splits > 1 {
                 let count = m * n;
-                gemv::gemv_sum_kernel::launch_unchecked(
+                launch_kernel!(gemv::gemv_sum_kernel;
                     &client,
                     CubeCount::Static(count.div_ceil(gemv::CUBE) as u32, 1, 1),
                     CubeDim::new_1d(gemv::CUBE as u32),
@@ -617,7 +617,7 @@ impl NcmKernels for CubeBackend {
         let out = scratch(&packed, vec![d_in, n_len], dtype);
         let client = packed.client.clone();
         unsafe {
-            quant::dequant_kernel::launch_unchecked(
+            launch_kernel!(quant::dequant_kernel;
                 &client,
                 CubeCount::Static((n_len * words).div_ceil(DEQUANT_CUBE) as u32, 1, 1),
                 CubeDim::new_1d(DEQUANT_CUBE as u32),
@@ -655,7 +655,7 @@ impl NcmKernels for CubeBackend {
         let dtype = elem(dst.dtype);
         let client = dst.client.clone();
         unsafe {
-            assign::assign_kernel::launch_unchecked(
+            launch_kernel!(assign::assign_kernel;
                 &client,
                 CubeCount::Static(count.div_ceil(assign::CUBE) as u32, 1, 1),
                 CubeDim::new_1d(assign::CUBE as u32),
@@ -678,7 +678,7 @@ impl NcmKernels for CubeBackend {
         let dtype = elem(dst.dtype);
         let client = dst.client.clone();
         unsafe {
-            assign::assign_at_kernel::launch_unchecked(
+            launch_kernel!(assign::assign_at_kernel;
                 &client,
                 CubeCount::Static(count.div_ceil(assign::CUBE) as u32, 1, 1),
                 CubeDim::new_1d(assign::CUBE as u32),
@@ -712,7 +712,7 @@ impl NcmKernels for CubeBackend {
         let dtype = elem(x.dtype);
         let client = x.client.clone();
         unsafe {
-            argmax::argmax_kernel::launch_unchecked(
+            launch_kernel!(argmax::argmax_kernel;
                 &client,
                 CubeCount::Static(rows as u32, 1, 1),
                 CubeDim::new_1d(argmax::CUBE as u32),
@@ -743,7 +743,7 @@ impl NcmKernels for CubeBackend {
         let dtype = elem(proj.dtype);
         let client = proj.client.clone();
         unsafe {
-            delta::delta_step_kernel::launch_unchecked(
+            launch_kernel!(delta::delta_step_kernel;
                 &client,
                 CubeCount::Static((b * heads) as u32, 1, 1),
                 CubeDim::new_1d((hd * delta::STEP_SPLIT) as u32),
@@ -788,7 +788,7 @@ impl NcmKernels for CubeBackend {
         let dtype = elem(values.dtype);
         let client = values.client.clone();
         unsafe {
-            delta::delta_scan_kernel::launch_unchecked(
+            launch_kernel!(delta::delta_scan_kernel;
                 &client,
                 CubeCount::Static((bh * dv / g) as u32, 1, 1),
                 CubeDim::new_1d(SCAN_CUBE as u32),
@@ -834,7 +834,7 @@ impl NcmKernels for CubeBackend {
         let dtype = elem(raw.dtype);
         let client = raw.client.clone();
         unsafe {
-            retrieval::ret_select_kernel::launch_unchecked(
+            launch_kernel!(retrieval::ret_select_kernel;
                 &client,
                 CubeCount::Static((b * q) as u32, 1, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -883,7 +883,7 @@ impl NcmKernels for CubeBackend {
             .find(|g| h.is_multiple_of(*g))
             .unwrap_or(1);
         unsafe {
-            retrieval::ret_prefill_attend_kernel::launch_unchecked(
+            launch_kernel!(retrieval::ret_prefill_attend_kernel;
                 &client,
                 CubeCount::Static((b * t * (h / hg)) as u32, 1, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -964,7 +964,7 @@ impl NcmKernels for CubeBackend {
         let q_rope = scratch(&proj, vec![b, h, dr], DType::F32);
         let scale = 1.0 / ((d.nope_dim + dr) as f32).sqrt();
         unsafe {
-            retrieval::ret_prep_kernel::launch_unchecked(
+            launch_kernel!(retrieval::ret_prep_kernel;
                 &client,
                 CubeCount::Static((b * h * retrieval::PREP_SLICES + 3 * b) as u32, 1, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -1005,7 +1005,7 @@ impl NcmKernels for CubeBackend {
         if !d.dense {
             let scores = scratch(&proj, vec![b, blocks], DType::F32);
             unsafe {
-                retrieval::ret_index_kernel::launch_unchecked(
+                launch_kernel!(retrieval::ret_index_kernel;
                     &client,
                     CubeCount::Static((b * blocks) as u32, 1, 1),
                     CubeDim::new_1d(INDEX_CUBE as u32),
@@ -1026,7 +1026,7 @@ impl NcmKernels for CubeBackend {
                     d.index_8bit,
                     dtype,
                 );
-                retrieval::ret_topk_kernel::launch_unchecked(
+                launch_kernel!(retrieval::ret_topk_kernel;
                     &client,
                     CubeCount::Static(b as u32, 1, 1),
                     CubeDim::new_1d(CUBE as u32),
@@ -1046,7 +1046,7 @@ impl NcmKernels for CubeBackend {
         let part_acc = scratch(&proj, vec![b, chunks, h, l], DType::F32);
         let out = empty_like(&proj, vec![b, 1, h * d.v_dim]);
         unsafe {
-            retrieval::ret_attend_kernel::launch_unchecked(
+            launch_kernel!(retrieval::ret_attend_kernel;
                 &client,
                 CubeCount::Static((b * chunks * (h / hg)) as u32, 1, 1),
                 CubeDim::new_1d(CUBE as u32),
@@ -1071,7 +1071,7 @@ impl NcmKernels for CubeBackend {
                 hg,
                 dtype,
             );
-            retrieval::ret_combine_kernel::launch_unchecked(
+            launch_kernel!(retrieval::ret_combine_kernel;
                 &client,
                 CubeCount::Static((b * h * d.v_dim.div_ceil(retrieval::COMBINE_COLS)) as u32, 1, 1),
                 CubeDim::new_1d(retrieval::COMBINE_CUBE as u32),
@@ -1186,7 +1186,7 @@ fn launch_attend_decode(
     let splits = keys.div_ceil(split_len);
     let part = scratch(&q, vec![if splits > 1 { splits * cubes * (d + 2) } else { 1 }], DType::F32);
     unsafe {
-        attend::attend_decode_kernel::launch_unchecked(
+        launch_kernel!(attend::attend_decode_kernel;
             &client,
             CubeCount::Static(cubes as u32, splits as u32, 1),
             CubeDim::new_1d(attend::CUBE as u32),
@@ -1209,7 +1209,7 @@ fn launch_attend_decode(
         );
         if splits > 1 {
             let count = cubes * d;
-            attend::attend_combine_kernel::launch_unchecked(
+            launch_kernel!(attend::attend_combine_kernel;
                 &client,
                 CubeCount::Static(count.div_ceil(attend::CUBE) as u32, 1, 1),
                 CubeDim::new_1d(attend::CUBE as u32),
@@ -1740,7 +1740,7 @@ fn delta_states_forward(a: &CubeTensor, b: &CubeTensor, state: &CubeTensor) -> C
     let g = states_group(dv);
     let out = empty_like(state, vec![bh, n + 1, dk, dv]);
     unsafe {
-        delta::delta_states_kernel::launch_unchecked(
+        launch_kernel!(delta::delta_states_kernel;
             &state.client,
             CubeCount::Static((bh * dv / g) as u32, 1, 1),
             CubeDim::new_1d(delta::SCAN_CUBE as u32),
@@ -1770,7 +1770,7 @@ fn delta_states_backward(a: &CubeTensor, states: &CubeTensor, gs: CubeTensor) ->
     let g = states_group(dv);
     let lam = empty_like(states, vec![bh, n1, dk, dv]);
     unsafe {
-        delta::delta_states_bwd_kernel::launch_unchecked(
+        launch_kernel!(delta::delta_states_bwd_kernel;
             &states.client,
             CubeCount::Static((bh * dv / g) as u32, 1, 1),
             CubeDim::new_1d(delta::SCAN_CUBE as u32),
@@ -1840,7 +1840,7 @@ fn mem_attn_forward(
     let lse = scratch(q, vec![m.b * m.kvh * m.rows], DType::F32);
     let dtype = elem(q.dtype);
     unsafe {
-        memattn::mem_attn_fwd_kernel::launch_unchecked(
+        launch_kernel!(memattn::mem_attn_fwd_kernel;
             &q.client,
             CubeCount::Static(m.row_cubes() as u32, 1, 1),
             CubeDim::new_1d(memattn::CUBE as u32),
@@ -1866,6 +1866,7 @@ fn mem_attn_forward(
 }
 
 /// The backward: gradients of `q`, `sk`, `sv`, `ek`, `ev` from the output's gradient `dout`.
+#[cfg(feature = "train")]
 #[allow(clippy::too_many_arguments)]
 fn mem_attn_backward(
     q: &CubeTensor,
@@ -1893,7 +1894,7 @@ fn mem_attn_backward(
     let dev = empty_like(q, vec![m.b, m.kvh, ne, m.d]);
     let client = q.client.clone();
     unsafe {
-        memattn::mem_attn_rowdot_kernel::launch_unchecked(
+        launch_kernel!(memattn::mem_attn_rowdot_kernel;
             &client,
             CubeCount::Static(count.div_ceil(memattn::CUBE) as u32, 1, 1),
             CubeDim::new_1d(memattn::CUBE as u32),
@@ -1904,7 +1905,7 @@ fn mem_attn_backward(
             m.d,
             dtype,
         );
-        memattn::mem_attn_dq_kernel::launch_unchecked(
+        launch_kernel!(memattn::mem_attn_dq_kernel;
             &client,
             CubeCount::Static(m.row_cubes() as u32, 1, 1),
             CubeDim::new_1d(memattn::CUBE as u32),
@@ -1933,7 +1934,7 @@ fn mem_attn_backward(
                 continue;
             }
             let cubes = m.b * m.kvh * keys.div_ceil(memattn::TK);
-            memattn::mem_attn_dkv_kernel::launch_unchecked(
+            launch_kernel!(memattn::mem_attn_dkv_kernel;
                 &client,
                 CubeCount::Static(cubes as u32, 1, 1),
                 CubeDim::new_1d(memattn::CUBE as u32),
@@ -2036,7 +2037,7 @@ fn flash_forward(
     let out = empty_like(q, vec![f.b, f.kvh, f.rows(), f.dv]);
     let lse = scratch(q, vec![f.b * f.kvh * f.rows()], DType::F32);
     unsafe {
-        flash::flash_fwd_kernel::launch_unchecked(
+        launch_kernel!(flash::flash_fwd_kernel;
             &q.client,
             CubeCount::Static(f.row_cubes() as u32, 1, 1),
             CubeDim::new_1d(flash::CUBE as u32),
@@ -2088,7 +2089,7 @@ fn flash_backward(
     let block = f.block.max(1);
     let has_sel = f.has_sel as u32;
     unsafe {
-        memattn::mem_attn_rowdot_kernel::launch_unchecked(
+        launch_kernel!(memattn::mem_attn_rowdot_kernel;
             &client,
             CubeCount::Static(count.div_ceil(memattn::CUBE) as u32, 1, 1),
             CubeDim::new_1d(memattn::CUBE as u32),
@@ -2099,7 +2100,7 @@ fn flash_backward(
             f.dv,
             dtype,
         );
-        flash::flash_dq_kernel::launch_unchecked(
+        launch_kernel!(flash::flash_dq_kernel;
             &client,
             CubeCount::Static(f.row_cubes() as u32, 1, 1),
             CubeDim::new_1d(flash::CUBE as u32),
@@ -2126,7 +2127,7 @@ fn flash_backward(
             dtype,
         );
         let cubes = f.b * f.kvh * f.keys.div_ceil(flash::TK);
-        flash::flash_dkv_kernel::launch_unchecked(
+        launch_kernel!(flash::flash_dkv_kernel;
             &client,
             CubeCount::Static(cubes as u32, 1, 1),
             CubeDim::new_1d(flash::CUBE as u32),
@@ -2198,7 +2199,7 @@ fn xent_forward(logits: &CubeTensor, targets: &CubeTensor) -> (CubeTensor, CubeT
     let loss = scratch(logits, vec![n], DType::F32);
     let lse = scratch(logits, vec![n], DType::F32);
     unsafe {
-        xent::xent_fwd_kernel::launch_unchecked(
+        launch_kernel!(xent::xent_fwd_kernel;
             &logits.client,
             CubeCount::Static(n as u32, 1, 1),
             CubeDim::new_1d(xent::CUBE as u32),
@@ -2225,7 +2226,7 @@ fn xent_backward(
     assert_eq!(dloss.dtype, DType::F32, "cross_entropy: f32 loss gradient");
     let dlogits = empty_like(logits, vec![n, vocab]);
     unsafe {
-        xent::xent_bwd_kernel::launch_unchecked(
+        launch_kernel!(xent::xent_bwd_kernel;
             &logits.client,
             CubeCount::Static(n as u32, 1, 1),
             CubeDim::new_1d(xent::CUBE as u32),
