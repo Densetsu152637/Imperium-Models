@@ -20,6 +20,7 @@
 
 pub mod decode;
 pub mod fast;
+pub mod grow;
 pub mod memory;
 pub mod model;
 pub mod train;
