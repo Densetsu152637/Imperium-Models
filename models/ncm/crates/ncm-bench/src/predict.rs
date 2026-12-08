@@ -64,6 +64,13 @@ pub struct PredictCli {
     /// With `--histogram`: price every re-decode threshold (8 to block length - 1, and never).
     #[arg(long)]
     pub sweep: bool,
+    /// Recorded self-drafting rounds (arm 8f; JSON, see [`SelfDraftRounds`]): adds a row priced
+    /// by replaying them through the measured pass costs.
+    #[arg(long)]
+    pub self_draft: Option<std::path::PathBuf>,
+    /// The draft adapter's rank, for its weight reads in the draft pass.
+    #[arg(long, default_value_t = 16)]
+    pub draft_rank: usize,
     /// Also write the predictions as JSON.
     #[arg(long)]
     pub json: Option<std::path::PathBuf>,
@@ -273,6 +280,99 @@ impl Histograms {
     }
 }
 
+/// Recorded self-drafting rounds (arm 8f), written by `ncm-train`'s decode metrics
+/// (`SelfDraftReport::histogram_json`): per decoded block the rounds `(fixed positions at the
+/// round's start, position of the check pass's first rejection)`, the rejection at `block` when
+/// the whole draft was accepted. JSON: `{"block": 32, "rounds": [[[0, 5], [6, 32]], ...]}`
+/// (an optional `"first"` array, the first rounds' rejection histogram in N2b's form, is
+/// ignored here).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelfDraftRounds {
+    pub block: usize,
+    pub blocks: Vec<Vec<(usize, usize)>>,
+}
+
+impl SelfDraftRounds {
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let block = v["block"].as_u64().ok_or("block is missing")? as usize;
+        let blocks = v["rounds"]
+            .as_array()
+            .ok_or("rounds is not an array")?
+            .iter()
+            .map(|b| {
+                b.as_array()
+                    .ok_or("a block's rounds are not an array")?
+                    .iter()
+                    .map(|r| {
+                        let pair =
+                            r.as_array().filter(|p| p.len() == 2).ok_or("a round is not a pair")?;
+                        let (start, rejection) = (
+                            pair[0].as_u64().ok_or("a round start is not a count")? as usize,
+                            pair[1].as_u64().ok_or("a round rejection is not a count")? as usize,
+                        );
+                        if start >= block || rejection < start || rejection > block {
+                            return Err(format!(
+                                "round ({start}, {rejection}) outside block {block}"
+                            ));
+                        }
+                        Ok((start, rejection))
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if blocks.iter().all(Vec::is_empty) {
+            return Err("no rounds recorded".into());
+        }
+        Ok(Self { block, blocks })
+    }
+
+    /// Rounds over all blocks.
+    pub fn rounds(&self) -> usize {
+        self.blocks.iter().map(Vec::len).sum()
+    }
+
+    /// Tokens accepted per round (the match run, counting the draft pass's own first token),
+    /// averaged over rounds.
+    pub fn mean_accepted(&self) -> f64 {
+        let total: usize = self.blocks.iter().flatten().map(|&(s, r)| r - s).sum();
+        total as f64 / self.rounds() as f64
+    }
+
+    /// Drafted tokens accepted per round: the accepted run without its first token (the draft
+    /// pass's own, the autoregressive path's next token), averaged over rounds. The pass
+    /// criterion of arm 8f is on this figure.
+    pub fn mean_accepted_drafts(&self) -> f64 {
+        let total: usize =
+            self.blocks.iter().flatten().map(|&(s, r)| (r - s).saturating_sub(1)).sum();
+        total as f64 / self.rounds() as f64
+    }
+}
+
+/// Tokens per second of self-drafting, replaying `rounds` (each block one `fixed` part, then
+/// per round a draft pass and a check pass) through the pass costs. The draft pass costs a
+/// decoder pass plus the adapter's weight reads (`adapter_params`); the whole block is produced
+/// (`block` tokens per recorded block).
+pub fn self_draft_rate(
+    h: &HybridCosts,
+    cli: &PredictCli,
+    bytes: f64,
+    context: usize,
+    rounds: &SelfDraftRounds,
+    adapter_params: f64,
+) -> f64 {
+    let ms = |c: Cost| c.ms(cli, bytes);
+    let fixed = ms(h.backbone) + ms(h.memory) + ms(h.encoder) + context_ms(context, h.retrieval);
+    let draft = ms(Cost { passes: h.check.passes, params: h.check.params + adapter_params });
+    let check = ms(h.check);
+    let blocks = rounds.blocks.iter().filter(|b| !b.is_empty());
+    let (mut total, mut n) = (0.0, 0usize);
+    for b in blocks {
+        total += fixed + b.len() as f64 * (draft + check);
+        n += 1;
+    }
+    1000.0 * (n * rounds.block) as f64 / total
+}
+
 /// Expected time after the first check pass, from measured histograms: the counterpart of
 /// [`remaining_ms`] with empirical probabilities.
 fn remaining_ms_hist(hist: &Histograms, redecode_ms: f64, ar_ms: f64, min: usize) -> f64 {
@@ -410,6 +510,13 @@ pub fn run(cli: &PredictCli) -> Value {
             serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         Histograms::from_json(&v).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     });
+    let self_draft = cli.self_draft.as_ref().map(|path| {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let v: Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        SelfDraftRounds::from_json(&v).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    });
     let mut rows = Vec::new();
     for (size, tok, ncm, hybrid) in &sizes {
         let costs = hybrid_costs(hybrid);
@@ -437,6 +544,20 @@ pub fn run(cli: &PredictCli) -> Value {
                     row(
                         format!("hybrid, p = {p}"),
                         hybrid_rate(&costs, cli, bytes, context, Some(p)),
+                    );
+                }
+                if let Some(rounds) = self_draft.as_ref().filter(|r| r.block == costs.l) {
+                    let adapter = 2.0
+                        * hybrid.local_dim as f64
+                        * cli.draft_rank as f64
+                        * hybrid.dec_layers as f64;
+                    let rate = self_draft_rate(&costs, cli, bytes, context, rounds, adapter);
+                    row(
+                        format!(
+                            "hybrid, self-drafting ({:.2} drafted/round)",
+                            rounds.mean_accepted_drafts()
+                        ),
+                        rate,
                     );
                 }
                 if let Some(hist) = measured.as_ref().filter(|m| m.block == costs.l) {
@@ -467,4 +588,58 @@ pub fn run(cli: &PredictCli) -> Value {
         }
     }
     json!({ "c_us": cli.c_us, "bandwidth_gbs": cli.bandwidth_gbs, "rows": rows })
+}
+
+#[cfg(test)]
+mod self_draft_tests {
+    use super::*;
+
+    fn costs() -> HybridCosts {
+        let one = Cost { passes: 1.0, params: 0.0 };
+        let none = Cost::default();
+        HybridCosts {
+            backbone: one,
+            memory: none,
+            generator: none,
+            draft: none,
+            check: one,
+            encoder: none,
+            l: 8,
+            redecode_min: 8,
+            retrieval: 0,
+        }
+    }
+
+    /// A hand-made rollout: two blocks of 8, three rounds and one. Per pass 41 µs: a block is its
+    /// fixed pass plus (draft + check) per round, so 2 * 0.041 + 4 * 0.082 = 0.41 ms for 16
+    /// tokens.
+    #[test]
+    fn replay_matches_the_hand_values() {
+        let v = json!({"block": 8, "rounds": [[[0, 3], [4, 6], [7, 8]], [[0, 8]]]});
+        let rounds = SelfDraftRounds::from_json(&v).unwrap();
+        assert_eq!(rounds.rounds(), 4);
+        // Accepted runs 3, 2, 1, 8; drafted (without each round's first token) 2, 1, 0, 7.
+        assert!((rounds.mean_accepted() - 14.0 / 4.0).abs() < 1e-12);
+        assert!((rounds.mean_accepted_drafts() - 10.0 / 4.0).abs() < 1e-12);
+        let cli = PredictCli::parse_from(["predict"]);
+        let rate = self_draft_rate(&costs(), &cli, 2.0, 2048, &rounds, 0.0);
+        let want = 1000.0 * 16.0 / 0.41;
+        assert!((rate - want).abs() < 1e-6 * want, "{rate} vs {want}");
+        // An adapter's weight reads slow the draft pass.
+        let slower = self_draft_rate(&costs(), &cli, 2.0, 2048, &rounds, 1e9);
+        assert!(slower < rate);
+    }
+
+    #[test]
+    fn malformed_rounds_are_refused() {
+        for bad in [
+            json!({"block": 8, "rounds": [[[0, 9]]]}),
+            json!({"block": 8, "rounds": [[[8, 8]]]}),
+            json!({"block": 8, "rounds": [[[3, 2]]]}),
+            json!({"block": 8, "rounds": []}),
+            json!({"rounds": [[[0, 1]]]}),
+        ] {
+            assert!(SelfDraftRounds::from_json(&bad).is_err(), "{bad}");
+        }
+    }
 }

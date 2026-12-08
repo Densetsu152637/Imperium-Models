@@ -103,7 +103,10 @@ fn assert_close(got: &[f32], want: &[f32], atol: f32, rtol: f32) {
 }
 
 fn tiny_cfg() -> (ncm_model::NcmConfig, HybridConfig) {
-    let cfg = tiny_hybrid(tiny_v2(2, 2, 4));
+    let mut cfg = tiny_hybrid(tiny_v2(2, 2, 4));
+    // The self-drafting mask embedding and adapter (arm 8f) are present throughout: every
+    // exactness test of this file must hold with them.
+    cfg.hybrid.as_mut().expect("hybrid").draft_rank = 4;
     let hybrid = cfg.hybrid.clone().expect("hybrid");
     (cfg, hybrid)
 }

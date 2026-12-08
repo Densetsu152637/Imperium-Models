@@ -16,7 +16,7 @@
 //!   copy head.
 
 use burn::module::{Module, Param};
-use burn::nn::{Embedding, EmbeddingConfig, RmsNorm};
+use burn::nn::{Embedding, EmbeddingConfig, Linear as DenseLinear, RmsNorm};
 use burn::tensor::activation::{log_softmax, softmax};
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 
@@ -24,7 +24,7 @@ use super::memory::{CopyHead, LayerKv, Memory, MemoryAttention};
 use super::vq::BlockTokenizer;
 use crate::cache::build_mask;
 use crate::config::{HybridConfig, NcmConfig};
-use crate::layers::{Attention, Mlp, Rope, Stack, init_normal, linear, rms_norm};
+use crate::layers::{Attention, Mlp, Rope, Stack, dense_linear, init_normal, linear, rms_norm};
 use crate::ncm::ncm_specs;
 use crate::quant::QLinear as Linear;
 
@@ -360,6 +360,34 @@ pub struct HybridLoss {
     pub per_level: Vec<Tensor<1>>,
 }
 
+/// The self-drafting additions of the token decoder (arm 8f): a learned mask embedding that
+/// stands in for the unknown previous token, and per decoder layer a low-rank residual
+/// (`down` then `up`) added at mask positions only. A pass without mask positions never reads
+/// any of it, so the autoregressive and check passes are unchanged bit for bit.
+#[derive(Module, Debug)]
+pub struct DraftAdapter {
+    mask: Param<Tensor<1>>,
+    down: Vec<DenseLinear>,
+    up: Vec<DenseLinear>,
+}
+
+impl DraftAdapter {
+    fn new(d: usize, rank: usize, layers: usize, device: &Device) -> Self {
+        Self {
+            mask: init_normal().init([d], device),
+            down: (0..layers).map(|_| dense_linear(d, rank, device)).collect(),
+            up: (0..layers).map(|_| dense_linear(rank, d, device)).collect(),
+        }
+    }
+
+    /// Layer `i`'s residual of `x` `[B, nb, L, d]`, zero outside `mask_rows` `[L]` (1 at mask
+    /// positions).
+    fn delta(&self, i: usize, x: Tensor<4>, mask_rows: &Tensor<1>) -> Tensor<4> {
+        let [_, _, l, _] = x.dims();
+        self.up[i].forward(self.down[i].forward(x)) * mask_rows.clone().reshape([1, 1, l, 1])
+    }
+}
+
 #[derive(Module, Debug)]
 pub struct HybridLm {
     emb: Embedding,
@@ -383,6 +411,8 @@ pub struct HybridLm {
     dec_start: Param<Tensor<1>>,
     z_in: Linear,
     copy: CopyHead,
+    /// The self-drafting mask embedding and adapter ([`HybridConfig::draft_rank`] > 0).
+    draft: Option<DraftAdapter>,
     #[module(skip)]
     pub(crate) h: HybridConfig,
     pub(crate) local_dim: usize,
@@ -424,6 +454,8 @@ impl HybridLm {
             dec_start: init_normal().init([d], device),
             z_in: linear(h.latent, d, device),
             copy: CopyHead::new(d, h.copy_dim, device),
+            draft: (h.draft_rank > 0)
+                .then(|| DraftAdapter::new(d, h.draft_rank, cfg.dec_layers, device)),
             h,
             local_dim: d,
             head_dim: hd,
@@ -707,6 +739,69 @@ impl HybridLm {
         let h = crate::fused::rms_norm(&self.dec_norm, x).reshape([b, nb * l, d]);
         let logits = crate::fused::linear_transposed(self.emb.weight.val(), h.clone());
         self.copy.target_logp(h, logits, memory, targets)
+    }
+
+    /// Whether the model carries the self-drafting mask embedding and adapter.
+    pub fn has_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The same model without the self-drafting additions (the weights shared, for comparing
+    /// the paths the adapter must not touch).
+    pub fn without_draft(mut self) -> Self {
+        self.draft = None;
+        self.h.draft_rank = 0;
+        self
+    }
+
+    /// Parameters of the self-drafting additions (0 without them; not in [`Self::parts`]).
+    pub fn draft_params(&self) -> usize {
+        self.draft.as_ref().map_or(0, |d| d.num_params())
+    }
+
+    /// Draft-pass inputs `[1, 1, L, d]` for a block of tokens `tokens` `[1, L]` whose first
+    /// `known` are fixed: position i <= known reads token i - 1 as on the autoregressive path
+    /// (position `known` is then the path's own next token), later positions read the mask
+    /// embedding. Also the mask positions `[L]` (1 after `known`).
+    pub fn draft_decoder_input(
+        &self,
+        tokens: Tensor<2, Int>,
+        known: usize,
+    ) -> (Tensor<4>, Tensor<1>) {
+        let draft = self.draft.as_ref().expect("a model with a draft adapter");
+        let [_, l] = tokens.dims();
+        let d = self.local_dim;
+        let device = tokens.device();
+        let x = self.decoder_input(tokens, None, 1);
+        let flags: Vec<f32> = (0..l).map(|i| if i > known { 1.0 } else { 0.0 }).collect();
+        let m = Tensor::<1>::from_data(TensorData::new(flags, [l]), &device).cast(x.dtype());
+        let keep = m.clone().neg() + 1.0;
+        let mask = draft.mask.val().reshape([1, 1, 1, d]);
+        let x = x * keep.reshape([1, 1, l, 1]) + mask * m.clone().reshape([1, 1, l, 1]);
+        (x, m)
+    }
+
+    /// [`Self::run_decoder`] with the draft adapter active at `mask_rows` `[L]`: after each
+    /// decoder layer the adapter's residual is added at the mask positions.
+    pub fn run_decoder_draft(
+        &self,
+        x: Tensor<4>,
+        shape: &PassShape,
+        kvs: &[LayerKv],
+        memory: &Memory,
+        mask_rows: &Tensor<1>,
+    ) -> Tensor<3> {
+        let draft = self.draft.as_ref().expect("a model with a draft adapter");
+        let [b, nb, l, d] = x.dims();
+        let mut x = x;
+        for (i, (blk, kv)) in self.dec_blocks.iter().zip(kvs).enumerate() {
+            x = blk.forward(x, shape, kv, memory);
+            let delta = draft.delta(i, x.clone(), mask_rows);
+            x = x + delta;
+        }
+        let h = crate::fused::rms_norm(&self.dec_norm, x).reshape([b, nb * l, d]);
+        let logits = crate::fused::linear_transposed(self.emb.weight.val(), h.clone());
+        self.copy.mix(h, logits, memory)
     }
 
     /// Each token-decoder layer's keys and values of `memory`.

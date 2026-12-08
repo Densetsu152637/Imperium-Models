@@ -655,3 +655,33 @@ fn the_suite_runs_every_metric_and_the_spread_report_groups_seeds() {
         assert!((a[k] - v).abs() <= 1e-12 * v.abs().max(1.0), "{k}");
     }
 }
+
+/// Self-drafting metrics on a tiny hybrid: every block records at least one round, the rounds are
+/// consistent, a model without the adapter is refused, and the histogram feeds the replay.
+#[test]
+fn self_draft_metrics_run_on_a_tiny_hybrid() {
+    use ncm_train::eval::decode::{SelfDraftConfig, run_self_draft};
+    let _s = serial();
+    let device = device(31);
+    let mut cfg = tiny_hybrid(tiny_v2(2, 2, 4));
+    cfg.hybrid.as_mut().unwrap().draft_rank = 4;
+    let model = HybridLm::new(&cfg, &device);
+    let l = model.config().block;
+    let windows: Vec<Vec<u16>> = (0..2).map(|i| stream(6 * l, 256, 40 + i)).collect();
+    let dc = SelfDraftConfig { prompt_blocks: 3, reply_blocks: 3, temperature: 0.0, seed: 2 };
+    let report = run_self_draft(&model, &device, &windows, &dc).unwrap();
+    assert_eq!(report.blocks, 6);
+    assert_eq!(report.first.iter().sum::<u64>(), 6);
+    assert_eq!(report.first.len(), l + 1);
+    for rounds in &report.rounds {
+        assert_eq!(rounds[0].0, 0);
+        for w in rounds.windows(2) {
+            assert_eq!(w[1].0, (w[0].1 + 1).min(l), "a round starts after the previous one");
+        }
+    }
+    assert!(report.mean_accepted >= 1.0, "the draft pass's own token is the path's at T = 0");
+    let json = report.histogram_json();
+    assert_eq!(json["block"], l);
+    let bare = HybridLm::new(&tiny_hybrid(tiny_v2(2, 2, 4)), &device);
+    assert!(run_self_draft(&bare, &device, &windows, &dc).is_err());
+}

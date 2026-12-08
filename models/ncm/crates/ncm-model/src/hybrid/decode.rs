@@ -55,6 +55,11 @@ pub struct DecodeOptions {
     pub verified: bool,
     /// The autoregressive path only (no generator): the Block Transformer-style variant.
     pub ar_only: bool,
+    /// Self-drafting (arm 8f): the token decoder drafts its own block. Per round one draft pass
+    /// (the block's fixed tokens, then mask embeddings with the adapter) and one check pass on
+    /// the autoregressive path accepting drafts up to the first mismatch; no generator. Needs a
+    /// model with [`HybridConfig::draft_rank`](crate::config::HybridConfig::draft_rank) > 0.
+    pub self_draft: bool,
     /// Tokens that end the reply (kept in the stream).
     pub stop: Vec<i32>,
     /// Tokens that switch to verified mode from the next position (tool-call and code-fence
@@ -77,6 +82,7 @@ impl Default for DecodeOptions {
             seed: 0,
             verified: false,
             ar_only: false,
+            self_draft: false,
             stop: Vec::new(),
             switch_on: Vec::new(),
             switch_off: Vec::new(),
@@ -144,6 +150,12 @@ pub struct BlockStats {
     pub check_passes: usize,
     /// Tokens written on the autoregressive path one per pass.
     pub ar_tokens: usize,
+    /// Self-drafting rounds, in order: `(fixed positions at the round's start, position of the
+    /// check pass's first rejection)`, the rejection at the block's end (`block`) when the
+    /// round's whole draft was accepted. The round accepted `rejection - start` tokens; those
+    /// from `start + 1` on are drafted ones (the draft pass's token at `start` is the path's
+    /// own).
+    pub draft_rounds: Vec<(usize, usize)>,
 }
 
 /// One block's decode.
@@ -646,6 +658,37 @@ impl HybridSession {
         logp.into_data().convert::<f32>().try_to_vec::<f32>().expect("f32")
     }
 
+    /// The draft pass over the open block: its fixed tokens `fixed` (fewer than the block), then
+    /// mask positions with the draft adapter. Returns the argmax tokens of positions
+    /// `fixed.len()..L`; the first is the autoregressive path's own next token.
+    pub fn draft_pass(
+        &self,
+        model: &HybridLm,
+        dec: &Memory,
+        kvs: &[LayerKv],
+        fixed: &[i32],
+    ) -> Vec<i32> {
+        let l = model.config().block;
+        let start = self.blocks * l;
+        let p = fixed.len();
+        assert!(p < l, "the open block is incomplete");
+        let mut padded = fixed.to_vec();
+        padded.resize(l, 0);
+        let (x, mask_rows) = model.draft_decoder_input(ids_tensor(&padded, &self.device), p);
+        let (rope, causal) = model.decoder_self(&self.device);
+        let q_pos: Vec<usize> = (start..start + l).collect();
+        let shape = PassShape {
+            self_rope: &rope,
+            self_mask: Some(causal),
+            q_pos: &q_pos,
+            rope_base: model.rope_base,
+        };
+        let logp = model.run_decoder_draft(x, &shape, kvs, dec, &mask_rows);
+        let rows: Vec<f32> = logp.into_data().convert::<f32>().try_to_vec::<f32>().expect("f32");
+        let v = model.vocab;
+        (p..l).map(|i| argmax(&rows[i * v..(i + 1) * v]) as i32).collect()
+    }
+
     /// The open block's memories as the decode loop builds them with known prefix `fixed`
     /// (generator, token decoder), for tests.
     pub fn block_memories(&mut self, model: &HybridLm, fixed: &[i32]) -> (Memory, Memory) {
@@ -735,8 +778,62 @@ impl HybridSession {
         let mut draft: Option<(Vec<i32>, Tensor<3>)> = None;
         let mut passes = 0;
         let emit_budget = |fixed: &Vec<i32>| (known + limit).saturating_sub(fixed.len());
+        // Self-drafting rounds: a draft pass, then a check pass on the autoregressive path.
+        while opts.self_draft && fixed.len() < l && !stopped {
+            let p = fixed.len();
+            let drafted = self.draft_pass(model, &dec, &dk, &fixed);
+            let mut d = fixed.clone();
+            d.extend_from_slice(&drafted);
+            let rows = self.ar_pass(model, &dec, &dk, &d);
+            stats.check_passes += 1;
+            let v = model.vocab;
+            let mut accepted = 0;
+            let mut rejected = None;
+            for i in p..l {
+                let row = &rows[i * v..(i + 1) * v];
+                if let Some(f) = hooks.ar_rows.as_mut() {
+                    f(&d[..i], i, row);
+                }
+                let ok = match hooks.accept.as_mut() {
+                    Some(f) => f(passes, i),
+                    None => self.verify(row, d[i], opts),
+                };
+                if ok {
+                    accepted += 1;
+                } else {
+                    rejected = Some(self.residual_sample(row, d[i], opts) as i32);
+                    break;
+                }
+            }
+            stats.draft_rounds.push((p, p + accepted));
+            passes += 1;
+            let mut emitted: Vec<i32> = d[p..p + accepted].to_vec();
+            emitted.extend(rejected);
+            emitted.truncate(emit_budget(&fixed));
+            if let Some(s) = emitted.iter().position(|t| opts.stop.contains(t)) {
+                emitted.truncate(s + 1);
+                stopped = true;
+            }
+            let constrained = scan_cut(hooks, &mut emitted);
+            if constrained {
+                stopped = false;
+            }
+            if emitted.iter().any(|t| opts.switch_on.contains(t)) {
+                self.verified_span = true;
+            }
+            if emitted.iter().any(|t| opts.switch_off.contains(t)) {
+                close_span = true;
+            }
+            fixed.extend_from_slice(&emitted);
+            if fixed.len() >= known + limit {
+                stopped = true;
+            }
+            if constrained {
+                break;
+            }
+        }
         // Generator passes and check passes.
-        while !opts.ar_only && fixed.len() < l && !stopped {
+        while !opts.ar_only && !opts.self_draft && fixed.len() < l && !stopped {
             if draft.is_none() {
                 let (memory_g, gk) = match gen_mem.take() {
                     Some(m) => m,

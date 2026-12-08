@@ -154,6 +154,42 @@ on at token level with the same weights, the optimiser reset and the schedule re
 - **Resume.** The mode's state `{switched}` is in the checkpoint; a run resumed after the switch
   does not switch again.
 
+## Self-drafting (N6, arm 8f)
+
+The token decoder drafts its own block. Model side (`ncm-model`, `crates/ncm-model/src/hybrid`):
+
+- `[hybrid] draft_rank = r` (default 0: none, and the model has exactly the parameters it had
+  before) adds `DraftAdapter` to `HybridLm`: a learned mask embedding and, per token-decoder layer,
+  a bias-free down/up projection of rank `r`. `has_draft`, `draft_params` (not counted in
+  `parts()`), `without_draft` (same weights, adapter dropped, for comparisons).
+- The draft pass (`HybridLm::draft_decoder_input`, `run_decoder_draft`; `HybridSession::draft_pass`):
+  positions up to and including the first open one read the fixed tokens as the autoregressive path
+  does (so the first output is the path's own next token); every later position reads the mask
+  embedding, and the adapter's residual is added after each decoder layer at those positions only.
+  A pass with no mask position (the autoregressive pass, every check pass) never reads the adapter:
+  its rows are bit-identical to the model without it, and `tests/hybrid.rs` runs with
+  `draft_rank = 4` throughout.
+- `DecodeOptions::self_draft`: per round one draft pass and one check pass on the autoregressive
+  path, accepting drafts up to the first mismatch (the speculative-sampling rule above
+  temperature 0), no generator. At temperature 0 the reply equals the greedy autoregressive reply.
+  `BlockStats::draft_rounds` records each round as `(fixed positions at the start, position of the
+  first rejection)`; a rejection at the block length means the whole draft was accepted.
+
+Measurement (`ncm-train`, `eval::decode`): `run_self_draft` decodes each reply block from the true
+text before it and returns a `SelfDraftReport` (`mean_accepted`, `mean_accepted_drafts`, the first
+rounds' rejection histogram in N2b's `first` form, and every block's rounds);
+`SelfDraftReport::histogram_json` is the file `ncm-bench predict --self-draft rounds.json` replays:
+per block the fixed pass, then a draft pass (a decoder pass plus the adapter's weight reads,
+`--draft-rank`) and a check pass per recorded round, at the measured pass costs. Arm 8f's fail rule
+(fewer than 1.5 accepted drafts per round) is on `mean_accepted_drafts`, which does not count each
+round's first token (the path's own).
+
+Not built yet (the follow-on): the greedy rollouts of the frozen AR path as training data, the
+training mode that trains the mask embedding and adapter on them (a `TrainMode` on the hybrid
+kind, with a draft forward over the training memory), a `ncm-train` subcommand that loads a
+checkpoint and writes the rounds file from the held-out prose, code and tool-call slices, and
+CUDA-graph or fast-path support for the draft pass (it runs on the eager reference session).
+
 ## Checkpoints
 
 `out_dir/last` (every `log.ckpt_every` steps and at every stop) and `out_dir/best` (on

@@ -333,6 +333,137 @@ pub fn run(
     Ok(report)
 }
 
+/// Self-drafting metrics (arm 8f): how far the token decoder's own drafts get accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SelfDraftConfig {
+    pub prompt_blocks: usize,
+    pub reply_blocks: usize,
+    pub temperature: f64,
+    pub seed: u64,
+}
+
+impl Default for SelfDraftConfig {
+    fn default() -> Self {
+        Self { prompt_blocks: 8, reply_blocks: 8, temperature: 0.0, seed: 1 }
+    }
+}
+
+/// The rounds of self-drafted blocks decoded from the true text, and what they say.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelfDraftReport {
+    pub block: usize,
+    pub temperature: f64,
+    pub blocks: u64,
+    /// Tokens accepted per round (the match run including the draft pass's own first token).
+    pub mean_accepted: f64,
+    /// Drafted tokens accepted per round: the run without that first token. Arm 8f fails below
+    /// 1.5 on this figure.
+    pub mean_accepted_drafts: f64,
+    pub mean_rounds: f64,
+    /// First-rejection histogram of each block's first round, `block + 1` bins (the last: the
+    /// whole block accepted), in N2b's form.
+    pub first: Vec<u64>,
+    /// Per block, its rounds `(start, first rejection)`: the replay's input.
+    pub rounds: Vec<Vec<(usize, usize)>>,
+}
+
+impl SelfDraftReport {
+    /// Aggregates the stats of blocks decoded from their start with `self_draft` on.
+    pub fn from_stats(
+        stats: &[ncm_model::hybrid::BlockStats],
+        l: usize,
+        temperature: f64,
+    ) -> Result<Self> {
+        let mut first = vec![0u64; l + 1];
+        let mut rounds = Vec::new();
+        let (mut accepted, mut drafts, mut count) = (0u64, 0u64, 0u64);
+        for s in stats {
+            if s.known != 0 {
+                return Err(Error::Config(
+                    "decode metrics need blocks decoded from their start".into(),
+                ));
+            }
+            let Some(&(_, r0)) = s.draft_rounds.first() else {
+                return Err(Error::Config("a block recorded no self-drafting round".into()));
+            };
+            first[r0.min(l)] += 1;
+            for &(start, rejection) in &s.draft_rounds {
+                accepted += (rejection - start) as u64;
+                drafts += (rejection - start).saturating_sub(1) as u64;
+                count += 1;
+            }
+            rounds.push(s.draft_rounds.clone());
+        }
+        let (n, c) = (stats.len().max(1) as f64, count.max(1) as f64);
+        Ok(Self {
+            block: l,
+            temperature,
+            blocks: stats.len() as u64,
+            mean_accepted: accepted as f64 / c,
+            mean_accepted_drafts: drafts as f64 / c,
+            mean_rounds: count as f64 / n,
+            first,
+            rounds,
+        })
+    }
+
+    /// The input `ncm-bench predict --self-draft` reads (with N2b's `first` array beside the
+    /// rounds, no `second`).
+    pub fn histogram_json(&self) -> Value {
+        json!({ "block": self.block, "first": self.first, "rounds": self.rounds })
+    }
+}
+
+/// Runs self-drafting over `windows` (each at least `prompt_blocks + reply_blocks` whole blocks
+/// of true text), each reply block decoded from the true text before it: the first
+/// `prompt_blocks` are the prompt, the next `reply_blocks` are decoded one after another with
+/// the session rewound to the truth after each.
+pub fn run_self_draft(
+    model: &HybridLm,
+    device: &Device,
+    windows: &[Vec<u16>],
+    cfg: &SelfDraftConfig,
+) -> Result<SelfDraftReport> {
+    if !model.has_draft() {
+        return Err(Error::Config("the model has no draft adapter (`hybrid.draft_rank`)".into()));
+    }
+    let model = model.valid();
+    let device = device.clone().without_autodiff();
+    let l = model.config().block;
+    let (pb, rb) = (cfg.prompt_blocks, cfg.reply_blocks);
+    if pb == 0 || rb == 0 {
+        return Err(Error::Config("decode metrics need a prompt and a reply".into()));
+    }
+    if windows.iter().any(|w| w.len() < (pb + rb) * l) {
+        return Err(Error::Config(format!(
+            "each window needs {} tokens ({pb} + {rb} blocks of {l})",
+            (pb + rb) * l
+        )));
+    }
+    let mut all = Vec::new();
+    for (wi, w) in windows.iter().enumerate() {
+        let truth: Vec<i32> = w[..(pb + rb) * l].iter().map(|&t| i32::from(t)).collect();
+        let mut session = HybridSession::new(&model, truth.len() + l, &device);
+        session.prefill(&model, &truth[..pb * l]);
+        for j in 0..rb {
+            let at = (pb + j) * l;
+            let snapshot = session.snapshot();
+            let opts = DecodeOptions {
+                temperature: cfg.temperature,
+                self_draft: true,
+                seed: hash2(hash2(cfg.seed, wi as u64), j as u64),
+                ..DecodeOptions::default()
+            };
+            let (_, stats) = session.generate_reply(&model, l, &opts, &mut Hooks::default());
+            all.push(stats[0].clone());
+            session.restore(&snapshot);
+            session.prefill(&model, &truth[at..at + l]);
+        }
+    }
+    SelfDraftReport::from_stats(&all, l, cfg.temperature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +519,29 @@ mod tests {
         let back: crate::eval::report::EvalReport = serde_json::from_str(&text).unwrap();
         assert_eq!(back, report);
         assert!(!report.flatten().is_empty());
+    }
+
+    #[test]
+    fn a_self_draft_report_aggregates_hand_rounds() {
+        use ncm_model::hybrid::BlockStats;
+        let block = |rounds: Vec<(usize, usize)>| BlockStats {
+            draft_rounds: rounds,
+            ..BlockStats::default()
+        };
+        let stats = vec![block(vec![(0, 3), (4, 6), (7, 8)]), block(vec![(0, 8)])];
+        let r = SelfDraftReport::from_stats(&stats, 8, 0.0).unwrap();
+        assert_eq!(r.blocks, 2);
+        // First rounds reject at 3 and (whole block) 8.
+        assert_eq!(r.first, vec![0, 0, 0, 1, 0, 0, 0, 0, 1]);
+        // Runs 3, 2, 1, 8 over four rounds; without each round's first token 2, 1, 0, 7.
+        assert!((r.mean_accepted - 3.5).abs() < 1e-12);
+        assert!((r.mean_accepted_drafts - 2.5).abs() < 1e-12);
+        assert!((r.mean_rounds - 2.0).abs() < 1e-12);
+        let j = r.histogram_json();
+        assert_eq!(j["block"], 8);
+        assert_eq!(j["rounds"][0][1][1], 6);
+        assert!(j.get("second").is_none());
+        let mid = BlockStats { known: 2, draft_rounds: vec![(2, 4)], ..BlockStats::default() };
+        assert!(SelfDraftReport::from_stats(&[mid], 8, 0.0).is_err());
     }
 }
