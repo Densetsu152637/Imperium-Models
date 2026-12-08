@@ -5,6 +5,7 @@
 //! ncm-train kinds
 //! ncm-train tokenizer-pilot --config pilot.toml [--seed N] [--out-dir DIR]
 //! ncm-train slices --config run.toml
+//! ncm-train distill-cache --config run.toml --teacher tok.safetensors --sequences N [--out F]
 //! ncm-train spread report.json... [--markdown]
 //! ```
 
@@ -67,6 +68,35 @@ enum Cmd {
         #[arg(long)]
         markdown: bool,
     },
+    /// 8i: score the run's training sequences with a frozen token baseline and cache `k`
+    /// teacher entries per position (`out_dir/teacher-cache.bin` by default).
+    DistillCache {
+        /// The student's run file (its data, seed and sequence length).
+        #[arg(long)]
+        config: PathBuf,
+        /// The teacher's weight file (a token baseline saved with `save_weights`).
+        #[arg(long)]
+        teacher: PathBuf,
+        /// Sequences to cache, from `--first`: at least the run's sequences.
+        #[arg(long)]
+        sequences: u64,
+        #[arg(long, default_value_t = 0)]
+        first: u64,
+        /// Entries per position.
+        #[arg(long, default_value_t = 16)]
+        k: usize,
+        /// `topk` or `sampled`.
+        #[arg(long, default_value = "topk")]
+        selection: String,
+        /// Seed of the `sampled` draws.
+        #[arg(long, default_value_t = 0)]
+        draw_seed: u64,
+        /// Sequences per teacher forward pass.
+        #[arg(long, default_value_t = 1)]
+        micro_batch: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Print the held-out slices a run file defines (windows per slice).
     Slices {
         #[arg(long)]
@@ -116,6 +146,40 @@ fn real_main() -> ncm_train::Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
+        }
+        Cmd::DistillCache {
+            config,
+            teacher,
+            sequences,
+            first,
+            k,
+            selection,
+            draw_seed,
+            micro_batch,
+            out,
+        } => {
+            let cfg = RunConfig::load(&config)?;
+            let corpus = Corpus::open(&cfg.data)?;
+            let device = ncm_train::trainer::base_device(cfg.float_dtype()?);
+            let (model, vocab) =
+                ncm_train::distill::teacher::load_teacher(&teacher, &device, cfg.float_dtype()?)?;
+            let job = ncm_train::distill::teacher::CacheJob {
+                teacher: &model,
+                vocab,
+                corpus: &corpus,
+                data_seed: cfg.seed,
+                first,
+                sequences,
+                seq: cfg.data.seq,
+                micro_batch,
+                k,
+                selection: ncm_train::distill::Selection::parse(&selection)?,
+                draw_seed,
+                chunk_positions: 256,
+            };
+            let out = out.unwrap_or_else(|| cfg.out_dir.join("teacher-cache.bin"));
+            let header = ncm_train::distill::teacher::build_cache(&job, &device, &out)?;
+            println!("{}", serde_json::to_string_pretty(&header)?);
         }
         Cmd::Slices { config } => {
             let cfg = RunConfig::load(&config)?;
