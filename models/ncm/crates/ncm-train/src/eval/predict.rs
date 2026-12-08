@@ -244,7 +244,8 @@ impl Predictor for FallbackPredictor<'_> {
     }
 }
 
-/// The fallback decoder's next-token logits: the prefix is padded to whole concepts (the
+/// The fallback decoder's next-token logits: a prefix under k tokens is left-padded with id 0, and
+/// the prefix is padded to whole concepts (the
 /// padding sits after the position asked about, which the model cannot see).
 pub struct FallbackNext<'a> {
     pub model: &'a NcmLm,
@@ -261,12 +262,12 @@ impl NextToken for FallbackNext<'_> {
         // Scoring records no autograd graph: a plain copy of the model on the plain device.
         let model = self.model.valid();
         let device = self.device.clone().without_autodiff();
-        let (m, k) = (prefix.len(), model.concept_size());
-        if m < k {
-            return Err(Error::Config(format!(
-                "the fallback needs a prompt of at least k = {k} tokens"
-            )));
-        }
+        let k = model.concept_size();
+        // A prompt shorter than one concept is left-padded with the end-of-text id (0), as if
+        // it began a document.
+        let mut head = vec![0u16; k.saturating_sub(prefix.len())];
+        head.extend_from_slice(prefix);
+        let (prefix, m) = (head.as_slice(), head.len());
         let padded = super::align_up(m + 1, k).max(2 * k);
         let mut window = prefix.to_vec();
         window.resize(padded, 0);
