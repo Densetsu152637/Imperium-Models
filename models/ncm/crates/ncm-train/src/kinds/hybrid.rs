@@ -121,7 +121,7 @@ impl TrainKind for HybridKind {
         Ok(ncm_config(cfg)?.vocab_size)
     }
 
-    fn forward(model: &HybridTrain, batch: &Batch, _mask: Option<&BlockMask>) -> HybridOut {
+    fn forward(model: &HybridTrain, batch: &Batch, mask: Option<&BlockMask>) -> HybridOut {
         let lm = &model.lm;
         let h = lm.config().clone();
         let [b, n] = batch.input.dims();
@@ -129,8 +129,18 @@ impl TrainKind for HybridKind {
         let codes = lm.tokenizer().encode(tokens.clone().reshape([b * n / h.block, h.block]));
         let mut rng = Rng::from_state(hash2(0x9E37_79B9, batch.first_sequence));
         let mut plan = TrainPlan::sample(&h, codes.clone(), &mut || rng.uniform());
+        // The block-subset mask (8j) `[B, nb]`: the token decoder and its head run on the selected
+        // blocks only, through the hooked forward.
+        if let Some(mask) = mask {
+            let select =
+                mask.clone().into_data().convert::<bool>().try_to_vec::<bool>().expect("bools");
+            assert_eq!(select.len(), codes.dims()[0], "a mask entry per block");
+            plan = plan.with_select(select);
+        }
         let targets = match batch.patch {
-            1 => lm.forward_train_targets(tokens.clone(), codes.clone(), &plan),
+            1 if plan.select.is_none() => {
+                lm.forward_train_targets(tokens.clone(), codes.clone(), &plan)
+            }
             // The patch phase (8e): the encoder reads group averages, everything else is
             // unchanged, so the token decoder still predicts the block's tokens.
             k => {
@@ -147,7 +157,10 @@ impl TrainKind for HybridKind {
                     *p -= *p % k;
                 }
                 let average = move |x: Tensor<3>| patch_average(x, k);
-                let hooks = TrainHooks { input_transform: Some(&average), ..TrainHooks::default() };
+                let hooks = TrainHooks {
+                    input_transform: (k > 1).then_some(&average as &dyn Fn(Tensor<3>) -> Tensor<3>),
+                    ..TrainHooks::default()
+                };
                 let out = lm.forward_train_hooked(tokens.clone(), codes.clone(), &plan, &hooks);
                 TrainTargets {
                     code_logits: out.code_logits,
