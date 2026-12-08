@@ -128,12 +128,24 @@ impl TrainKind for HybridKind {
         let tokens = batch.input.clone();
         let codes = lm.tokenizer().encode(tokens.clone().reshape([b * n / h.block, h.block]));
         let mut rng = Rng::from_state(hash2(0x9E37_79B9, batch.first_sequence));
-        let plan = TrainPlan::sample(&h, codes.clone(), &mut || rng.uniform());
+        let mut plan = TrainPlan::sample(&h, codes.clone(), &mut || rng.uniform());
         let targets = match batch.patch {
             1 => lm.forward_train_targets(tokens.clone(), codes.clone(), &plan),
             // The patch phase (8e): the encoder reads group averages, everything else is
             // unchanged, so the token decoder still predicts the block's tokens.
             k => {
+                // A group must not straddle a block, or a block's states would carry the next
+                // block's first tokens.
+                assert!(
+                    h.block.is_multiple_of(k),
+                    "patch k = {k} must divide the block length {}",
+                    h.block
+                );
+                // Nor the known prefix: a group crossing it would show the generator an
+                // average that includes tokens of the block it predicts.
+                for p in plan.known.iter_mut() {
+                    *p -= *p % k;
+                }
                 let average = move |x: Tensor<3>| patch_average(x, k);
                 let hooks = TrainHooks { input_transform: Some(&average), ..TrainHooks::default() };
                 let out = lm.forward_train_hooked(tokens.clone(), codes.clone(), &plan, &hooks);

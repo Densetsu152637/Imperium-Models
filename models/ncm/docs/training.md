@@ -138,14 +138,16 @@ on at token level with the same weights, the optimiser reset and the schedule re
   stack on `T / k` positions. Patch p is scored against the `k` tokens of patch p + 1 with one
   distribution (`next_patch_loss`): the mean of the `k` cross-entropies, a per-token figure
   comparable to the token-level loss; patches without a complete next patch are not scored; `k = 1`
-  is `next_token_loss` exactly.
+  is `next_token_loss` exactly. The plan's sum of `k` cross-entropies is this figure times `k`:
+  AdamW's update is the same apart from its epsilon, but the gradient-norm clip sees a norm `k`
+  times smaller.
 - **Hybrid.** The averaging enters at the local encoder's input through the training forward's
   input hook (`TrainHooks::input_transform`, `patch_average`): each group is replaced by its mean at
   all `k` of its positions, so the encoder keeps one position per token and the backbone one per
   block. The loss is the kind's own (the token decoder predicts the block's tokens). `k` must divide
-  the block length. One known leak: inside the generator's known prefix a group that straddles the
-  prefix boundary shows the encoder the group's later tokens; the effect is confined to the patch
-  phase and to the generator's input.
+  the block length (asserted, so no group straddles two blocks). In the patch phase each block's
+  known prefix is rounded down to a multiple of `k`, so no group straddles the prefix boundary and
+  the generator never sees an average that includes tokens of the block it predicts.
 - **Metrics.** `step` lines carry `phase` (`patch` or `token`), `patch_k` and `tok_s`: the patch
   phase's tokens per second are the lines with `phase = "patch"`. Evaluation always runs at token
   level.
