@@ -10,6 +10,7 @@
 //!   next). [`registry`] maps names to kinds.
 //! - [`mode`], [`modes`]: the [`mode::TrainMode`] hooks arms use to change a step, the mode
 //!   registry, and the arms' modes.
+//! - [`eval`]: the held-out and task metrics the arms are scored by, and the seed-spread report.
 //! - [`checkpoint`]: weights, optimiser, schedule position, data cursor and RNG, written from
 //!   host memory and read back to resume.
 //! - [`trainer`]: the loop (accumulation, AdamW, evaluation, checkpoints, JSONL metrics).
@@ -25,6 +26,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod data;
 pub mod error;
+pub mod eval;
 pub mod guard;
 pub mod kind;
 pub mod kinds;
