@@ -3,22 +3,28 @@
 //! backward pass and an AdamW update; warm-up steps first (kernel compilation, autotuning),
 //! then timed steps, each ending in a device sync. It reports seconds per step, training tokens
 //! per second and the days a token budget takes. No weights are saved: a measurement, not a
-//! training run.
+//! training run. `--model tok` measures the same-size v2 token baseline (next-token
+//! cross-entropy) instead.
 
 use std::time::Instant;
 
 use burn::module::Module;
 use burn::optim::{AdamWConfig, GradientsParams};
+use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 use clap::Parser;
 use ncm_model::hybrid::train::training_device;
 use ncm_model::hybrid::{HybridLm, TrainPlan};
-use ncm_model::{ncm_250m_hybrid, ncm_hybrid_1b};
+use ncm_model::{Design, TokenLm, ncm_250m_hybrid, ncm_hybrid_1b, tok_1b, tok_250m_of};
 use serde_json::{Value, json};
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "ncm-bench train-step", about = "Measured hybrid training step time.")]
 pub struct TrainStepCli {
+    /// Model: hybrid (the NCM hybrid) or tok (the same-size v2 token baseline, plain next-token
+    /// cross-entropy).
+    #[arg(long, default_value = "hybrid")]
+    pub model: String,
     /// Model size: 250m or 1b.
     #[arg(long, default_value = "250m")]
     pub size: String,
@@ -80,6 +86,135 @@ fn random_tokens(vocab: usize, n: usize, seed: u64) -> Vec<i32> {
 }
 
 pub fn run(cli: &TrainStepCli) -> Value {
+    if cli.model == "tok" { run_tok(cli) } else { run_hybrid(cli) }
+}
+
+fn dtype_of(cli: &TrainStepCli) -> FloatDType {
+    match cli.dtype.as_str() {
+        "f32" => FloatDType::F32,
+        _ => FloatDType::BF16,
+    }
+}
+
+fn peak_gib(base: &Device) -> Option<f64> {
+    #[cfg(feature = "cuda")]
+    {
+        base.sync().ok();
+        let (_, reserved, _) = ncm_model::kernels::memory_usage(base);
+        return Some(reserved as f64 / (1u64 << 30) as f64);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = base;
+        None
+    }
+}
+
+/// The token baseline's step: logits, next-token cross-entropy, backward, AdamW.
+fn run_tok(cli: &TrainStepCli) -> Value {
+    let dtype = dtype_of(cli);
+    let base = device(dtype);
+    let cfg = match cli.size.as_str() {
+        "1b" => tok_1b(),
+        _ => tok_250m_of(Design::V2),
+    };
+    let vocab = cfg.vocab_size;
+    let ad = training_device(&base, cli.checkpointing);
+    base.seed(0);
+    let mut model = TokenLm::new(&cfg, &ad);
+    let params = model.num_params();
+    let mut optim = AdamWConfig::new().init();
+    let (b, n) = (cli.micro_batch, cli.seq);
+    println!(
+        "train-step: tok {} ({:.1}M params), {b} x {n} tokens per step, {:?}, checkpointing {}",
+        cli.size,
+        params as f64 / 1e6,
+        dtype,
+        cli.checkpointing,
+    );
+    let mut times = Vec::new();
+    let mut phases = Vec::new();
+    for step in 0..cli.warmup + cli.steps {
+        let toks = random_tokens(vocab, b * (n + 1), step as u64 + 1);
+        let toks = Tensor::<2, Int>::from_data(TensorData::new(toks, [b, n + 1]), &ad);
+        let input = toks.clone().narrow(1, 0, n);
+        let target = toks.narrow(1, 1, n).unsqueeze_dim::<3>(2);
+        base.sync().ok();
+        let t0 = Instant::now();
+        let logits = model.forward(input, None);
+        let loss = log_softmax(logits, 2).gather(2, target).neg().mean();
+        if cli.phases {
+            base.sync().ok();
+        }
+        let t1 = Instant::now();
+        let grads = GradientsParams::from_grads(loss.backward(), &model);
+        if cli.phases {
+            base.sync().ok();
+        }
+        let t2 = Instant::now();
+        model = optim.step(1e-4, model, grads);
+        base.sync().ok();
+        let t3 = Instant::now();
+        let secs = (t3 - t0).as_secs_f64();
+        let what = if step < cli.warmup { "warm-up" } else { "timed" };
+        println!(
+            "  step {step:>3} ({what}): {secs:.3} s (forward + loss {:.3}, backward {:.3}, update {:.3})",
+            (t1 - t0).as_secs_f64(),
+            (t2 - t1).as_secs_f64(),
+            (t3 - t2).as_secs_f64(),
+        );
+        if step >= cli.warmup {
+            times.push(secs);
+            phases.push([
+                (t1 - t0).as_secs_f64(),
+                (t2 - t1).as_secs_f64(),
+                (t3 - t2).as_secs_f64(),
+            ]);
+        }
+    }
+    summarise(cli, params, &base, None, times, phases)
+}
+
+fn summarise(
+    cli: &TrainStepCli,
+    params: usize,
+    base: &Device,
+    memory_chunk: Option<usize>,
+    mut times: Vec<f64>,
+    phases: Vec<[f64; 3]>,
+) -> Value {
+    let (b, n) = (cli.micro_batch, cli.seq);
+    let peak = peak_gib(base);
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
+    let tok_s = (b * n) as f64 / median;
+    let days = cli.budget_b * 1e9 / tok_s / 86_400.0;
+    println!(
+        "train-step: median {median:.3} s per step, {tok_s:.0} training tokens/s;          {:.1}B tokens in {days:.1} days (5B in {:.1} days); {} GiB reserved",
+        cli.budget_b,
+        5e9 / tok_s / 86_400.0,
+        peak.map_or("?".to_string(), |g| format!("{g:.2}")),
+    );
+    json!({
+        "model": cli.model,
+        "size": cli.size,
+        "params": params,
+        "seq": n,
+        "micro_batch": b,
+        "dtype": cli.dtype,
+        "checkpointing": cli.checkpointing,
+        "memory_chunk": memory_chunk,
+        "step_s_median": median,
+        "step_s": times,
+        "phases_s": phases,
+        "train_tok_s": tok_s,
+        "reserved_gib": peak,
+        "budget_b": cli.budget_b,
+        "days": days,
+    })
+}
+
+fn run_hybrid(cli: &TrainStepCli) -> Value {
     let dtype = match cli.dtype.as_str() {
         "f32" => FloatDType::F32,
         _ => FloatDType::BF16,
@@ -181,29 +316,5 @@ pub fn run(cli: &TrainStepCli) -> Value {
             ]);
         }
     }
-    times.sort_by(f64::total_cmp);
-    let median = times[times.len() / 2];
-    let tok_s = (b * n) as f64 / median;
-    let days = cli.budget_b * 1e9 / tok_s / 86_400.0;
-    println!(
-        "train-step: median {median:.3} s per step, {tok_s:.0} training tokens/s; \
-         {:.1}B tokens in {days:.1} days (5B in {:.1} days)",
-        cli.budget_b,
-        5e9 / tok_s / 86_400.0,
-    );
-    json!({
-        "size": cli.size,
-        "params": params,
-        "seq": n,
-        "micro_batch": b,
-        "dtype": cli.dtype,
-        "checkpointing": cli.checkpointing,
-        "memory_chunk": h.memory_chunk,
-        "step_s_median": median,
-        "step_s": times,
-        "phases_s": phases,
-        "train_tok_s": tok_s,
-        "budget_b": cli.budget_b,
-        "days": days,
-    })
+    summarise(cli, params, &base, Some(h.memory_chunk), times, phases)
 }
