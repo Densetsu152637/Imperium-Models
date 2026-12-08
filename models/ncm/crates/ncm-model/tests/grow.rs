@@ -4,7 +4,7 @@
 mod grow_common;
 
 use burn::tensor::Device;
-use grow_common::{batch, config, loss};
+use grow_common::{batch, codes, config, loss};
 use ncm_model::hybrid::HybridLm;
 use ncm_model::hybrid::grow::{GrowError, GrowOptions, grow_backbone};
 
@@ -24,10 +24,11 @@ fn before_after(
     device.seed(7);
     let old = HybridLm::new(&old_cfg, &device);
     let tokens = batch(&device, &old_cfg);
-    let before = loss(&old, &tokens);
+    let codes = codes(&old, &tokens);
+    let before = loss(&old, &tokens, &codes);
     let options = GrowOptions { noise, seed: 3 };
     let grown = grow_backbone(&old, &old_cfg, &new_cfg, &options, &device).expect("grows");
-    (before, loss(&grown, &tokens))
+    (before, loss(&grown, &tokens, &codes))
 }
 
 /// A whole multiple of the width and of the MLP: no new unit, the function is the original.
@@ -78,7 +79,8 @@ fn growth_is_deterministic_and_refuses_what_it_cannot_do() {
     let a = grow_backbone(&old, &old_cfg, &config(128, 256), &options, &device).expect("grows");
     let b = grow_backbone(&old, &old_cfg, &config(128, 256), &options, &device).expect("grows");
     let tokens = batch(&device, &old_cfg);
-    assert_eq!(loss(&a, &tokens), loss(&b, &tokens));
+    let codes = codes(&old, &tokens);
+    assert_eq!(loss(&a, &tokens, &codes), loss(&b, &tokens, &codes));
 
     let shrink = grow_backbone(&old, &old_cfg, &config(32, 128), &options, &device);
     assert!(matches!(shrink, Err(GrowError::Shrinks { what: "bb_dim", .. })));

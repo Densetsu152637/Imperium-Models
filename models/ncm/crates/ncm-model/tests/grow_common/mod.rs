@@ -29,15 +29,19 @@ pub fn batch(device: &Device, cfg: &NcmConfig) -> Tensor<2, Int> {
     Tensor::from_data(TensorData::new(data, [2, n]), device)
 }
 
-/// Code loss plus token loss of `model` on `tokens`, with the exact plan (no corruption, no
-/// known prefix, ẑ everywhere).
-pub fn loss(model: &HybridLm, tokens: &Tensor<2, Int>) -> f32 {
+/// The codes of `tokens` `[B * nb, Σℓ]` under `model`'s tokenizer.
+pub fn codes(model: &HybridLm, tokens: &Tensor<2, Int>) -> Tensor<2, Int> {
     let [b, n] = tokens.dims();
     let l = model.config().block;
-    let codes = model.tokenizer().encode(tokens.clone().reshape([b * n / l, l]));
+    model.tokenizer().encode(tokens.clone().reshape([b * n / l, l]))
+}
+
+/// Code loss plus token loss of `model` on `tokens` with the given block `codes`, with the
+/// exact plan (no corruption, no known prefix, z-hat everywhere).
+pub fn loss(model: &HybridLm, tokens: &Tensor<2, Int>, codes: &Tensor<2, Int>) -> f32 {
     let plan = TrainPlan::exact(codes.clone());
     let out = model.forward_train_targets(tokens.clone(), codes.clone(), &plan);
-    let loss = model.loss_targets(&out, tokens.clone(), codes, &plan);
+    let loss = model.loss_targets(&out, tokens.clone(), codes.clone(), &plan);
     let total = loss.code + loss.token;
     total.into_data().convert::<f32>().try_to_vec::<f32>().expect("f32 loss")[0]
 }
