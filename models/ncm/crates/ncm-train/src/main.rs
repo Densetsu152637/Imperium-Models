@@ -3,6 +3,7 @@
 //! ```text
 //! ncm-train run --config run.toml [--resume] [--mode NAME] [--stop-after-tokens N]
 //! ncm-train kinds
+//! ncm-train tokenizer-pilot --config pilot.toml [--seed N] [--out-dir DIR]
 //! ncm-train slices --config run.toml
 //! ```
 
@@ -44,6 +45,18 @@ enum Cmd {
         #[arg(long)]
         stop_after_tokens: Option<u64>,
     },
+    /// Step 7: train the block VQ-VAE, report reconstruction and codebook use per held-out
+    /// slice, and freeze it to `out_dir/tokenizer.safetensors`.
+    TokenizerPilot {
+        #[arg(long)]
+        config: PathBuf,
+        /// Seed, overriding the pilot file's.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Output directory, overriding the pilot file's.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
     /// List the kinds and their modes.
     Kinds,
     /// Print the held-out slices a run file defines (windows per slice).
@@ -69,6 +82,17 @@ fn real_main() -> ncm_train::Result<()> {
             for k in KINDS {
                 println!("{}: modes none, {}", k.name, (k.modes)().join(", "));
             }
+        }
+        Cmd::TokenizerPilot { config, seed, out_dir } => {
+            let mut cfg = ncm_train::tokpilot::PilotConfig::load(&config)?;
+            if let Some(seed) = seed {
+                cfg.seed = seed;
+            }
+            if let Some(dir) = out_dir {
+                cfg.out_dir = dir;
+            }
+            let summary = ncm_train::tokpilot::run(&cfg, &SystemClock::new())?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Cmd::Slices { config } => {
             let cfg = RunConfig::load(&config)?;
