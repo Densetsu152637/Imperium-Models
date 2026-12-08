@@ -372,7 +372,13 @@ impl BlockTokenizer {
     /// The codebooks replaced by `ema`'s (after [`Ema::update`]).
     pub fn with_codebooks(mut self, ema: &Ema) -> Self {
         for (k, book) in self.codebooks.iter_mut().enumerate() {
-            *book = Param::from_tensor(ema.codebook(k).detach());
+            // Keep the parameter's id: a fresh id each step (`Param::from_tensor`) makes the
+            // optimiser start a new state entry per step and keep the old ones, so VRAM grows
+            // with the step count.
+            let id = book.id;
+            let mut param = Param::from_tensor(ema.codebook(k).detach());
+            param.id = id;
+            *book = param;
         }
         self
     }
