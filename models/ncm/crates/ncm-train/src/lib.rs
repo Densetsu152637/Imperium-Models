@@ -14,6 +14,7 @@
 //!   host memory and read back to resume.
 //! - [`trainer`]: the loop (accumulation, AdamW, evaluation, checkpoints, JSONL metrics).
 //! - [`config`]: the run file.
+//! - [`tokpilot`]: the tokenizer pilot (step 7): train, report and freeze the block VQ-VAE.
 //!
 //! See `docs/training.md` in the crate's workspace for the layout and how a kind or a mode plugs
 //! in.
@@ -30,6 +31,7 @@ pub mod modes;
 pub mod registry;
 pub mod rng;
 pub mod schedule;
+pub mod tokpilot;
 pub mod trainer;
 
 pub use config::RunConfig;
