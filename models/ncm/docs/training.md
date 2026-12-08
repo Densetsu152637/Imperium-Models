@@ -204,7 +204,10 @@ the sequence number is the data cursor, so the cache must be built with the seed
 trains with) and writes `out_dir/teacher-cache.bin` (keep it under the run's output directory,
 not on the HDD). The teacher is the weight file's own config as a `TokenLm` on a non-autodiff
 device: no gradient state exists, and positions go through the log-softmax in chunks of 256, so
-only `[256, V]` log-probabilities are live. Per position it keeps `k` entries:
+only `[256, V]` log-probabilities are live. The teacher's output at position `t` is its
+distribution for token `t + 1`, while the student's token decoder at position `t` predicts token
+`t`, so the cache stores the teacher's position `t - 1` at student position `t`; position 0 has no
+teacher context and holds `k` zero-weight entries. Per position it keeps `k` entries:
 
 - `topk`: the `k` most probable tokens; `q` is their probability renormalised over the `k` (the
   tail mass is dropped, a biased but standard truncation);
@@ -230,7 +233,11 @@ sum_k q_k (ln q_k - ln p_k)`. The KL of `q` (zero outside the cached ids) agains
 distribution equals this sum exactly, so nothing is approximated on the student side; the test
 checks it against the dense log-softmax within 1e-5. A sequence outside the cache, or a window the
 cache was not scored on (another data seed), stops the run with a message, since the hooks return
-no errors. The metrics `step` lines carry `distill_weight` and `distill_k`. The mode holds no
+no errors; so does a cache whose header vocabulary differs from the model's (checked on the first
+micro-batch). The forward clamps the cached ids to the vocabulary on the device before the
+gather, so a damaged file cannot index out of range. With a block mask set (`select`), the KL
+averages over the selected positions only. For `sampled` entries the logged KL includes the
+draws' empirical entropy, a constant in the student that does not change the gradient. The metrics `step` lines carry `distill_weight` and `distill_k`. The mode holds no
 autodiff state between micro-batches (the weights `q` are plain data) and has no state to
 checkpoint: a resume reads the same records.
 
