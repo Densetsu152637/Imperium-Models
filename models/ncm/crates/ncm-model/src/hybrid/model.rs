@@ -208,13 +208,24 @@ pub struct TrainPlan {
     pub known: Vec<usize>,
     pub zero: Vec<bool>,
     pub cond_codes: Tensor<2, Int>,
+    /// Block-subset mask (row-major `[B][nb]`, `true` selects): the token decoder, its memory
+    /// attention and its head run on the selected blocks only, and the token loss counts only
+    /// their positions. None: every block. Used by [`HybridLm::forward_train_hooked`]
+    /// (the other forwards require None). The generator and its code loss are unaffected.
+    pub select: Option<Vec<bool>>,
 }
 
 impl TrainPlan {
     /// No known prefix, ẑ everywhere, no corruption.
     pub fn exact(codes: Tensor<2, Int>) -> Self {
         let n = codes.dims()[0];
-        Self { known: vec![0; n], zero: vec![false; n], cond_codes: codes }
+        Self { known: vec![0; n], zero: vec![false; n], cond_codes: codes, select: None }
+    }
+
+    /// This plan with the block-subset mask `select` (row-major `[B][nb]`).
+    pub fn with_select(mut self, select: Vec<bool>) -> Self {
+        self.select = Some(select);
+        self
     }
 
     /// The design's draws: a known prefix of 1..L-1 tokens for `known_share` of blocks, ẑ = 0
@@ -258,7 +269,7 @@ impl TrainPlan {
         let zero = (0..n).map(|_| uniform() < h.zero_share).collect();
         let values: Vec<i32> = values.into_iter().map(|v| v as i32).collect();
         let cond_codes = Tensor::from_data(TensorData::new(values, [n, per]), &device);
-        Self { known, zero, cond_codes }
+        Self { known, zero, cond_codes, select: None }
     }
 }
 
@@ -275,6 +286,41 @@ pub struct TrainTargets {
 enum DecoderOut {
     Full(Tensor<3>),
     Targets(Tensor<2>),
+    Hooked(HookedTokens),
+}
+
+/// Hooks of [`HybridLm::forward_train_hooked`].
+#[derive(Default)]
+pub struct TrainHooks<'a> {
+    /// Applied to the local encoder's input, the token embeddings `[B, N, d]`, giving the
+    /// same shape (for example averaging each group of K consecutive embeddings). Only the
+    /// encoder sees it: the token decoder's inputs are untouched.
+    pub input_transform: Option<&'a dyn Fn(Tensor<3>) -> Tensor<3>>,
+    /// Token ids `[B, N, K]`: also return the token decoder's final log-probabilities (the copy
+    /// mixture, as in the loss) at these ids, per position.
+    pub sparse_ids: Option<Tensor<3, Int>>,
+    /// Also return the decoder's final normed hidden state `[B, N, d]`, for the vocabulary
+    /// logits ([`HybridLm::vocab_logits_chunk`], [`HybridLm::vocab_sparse_logp`]).
+    pub hidden: bool,
+}
+
+/// What [`HybridLm::forward_train_hooked`] returns. With a block-subset mask
+/// ([`TrainPlan::select`]) every `[B, N, ..]` output is zero at unselected blocks.
+pub struct TrainHooked {
+    /// Per level, the generator's code logits `[B * nb, ℓ_k, n]` (empty in block-AR mode).
+    pub code_logits: Vec<Tensor<3>>,
+    /// The token decoder's log-probability of each true token `[B, N]`.
+    pub token_target_logp: Tensor<2>,
+    /// The decoder's log-probabilities at `sparse_ids` `[B, N, K]`.
+    pub sparse_logp: Option<Tensor<3>>,
+    /// The decoder's final normed hidden state `[B, N, d]`.
+    pub hidden: Option<Tensor<3>>,
+}
+
+struct HookedTokens {
+    target_logp: Tensor<2>,
+    sparse: Option<Tensor<3>>,
+    hidden: Option<Tensor<3>>,
 }
 
 pub struct TrainOut {
@@ -767,7 +813,8 @@ impl HybridLm {
         codes: Tensor<2, Int>,
         plan: &TrainPlan,
     ) -> TrainOut {
-        let (code_logits, token, memory) = self.forward_inner(tokens, codes, plan, true);
+        let (code_logits, token, memory) =
+            self.forward_inner(tokens, codes, plan, &TrainHooks::default(), true);
         let DecoderOut::Full(token_logp) = token else { unreachable!("asked for the full output") };
         TrainOut { code_logits, token_logp, memory }
     }
@@ -781,11 +828,41 @@ impl HybridLm {
         codes: Tensor<2, Int>,
         plan: &TrainPlan,
     ) -> TrainTargets {
-        let (code_logits, token, _) = self.forward_inner(tokens, codes, plan, false);
+        assert!(plan.select.is_none(), "a block mask needs forward_train_hooked");
+        let (code_logits, token, _) =
+            self.forward_inner(tokens, codes, plan, &TrainHooks::default(), false);
         let DecoderOut::Targets(token_target_logp) = token else {
             unreachable!("asked for the targets")
         };
         TrainTargets { code_logits, token_target_logp }
+    }
+
+    /// [`Self::forward_train_targets`] with the experiment hooks: an input transform on the
+    /// local encoder's input, the block-subset mask of `plan` ([`TrainPlan::select`]), and
+    /// optionally the decoder's hidden state and log-probabilities at given token ids
+    /// ([`TrainHooks`]). With no hooks and no mask the values equal `forward_train_targets`'.
+    /// In block-AR mode ([`HybridConfig::block_ar`]) the generator is skipped.
+    pub fn forward_train_hooked(
+        &self,
+        tokens: Tensor<2, Int>,
+        codes: Tensor<2, Int>,
+        plan: &TrainPlan,
+        hooks: &TrainHooks,
+    ) -> TrainHooked {
+        let (code_logits, token, _) = self.forward_inner(tokens, codes, plan, hooks, false);
+        let t = match token {
+            DecoderOut::Hooked(t) => t,
+            DecoderOut::Targets(target_logp) => {
+                HookedTokens { target_logp, sparse: None, hidden: None }
+            }
+            DecoderOut::Full(_) => unreachable!("asked for the hooked output"),
+        };
+        TrainHooked {
+            code_logits,
+            token_target_logp: t.target_logp,
+            sparse_logp: t.sparse,
+            hidden: t.hidden,
+        }
     }
 
     fn forward_inner(
@@ -793,6 +870,7 @@ impl HybridLm {
         tokens: Tensor<2, Int>,
         codes: Tensor<2, Int>,
         plan: &TrainPlan,
+        hooks: &TrainHooks,
         full: bool,
     ) -> (Vec<Tensor<3>>, DecoderOut, Memory) {
         let [b, n] = tokens.dims();
@@ -803,7 +881,8 @@ impl HybridLm {
         let device = tokens.device();
 
         // Encoder, pooling, backbone; block b is conditioned on the backbone after block b - 1.
-        let (states, pooled, cond) = self.encode_blocks(tokens.clone(), b, nb);
+        let (states, pooled, cond) =
+            self.encode_blocks(tokens.clone(), b, nb, hooks.input_transform);
 
         // Memories: built on the device, batched over the blocks (no host round trip).
         let seq_next = shifted_tokens(tokens.clone());
@@ -815,8 +894,10 @@ impl HybridLm {
             m.chunk_blocks = self.h.memory_chunk;
             m
         };
-        let (gen_memory, dec_memory) = (build(true), build(false));
-        self.forward_tail(tokens, plan, gen_memory, dec_memory, full)
+        // Block-AR mode has no generator, so no generator memory.
+        let gen_memory = (!self.h.block_ar).then(|| build(true));
+        let dec_memory = build(false);
+        self.forward_tail(tokens, plan, gen_memory, dec_memory, hooks, full)
     }
 
     /// Encoder states `[B, N, d]`, backbone inputs `[B, nb, bb]` and the blocks' conditions
@@ -826,8 +907,14 @@ impl HybridLm {
         tokens: Tensor<2, Int>,
         b: usize,
         nb: usize,
+        transform: Option<&dyn Fn(Tensor<3>) -> Tensor<3>>,
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
-        let states = self.encoder.forward(self.emb.forward(tokens), None);
+        let input = self.emb.forward(tokens);
+        let input = match transform {
+            Some(f) => f(input),
+            None => input,
+        };
+        let states = self.encoder.forward(input, None);
         let pooled = self.pool_blocks(states.clone());
         let h = self.backbone.forward(pooled.clone(), None);
         let cond = if nb > 1 {
@@ -979,12 +1066,15 @@ impl HybridLm {
     }
 
     /// The generator and token decoder over the memories (the rest of the training forward).
+    /// `gen_memory` is None in block-AR mode: no generator, ẑ = 0 on every block, and the
+    /// returned memory is the token decoder's.
     fn forward_tail(
         &self,
         tokens: Tensor<2, Int>,
         plan: &TrainPlan,
-        gen_memory: Memory,
+        gen_memory: Option<Memory>,
         dec_memory: Memory,
+        hooks: &TrainHooks,
         full: bool,
     ) -> (Vec<Tensor<3>>, DecoderOut, Memory) {
         let [b, n] = tokens.dims();
@@ -996,65 +1086,212 @@ impl HybridLm {
 
         // Generator: all levels in one pass, block-diagonal between levels.
         let depth = self.h.depth();
-        let mut contributions = Vec::with_capacity(depth);
-        for k in 0..depth {
-            let at = self.h.level_offset(k);
-            let level_codes = plan.cond_codes.clone().narrow(1, at, self.h.levels[k]);
-            contributions.push(self.tokenizer.contribution(k, level_codes));
-        }
-        let mut inputs = Vec::with_capacity(depth);
+        let mut code_logits = Vec::new();
         let mut zsum: Option<Tensor<3>> = None;
-        for (k, c) in contributions.iter().enumerate() {
-            let x = self.level_input(k, zsum.clone());
-            let [_, q, _] = x.dims();
-            inputs.push(x.expand([rows, q, d]));
-            zsum = Some(match zsum {
-                Some(z) => z + c.clone(),
-                None => c.clone(),
-            });
+        if let Some(gen_memory) = &gen_memory {
+            let mut contributions = Vec::with_capacity(depth);
+            for k in 0..depth {
+                let at = self.h.level_offset(k);
+                let level_codes = plan.cond_codes.clone().narrow(1, at, self.h.levels[k]);
+                contributions.push(self.tokenizer.contribution(k, level_codes));
+            }
+            let mut inputs = Vec::with_capacity(depth);
+            for (k, c) in contributions.iter().enumerate() {
+                let x = self.level_input(k, zsum.clone());
+                let [_, q, _] = x.dims();
+                inputs.push(x.expand([rows, q, d]));
+                zsum = Some(match zsum {
+                    Some(z) => z + c.clone(),
+                    None => c.clone(),
+                });
+            }
+            let gx = Tensor::cat(inputs, 1);
+            let q = gx.dims()[1];
+            let gx = gx.reshape([b, nb, q, d]);
+            let self_rope =
+                Rope::at(&self.level_positions(), self.head_dim, self.rope_base, &device);
+            let q_pos: Vec<usize> =
+                (0..nb).flat_map(|blk| std::iter::repeat_n(blk * l, q)).collect();
+            let shape = PassShape {
+                self_rope: &self_rope,
+                self_mask: Some(self.level_mask(&device)),
+                q_pos: &q_pos,
+                rope_base: self.rope_base,
+            };
+            let kvs = self.generator_kv(gen_memory);
+            let out =
+                self.run_generator(gx, &shape, &kvs, gen_memory).reshape([rows, q, self.h.latent]);
+            code_logits = (0..depth)
+                .map(|k| {
+                    let z = out.clone().narrow(1, self.h.level_offset(k), self.h.levels[k]);
+                    self.tokenizer.code_logits(k, z)
+                })
+                .collect();
         }
-        let gx = Tensor::cat(inputs, 1);
-        let q = gx.dims()[1];
-        let gx = gx.reshape([b, nb, q, d]);
-        let self_rope = Rope::at(&self.level_positions(), self.head_dim, self.rope_base, &device);
-        let q_pos: Vec<usize> = (0..nb).flat_map(|blk| std::iter::repeat_n(blk * l, q)).collect();
-        let shape = PassShape {
-            self_rope: &self_rope,
-            self_mask: Some(self.level_mask(&device)),
-            q_pos: &q_pos,
-            rope_base: self.rope_base,
-        };
-        let kvs = self.generator_kv(&gen_memory);
-        let out =
-            self.run_generator(gx, &shape, &kvs, &gen_memory).reshape([rows, q, self.h.latent]);
-        let code_logits = (0..depth)
-            .map(|k| {
-                let z = out.clone().narrow(1, self.h.level_offset(k), self.h.levels[k]);
-                self.tokenizer.code_logits(k, z)
-            })
-            .collect();
 
         // Token decoder on the corrupted reconstruction (or none).
-        let zmask: Vec<f32> = plan.zero.iter().map(|&z| if z { 0.0 } else { 1.0 }).collect();
-        let zmask = Tensor::<1>::from_data(TensorData::new(zmask, [rows]), &device);
-        let zhat = zsum.expect("at least one level");
+        let zhat = zsum.map(|zhat| {
+            let zmask: Vec<f32> = plan.zero.iter().map(|&z| if z { 0.0 } else { 1.0 }).collect();
+            (zhat, Tensor::<1>::from_data(TensorData::new(zmask, [rows]), &device))
+        });
         let tokens_all = tokens.clone();
-        let x = self.decoder_input(tokens.reshape([rows, l]), Some((zhat, zmask)), b);
+        let x = self.decoder_input(tokens.reshape([rows, l]), zhat, b);
+        let token =
+            if full || (plan.select.is_none() && !hooks.hidden && hooks.sparse_ids.is_none()) {
+                let (dec_rope, causal) = self.decoder_self(&device);
+                let q_pos: Vec<usize> = (0..n).collect();
+                let shape = PassShape {
+                    self_rope: &dec_rope,
+                    self_mask: Some(causal),
+                    q_pos: &q_pos,
+                    rope_base: self.rope_base,
+                };
+                let kvs = self.decoder_kv(&dec_memory);
+                if full {
+                    assert!(plan.select.is_none(), "the full forward has no block mask");
+                    DecoderOut::Full(self.run_decoder(x, &shape, &kvs, &dec_memory))
+                } else {
+                    DecoderOut::Targets(self.run_decoder_targets(
+                        x,
+                        &shape,
+                        &kvs,
+                        &dec_memory,
+                        tokens_all,
+                    ))
+                }
+            } else {
+                DecoderOut::Hooked(self.decode_selected(x, &tokens_all, &dec_memory, plan, hooks))
+            };
+        (code_logits, token, gen_memory.unwrap_or(dec_memory))
+    }
+
+    /// The token decoder on the blocks `plan.select` picks (all when None) only, with the
+    /// outputs `hooks` asks for, zero at the other blocks. Rows with the same selection run
+    /// together; each group's memory is the batch rows' and selected blocks' part of
+    /// `dec_memory`, so a block's values do not depend on which others are selected.
+    fn decode_selected(
+        &self,
+        x: Tensor<4>,
+        tokens: &Tensor<2, Int>,
+        dec_memory: &Memory,
+        plan: &TrainPlan,
+        hooks: &TrainHooks,
+    ) -> HookedTokens {
+        let [b, n] = tokens.dims();
+        let l = self.h.block;
+        let nb = n / l;
+        let d = self.local_dim;
+        let device = tokens.device();
+        let selected = |row: usize| -> Vec<usize> {
+            (0..nb).filter(|&k| plan.select.as_ref().is_none_or(|s| s[row * nb + k])).collect()
+        };
+        let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+        for row in 0..b {
+            let blocks = selected(row);
+            if blocks.is_empty() {
+                continue;
+            }
+            match groups.iter_mut().find(|g| g.0 == blocks) {
+                Some(g) => g.1.push(row),
+                None => groups.push((blocks, vec![row])),
+            }
+        }
+        let index = |v: &[usize]| {
+            let v: Vec<i64> = v.iter().map(|&i| i as i64).collect();
+            let len = v.len();
+            Tensor::<1, Int>::from_data(TensorData::new(v, [len]), &device)
+        };
+        let want_hidden = hooks.hidden;
+        let k_ids = hooks.sparse_ids.as_ref().map(|ids| ids.dims()[2]);
         let (dec_rope, causal) = self.decoder_self(&device);
-        let q_pos: Vec<usize> = (0..n).collect();
-        let shape = PassShape {
-            self_rope: &dec_rope,
-            self_mask: Some(causal),
-            q_pos: &q_pos,
-            rope_base: self.rope_base,
+        let (mut logps, mut hiddens, mut sparses) = (Vec::new(), Vec::new(), Vec::new());
+        for (blocks, rows) in &groups {
+            let (rows_idx, blocks_idx) = (index(rows), index(blocks));
+            let (g, m) = (rows.len(), blocks.len());
+            let xg = x.clone().select(0, rows_idx.clone()).select(1, blocks_idx.clone());
+            let mut mem = dec_memory.select(rows_idx.clone(), blocks, blocks_idx.clone());
+            mem.chunk_blocks = self.h.memory_chunk;
+            let q_pos: Vec<usize> = blocks.iter().flat_map(|&blk| blk * l..(blk + 1) * l).collect();
+            let shape = PassShape {
+                self_rope: &dec_rope,
+                self_mask: Some(causal.clone()),
+                q_pos: &q_pos,
+                rope_base: self.rope_base,
+            };
+            let kvs = self.decoder_kv(&mem);
+            let mut xg = xg;
+            for (blk, kv) in self.dec_blocks.iter().zip(&kvs) {
+                xg = blk.forward(xg, &shape, kv, &mem);
+            }
+            let h = crate::fused::rms_norm(&self.dec_norm, xg).reshape([g, m * l, d]);
+            let logits = crate::fused::linear_transposed(self.emb.weight.val(), h.clone());
+            let blockwise = |t: Tensor<3, Int>| -> Tensor<3, Int> {
+                let c = t.dims()[2];
+                t.reshape([b, nb, l * c])
+                    .select(0, rows_idx.clone())
+                    .select(1, blocks_idx.clone())
+                    .reshape([g, m * l, c])
+            };
+            let targets = blockwise(tokens.clone().unsqueeze_dim::<3>(2)).reshape([g, m * l]);
+            let logp = self.copy.target_logp(h.clone(), logits.clone(), &mem, targets);
+            logps.push((rows.clone(), blocks.clone(), logp.unsqueeze_dim::<3>(2)));
+            if let (Some(ids), Some(k)) = (&hooks.sparse_ids, k_ids) {
+                let ids = blockwise(ids.clone());
+                let cols: Vec<Tensor<3>> = (0..k)
+                    .map(|c| {
+                        let col = ids.clone().narrow(2, c, 1).reshape([g, m * l]);
+                        self.copy
+                            .target_logp(h.clone(), logits.clone(), &mem, col)
+                            .unsqueeze_dim::<3>(2)
+                    })
+                    .collect();
+                sparses.push((rows.clone(), blocks.clone(), Tensor::cat(cols, 2)));
+            }
+            if want_hidden {
+                hiddens.push((rows.clone(), blocks.clone(), h));
+            }
+        }
+        let place = |pieces: &[(Vec<usize>, Vec<usize>, Tensor<3>)], c: usize| {
+            place_blocks(pieces, b, nb, l, c, &device)
         };
-        let kvs = self.decoder_kv(&dec_memory);
-        let token = if full {
-            DecoderOut::Full(self.run_decoder(x, &shape, &kvs, &dec_memory))
-        } else {
-            DecoderOut::Targets(self.run_decoder_targets(x, &shape, &kvs, &dec_memory, tokens_all))
-        };
-        (code_logits, token, gen_memory)
+        HookedTokens {
+            target_logp: place(&logps, 1).reshape([b, n]),
+            sparse: k_ids.map(|k| place(&sparses, k)),
+            hidden: want_hidden.then(|| place(&hiddens, d)),
+        }
+    }
+
+    /// Vocabulary-head logits `[B, len, V]` of the decoder's hidden states at positions
+    /// `start..start + len` of `hidden` `[B, N, d]` ([`TrainHooked::hidden`]): the training
+    /// forward's logits, one chunk at a time (before the copy mixture).
+    pub fn vocab_logits_chunk(&self, hidden: &Tensor<3>, start: usize, len: usize) -> Tensor<3> {
+        crate::fused::linear_transposed(self.emb.weight.val(), hidden.clone().narrow(1, start, len))
+    }
+
+    /// The vocabulary-head log-probabilities `[B, N, K]` at token ids `ids` `[B, N, K]` and the
+    /// normalisers `logsumexp(logits)` `[B, N]`, of `hidden` `[B, N, d]`: positions in chunks
+    /// of `positions` (so only `[B, positions, V]` logits live at once), the logsumexp over
+    /// the vocabulary in chunks of `vocab` ([`chunked_logsumexp`]). Equals the dense
+    /// log-softmax gathered at `ids`.
+    pub fn vocab_sparse_logp(
+        &self,
+        hidden: &Tensor<3>,
+        ids: &Tensor<3, Int>,
+        positions: usize,
+        vocab: usize,
+    ) -> (Tensor<3>, Tensor<2>) {
+        let [b, n, _] = hidden.dims();
+        let positions = positions.clamp(1, n);
+        let (mut logps, mut norms) = (Vec::new(), Vec::new());
+        for start in (0..n).step_by(positions) {
+            let len = positions.min(n - start);
+            let logits = self.vocab_logits_chunk(hidden, start, len);
+            let lse = chunked_logsumexp(logits.clone(), vocab);
+            let picked = logits.gather(2, ids.clone().narrow(1, start, len));
+            logps.push(picked - lse.clone().reshape([b, len, 1]));
+            norms.push(lse);
+        }
+        (Tensor::cat(logps, 1), Tensor::cat(norms, 1))
     }
 
     /// The training losses of [`Self::forward_train`]'s outputs: the code loss (true codes
@@ -1076,6 +1313,18 @@ impl HybridLm {
     pub fn loss_targets(
         &self,
         out: &TrainTargets,
+        tokens: Tensor<2, Int>,
+        codes: Tensor<2, Int>,
+        plan: &TrainPlan,
+    ) -> HybridLoss {
+        self.losses(&out.code_logits, out.token_target_logp.clone(), tokens, codes, plan)
+    }
+
+    /// [`Self::loss`] of [`Self::forward_train_hooked`]'s outputs: the token loss averages over
+    /// the selected blocks' supervised positions ([`TrainPlan::select`]).
+    pub fn loss_hooked(
+        &self,
+        out: &TrainHooked,
         tokens: Tensor<2, Int>,
         codes: Tensor<2, Int>,
         plan: &TrainPlan,
@@ -1111,19 +1360,82 @@ impl HybridLm {
             });
             per_level.push(ce);
         }
-        let code = weighted.expect("at least one level") / total;
+        let code = match weighted {
+            Some(w) => w / total,
+            None => Tensor::<1>::zeros([1], &device),
+        };
         let nll = token_logp.neg();
         let nb = n / l;
         let mask: Vec<f32> = (0..b * n)
             .map(|i| {
                 let (row, t) = (i / n, i % n);
-                if t % l >= plan.known[row * nb + t / l] { 1.0 } else { 0.0 }
+                let picked = plan.select.as_ref().is_none_or(|s| s[row * nb + t / l]);
+                if picked && t % l >= plan.known[row * nb + t / l] { 1.0 } else { 0.0 }
             })
             .collect();
         let mask = Tensor::<2>::from_data(TensorData::new(mask, [b, n]), &device);
-        let token = (nll * mask.clone()).sum() / mask.sum();
+        let token = (nll * mask.clone()).sum() / mask.sum().clamp_min(1.0);
         HybridLoss { code, token, per_level }
     }
+}
+
+/// `logsumexp` over the last dimension of `logits` `[B, N, V]` `[B, N]`, with the exponentials
+/// taken over chunks of `chunk` vocabulary entries (the maximum, detached, is shared) so only
+/// `[B, N, chunk]` temporaries exist beyond the logits.
+pub fn chunked_logsumexp(logits: Tensor<3>, chunk: usize) -> Tensor<2> {
+    let [b, n, v] = logits.dims();
+    let chunk = chunk.clamp(1, v);
+    let top = logits.clone().max_dim(2).detach();
+    let mut sum: Option<Tensor<3>> = None;
+    for start in (0..v).step_by(chunk) {
+        let len = chunk.min(v - start);
+        let part = (logits.clone().narrow(2, start, len) - top.clone()).exp().sum_dim(2);
+        sum = Some(match sum {
+            Some(s) => s + part,
+            None => part,
+        });
+    }
+    (sum.expect("a non-empty vocabulary").log() + top).reshape([b, n])
+}
+
+/// Per-group block outputs `(rows, blocks, [g, m * L, c])` laid out as `[B, nb * L, c]`, zero
+/// where a row's block is not in its group.
+fn place_blocks(
+    pieces: &[(Vec<usize>, Vec<usize>, Tensor<3>)],
+    b: usize,
+    nb: usize,
+    l: usize,
+    c: usize,
+    device: &Device,
+) -> Tensor<3> {
+    let zeros = |blocks: usize| Tensor::<3>::zeros([1, blocks * l, c], device);
+    let rows = (0..b)
+        .map(|row| {
+            let found = pieces.iter().find_map(|(rows, blocks, t)| {
+                rows.iter().position(|&r| r == row).map(|i| (blocks, t.clone().narrow(0, i, 1)))
+            });
+            let Some((blocks, t)) = found else { return zeros(nb) };
+            let (mut parts, mut next, mut at) = (Vec::new(), 0, 0);
+            while at < blocks.len() {
+                let start = blocks[at];
+                let mut run = 1;
+                while at + run < blocks.len() && blocks[at + run] == start + run {
+                    run += 1;
+                }
+                if start > next {
+                    parts.push(zeros(start - next));
+                }
+                parts.push(t.clone().narrow(1, at * l, run * l));
+                next = start + run;
+                at += run;
+            }
+            if next < nb {
+                parts.push(zeros(nb - next));
+            }
+            Tensor::cat(parts, 1)
+        })
+        .collect();
+    Tensor::cat(rows, 0)
 }
 
 /// The tokens of the `picked` blocks of `seq` (L each) and the token following each.
@@ -1474,7 +1786,7 @@ mod tests {
         let plan = plan_for(&m, codes.clone());
         assert!(plan.known.iter().any(|&k| k > 0), "some known prefixes");
 
-        let (states, pooled, cond) = m.encode_blocks(tokens.clone(), b, nb);
+        let (states, pooled, cond) = m.encode_blocks(tokens.clone(), b, nb, None);
         let seq_next = shifted_tokens(tokens.clone());
         let entries =
             m.batched_entries(&tokens, &seq_next, &states, pooled.clone(), cond.clone(), &plan);
@@ -1495,10 +1807,16 @@ mod tests {
         }
 
         // The whole loss.
-        let (states, pooled, cond) = m.encode_blocks(tokens.clone(), b, nb);
+        let (states, pooled, cond) = m.encode_blocks(tokens.clone(), b, nb, None);
         let (host_gen, host_dec) = memories_host(&m, &tokens, &states, pooled, cond, &plan);
-        let (code_logits, token, _) =
-            m.forward_tail(tokens.clone(), &plan, host_gen, host_dec, false);
+        let (code_logits, token, _) = m.forward_tail(
+            tokens.clone(),
+            &plan,
+            Some(host_gen),
+            host_dec,
+            &TrainHooks::default(),
+            false,
+        );
         let DecoderOut::Targets(logp) = token else { unreachable!() };
         let loss = m.losses(&code_logits, logp, tokens.clone(), codes.clone(), &plan);
         let host: f32 = (loss.code + loss.token).into_scalar();
