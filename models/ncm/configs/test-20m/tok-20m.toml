@@ -1,0 +1,29 @@
+# Local test step 8: the token baseline at about 20M parameters, v2 attention (the new design).
+model = "tok"
+attention = "v2"
+vocab_size = 32000
+d_model = 256
+n_layers = 10
+ff_dim = 1024
+rope_base_full = 1000000.0
+rope_scale_full = 1.0
+norm_eps = 1e-6
+
+[v2]
+dn_head_dim = 64     # 4 DeltaNet heads
+dn_conv = 4
+dn_chunk = 64
+ret_heads = 4
+ret_nope_dim = 64
+ret_rope_dim = 32
+ret_v_dim = 64
+ret_latent = 128
+idx_heads = 2
+idx_dim = 64
+ret_block = 64
+ret_topk = 8
+ret_local = 512
+ret_dense = false
+idx_8bit = true
+ret_yarn_factor = 1.0
+ret_yarn_original = 4096

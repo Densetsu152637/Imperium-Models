@@ -58,6 +58,43 @@ let code = held.slice("code").unwrap();            // Slice { name, windows: Vec
 let rows: Vec<Vec<u16>> = corpus.read_windows(&code.windows)?;   // each seq + 1 tokens
 ```
 
+## Kinds
+
+| Kind | Model | Loss | Arch |
+| ---- | ----- | ---- | ---- |
+| `tok` | `TokenLm` | next-token cross-entropy | `model = "tok"` |
+| `fallback` | `NcmLm` (k = 4) | cross-entropy over input tokens `k..seq` | `model = "ncm"`, no `[hybrid]` |
+| `hybrid` | `HybridTrain` (`HybridLm` + codebook EMA state) | code loss + token loss | `model = "ncm"` with `[hybrid]` |
+
+`hybrid` trains jointly over a frozen block tokenizer: `[kind_params] tokenizer_weights =
+"pilot.safetensors"` loads the step 7 pilot (a `BlockTokenizer` saved with
+`weights::save_weights`); without it the random tokenizer stays, frozen. The EMA counts and sums
+of the codebooks are frozen module parameters, so checkpoints carry them; nothing updates them
+while the tokenizer is frozen. The training draws (known prefixes, zero-z blocks, code
+corruption) come from a generator seeded by the micro-batch's first sequence number, so a
+resumed run draws what the uninterrupted one would.
+
+20M configs: `configs/test-20m/` (`tok-20m`, `fallback-20m`, `hybrid-20m`, and the two 8h
+splits `hybrid-20m-wide-backbone`, `hybrid-20m-wide-decoder`). Decision (owner, 2026-12-09):
+the 20M budget counts parameters trained. For the hybrid that is everything but the frozen
+tokenizer (about 20.7M); the inference total, which adds the tokenizer's codebooks, phi and
+decoder, is about 30.8M. `kinds::hybrid::param_counts` returns both.
+
+## Precision
+
+`dtype = "bf16"` with `master_weights = true` (default): parameters and AdamW moments are f32,
+the forward and backward passes run on a bf16 copy, gradients are cast to f32 (and accumulated
+there), and the copy is refreshed from the master weights after each step (`src/precision.rs`).
+Checkpoints hold the f32 master weights and moments. `master_weights = false` trains the bf16
+parameters directly (the N1a behaviour). Burn rebuilds a loaded optimiser state in the device's
+default dtype, so `MasterAdamW` casts the moments back to f32 on the first step after a resume
+(they pass through bf16 once). The loss is a bf16 number, so training-time evaluation scores
+windows in batches of `log.eval_batch` (default 1) and the hybrid sums its two losses in f32.
+
+Pending: the hybrid-joint resume check (within 1e-3 relative, `kinds_cuda`) has not passed yet;
+GPU runs are paused. The first run measured 2.8e-3, one bf16 step of the loss; the eval batching
+above is the fix and is untested on the GPU.
+
 ## Adding a kind (N1b)
 
 Implement `TrainKind` (`type Model: Module`, `type Out`, `build`, `vocab_size`, `forward`,

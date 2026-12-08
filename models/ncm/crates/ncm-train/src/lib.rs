@@ -31,6 +31,7 @@ pub mod kinds;
 pub mod metrics;
 pub mod mode;
 pub mod modes;
+pub mod precision;
 pub mod registry;
 pub mod rng;
 pub mod schedule;
