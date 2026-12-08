@@ -42,5 +42,6 @@ impl TrainKind for TokKind {
 
     fn register_modes(reg: &mut ModeRegistry<Self>) {
         register_common(reg);
+        crate::modes::register_tok(reg);
     }
 }

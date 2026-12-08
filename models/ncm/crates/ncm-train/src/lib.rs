@@ -8,7 +8,8 @@
 //!   functions of progress.
 //! - [`kind`], [`kinds`]: what a run trains (`tok` here; the hybrid and fallback kinds are
 //!   next). [`registry`] maps names to kinds.
-//! - [`mode`]: the [`mode::TrainMode`] hooks arms use to change a step, and the mode registry.
+//! - [`mode`], [`modes`]: the [`mode::TrainMode`] hooks arms use to change a step, the mode
+//!   registry, and the arms' modes.
 //! - [`checkpoint`]: weights, optimiser, schedule position, data cursor and RNG, written from
 //!   host memory and read back to resume.
 //! - [`trainer`]: the loop (accumulation, AdamW, evaluation, checkpoints, JSONL metrics).
@@ -25,6 +26,7 @@ pub mod kind;
 pub mod kinds;
 pub mod metrics;
 pub mod mode;
+pub mod modes;
 pub mod registry;
 pub mod rng;
 pub mod schedule;
