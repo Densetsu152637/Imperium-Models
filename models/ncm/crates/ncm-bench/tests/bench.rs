@@ -294,6 +294,22 @@ fn predict_histogram_mode_reproduces_the_geometric_result() {
     assert!((at(20) / a - 1.0).abs() < 1e-9);
     let (_, never) = sweep.last().unwrap();
     assert!(sweep.iter().any(|(_, r)| (r / never - 1.0).abs() > 1e-6), "the threshold matters");
+    // The sweep reports its data support: a geometric histogram has second-pass data at every
+    // eligible position; one without second passes prices every eligible position as fill.
+    let detail = ncm_bench::predict::redecode_sweep_detail(&costs, &cli, 2.0, 2048, &hist);
+    assert!(detail.iter().all(|p| p.fill_rows == 0));
+    let at8 = detail.iter().find(|p| p.min == Some(8)).unwrap();
+    assert_eq!(at8.eligible_rows, l - 8);
+    assert!(at8.second_samples > 0.0);
+    let none_detail = ncm_bench::predict::redecode_sweep_detail(
+        &costs,
+        &cli,
+        2.0,
+        2048,
+        &Histograms { second: None, ..hist.clone() },
+    );
+    assert!(none_detail.iter().all(|p| p.fill_rows == p.eligible_rows && p.second_samples == 0.0));
+    assert_eq!(none_detail.last().unwrap().eligible_rows, 0, "never re-decodes nowhere");
     // Without second-pass data every rejection is filled autoregressively.
     let first_only = Histograms { second: None, ..hist.clone() };
     let fo = hybrid_rate_hist(&costs, &cli, 2.0, 2048, &first_only, 20);

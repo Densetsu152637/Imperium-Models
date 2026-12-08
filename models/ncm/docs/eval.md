@@ -38,7 +38,9 @@ blocks accepted whole, the re-decode share, and the histograms:
 
 `DecodeConfig.redecode_min` is 8, the sweep's lowest threshold: a second pass is observed
 whenever any threshold of 8 or more would have run it. `Cell::histogram_json()` writes the file
-`ncm-bench predict --histogram` reads.
+`ncm-bench predict --histogram` reads. **Sweep input must come from `generated` or
+`generated_free` cells:** in a `teacher` cell the re-decode's codes are rewritten to the true
+block's, so its second pass repeats the first; its `histogram_json()` therefore omits `second`.
 
 ## Histogram mode of `ncm-bench predict`
 
@@ -50,7 +52,10 @@ adds rows priced on the measured histograms beside the geometric `p` rows: the s
 expectation with empirical probabilities, so a geometric histogram reproduces the geometric
 result (`cargo test -p ncm-bench predict`). `--sweep` prices every re-decode threshold from 8 to
 `L - 1` and "never" (adopt the best if it beats the current 20 by more than 2%). A first-rejection
-position with no second-pass data is priced as an autoregressive fill. N6's accepted-draft
+position with no second-pass data is priced as an autoregressive fill, and each sweep row prints
+how many first-rejection positions the threshold re-decodes, how many of those are priced as
+fill, and the second-pass sample size behind it (JSON: `eligible_rows`, `fill_rows`,
+`second_samples`): a threshold resting mostly on fill rows or a small sample is not evidence. N6's accepted-draft
 histogram per round uses the same file (a `first` histogram without `second`).
 
 ## Tests

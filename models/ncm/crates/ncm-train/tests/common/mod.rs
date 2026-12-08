@@ -32,6 +32,10 @@ pub fn check_cells(report: &DecodeReport, cfg: &DecodeConfig, windows: usize, l:
         let j = c.histogram_json();
         assert_eq!(j["block"], l);
         assert_eq!(j["first"].as_array().unwrap().len(), l + 1);
-        assert_eq!(j["second"].as_array().unwrap().len(), l);
+        if c.zsource == ncm_train::eval::decode::ZSource::Teacher {
+            assert!(j.get("second").is_none(), "{key}: a teacher cell prices no second pass");
+        } else {
+            assert_eq!(j["second"].as_array().unwrap().len(), l);
+        }
     }
 }

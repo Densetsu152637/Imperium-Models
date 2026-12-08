@@ -25,7 +25,12 @@
 //! geometric one with those empirical probabilities, so a geometric histogram reproduces the
 //! geometric result. `--sweep` prices every re-decode threshold from 8 to the block length minus
 //! one, and "never", on the measured histogram. A position with no second-pass data is priced as
-//! an autoregressive fill (the re-decode is not paid for).
+//! an autoregressive fill (the re-decode is not paid for). Beside each sweep row `predict`
+//! prints how many first-rejection positions the threshold re-decodes, how many of those rest
+//! on no second-pass data (priced as fill), and the second-pass sample size
+//! ([`SweepPoint`]); a threshold whose positions are mostly fill or whose sample is small is
+//! not evidence. Sweep input must come from `generated` or `generated_free` cells, never
+//! `teacher` ones.
 //!
 //! Weight bytes per parameter: bf16 2, q8 1 (one scale per output channel, negligible), q4
 //! 0.5 plus one 2-byte scale per 64 inputs.
@@ -318,6 +323,22 @@ pub fn hybrid_rate_hist(
     1000.0 * h.l as f64 / block
 }
 
+/// What a sweep threshold's price rests on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweepPoint {
+    /// `Some(min)`: re-decode when at least `min` positions remain; `None`: never.
+    pub min: Option<usize>,
+    pub rate: f64,
+    /// First-rejection positions that would re-decode at this threshold and were observed.
+    pub eligible_rows: usize,
+    /// Of those, rows with no second-pass count, priced as an autoregressive fill (the
+    /// re-decode is not paid for and gains nothing): the price is then optimistic about cost
+    /// and blind to the gain.
+    pub fill_rows: usize,
+    /// Second-pass samples behind the eligible rows (blocks, in the histogram's own units).
+    pub second_samples: f64,
+}
+
 /// The re-decode threshold sweep on measured histograms: `(Some(min), tok/s)` for `min` from 8
 /// to the block length minus one, then `(None, tok/s)` for never.
 pub fn redecode_sweep(
@@ -327,11 +348,46 @@ pub fn redecode_sweep(
     context: usize,
     hist: &Histograms,
 ) -> Vec<(Option<usize>, f64)> {
-    let mut out: Vec<_> = (8..h.l)
-        .map(|min| (Some(min), hybrid_rate_hist(h, cli, bytes, context, hist, min)))
-        .collect();
-    out.push((None, hybrid_rate_hist(h, cli, bytes, context, hist, h.l + 1)));
-    out
+    redecode_sweep_detail(h, cli, bytes, context, hist)
+        .into_iter()
+        .map(|p| (p.min, p.rate))
+        .collect()
+}
+
+/// [`redecode_sweep`] with each threshold's data support ([`SweepPoint`]).
+pub fn redecode_sweep_detail(
+    h: &HybridCosts,
+    cli: &PredictCli,
+    bytes: f64,
+    context: usize,
+    hist: &Histograms,
+) -> Vec<SweepPoint> {
+    let mins = (8..h.l).map(Some).chain(std::iter::once(None));
+    mins.map(|min| {
+        let at = min.unwrap_or(h.l + 1);
+        let (mut eligible_rows, mut fill_rows, mut second_samples) = (0, 0, 0.0);
+        for a in 0..hist.block {
+            let left = hist.block - a - 1;
+            if hist.first[a] <= 0.0 || left < at || left == 0 {
+                continue;
+            }
+            eligible_rows += 1;
+            let n: f64 =
+                hist.second.as_ref().and_then(|s| s.get(a)).map_or(0.0, |r| r.iter().sum());
+            second_samples += n;
+            if n <= 0.0 {
+                fill_rows += 1;
+            }
+        }
+        SweepPoint {
+            min,
+            rate: hybrid_rate_hist(h, cli, bytes, context, hist, at),
+            eligible_rows,
+            fill_rows,
+            second_samples,
+        }
+    })
+    .collect()
 }
 
 /// Prints and returns the predictions.
@@ -359,15 +415,21 @@ pub fn run(cli: &PredictCli) -> Value {
         let costs = hybrid_costs(hybrid);
         for (format, bytes) in FORMATS {
             for &context in &cli.context {
-                let mut row = |model: String, rate: f64| {
+                let mut row_with = |model: String, rate: f64, note: String, extra: Value| {
                     println!(
-                        "  {size:<5} {format:<5} ctx {context:>7}  {model:<28} {rate:>8.0} tok/s"
+                        "  {size:<5} {format:<5} ctx {context:>7}  {model:<28} {rate:>8.0} tok/s{note}"
                     );
-                    rows.push(json!({
+                    let mut r = json!({
                         "size": size, "format": format, "context": context,
                         "model": model, "tok_s": rate,
-                    }));
+                    });
+                    if let (Some(base), Value::Object(more)) = (r.as_object_mut(), extra) {
+                        base.extend(more);
+                    }
+                    rows.push(r);
                 };
+                let mut row =
+                    |model: String, rate: f64| row_with(model, rate, String::new(), Value::Null);
                 row("token baseline".into(), tok_rate(tok, cli, bytes, context));
                 row("ncm k=4".into(), ncm_rate(ncm, cli, bytes, context));
                 row("hybrid, AR path only".into(), hybrid_rate(&costs, cli, bytes, context, None));
@@ -382,9 +444,22 @@ pub fn run(cli: &PredictCli) -> Value {
                     let rate = hybrid_rate_hist(&costs, cli, bytes, context, hist, min);
                     row(format!("hybrid, measured histogram (min {min})"), rate);
                     if cli.sweep {
-                        for (m, rate) in redecode_sweep(&costs, cli, bytes, context, hist) {
-                            let label = m.map_or("never".to_string(), |m| m.to_string());
-                            row(format!("hybrid, measured, redecode min {label}"), rate);
+                        for pt in redecode_sweep_detail(&costs, cli, bytes, context, hist) {
+                            let label = pt.min.map_or("never".to_string(), |m| m.to_string());
+                            let note = format!(
+                                "  [{} positions, {} priced as fill, {} second-pass samples]",
+                                pt.eligible_rows, pt.fill_rows, pt.second_samples
+                            );
+                            row_with(
+                                format!("hybrid, measured, redecode min {label}"),
+                                pt.rate,
+                                note,
+                                json!({
+                                    "eligible_rows": pt.eligible_rows,
+                                    "fill_rows": pt.fill_rows,
+                                    "second_samples": pt.second_samples,
+                                }),
+                            );
                         }
                     }
                 }

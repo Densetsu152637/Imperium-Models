@@ -115,8 +115,8 @@ pub struct Cell {
     pub whole_block_share: f64,
     /// Share of blocks that re-decoded.
     pub redecode_share: f64,
-    /// Mean tokens the re-decode pass accepted, over re-decoded blocks.
-    pub mean_accepted_second: f64,
+    /// Mean tokens the re-decode pass accepted, over re-decoded blocks (None: no re-decode).
+    pub mean_accepted_second: Option<f64>,
     /// Tokens per block written one per pass on the autoregressive path.
     pub mean_ar_tokens: f64,
     pub mean_check_passes: f64,
@@ -147,9 +147,16 @@ impl Cell {
         out
     }
 
-    /// The input `ncm-bench predict --histogram` reads.
+    /// The input `ncm-bench predict --histogram` reads. A `teacher` cell has no `second`: its
+    /// re-decode codes are rewritten to the true block's, so its second pass repeats the first
+    /// and is not what the re-decode sweep should price. Sweep input must come from `generated`
+    /// or `generated_free` cells.
     pub fn histogram_json(&self) -> Value {
-        json!({ "block": self.block, "first": self.first, "second": self.second })
+        if self.zsource == ZSource::Teacher {
+            json!({ "block": self.block, "first": self.first })
+        } else {
+            json!({ "block": self.block, "first": self.first, "second": self.second })
+        }
     }
 }
 
@@ -230,11 +237,8 @@ impl Acc {
             mean_accepted: self.accepted as f64 / n,
             whole_block_share: self.first[l] as f64 / n,
             redecode_share: self.redecoded as f64 / n,
-            mean_accepted_second: if self.redecoded == 0 {
-                f64::NAN
-            } else {
-                self.second_accepted as f64 / self.redecoded as f64
-            },
+            mean_accepted_second: (self.redecoded > 0)
+                .then(|| self.second_accepted as f64 / self.redecoded as f64),
             mean_ar_tokens: self.ar as f64 / n,
             mean_check_passes: self.passes as f64 / n,
             first: self.first,
@@ -343,7 +347,7 @@ mod tests {
             mean_accepted: 0.0,
             whole_block_share: 0.0,
             redecode_share: 0.0,
-            mean_accepted_second: 0.0,
+            mean_accepted_second: None,
             mean_ar_tokens: 0.0,
             mean_check_passes: 0.0,
             first,
@@ -358,5 +362,31 @@ mod tests {
         let c = cell(4, vec![2, 0, 3, 0, 1], vec![vec![0, 2, 0, 1], vec![], vec![4, 5], vec![]]);
         assert_eq!(c.second_by_position(), vec![0, 0, 2, 4, 6]);
         assert_eq!(c.histogram_json()["block"], 4);
+        // A teacher cell's histogram has no second pass; a generated cell's does.
+        assert!(c.histogram_json().get("second").is_none());
+        let g = Cell { zsource: ZSource::Generated, ..c.clone() };
+        assert_eq!(g.histogram_json()["second"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_cell_without_a_redecode_round_trips_through_json() {
+        let c = Cell {
+            mean_accepted_second: None,
+            ..cell(4, vec![1, 0, 0, 0, 3], vec![vec![0; 4], vec![0; 3], vec![0; 2], vec![0; 1]])
+        };
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Cell>(&text).unwrap(), c);
+        // And inside a whole eval report (what `ncm-train spread` reads).
+        let report = crate::eval::report::EvalReport {
+            arm: "hybrid".into(),
+            decode: Some(DecodeReport {
+                cells: vec![c, cell(4, vec![2, 0, 0, 0, 0], vec![vec![1, 1, 0, 0]; 4])],
+            }),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&report).unwrap();
+        let back: crate::eval::report::EvalReport = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, report);
+        assert!(!report.flatten().is_empty());
     }
 }
