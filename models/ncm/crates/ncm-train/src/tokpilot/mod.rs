@@ -102,7 +102,7 @@ pub struct PilotRevive {
 
 impl Default for PilotRevive {
     fn default() -> Self {
-        Self { every: 10, below: 0.01 }
+        Self { every: 5, below: 0.05 }
     }
 }
 

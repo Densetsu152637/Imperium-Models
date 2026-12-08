@@ -54,7 +54,13 @@ fn config(scratch: &Path, budget: u64) -> PilotConfig {
         scratch.join("pilot").to_string_lossy()
     ))
     .unwrap();
-    cfg.arch = Some(toml::from_str(HYBRID).unwrap());
+    let mut arch: toml::Table = toml::from_str(HYBRID).unwrap();
+    // The pilot's tuned recipe (docs/tokenizer-pilot.md): a faster EMA and less nested dropout
+    // than the design's 0.99 and 0.5, which learn much more slowly per step.
+    let hybrid = arch.get_mut("hybrid").and_then(|h| h.as_table_mut()).unwrap();
+    hybrid.insert("ema_decay".into(), 0.95.into());
+    hybrid.insert("nested_dropout".into(), 0.25.into());
+    cfg.arch = Some(arch);
     cfg.budget = Budget {
         tokens: std::env::var("NCM_PILOT_TOKENS").ok().map_or(Some(budget), |v| v.parse().ok()),
         seconds: None,

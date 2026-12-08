@@ -83,3 +83,27 @@ fn a_tiny_pilot_trains_reports_and_exports_a_faithful_tokenizer() {
         tokpilot::evaluate_slice(&reloaded, &corpus, slice, 0, 4, &device).unwrap().unwrap();
     assert_eq!(&again, &summary.slices["code"]);
 }
+
+/// Diagnostic (opt-in): does the step time grow over a long run? Prints seconds per 250 steps.
+/// `NCM_SCALE_REVIVE=0` turns revival off.
+#[test]
+#[ignore = "diagnostic; opt in with --ignored --nocapture"]
+fn step_time_stays_flat_over_a_long_run() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut cfg = config(scratch.path());
+    cfg.budget = Budget { tokens: Some(16 * 8 * 1500), seconds: None };
+    cfg.revive.every = std::env::var("NCM_SCALE_REVIVE").ok().map_or(5, |v| v.parse().unwrap());
+    cfg.log.log_every = 250;
+    let t = std::time::Instant::now();
+    let mut last = 0.0;
+    let _ = tokpilot::run_keeping(&cfg, &ncm_train::schedule::SystemClock::new()).unwrap();
+    println!("total {:.1}s", t.elapsed().as_secs_f64());
+    for l in std::fs::read_to_string(cfg.out_dir.join("metrics.jsonl")).unwrap().lines() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        if v["event"] == "step" {
+            let s = v["seconds"].as_f64().unwrap();
+            println!("step {} window {:.2}s", v["step"], s - last);
+            last = s;
+        }
+    }
+}

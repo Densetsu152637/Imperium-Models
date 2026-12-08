@@ -565,8 +565,10 @@ impl Ema {
                 inputs,
                 IndexingUpdateOp::Add,
             );
-            self.counts[k] = self.counts[k].clone() * d + batch_counts * (1.0 - d);
-            self.sums[k] = self.sums[k].clone() * d + batch_sums * (1.0 - d);
+            // Detached each step: on an autodiff device every op otherwise keeps its parents, so
+            // the state's history grows with the run and each step gets slower.
+            self.counts[k] = (self.counts[k].clone() * d + batch_counts * (1.0 - d)).detach();
+            self.sums[k] = (self.sums[k].clone() * d + batch_sums * (1.0 - d)).detach();
         }
     }
 
@@ -605,9 +607,10 @@ impl Ema {
             let mask = Tensor::<1>::from_data(TensorData::new(dead, [entries]), &device);
             let chosen = level.inputs.clone().detach().reshape([b * n, c]).select(0, idx);
             let keep = mask.clone().neg() + 1.0;
-            self.sums[k] = self.sums[k].clone() * keep.clone().reshape([entries, 1])
-                + chosen * mask.clone().reshape([entries, 1]);
-            self.counts[k] = self.counts[k].clone() * keep + mask;
+            self.sums[k] = (self.sums[k].clone() * keep.clone().reshape([entries, 1])
+                + chosen * mask.clone().reshape([entries, 1]))
+            .detach();
+            self.counts[k] = (self.counts[k].clone() * keep + mask).detach();
         }
         revived
     }
