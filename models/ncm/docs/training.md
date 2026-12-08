@@ -91,9 +91,14 @@ default dtype, so `MasterAdamW` casts the moments back to f32 on the first step 
 (they pass through bf16 once). The loss is a bf16 number, so training-time evaluation scores
 windows in batches of `log.eval_batch` (default 1) and the hybrid sums its two losses in f32.
 
-Pending: the hybrid-joint resume check (within 1e-3 relative, `kinds_cuda`) has not passed yet;
-GPU runs are paused. The first run measured 2.8e-3, one bf16 step of the loss; the eval batching
-above is the fix and is untested on the GPU.
+Hybrid training on the GPU is not reproducible run to run: a few generator-block gradients differ
+in the last bf16 bit from the first step on (`kinds_cuda` `hybrid_step_determinism`, run by hand),
+and the difference grows through the early steps, so two identical uninterrupted runs differ in
+held-out loss by 0.02 RMS (about 2e-3 relative) over steps 10 to 80. A resume is therefore
+checked in two parts (`kinds_cuda` `hybrid_joint_resume_...`): everything it restores is
+identical after the load (f32 master weights, the 240 optimiser tensors, the codebook EMA state),
+and the resumed run's held-out losses stay within twice the run-to-run RMS of an uninterrupted
+run's. The tok kind is reproducible (its 1M-token resume matches exactly).
 
 ## Adding a kind (N1b)
 

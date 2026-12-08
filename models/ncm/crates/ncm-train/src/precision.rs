@@ -84,3 +84,19 @@ impl Optimizer for MasterAdamW {
         <AdamW as Optimizer>::to_device(state, device)
     }
 }
+
+struct Flatten(Vec<f32>);
+
+impl ModuleVisitor for Flatten {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let data = param.val().into_data().convert::<f32>();
+        self.0.extend(data.try_to_vec::<f32>().expect("f32 values"));
+    }
+}
+
+/// Every float parameter of `module`, flattened to f32 (for exact-equality checks).
+pub fn flatten_floats<M: Module>(module: &M) -> Vec<f32> {
+    let mut flat = Flatten(Vec::new());
+    module.visit(&mut flat);
+    flat.0
+}

@@ -244,6 +244,11 @@ impl<K: TrainKind> Trainer<K> {
         self.compute.as_ref().or(self.weights.as_ref()).expect("the model is present")
     }
 
+    /// Tensors in the optimiser's state (moments of every parameter that has had a step).
+    pub fn optimiser_len(&self) -> usize {
+        self.optim.to_record().len()
+    }
+
     /// The weights the optimiser updates and checkpoints save.
     pub fn weights(&self) -> &K::Model {
         self.weights.as_ref().expect("the weights are present between steps")
