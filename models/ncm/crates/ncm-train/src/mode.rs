@@ -23,6 +23,9 @@ pub struct Batch {
     pub first_sequence: u64,
     /// The optimiser step this micro-batch belongs to.
     pub step: u64,
+    /// Tokens per input patch (8e): 1 is token level. A mode's `transform_inputs` sets it; the
+    /// kinds read it in `forward`. Evaluation always runs at 1.
+    pub patch: usize,
 }
 
 impl Batch {
@@ -46,6 +49,7 @@ impl Batch {
             target: Tensor::<2, Int>::from_data(TensorData::new(target, [b, n]), device),
             first_sequence,
             step,
+            patch: 1,
         }
     }
 
@@ -120,6 +124,11 @@ pub trait TrainMode<K: TrainKind> {
         _out: &K::Out,
         _batch: &Batch,
     ) -> Option<Tensor<1>> {
+        None
+    }
+
+    /// Fields the mode adds to each logged `step` line (8e: the phase and patch size).
+    fn step_fields(&self) -> Option<serde_json::Value> {
         None
     }
 

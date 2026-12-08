@@ -33,7 +33,10 @@ impl TrainKind for TokKind {
     }
 
     fn forward(model: &TokenLm, batch: &Batch, _mask: Option<&BlockMask>) -> Tensor<3> {
-        model.forward(batch.input.clone(), None)
+        match batch.patch {
+            1 => model.forward(batch.input.clone(), None),
+            k => model.forward_patched(batch.input.clone(), k),
+        }
     }
 
     fn loss(out: &Tensor<3>, batch: &Batch) -> Tensor<1> {

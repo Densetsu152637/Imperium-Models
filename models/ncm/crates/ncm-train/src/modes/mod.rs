@@ -3,16 +3,22 @@
 //! line in the function of each kind that accepts it (`register_tok` for the token baseline;
 //! later kinds add their own).
 
+pub mod patch;
+
 use crate::kinds::fallback::FallbackKind;
 use crate::kinds::hybrid::HybridKind;
 use crate::kinds::tok::TokKind;
 use crate::mode::ModeRegistry;
 
 /// Modes the token baseline accepts, besides the common ones.
-pub fn register_tok(_reg: &mut ModeRegistry<TokKind>) {}
+pub fn register_tok(reg: &mut ModeRegistry<TokKind>) {
+    reg.register("patch", patch::ctor::<TokKind>);
+}
 
 /// Modes the fallback decoder kind accepts, besides the common ones.
 pub fn register_fallback(_reg: &mut ModeRegistry<FallbackKind>) {}
 
 /// Modes the hybrid kind accepts, besides the common ones.
-pub fn register_hybrid(_reg: &mut ModeRegistry<HybridKind>) {}
+pub fn register_hybrid(reg: &mut ModeRegistry<HybridKind>) {
+    reg.register("patch", patch::ctor::<HybridKind>);
+}
