@@ -418,6 +418,12 @@ impl HybridLm {
         &self.h
     }
 
+    /// This model with block-AR mode on or off ([`HybridConfig::block_ar`]); same weights.
+    pub fn with_block_ar(mut self, on: bool) -> Self {
+        self.h.block_ar = on;
+        self
+    }
+
     pub fn tokenizer(&self) -> &BlockTokenizer {
         &self.tokenizer
     }

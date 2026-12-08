@@ -1,7 +1,10 @@
 //! The hybrid's experiment hooks on CUDA ([`ncm_model::hybrid::HybridLm::forward_train_hooked`]):
 //! block-AR mode, the block-subset mask, the encoder input transform, and the sparse and
 //! chunked logits outputs, each against the plain training forward or dense maths.
-#![cfg(all(feature = "cuda", feature = "train"))]
+//!
+//! Runs on CUDA with `--features cuda,train`, and on the CPU backend without features. The
+//! tests share the device's random stream (weight init), so they run one at a time: a test
+//! seeding and building a model while another does would change the other's weights.
 
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, Distribution, Int, Tensor, TensorData};
@@ -9,6 +12,22 @@ use ncm_model::hybrid::{HybridLm, TrainHooks, TrainPlan, chunked_logsumexp};
 use ncm_model::{NcmConfig, tiny_hybrid, tiny_v2};
 
 const TOL: f32 = 1e-5;
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(feature = "cuda", feature = "train"))]
+fn test_device() -> Device {
+    Device::cuda(0).autodiff()
+}
+
+#[cfg(not(all(feature = "cuda", feature = "train")))]
+fn test_device() -> Device {
+    Device::flex()
+}
 const B: usize = 2;
 const NB: usize = 6;
 
@@ -24,7 +43,7 @@ struct Setup {
 fn setup(block_ar: bool) -> Setup {
     let mut cfg = tiny_hybrid(tiny_v2(2, 2, 4));
     cfg.hybrid.as_mut().expect("hybrid").block_ar = block_ar;
-    let device = Device::cuda(0).autodiff();
+    let device = test_device();
     device.seed(3);
     let model = HybridLm::new(&cfg, &device);
     let l = cfg.hybrid.as_ref().expect("hybrid").block;
@@ -61,26 +80,29 @@ fn mixed_plan(s: &Setup) -> TrainPlan {
 /// no code loss.
 #[test]
 fn block_ar_loss_equals_the_joint_loss_with_zero_reconstruction() {
+    let _serial = serial();
+    // The same weights in both modes (a second seeded build would not reproduce them).
     let joint = setup(false);
-    let ar = setup(true);
+    let ar_model = joint.model.clone().with_block_ar(true);
     let mut plan = mixed_plan(&joint);
     plan.zero = vec![true; B * NB];
     let out = joint.model.forward_train_targets(joint.toks.clone(), joint.codes.clone(), &plan);
     let reference = joint.model.loss_targets(&out, joint.toks.clone(), joint.codes.clone(), &plan);
 
     // The AR model ignores the plan's zero flags.
-    let mut ar_plan = mixed_plan(&ar);
+    let mut ar_plan = mixed_plan(&joint);
     ar_plan.zero = vec![false; B * NB];
-    let out = ar.model.forward_train_targets(ar.toks.clone(), ar.codes.clone(), &ar_plan);
+    let (toks, codes) = (joint.toks.clone(), joint.codes.clone());
+    let out = ar_model.forward_train_targets(toks.clone(), codes.clone(), &ar_plan);
     assert!(out.code_logits.is_empty(), "no generator in block-AR mode");
-    let loss = ar.model.loss_targets(&out, ar.toks.clone(), ar.codes.clone(), &ar_plan);
+    let loss = ar_model.loss_targets(&out, toks.clone(), codes.clone(), &ar_plan);
     let (a, r) = (scalar(loss.token), scalar(reference.token));
     assert!((a - r).abs() < TOL, "block-AR token loss {a} joint (z = 0) {r}");
     assert_eq!(scalar(loss.code), 0.0);
 
     // The full forward agrees as well.
-    let out = ar.model.forward_train(ar.toks.clone(), ar.codes.clone(), &ar_plan);
-    let loss = ar.model.loss(&out, ar.toks.clone(), ar.codes.clone(), &ar_plan);
+    let out = ar_model.forward_train(toks.clone(), codes.clone(), &ar_plan);
+    let loss = ar_model.loss(&out, toks, codes, &ar_plan);
     assert!((scalar(loss.token) - r).abs() < TOL, "block-AR full forward");
 }
 
@@ -88,6 +110,7 @@ fn block_ar_loss_equals_the_joint_loss_with_zero_reconstruction() {
 /// blocks, the full run's values, and zero elsewhere.
 #[test]
 fn the_block_mask_matches_the_full_forward() {
+    let _serial = serial();
     let s = setup(false);
     let plan = mixed_plan(&s);
     let full = s.model.forward_train_targets(s.toks.clone(), s.codes.clone(), &plan);
@@ -156,6 +179,7 @@ fn plan_with(s: &Setup, select: Vec<bool>) -> TrainPlan {
 /// The encoder input transform: the identity changes nothing, scaling does.
 #[test]
 fn the_input_transform_reaches_the_encoder_only() {
+    let _serial = serial();
     let s = setup(false);
     let plan = mixed_plan(&s);
     let base = s.model.forward_train_targets(s.toks.clone(), s.codes.clone(), &plan);
@@ -176,6 +200,7 @@ fn the_input_transform_reaches_the_encoder_only() {
 /// The chunked logsumexp and the sparse gather equal dense log-softmax.
 #[test]
 fn chunked_logsumexp_and_sparse_gather_match_dense_log_softmax() {
+    let _serial = serial();
     let s = setup(false);
     let device = &s.device;
     let logits = Tensor::<3>::random([2, 5, 50], Distribution::Normal(0.0, 4.0), device);
@@ -211,6 +236,7 @@ fn chunked_logsumexp_and_sparse_gather_match_dense_log_softmax() {
 /// A masked run's hidden states are zero at unselected blocks.
 #[test]
 fn unselected_blocks_have_zero_outputs() {
+    let _serial = serial();
     let s = setup(false);
     let mut select = vec![true; B * NB];
     select[1] = false;
