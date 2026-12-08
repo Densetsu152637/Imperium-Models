@@ -250,3 +250,77 @@ fn predict_matches_the_plans_checks() {
     assert!(rate("q4", "token baseline") > rate("q8", "token baseline"));
     assert!(rate("q8", "token baseline") > tok);
 }
+
+/// Histogram mode priced on a geometric histogram equals the geometric model (within 1%, in
+/// fact to rounding), at every re-decode threshold; a measured-shape histogram moves the speed
+/// the way acceptance should; the JSON form round-trips and the CLI adds the measured rows.
+#[test]
+fn predict_histogram_mode_reproduces_the_geometric_result() {
+    use ncm_bench::predict::{
+        Histograms, PredictCli, hybrid_costs, hybrid_rate, hybrid_rate_hist, redecode_sweep, run,
+    };
+    let cli = PredictCli::parse_from(["predict", "--size", "250m"]);
+    let costs = hybrid_costs(&ncm_model::ncm_250m_hybrid());
+    let l = costs.l;
+    for p in [0.986, 0.95, 0.8, 0.5, 0.0] {
+        let hist = Histograms::geometric(l, p, true);
+        for context in [2048, 131072] {
+            let geo = hybrid_rate(&costs, &cli, 2.0, context, Some(p));
+            let got = hybrid_rate_hist(&costs, &cli, 2.0, context, &hist, costs.redecode_min);
+            assert!((got / geo - 1.0).abs() < 0.01, "p {p} ctx {context}: {got} vs {geo}");
+        }
+    }
+    // Counts instead of probabilities: scaling the histogram changes nothing.
+    let hist = Histograms::geometric(l, 0.9, true);
+    let scaled = Histograms {
+        first: hist.first.iter().map(|x| x * 1000.0).collect(),
+        second: hist
+            .second
+            .as_ref()
+            .map(|s| s.iter().map(|r| r.iter().map(|x| x * 7.0).collect()).collect()),
+        ..hist.clone()
+    };
+    let a = hybrid_rate_hist(&costs, &cli, 2.0, 2048, &hist, 20);
+    let b = hybrid_rate_hist(&costs, &cli, 2.0, 2048, &scaled, 20);
+    assert!((a / b - 1.0).abs() < 1e-9);
+    // Better acceptance is faster; never re-decoding is the sweep's last entry.
+    let low = Histograms::geometric(l, 0.5, true);
+    assert!(a > hybrid_rate_hist(&costs, &cli, 2.0, 2048, &low, 20));
+    let sweep = redecode_sweep(&costs, &cli, 2.0, 2048, &hist);
+    assert_eq!(sweep.len(), (l - 8) + 1);
+    assert_eq!(sweep.first().unwrap().0, Some(8));
+    assert_eq!(sweep.last().unwrap().0, None);
+    let at = |m: usize| sweep.iter().find(|(k, _)| *k == Some(m)).unwrap().1;
+    assert!((at(20) / a - 1.0).abs() < 1e-9);
+    let (_, never) = sweep.last().unwrap();
+    assert!(sweep.iter().any(|(_, r)| (r / never - 1.0).abs() > 1e-6), "the threshold matters");
+    // Without second-pass data every rejection is filled autoregressively.
+    let first_only = Histograms { second: None, ..hist.clone() };
+    let fo = hybrid_rate_hist(&costs, &cli, 2.0, 2048, &first_only, 20);
+    assert!((fo / never - 1.0).abs() < 1e-9);
+
+    // JSON round trip and the CLI rows.
+    let back = Histograms::from_json(&hist.to_json()).unwrap();
+    assert_eq!(back, hist);
+    assert!(Histograms::from_json(&serde_json::json!({"block": 4, "first": [1, 2]})).is_err());
+    let dir = std::env::temp_dir().join(format!("ncm-predict-hist-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("hist.json");
+    std::fs::write(&file, hist.to_json().to_string()).unwrap();
+    let cli = PredictCli::parse_from([
+        "predict",
+        "--size",
+        "250m",
+        "--context",
+        "2048",
+        "--histogram",
+        file.to_str().unwrap(),
+        "--sweep",
+    ]);
+    let rows = run(&cli)["rows"].as_array().unwrap().clone();
+    std::fs::remove_dir_all(&dir).ok();
+    let measured: Vec<_> =
+        rows.iter().filter(|r| r["model"].as_str().unwrap().contains("measured")).collect();
+    // Per format: the measured row and 25 sweep rows.
+    assert_eq!(measured.len(), 3 * (1 + 25));
+}

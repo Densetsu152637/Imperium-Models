@@ -6,6 +6,8 @@
 //!   hybrid's autoregressive path and the hybrid's parallel-path upper bound, and
 //!   [`predict::NextToken`] (next-token logits of a prefix) for generation.
 //! - [`bytes`], [`bpb`]: held-out bits per byte, per named slice.
+//! - [`decode`]: the hybrid's decode metrics: accepted prefix and first-rejection histograms in
+//!   verified and parallel mode, with teacher and generated z-hat.
 //! - [`copy`]: exact copy of 32-256 token spans from 1k to 32k tokens back.
 //! - [`retrieval`]: the synthetic key-value retrieval task at 32k tokens.
 //! - [`json`]: schema-constrained decoding of tool-call JSON and its validity check.
@@ -27,6 +29,7 @@
 pub mod bpb;
 pub mod bytes;
 pub mod copy;
+pub mod decode;
 pub mod genppl;
 pub mod json;
 pub mod predict;
