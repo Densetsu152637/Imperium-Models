@@ -5,6 +5,7 @@
 //! window's start (the alignment the hybrid sees), each block is encoded to its codes, decoded
 //! from all levels back to tokens (the decoder's argmax), and compared with the original.
 
+use burn::module::Module;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use serde::Serialize;
 
@@ -129,6 +130,11 @@ pub fn evaluate_slice(
     if n == 0 {
         return Ok(None);
     }
+    // Evaluation records no autograd graph: a plain copy of the model on the plain device, so
+    // a chunk's activations (the decoder's [blocks, L, vocab] logits above all) are freed as
+    // soon as the chunk's results are read, not held for a backward that never comes.
+    let model = &model.valid();
+    let device = &device.clone().without_autodiff();
     let tok = model.tokenizer();
     let block = tok.levels().last().copied().expect("levels");
     let seq = corpus.seq;

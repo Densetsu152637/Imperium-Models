@@ -455,11 +455,14 @@ impl<K: TrainKind> Trainer<K> {
             return Ok(None);
         }
         let micro = self.cfg.batch.micro_batch;
+        // No autograd graph during evaluation: a plain copy of the model on the plain device.
+        let model = self.model().valid();
+        let device = self.device.clone().without_autodiff();
         let mut sum = 0.0;
         for (c, chunk) in slice.windows[..n].chunks(micro).enumerate() {
             let rows = self.corpus.read_windows(chunk)?;
-            let batch = Batch::from_windows(&rows, &self.device, (c * micro) as u64, 0);
-            let out = K::forward(self.model(), &batch, None);
+            let batch = Batch::from_windows(&rows, &device, (c * micro) as u64, 0);
+            let out = K::forward(&model, &batch, None);
             let loss = scalar(K::loss(&out, &batch).detach());
             sum += loss * chunk.len() as f64;
         }
