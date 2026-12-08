@@ -284,7 +284,7 @@ fn time_token_baseline_shape() {
     let nb = t / block;
     // Two thirds of the blocks selected: about what top-32 of up to 48 candidates picks.
     let sel: Vec<i32> = (0..b * t * nb)
-        .map(|i| i32::from((i.wrapping_mul(2_654_435_761) >> 7) % 3 != 0))
+        .map(|i: usize| i32::from((i.wrapping_mul(2_654_435_761) >> 7) % 3 != 0))
         .collect();
     let sel = Tensor::<3, Int>::from_data(TensorData::new(sel, [b, t, nb]), &device);
     let rand = |s: [usize; 4]| {
