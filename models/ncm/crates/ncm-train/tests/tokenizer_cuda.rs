@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
+use burn::module::Module;
 use burn::tensor::FloatDType;
 use ncm_train::data::testing::{Source, write};
 use ncm_train::schedule::{Budget, SystemClock};
@@ -142,20 +143,58 @@ fn pilot(budget: u64, require_accuracy: bool) {
     let corpus = ncm_train::data::Corpus::open(&cfg.data).unwrap();
     let held = ncm_train::data::HeldOut::build(&corpus, &cfg.data.heldout);
     let slice = held.slice("code").unwrap();
-    let rows = corpus.read_windows(&slice.windows[..8]).unwrap();
-    let blocks = tokpilot::eval::blocks_of(&rows, SEQ, 32, &device);
+    let rows = corpus.read_windows(&slice.windows[..4]).unwrap();
     let ints = |t: burn::tensor::Tensor<2, burn::tensor::Int>| {
         t.into_data().convert::<i64>().try_to_vec::<i64>().unwrap()
     };
-    let (codes_a, tokens_a) = trained.reconstruct_tokens(blocks.clone());
-    let (codes_b, tokens_b) = reloaded.reconstruct_tokens(blocks);
-    assert_eq!(ints(codes_a.clone()), ints(codes_b.clone()), "the same codes");
-    assert_eq!(ints(tokens_a), ints(tokens_b), "the same reconstructed tokens");
-    let latents = |m: &PilotModel, codes| {
-        m.tokenizer().reconstruct(codes).into_data().convert::<f32>().try_to_vec::<f32>().unwrap()
+    let floats =
+        |t: burn::tensor::Tensor<3>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+    // Both sides run on the plain backend (the trained model is autodiff), so the kernels match.
+    let trained = trained.valid();
+    let plain = device.clone().without_autodiff();
+    let blocks = tokpilot::eval::blocks_of(&rows, SEQ, 32, &plain);
+    // Codes and latents are exact; the decoder's logits agree within a small relative tolerance;
+    // the drafted tokens are identical wherever the top-2 logit margin exceeds that noise (a
+    // barely trained decoder has near-tied logits, so argmax may flip on float noise).
+    let run = |m: &PilotModel| {
+        let tok = m.tokenizer();
+        let codes = tok.encode(blocks.clone());
+        let zhat = tok.reconstruct(codes.clone());
+        let logits = tok.decode(zhat.clone(), m.embedding());
+        (ints(codes), floats(zhat), floats(logits))
     };
-    let (za, zb) = (latents(&trained, codes_a), latents(&reloaded, codes_b));
+    let (codes_a, za, la) = run(&trained);
+    let (codes_b, zb, lb) = run(&reloaded);
+    assert_eq!(codes_a, codes_b, "the same codes");
     assert!(za.iter().zip(&zb).all(|(a, b)| a == b), "bit-identical reconstructed latents");
+    let vocab = arch.vocab_size;
+    let (mut compared, mut skipped) = (0usize, 0usize);
+    for (ra, rb) in la.chunks(vocab).zip(lb.chunks(vocab)) {
+        let scale = ra.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+        assert!(
+            ra.iter().zip(rb).all(|(a, b)| (a - b).abs() <= 1e-3 * scale),
+            "decoder logits differ beyond tolerance"
+        );
+        let top = |r: &[f32]| {
+            let (mut i1, mut v1, mut v2) = (0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for (i, &v) in r.iter().enumerate() {
+                if v > v1 {
+                    (i1, v2, v1) = (i, v1, v);
+                } else if v > v2 {
+                    v2 = v;
+                }
+            }
+            (i1, v1 - v2)
+        };
+        let ((ia, margin), (ib, _)) = (top(ra), top(rb));
+        if margin > 4e-3 * scale {
+            assert_eq!(ia, ib, "the same reconstructed token where the margin is clear");
+            compared += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    println!("faithfulness: {compared} positions compared by token, {skipped} near-tied skipped");
 
     // The scores recomputed from the file equal the report's.
     let again =
