@@ -47,7 +47,12 @@ fn suite<'a>(
     bytes: &'a TokenBytes,
     encode: &'a dyn Fn(&str) -> Vec<u16>,
 ) -> Suite<'a> {
-    let json_opts = JsonOptions { max_tokens: 200, sampling: Sampling::Temperature(0.7), end_token: 0, seed: 1 };
+    let json_opts = JsonOptions {
+        max_tokens: 200,
+        sampling: Sampling::Temperature(0.7),
+        end_token: 0,
+        seed: 1,
+    };
     Suite {
         arm: arm.into(),
         seed: 1,
@@ -55,13 +60,28 @@ fn suite<'a>(
         heldout: Some((held.0, held.1, held.2, BpbOptions { skip: 8, limit: 0 })),
         copy: Some((
             argmax,
-            CopyConfig { span_lens: vec![32], distances: vec![64, 192], kinds: vec![SpanKind::Path, SpanKind::Json], cue_len: 4, per_cell: 1, align: 32 },
+            CopyConfig {
+                span_lens: vec![32],
+                distances: vec![64, 192],
+                kinds: vec![SpanKind::Path, SpanKind::Json],
+                cue_len: 4,
+                per_cell: 1,
+                align: 32,
+            },
             Filler::Random { low: 128, vocab: 256 },
             encode,
         )),
         retrieval: Some((
             argmax,
-            RetrievalConfig { seq: 512, facts: 4, key_len: 4, value_len: 3, vocab: 256, depths: vec![0.2, 0.8], ..RetrievalConfig::default() },
+            RetrievalConfig {
+                seq: 512,
+                facts: 4,
+                key_len: 4,
+                value_len: 3,
+                vocab: 256,
+                depths: vec![0.2, 0.8],
+                ..RetrievalConfig::default()
+            },
             Filler::Random { low: 16, vocab: 256 },
             2,
         )),
@@ -107,14 +127,26 @@ fn every_metric_runs_on_tiny_random_models() {
     write(
         dir.path(),
         &[
-            Source { name: "web", phase: "main", train_tokens: (SEQ as u64 + 1) * 40, val_tokens: (SEQ as u64 + 1) * 30 },
-            Source { name: "stack-edu", phase: "main", train_tokens: (SEQ as u64 + 1) * 40, val_tokens: (SEQ as u64 + 1) * 30 },
+            Source {
+                name: "web",
+                phase: "main",
+                train_tokens: (SEQ as u64 + 1) * 40,
+                val_tokens: (SEQ as u64 + 1) * 30,
+            },
+            Source {
+                name: "stack-edu",
+                phase: "main",
+                train_tokens: (SEQ as u64 + 1) * 40,
+                val_tokens: (SEQ as u64 + 1) * 30,
+            },
         ],
         256,
         (SEQ as u64 + 1) * 20,
         true,
     );
-    let corpus = Corpus::open(&DataConfig { dir: dir.path().into(), seq: SEQ, ..DataConfig::default() }).unwrap();
+    let corpus =
+        Corpus::open(&DataConfig { dir: dir.path().into(), seq: SEQ, ..DataConfig::default() })
+            .unwrap();
     let mut hcfg = HeldOutConfig::default();
     hcfg.slices.truncate(2);
     hcfg.slices[0].windows = 4;
@@ -170,7 +202,10 @@ fn every_metric_runs_on_tiny_random_models() {
     let h_next = HybridArNext { model: &hybrid, device: device.clone(), vocab: 256 };
     let report = suite(
         "hybrid",
-        vec![("ar".to_string(), &ar as &dyn Predictor), ("bound".to_string(), &bound as &dyn Predictor)],
+        vec![
+            ("ar".to_string(), &ar as &dyn Predictor),
+            ("bound".to_string(), &bound as &dyn Predictor),
+        ],
         &ar,
         &h_next,
         &tok_pred,

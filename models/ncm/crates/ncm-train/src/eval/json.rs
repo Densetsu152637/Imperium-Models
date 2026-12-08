@@ -29,16 +29,21 @@ use crate::rng::Rng;
 pub enum Schema {
     Null,
     Bool,
-    /// `-?(0|[1-9][0-9]{0,8})`.
+    /// `-?[1-9][0-9]{0,8}|0` (no `-0`).
     Integer,
     /// An integer with an optional fraction of up to 6 digits.
     Number,
     /// A string of printable ASCII (with `\"`, `\\`, `\n`, `\t`, `\/` escapes) of at most
     /// `max_len` characters.
-    Str { max_len: usize },
+    Str {
+        max_len: usize,
+    },
     /// One of the strings.
     Enum(Vec<String>),
-    Array { items: Box<Schema>, max_items: usize },
+    Array {
+        items: Box<Schema>,
+        max_items: usize,
+    },
     /// Compact object with exactly these fields, in this order.
     Object(Vec<(String, Schema)>),
 }
@@ -66,7 +71,10 @@ fn compile(schema: &Schema, nodes: &mut Vec<Node>) -> Result<usize> {
             if options.is_empty() {
                 return Err(Error::Config("an enum needs an option".into()));
             }
-            let lits = options.iter().map(|o| serde_json::to_string(o).map(String::into_bytes)).collect::<std::result::Result<Vec<_>, _>>()?;
+            let lits = options
+                .iter()
+                .map(|o| serde_json::to_string(o).map(String::into_bytes))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             Node::Choice(lits)
         }
         Schema::Array { items, max_items } => {
@@ -116,14 +124,36 @@ enum Frame {
     /// A value of this node starts with the next byte.
     Value(usize),
     /// Inside a literal alternative: the options still alive (bit mask) and the bytes matched.
-    Choice { node: usize, alive: u64, pos: usize },
-    StrBody { max: usize, len: usize, esc: bool },
-    Number { int: bool, state: NumState },
-    Arr { node: usize, count: usize, stage: ArrStage },
+    Choice {
+        node: usize,
+        alive: u64,
+        pos: usize,
+    },
+    StrBody {
+        max: usize,
+        len: usize,
+        esc: bool,
+    },
+    Number {
+        int: bool,
+        state: NumState,
+    },
+    Arr {
+        node: usize,
+        count: usize,
+        stage: ArrStage,
+    },
     /// Matching field `idx`'s `"key":` literal.
-    ObjKey { node: usize, idx: usize, pos: usize },
+    ObjKey {
+        node: usize,
+        idx: usize,
+        pos: usize,
+    },
     /// After field `idx`'s value: `,` or `}`.
-    ObjAfter { node: usize, idx: usize },
+    ObjAfter {
+        node: usize,
+        idx: usize,
+    },
 }
 
 /// The automaton of one [`Schema`]: cheap to clone, so a token's bytes can be tried on a copy.
@@ -183,7 +213,10 @@ impl Constraint {
                     if next == 0 {
                         return false;
                     }
-                    let done = options.iter().enumerate().any(|(i, o)| next >> i & 1 == 1 && o.len() == pos + 1);
+                    let done = options
+                        .iter()
+                        .enumerate()
+                        .any(|(i, o)| next >> i & 1 == 1 && o.len() == pos + 1);
                     if !done {
                         self.stack.push(Frame::Choice { node, alive: next, pos: pos + 1 });
                     }
@@ -212,7 +245,6 @@ impl Constraint {
                 Frame::Number { int, state } => {
                     use NumState::*;
                     let next = match (state, byte) {
-                        (Minus, b'0') => Some(Zero),
                         (Minus, b'1'..=b'9') => Some(Digits(1)),
                         (Digits(n), b'0'..=b'9') if n < 9 => Some(Digits(n + 1)),
                         (Zero | Digits(_), b'.') if !int => Some(Dot),
@@ -235,12 +267,20 @@ impl Constraint {
                     match (stage, byte) {
                         (_, b']') => return true,
                         (ArrStage::FirstOrClose, _) if max > 0 => {
-                            self.stack.push(Frame::Arr { node, count: 1, stage: ArrStage::CommaOrClose });
+                            self.stack.push(Frame::Arr {
+                                node,
+                                count: 1,
+                                stage: ArrStage::CommaOrClose,
+                            });
                             self.stack.push(Frame::Value(item));
                             continue;
                         }
                         (ArrStage::CommaOrClose, b',') if count < max => {
-                            self.stack.push(Frame::Arr { node, count: count + 1, stage: ArrStage::CommaOrClose });
+                            self.stack.push(Frame::Arr {
+                                node,
+                                count: count + 1,
+                                stage: ArrStage::CommaOrClose,
+                            });
                             self.stack.push(Frame::Value(item));
                             return true;
                         }
@@ -288,7 +328,8 @@ impl Constraint {
                 if alive == 0 {
                     return false;
                 }
-                let done = options.iter().enumerate().any(|(i, o)| alive >> i & 1 == 1 && o.len() == 1);
+                let done =
+                    options.iter().enumerate().any(|(i, o)| alive >> i & 1 == 1 && o.len() == 1);
                 if !done {
                     self.stack.push(Frame::Choice { node, alive, pos: 1 });
                 }
@@ -459,11 +500,8 @@ pub fn constrained_generate(
             dead_end = true;
             break;
         }
-        let argmax = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(i, _)| i);
+        let argmax =
+            logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i);
         if !allowed[argmax] {
             interventions += 1;
         }
@@ -501,13 +539,23 @@ pub fn default_schemas() -> Vec<(String, Schema)> {
     fn call(name: &str, args: Vec<(&str, Schema)>) -> Schema {
         Schema::Object(vec![
             ("name".into(), Schema::Enum(vec![name.into()])),
-            ("arguments".into(), Schema::Object(args.into_iter().map(|(k, s)| (k.to_string(), s)).collect())),
+            (
+                "arguments".into(),
+                Schema::Object(args.into_iter().map(|(k, s)| (k.to_string(), s)).collect()),
+            ),
         ])
     }
     vec![
         (
             "read_file".into(),
-            call("read_file", vec![("path", Schema::Str { max_len: 48 }), ("offset", Schema::Integer), ("limit", Schema::Integer)]),
+            call(
+                "read_file",
+                vec![
+                    ("path", Schema::Str { max_len: 48 }),
+                    ("offset", Schema::Integer),
+                    ("limit", Schema::Integer),
+                ],
+            ),
         ),
         (
             "search".into(),
@@ -566,7 +614,8 @@ pub fn run_tasks(
     let mut samples = Vec::new();
     for (t, task) in tasks.iter().enumerate() {
         for i in 0..per_task {
-            let opts = JsonOptions { seed: base.seed ^ ((t as u64) << 32) ^ i as u64, ..base.clone() };
+            let opts =
+                JsonOptions { seed: base.seed ^ ((t as u64) << 32) ^ i as u64, ..base.clone() };
             samples.push(constrained_generate(model, bytes, &task.schema, &task.prompt, &opts)?);
         }
     }
@@ -577,7 +626,8 @@ pub fn run_tasks(
         valid_rate: samples.iter().filter(|s| s.valid).count() as f64 / n,
         complete_rate: samples.iter().filter(|s| s.complete).count() as f64 / n,
         dead_end_rate: samples.iter().filter(|s| s.dead_end).count() as f64 / n,
-        intervention_rate: samples.iter().map(|s| s.interventions).sum::<usize>() as f64 / steps.max(1) as f64,
+        intervention_rate: samples.iter().map(|s| s.interventions).sum::<usize>() as f64
+            / steps.max(1) as f64,
         mean_tokens: samples.iter().map(|s| s.tokens.len()).sum::<usize>() as f64 / n,
     })
 }
@@ -598,7 +648,8 @@ mod tests {
         ])
     }
 
-    const GOOD: &str = r#"{"name":"read_file","n":-12,"x":3.25,"ok":false,"p":"a\"b","l":[1,20],"z":null}"#;
+    const GOOD: &str =
+        r#"{"name":"read_file","n":-12,"x":3.25,"ok":false,"p":"a\"b","l":[1,20],"z":null}"#;
 
     fn run(c: &mut Constraint, s: &str) -> bool {
         s.bytes().all(|b| c.advance(b))
@@ -616,14 +667,14 @@ mod tests {
     #[test]
     fn the_automaton_rejects_what_the_grammar_forbids() {
         for bad in [
-            r#"{"name":"nope""#,                  // enum
-            r#"{"name":"read_file","n":01"#,      // leading zero
-            r#"{"name":"read_file","n":1.5"#,     // fraction in an integer
+            r#"{"name":"nope""#,                    // enum
+            r#"{"name":"read_file","n":01"#,        // leading zero
+            r#"{"name":"read_file","n":1.5"#,       // fraction in an integer
             r#"{"name":"read_file","n":1,"x":1.,"#, // dangling dot
             r#"{"name":"read_file","n":1,"x":1,"ok":tru3"#,
             r#"{"name":"read_file","n":1,"x":1,"ok":true,"p":"abcdef"#, // too long
             r#"{"name":"read_file","n":1,"x":1,"ok":true,"p":"a","l":[1,2,3"#, // too many
-            r#"{"n":1"#,                           // wrong order
+            r#"{"n":1"#,                                                // wrong order
         ] {
             let mut c = Constraint::new(&schema()).unwrap();
             assert!(!run(&mut c, bad), "{bad}");
@@ -643,7 +694,8 @@ mod tests {
         let s = schema();
         validate(GOOD, &s).unwrap();
         // Key order is free for the validator.
-        validate(r#"{"n":1,"name":"read_file","x":2,"ok":true,"p":"","l":[],"z":null}"#, &s).unwrap();
+        validate(r#"{"n":1,"name":"read_file","x":2,"ok":true,"p":"","l":[],"z":null}"#, &s)
+            .unwrap();
         for bad in [
             "",
             "{",
@@ -671,7 +723,8 @@ mod tests {
                     break;
                 }
                 // Prefer the closing characters so strings and arrays end.
-                let order: Vec<u8> = b"}]\",:{[tfn0123456789-.abcdefghijklmnopqrstuvwxyz/_ ".to_vec();
+                let order: Vec<u8> =
+                    b"}]\",:{[tfn0123456789-.abcdefghijklmnopqrstuvwxyz/_ ".to_vec();
                 let b = order.into_iter().find(|&b| c.allows_byte(b)).expect("an allowed byte");
                 assert!(c.advance(b));
                 text.push(b);

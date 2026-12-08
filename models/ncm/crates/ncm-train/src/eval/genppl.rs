@@ -22,7 +22,12 @@ pub enum Sampling {
 
 /// A token from `logits`, restricted to `allowed` when given. Greedy takes the largest allowed
 /// logit (lowest id on ties); sampling draws from the allowed softmax.
-pub fn pick_token(logits: &[f32], allowed: Option<&[bool]>, sampling: Sampling, rng: &mut Rng) -> u16 {
+pub fn pick_token(
+    logits: &[f32],
+    allowed: Option<&[bool]>,
+    sampling: Sampling,
+    rng: &mut Rng,
+) -> u16 {
     let ok = |i: usize| allowed.is_none_or(|a| a.get(i).copied().unwrap_or(false));
     let best = (0..logits.len())
         .filter(|&i| ok(i))
@@ -33,8 +38,9 @@ pub fn pick_token(logits: &[f32], allowed: Option<&[bool]>, sampling: Sampling, 
         Sampling::Temperature(t) => {
             let t = t.max(1e-6);
             let top = f64::from(logits[best]);
-            let weights: Vec<f64> =
-                (0..logits.len()).map(|i| if ok(i) { ((f64::from(logits[i]) - top) / t).exp() } else { 0.0 }).collect();
+            let weights: Vec<f64> = (0..logits.len())
+                .map(|i| if ok(i) { ((f64::from(logits[i]) - top) / t).exp() } else { 0.0 })
+                .collect();
             let total: f64 = weights.iter().sum();
             let mut u = rng.uniform() * total;
             for (i, w) in weights.iter().enumerate() {
@@ -51,7 +57,13 @@ pub fn pick_token(logits: &[f32], allowed: Option<&[bool]>, sampling: Sampling, 
 }
 
 /// Writes `n` tokens after `prompt`.
-pub fn generate(model: &dyn NextToken, prompt: &[u16], n: usize, sampling: Sampling, rng: &mut Rng) -> Result<Vec<u16>> {
+pub fn generate(
+    model: &dyn NextToken,
+    prompt: &[u16],
+    n: usize,
+    sampling: Sampling,
+    rng: &mut Rng,
+) -> Result<Vec<u16>> {
     let mut seq = prompt.to_vec();
     for _ in 0..n {
         let logits = model.next_logits(&seq)?;
@@ -83,7 +95,11 @@ pub struct GenPpl {
     pub tokens: usize,
 }
 
-fn perplexity(scorer: &dyn Predictor, prompts: &[Vec<u16>], outputs: &[Vec<u16>]) -> Result<(f64, usize)> {
+fn perplexity(
+    scorer: &dyn Predictor,
+    prompts: &[Vec<u16>],
+    outputs: &[Vec<u16>],
+) -> Result<(f64, usize)> {
     let mut nats = 0.0;
     let mut tokens = 0;
     for (p, o) in prompts.iter().zip(outputs) {
@@ -114,7 +130,9 @@ pub fn gen_ppl(
         .collect::<Result<_>>()?;
     let sampled: Vec<Vec<u16>> = prompts
         .iter()
-        .map(|p| generate(generator, p, cfg.gen_len, Sampling::Temperature(cfg.temperature), &mut rng))
+        .map(|p| {
+            generate(generator, p, cfg.gen_len, Sampling::Temperature(cfg.temperature), &mut rng)
+        })
         .collect::<Result<_>>()?;
     let (g, tokens) = perplexity(scorer, prompts, &greedy)?;
     let (s, _) = perplexity(scorer, prompts, &sampled)?;
@@ -129,7 +147,11 @@ mod tests {
     fn greedy_takes_the_largest_allowed_logit() {
         let logits = [0.1, 2.0, 1.0, 2.0];
         let mut rng = Rng::new(1);
-        assert_eq!(pick_token(&logits, None, Sampling::Greedy, &mut rng), 1, "ties go to the lowest id");
+        assert_eq!(
+            pick_token(&logits, None, Sampling::Greedy, &mut rng),
+            1,
+            "ties go to the lowest id"
+        );
         let allowed = [true, false, true, false];
         assert_eq!(pick_token(&logits, Some(&allowed), Sampling::Greedy, &mut rng), 2);
     }
@@ -141,7 +163,8 @@ mod tests {
         let mut rng = Rng::new(9);
         let mut counts = [0usize; 4];
         for _ in 0..2000 {
-            counts[pick_token(&logits, Some(&allowed), Sampling::Temperature(1.0), &mut rng) as usize] += 1;
+            counts[pick_token(&logits, Some(&allowed), Sampling::Temperature(1.0), &mut rng)
+                as usize] += 1;
         }
         assert_eq!(counts[3], 0);
         assert!(counts[1] > counts[0] * 5, "{counts:?}");

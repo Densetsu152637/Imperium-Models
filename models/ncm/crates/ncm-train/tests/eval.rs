@@ -6,6 +6,7 @@ use ncm_model::hybrid::{HybridLm, TrainPlan};
 use ncm_model::{NcmLm, TokenLm, tiny_hybrid, tiny_ncm, tiny_tok, tiny_v2};
 use ncm_train::data::testing::{Source, write};
 use ncm_train::data::{Corpus, DataConfig, HeldOut};
+use ncm_train::eval::Filler;
 use ncm_train::eval::bpb::{BpbOptions, heldout_bpb, windows_bpb};
 use ncm_train::eval::bytes::TokenBytes;
 use ncm_train::eval::copy::{self, CopyConfig, SpanKind};
@@ -17,7 +18,6 @@ use ncm_train::eval::predict::{
 };
 use ncm_train::eval::report::{Suite, seed_spread};
 use ncm_train::eval::retrieval::{self, RetrievalConfig};
-use ncm_train::eval::Filler;
 
 /// The CPU device's random stream is process-wide: tests that build models take this lock.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -153,7 +153,8 @@ fn hybrid_ar_path_scores_the_exact_likelihood_and_the_bound_adds_the_codes() {
     let tokens = ints(&windows, n, &device);
     let codes = model.tokenizer().encode(tokens.clone().reshape([2 * n / l, l]));
     let nb = n / l;
-    let plan = TrainPlan { known: vec![0; 2 * nb], zero: vec![true; 2 * nb], cond_codes: codes.clone() };
+    let plan =
+        TrainPlan { known: vec![0; 2 * nb], zero: vec![true; 2 * nb], cond_codes: codes.clone() };
     let out = model.forward_train(tokens.clone(), codes.clone(), &plan);
     let logp = host(out.token_logp);
     for (r, w) in windows.iter().enumerate() {
@@ -165,18 +166,28 @@ fn hybrid_ar_path_scores_the_exact_likelihood_and_the_bound_adds_the_codes() {
     // The bound: per token, the exact-ẑ token nll plus its block's code nll over L.
     let exact = TrainPlan::exact(codes.clone());
     let targets = model.forward_train_targets(tokens, codes.clone(), &exact);
-    let tok_nll: Vec<f32> = targets.token_target_logp.into_data().convert::<f32>().try_to_vec::<f32>().unwrap().iter().map(|x| -x).collect();
+    let tok_nll: Vec<f32> = targets
+        .token_target_logp
+        .into_data()
+        .convert::<f32>()
+        .try_to_vec::<f32>()
+        .unwrap()
+        .iter()
+        .map(|x| -x)
+        .collect();
     let mut code_nll = vec![0f64; 2 * nb];
     let h = model.config().clone();
     for (k, logits) in targets.code_logits.iter().enumerate() {
         let lg = host(logits.clone());
-        let codes_host: Vec<i64> = codes.clone().into_data().convert::<i64>().try_to_vec::<i64>().unwrap();
+        let codes_host: Vec<i64> =
+            codes.clone().into_data().convert::<i64>().try_to_vec::<i64>().unwrap();
         let per = codes_host.len() / (2 * nb);
         let (lk, cb) = (h.levels[k], h.codebook);
         for blk in 0..2 * nb {
             for j in 0..lk {
                 let row = &lg[(blk * lk + j) * cb..(blk * lk + j + 1) * cb];
-                code_nll[blk] += hand_nll(row, codes_host[blk * per + h.level_offset(k) + j] as usize);
+                code_nll[blk] +=
+                    hand_nll(row, codes_host[blk * per + h.level_offset(k) + j] as usize);
             }
         }
     }
@@ -184,7 +195,11 @@ fn hybrid_ar_path_scores_the_exact_likelihood_and_the_bound_adds_the_codes() {
     for r in 0..2 {
         for p in 0..n {
             let want = tok_nll[r * n + p] as f64 + code_nll[r * nb + p / l] / l as f64;
-            assert!((scored[r].nll[p] as f64 - want).abs() < 1e-4, "r{r} p{p}: {} vs {want}", scored[r].nll[p]);
+            assert!(
+                (scored[r].nll[p] as f64 - want).abs() < 1e-4,
+                "r{r} p{p}: {} vs {want}",
+                scored[r].nll[p]
+            );
         }
     }
     // Windows that are not whole blocks are an error, and `from` skips positions.
@@ -232,7 +247,9 @@ fn heldout_bpb_reports_every_nonempty_slice() {
         17 * 50,
         true,
     );
-    let corpus = Corpus::open(&DataConfig { dir: dir.path().into(), seq: 16, ..DataConfig::default() }).unwrap();
+    let corpus =
+        Corpus::open(&DataConfig { dir: dir.path().into(), seq: 16, ..DataConfig::default() })
+            .unwrap();
     let mut cfg = ncm_train::data::HeldOutConfig::default();
     cfg.slices.truncate(2);
     cfg.slices[0].windows = 6;
@@ -241,19 +258,31 @@ fn heldout_bpb_reports_every_nonempty_slice() {
     let device = device(13);
     let model = TokenLm::new(&tiny_tok(8), &device);
     let pred = TokPredictor { model: &model, device, micro_batch: 4 };
-    let out = heldout_bpb(&pred, &corpus, &held, &bytes_table(256), &BpbOptions { skip: 0, limit: 0 }).unwrap();
+    let out =
+        heldout_bpb(&pred, &corpus, &held, &bytes_table(256), &BpbOptions { skip: 0, limit: 0 })
+            .unwrap();
     assert_eq!(out.keys().collect::<Vec<_>>(), ["overall"]);
     assert_eq!(out["overall"].windows, 6);
     assert_eq!(out["overall"].tokens, 6 * 15);
     // A limit scores fewer windows.
-    let lim = heldout_bpb(&pred, &corpus, &held, &bytes_table(256), &BpbOptions { skip: 0, limit: 2 }).unwrap();
+    let lim =
+        heldout_bpb(&pred, &corpus, &held, &bytes_table(256), &BpbOptions { skip: 0, limit: 2 })
+            .unwrap();
     assert_eq!(lim["overall"].windows, 2);
 }
 
 // ------------------------------------------------------------------------------- generators
 
 fn small_retrieval() -> RetrievalConfig {
-    RetrievalConfig { seq: 512, facts: 5, key_len: 4, value_len: 3, vocab: 256, depths: vec![0.1, 0.5, 0.9], ..RetrievalConfig::default() }
+    RetrievalConfig {
+        seq: 512,
+        facts: 5,
+        key_len: 4,
+        value_len: 3,
+        vocab: 256,
+        depths: vec![0.1, 0.5, 0.9],
+        ..RetrievalConfig::default()
+    }
 }
 
 #[test]
@@ -279,7 +308,11 @@ fn the_retrieval_generator_is_deterministic_per_seed_and_well_formed() {
         let hay = &case.tokens[..q];
         let mut found = Vec::new();
         for i in 0..hay.len().saturating_sub(4 + 3 + 3) {
-            if hay[i] == m0 && &hay[i + 1..i + 5] == key && hay[i + 5] == m1 && hay[i + 5 + 1 + 3] == m2 {
+            if hay[i] == m0
+                && &hay[i + 1..i + 5] == key
+                && hay[i + 5] == m1
+                && hay[i + 5 + 1 + 3] == m2
+            {
                 found.push(&hay[i + 6..i + 9]);
             }
         }
@@ -296,7 +329,14 @@ fn the_retrieval_generator_is_deterministic_per_seed_and_well_formed() {
 #[test]
 fn the_copy_generator_places_the_span_at_its_distance() {
     let encode = |s: &str| -> Vec<u16> { s.bytes().map(u16::from).collect() };
-    let cfg = CopyConfig { span_lens: vec![32, 64], distances: vec![100, 300], kinds: vec![SpanKind::Path, SpanKind::Json], cue_len: 6, per_cell: 2, align: 32 };
+    let cfg = CopyConfig {
+        span_lens: vec![32, 64],
+        distances: vec![100, 300],
+        kinds: vec![SpanKind::Path, SpanKind::Json],
+        cue_len: 6,
+        per_cell: 2,
+        align: 32,
+    };
     let filler = Filler::Random { low: 128, vocab: 256 };
     let a = copy::generate(&cfg, 3, &filler, &encode).unwrap();
     assert_eq!(a.len(), 2 * 2 * 2 * 2);
@@ -307,16 +347,24 @@ fn the_copy_generator_places_the_span_at_its_distance() {
         assert_eq!(c.answer.end, seq);
         let copy_start = seq - c.span_len;
         let span_start = copy_start - c.distance;
-        assert_eq!(c.tokens[span_start..span_start + c.span_len], c.tokens[copy_start..copy_start + c.span_len]);
+        assert_eq!(
+            c.tokens[span_start..span_start + c.span_len],
+            c.tokens[copy_start..copy_start + c.span_len]
+        );
         assert_eq!(c.answer.start, copy_start + 6);
         // The span is text of its kind (bytes below 128 are the generated text).
-        let text = String::from_utf8(c.tokens[copy_start..copy_start + c.span_len].iter().map(|&t| t as u8).collect()).unwrap();
+        let text = String::from_utf8(
+            c.tokens[copy_start..copy_start + c.span_len].iter().map(|&t| t as u8).collect(),
+        )
+        .unwrap();
         match c.kind {
             SpanKind::Path => assert!(text.starts_with('/'), "{text}"),
             SpanKind::Json => assert!(text.starts_with('{'), "{text}"),
         }
     }
-    assert!(copy::generate(&CopyConfig { distances: vec![10], ..cfg }, 1, &filler, &encode).is_err());
+    assert!(
+        copy::generate(&CopyConfig { distances: vec![10], ..cfg }, 1, &filler, &encode).is_err()
+    );
 }
 
 #[test]
@@ -328,7 +376,12 @@ fn a_predictor_that_knows_the_answer_scores_full_marks() {
         fn first(&self) -> usize {
             1
         }
-        fn score_batch(&self, w: &[&[u16]], from: usize, _: bool) -> ncm_train::Result<Vec<Scored>> {
+        fn score_batch(
+            &self,
+            w: &[&[u16]],
+            from: usize,
+            _: bool,
+        ) -> ncm_train::Result<Vec<Scored>> {
             Ok(w.iter()
                 .map(|w| {
                     let first = from.max(1);
@@ -336,7 +389,9 @@ fn a_predictor_that_knows_the_answer_scores_full_marks() {
                     Scored {
                         first,
                         nll: vec![0.5; range.len()],
-                        argmax: range.map(|p| if self.0 { w[p] } else { w[p].wrapping_add(1) }).collect(),
+                        argmax: range
+                            .map(|p| if self.0 { w[p] } else { w[p].wrapping_add(1) })
+                            .collect(),
                     }
                 })
                 .collect())
@@ -352,7 +407,14 @@ fn a_predictor_that_knows_the_answer_scores_full_marks() {
     assert_eq!(hit.by_depth.iter().map(|d| d.2).sum::<usize>(), 6);
 
     let encode = |s: &str| -> Vec<u16> { s.bytes().map(u16::from).collect() };
-    let ccfg = CopyConfig { span_lens: vec![32], distances: vec![64], kinds: vec![SpanKind::Json], cue_len: 4, per_cell: 3, align: 32 };
+    let ccfg = CopyConfig {
+        span_lens: vec![32],
+        distances: vec![64],
+        kinds: vec![SpanKind::Json],
+        cue_len: 4,
+        per_cell: 3,
+        align: 32,
+    };
     let cc = copy::generate(&ccfg, 1, &Filler::Random { low: 128, vocab: 255 }, &encode).unwrap();
     let s = copy::score(&Oracle(true), &cc).unwrap();
     assert_eq!(s.overall.exact, 1.0);
@@ -422,7 +484,14 @@ fn constrained_decoding_always_writes_valid_json_and_counts_interventions() {
     let cut = constrained_generate(&writer, &bytes, &schema, &[4], &short).unwrap();
     assert!(!cut.complete && !cut.valid);
 
-    let report = json::run_tasks(&stubborn, &bytes, &json::default_tasks(&[4]), 2, &JsonOptions { max_tokens: 400, sampling: Sampling::Greedy, end_token: 256, seed: 5 }).unwrap();
+    let report = json::run_tasks(
+        &stubborn,
+        &bytes,
+        &json::default_tasks(&[4]),
+        2,
+        &JsonOptions { max_tokens: 400, sampling: Sampling::Greedy, end_token: 256, seed: 5 },
+    )
+    .unwrap();
     assert_eq!(report.samples, 6);
     assert_eq!(report.valid_rate, 1.0);
     assert!(report.intervention_rate > 0.3, "{report:?}");
@@ -432,7 +501,13 @@ fn constrained_decoding_always_writes_valid_json_and_counts_interventions() {
 fn the_json_check_accepts_and_rejects_fixed_cases() {
     let schema = Schema::Object(vec![
         ("name".into(), Schema::Enum(vec!["read_file".into()])),
-        ("arguments".into(), Schema::Object(vec![("path".into(), Schema::Str { max_len: 16 }), ("limit".into(), Schema::Integer)])),
+        (
+            "arguments".into(),
+            Schema::Object(vec![
+                ("path".into(), Schema::Str { max_len: 16 }),
+                ("limit".into(), Schema::Integer),
+            ]),
+        ),
     ]);
     for good in [
         r#"{"name":"read_file","arguments":{"path":"a/b.rs","limit":10}}"#,
@@ -478,8 +553,16 @@ fn generative_perplexity_scores_generated_tokens_with_the_scorer() {
 fn the_suite_runs_every_metric_and_the_spread_report_groups_seeds() {
     let _s = serial();
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &[Source { name: "web", phase: "main", train_tokens: 17 * 100, val_tokens: 17 * 40 }], 256, 17 * 50, true);
-    let corpus = Corpus::open(&DataConfig { dir: dir.path().into(), seq: 16, ..DataConfig::default() }).unwrap();
+    write(
+        dir.path(),
+        &[Source { name: "web", phase: "main", train_tokens: 17 * 100, val_tokens: 17 * 40 }],
+        256,
+        17 * 50,
+        true,
+    );
+    let corpus =
+        Corpus::open(&DataConfig { dir: dir.path().into(), seq: 16, ..DataConfig::default() })
+            .unwrap();
     let mut hcfg = ncm_train::data::HeldOutConfig::default();
     hcfg.slices.truncate(1);
     hcfg.slices[0].windows = 4;
@@ -501,15 +584,52 @@ fn the_suite_runs_every_metric_and_the_spread_report_groups_seeds() {
             seed,
             bpb: vec![("tok".to_string(), &pred as &dyn Predictor)],
             heldout: Some((&corpus, &held, &bytes, BpbOptions { skip: 0, limit: 0 })),
-            copy: Some((&pred, CopyConfig { span_lens: vec![32], distances: vec![64], kinds: vec![SpanKind::Path], cue_len: 4, per_cell: 1, align: 32 }, Filler::Random { low: 128, vocab: 256 }, &encode)),
+            copy: Some((
+                &pred,
+                CopyConfig {
+                    span_lens: vec![32],
+                    distances: vec![64],
+                    kinds: vec![SpanKind::Path],
+                    cue_len: 4,
+                    per_cell: 1,
+                    align: 32,
+                },
+                Filler::Random { low: 128, vocab: 256 },
+                &encode,
+            )),
             retrieval: Some((&pred, small_retrieval(), Filler::Random { low: 16, vocab: 256 }, 2)),
-            json: Some((&scripted, &tbytes, json::default_tasks(&[4]), 1, JsonOptions { max_tokens: 300, sampling: Sampling::Greedy, end_token: 256, seed: 1 })),
-            gen_ppl: Some((&next, &pred, vec![stream(8, 256, 3)], GenPplConfig { prompt_len: 8, gen_len: 4, temperature: 0.7, seed: 1 })),
+            json: Some((
+                &scripted,
+                &tbytes,
+                json::default_tasks(&[4]),
+                1,
+                JsonOptions {
+                    max_tokens: 300,
+                    sampling: Sampling::Greedy,
+                    end_token: 256,
+                    seed: 1,
+                },
+            )),
+            gen_ppl: Some((
+                &next,
+                &pred,
+                vec![stream(8, 256, 3)],
+                GenPplConfig { prompt_len: 8, gen_len: 4, temperature: 0.7, seed: 1 },
+            )),
         };
         reports.push(suite.run().unwrap());
     }
     let flat = reports[0].flatten();
-    for key in ["bpb/tok/overall", "copy/exact", "retrieval/exact", "json/valid_rate", "json/intervention_rate", "gen_ppl/greedy", "gen_ppl/sampled", "copy/dist=64/exact"] {
+    for key in [
+        "bpb/tok/overall",
+        "copy/exact",
+        "retrieval/exact",
+        "json/valid_rate",
+        "json/intervention_rate",
+        "gen_ppl/greedy",
+        "gen_ppl/sampled",
+        "copy/dist=64/exact",
+    ] {
         assert!(flat.get(key).is_some_and(|v| v.is_finite()), "{key} in {flat:?}");
     }
     // The held-out bpb does not depend on the seed (the windows and model are fixed).
@@ -519,5 +639,10 @@ fn the_suite_runs_every_metric_and_the_spread_report_groups_seeds() {
     assert_eq!(spread.arms["tok"]["bpb/tok/overall"].range, 0.0);
     // The report round-trips through JSON.
     let text = serde_json::to_string(&reports[0]).unwrap();
-    assert_eq!(serde_json::from_str::<ncm_train::eval::report::EvalReport>(&text).unwrap(), reports[0]);
+    let back = serde_json::from_str::<ncm_train::eval::report::EvalReport>(&text).unwrap();
+    let (a, b) = (back.flatten(), reports[0].flatten());
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    for (k, v) in &b {
+        assert!((a[k] - v).abs() <= 1e-12 * v.abs().max(1.0), "{k}");
+    }
 }

@@ -19,7 +19,8 @@ pub struct TokenBytes {
 /// GPT-2's byte-to-unicode table, inverted: the byte a vocabulary character stands for.
 fn byte_of_char(c: char) -> Option<u8> {
     let cp = c as u32;
-    let direct = |b: u32| (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+    let direct =
+        |b: u32| (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
     if direct(cp) {
         return Some(cp as u8);
     }

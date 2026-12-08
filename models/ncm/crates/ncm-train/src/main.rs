@@ -81,9 +81,8 @@ fn real_main() -> ncm_train::Result<()> {
         Cmd::Spread { reports, markdown } => {
             let mut all = Vec::new();
             for path in &reports {
-                let text = std::fs::read_to_string(path).map_err(|source| ncm_train::Error::Io {
-                    context: format!("reading {}", path.display()),
-                    source,
+                let text = std::fs::read_to_string(path).map_err(|source| {
+                    ncm_train::Error::Io { context: format!("reading {}", path.display()), source }
                 })?;
                 all.push(serde_json::from_str::<ncm_train::eval::report::EvalReport>(&text)?);
             }

@@ -42,20 +42,21 @@ impl SpanKind {
 }
 
 const WORDS: [&str; 32] = [
-    "src", "lib", "core", "models", "train", "config", "tests", "utils", "render", "cache", "index",
-    "parser", "server", "client", "assets", "docs", "build", "target", "kernel", "driver", "plugin",
-    "schema", "layout", "export", "import", "memory", "tokens", "shards", "eval", "bench", "data",
-    "runtime",
+    "src", "lib", "core", "models", "train", "config", "tests", "utils", "render", "cache",
+    "index", "parser", "server", "client", "assets", "docs", "build", "target", "kernel", "driver",
+    "plugin", "schema", "layout", "export", "import", "memory", "tokens", "shards", "eval",
+    "bench", "data", "runtime",
 ];
 const EXTS: [&str; 8] = ["rs", "toml", "json", "md", "py", "ts", "txt", "yaml"];
 const KEYS: [&str; 16] = [
-    "name", "path", "id", "query", "limit", "offset", "mode", "enabled", "timeout", "retries", "url",
-    "pattern", "count", "version", "tag", "value",
+    "name", "path", "id", "query", "limit", "offset", "mode", "enabled", "timeout", "retries",
+    "url", "pattern", "count", "version", "tag", "value",
 ];
 
 fn path_text(rng: &mut Rng) -> String {
     let depth = 2 + rng.below(5) as usize;
-    let mut parts: Vec<String> = (0..depth).map(|_| WORDS[rng.below(32) as usize].to_string()).collect();
+    let mut parts: Vec<String> =
+        (0..depth).map(|_| WORDS[rng.below(32) as usize].to_string()).collect();
     let n = rng.below(1000);
     parts.push(format!("{}_{}.{}", WORDS[rng.below(32) as usize], n, EXTS[rng.below(8) as usize]));
     format!("/{}\n", parts.join("/"))
@@ -71,9 +72,20 @@ fn json_text(rng: &mut Rng) -> String {
         let key = KEYS[rng.below(16) as usize];
         let value = match rng.below(4) {
             0 => format!("{}", rng.below(100_000)),
-            1 => if rng.below(2) == 0 { "true".into() } else { "false".into() },
+            1 => {
+                if rng.below(2) == 0 {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
             2 => format!("\"{}\"", WORDS[rng.below(32) as usize]),
-            _ => format!("\"{}/{}.{}\"", WORDS[rng.below(32) as usize], WORDS[rng.below(32) as usize], EXTS[rng.below(8) as usize]),
+            _ => format!(
+                "\"{}/{}.{}\"",
+                WORDS[rng.below(32) as usize],
+                WORDS[rng.below(32) as usize],
+                EXTS[rng.below(8) as usize]
+            ),
         };
         out.push_str(&format!("\"{key}\": {value}"));
     }
@@ -83,7 +95,13 @@ fn json_text(rng: &mut Rng) -> String {
 
 /// `len` tokens of generated text of `kind` (items one per line, concatenated and cut), encoded
 /// by `encode`. A function of the kind, seed and `index`.
-pub fn span_tokens(kind: SpanKind, seed: u64, index: u64, len: usize, encode: &dyn Fn(&str) -> Vec<u16>) -> Vec<u16> {
+pub fn span_tokens(
+    kind: SpanKind,
+    seed: u64,
+    index: u64,
+    len: usize,
+    encode: &dyn Fn(&str) -> Vec<u16>,
+) -> Vec<u16> {
     let mut rng = Rng::new(seed ^ index.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ (kind as u64) << 56);
     let mut text = String::new();
     loop {
@@ -128,8 +146,14 @@ impl Default for CopyConfig {
 
 impl CopyConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.span_lens.is_empty() || self.distances.is_empty() || self.kinds.is_empty() || self.per_cell == 0 {
-            return Err(Error::Config("copy needs span lengths, distances, kinds and cases".into()));
+        if self.span_lens.is_empty()
+            || self.distances.is_empty()
+            || self.kinds.is_empty()
+            || self.per_cell == 0
+        {
+            return Err(Error::Config(
+                "copy needs span lengths, distances, kinds and cases".into(),
+            ));
         }
         if self.span_lens.iter().any(|&l| l <= self.cue_len + 1) || self.cue_len == 0 {
             return Err(Error::Config("copy spans must be longer than the cue".into()));
@@ -155,7 +179,12 @@ pub struct CopyCase {
 }
 
 /// Every case of the task, in (kind, span length, distance, index) order.
-pub fn generate(cfg: &CopyConfig, seed: u64, filler: &Filler, encode: &dyn Fn(&str) -> Vec<u16>) -> Result<Vec<CopyCase>> {
+pub fn generate(
+    cfg: &CopyConfig,
+    seed: u64,
+    filler: &Filler,
+    encode: &dyn Fn(&str) -> Vec<u16>,
+) -> Result<Vec<CopyCase>> {
     cfg.validate()?;
     let mut cases = Vec::new();
     let mut counter = 0u64;
@@ -163,7 +192,9 @@ pub fn generate(cfg: &CopyConfig, seed: u64, filler: &Filler, encode: &dyn Fn(&s
         for &span_len in &cfg.span_lens {
             for &distance in &cfg.distances {
                 for _ in 0..cfg.per_cell {
-                    cases.push(generate_case(cfg, seed, counter, kind, span_len, distance, filler, encode));
+                    cases.push(generate_case(
+                        cfg, seed, counter, kind, span_len, distance, filler, encode,
+                    ));
                     counter += 1;
                 }
             }
@@ -193,7 +224,13 @@ fn generate_case(
     let span_start = copy_start - distance;
     tokens[span_start..span_start + span_len].copy_from_slice(&span);
     tokens[copy_start..copy_start + span_len].copy_from_slice(&span);
-    CopyCase { tokens, answer: copy_start + cfg.cue_len..copy_start + span_len, kind, span_len, distance }
+    CopyCase {
+        tokens,
+        answer: copy_start + cfg.cue_len..copy_start + span_len,
+        kind,
+        span_len,
+        distance,
+    }
 }
 
 /// Exact-copy results for one group of cases.
@@ -222,7 +259,11 @@ pub fn score(pred: &dyn Predictor, cases: &[CopyCase]) -> Result<CopyScore> {
     let outcomes = score_answers(pred, cases.iter().map(|c| (&c.tokens[..], c.answer.clone())))?;
     let mut keyed: std::collections::BTreeMap<String, Vec<&Outcome>> = Default::default();
     for (c, o) in cases.iter().zip(&outcomes) {
-        for key in [format!("kind={}", c.kind.name()), format!("len={}", c.span_len), format!("dist={}", c.distance)] {
+        for key in [
+            format!("kind={}", c.kind.name()),
+            format!("len={}", c.span_len),
+            format!("dist={}", c.distance),
+        ] {
             keyed.entry(key).or_default().push(o);
         }
     }

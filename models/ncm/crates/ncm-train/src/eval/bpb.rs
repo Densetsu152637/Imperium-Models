@@ -42,7 +42,11 @@ pub struct Bpb {
 
 impl Bpb {
     pub fn bits_per_byte(&self) -> f64 {
-        if self.bytes == 0 { f64::NAN } else { self.nats / std::f64::consts::LN_2 / self.bytes as f64 }
+        if self.bytes == 0 {
+            f64::NAN
+        } else {
+            self.nats / std::f64::consts::LN_2 / self.bytes as f64
+        }
     }
 
     pub fn nats_per_token(&self) -> f64 {

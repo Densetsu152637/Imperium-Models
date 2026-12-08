@@ -97,7 +97,8 @@ pub struct Suite<'a> {
 
 impl Suite<'_> {
     pub fn run(&self) -> Result<EvalReport> {
-        let mut report = EvalReport { arm: self.arm.clone(), seed: self.seed, ..EvalReport::default() };
+        let mut report =
+            EvalReport { arm: self.arm.clone(), seed: self.seed, ..EvalReport::default() };
         if let Some((corpus, held, bytes, opts)) = &self.heldout {
             for (label, pred) in &self.bpb {
                 report.bpb.insert(label.clone(), heldout_bpb(*pred, corpus, held, bytes, opts)?);
@@ -139,12 +140,23 @@ pub struct Spread {
 pub fn spread(values: &[f64]) -> Spread {
     let n = values.len();
     if n == 0 {
-        return Spread { n: 0, mean: f64::NAN, min: f64::NAN, max: f64::NAN, range: f64::NAN, std: f64::NAN };
+        return Spread {
+            n: 0,
+            mean: f64::NAN,
+            min: f64::NAN,
+            max: f64::NAN,
+            range: f64::NAN,
+            std: f64::NAN,
+        };
     }
     let mean = values.iter().sum::<f64>() / n as f64;
     let min = values.iter().copied().fold(f64::INFINITY, f64::min);
     let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let var = if n > 1 { values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64 } else { 0.0 };
+    let var = if n > 1 {
+        values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64
+    } else {
+        0.0
+    };
     Spread { n, mean, min, max, range: max - min, std: var.sqrt() }
 }
 
@@ -218,7 +230,8 @@ mod tests {
     fn report(arm: &str, seed: u64, bpb: f64) -> EvalReport {
         let mut r = EvalReport { arm: arm.into(), seed, ..EvalReport::default() };
         // bits per byte = nats / ln2 / bytes: 1 byte per token.
-        let b = Bpb { windows: 1, tokens: 10, bytes: 10, nats: bpb * 10.0 * std::f64::consts::LN_2 };
+        let b =
+            Bpb { windows: 1, tokens: 10, bytes: 10, nats: bpb * 10.0 * std::f64::consts::LN_2 };
         r.bpb.insert("tok".into(), [("overall".to_string(), b)].into());
         r
     }

@@ -126,7 +126,11 @@ fn from_logits(
         .map(|r| Scored {
             first,
             nll: nll[r * m..(r + 1) * m].to_vec(),
-            argmax: if argmax { best[r * m..(r + 1) * m].iter().map(|&t| t as u16).collect() } else { Vec::new() },
+            argmax: if argmax {
+                best[r * m..(r + 1) * m].iter().map(|&t| t as u16).collect()
+            } else {
+                Vec::new()
+            },
         })
         .collect()
 }
@@ -136,7 +140,8 @@ fn empty(b: usize, first: usize) -> Vec<Scored> {
 }
 
 fn inputs(windows: &[&[u16]], n: usize, device: &Device) -> Tensor<2, Int> {
-    let rows: Vec<Vec<i32>> = windows.iter().map(|w| w[..n].iter().map(|&t| t as i32).collect()).collect();
+    let rows: Vec<Vec<i32>> =
+        windows.iter().map(|w| w[..n].iter().map(|&t| t as i32).collect()).collect();
     int_tensor(&rows, device)
 }
 
@@ -245,7 +250,9 @@ impl NextToken for FallbackNext<'_> {
     fn next_logits(&self, prefix: &[u16]) -> Result<Vec<f32>> {
         let (m, k) = (prefix.len(), self.model.concept_size());
         if m < k {
-            return Err(Error::Config(format!("the fallback needs a prompt of at least k = {k} tokens")));
+            return Err(Error::Config(format!(
+                "the fallback needs a prompt of at least k = {k} tokens"
+            )));
         }
         let padded = super::align_up(m + 1, k).max(2 * k);
         let mut window = prefix.to_vec();
@@ -324,7 +331,12 @@ impl Predictor for HybridArPredictor<'_> {
 }
 
 /// Like [`from_logits`] with row `i` predicting position `first + i`, argmax always on.
-fn from_logits_rows(logp: Tensor<3>, windows: &[&[u16]], first: usize, device: &Device) -> Vec<Scored> {
+fn from_logits_rows(
+    logp: Tensor<3>,
+    windows: &[&[u16]],
+    first: usize,
+    device: &Device,
+) -> Vec<Scored> {
     from_logits(logp, windows, first, true, device)
 }
 
@@ -348,7 +360,8 @@ impl NextToken for HybridArNext<'_> {
         let tokens = inputs(&[&window], padded, &self.device);
         let codes = block_codes(self.model, tokens.clone());
         let nb = padded / l;
-        let plan = TrainPlan { known: vec![0; nb], zero: vec![true; nb], cond_codes: codes.clone() };
+        let plan =
+            TrainPlan { known: vec![0; nb], zero: vec![true; nb], cond_codes: codes.clone() };
         let out = self.model.forward_train(tokens, codes, &plan);
         Ok(host_f32(out.token_logp.narrow(1, m, 1).reshape([self.vocab])))
     }
@@ -385,8 +398,13 @@ impl Predictor for HybridBoundPredictor<'_> {
         // The generator's code nll per block, summed over levels and positions.
         let mut code_nll: Option<Tensor<1>> = None;
         for (k, logits) in out.code_logits.into_iter().enumerate() {
-            let target = codes.clone().narrow(1, h.level_offset(k), h.levels[k]).unsqueeze_dim::<3>(2);
-            let per_block = log_softmax(logits.cast(FloatDType::F32), 2).gather(2, target).neg().sum_dim(1).reshape([b * nb]);
+            let target =
+                codes.clone().narrow(1, h.level_offset(k), h.levels[k]).unsqueeze_dim::<3>(2);
+            let per_block = log_softmax(logits.cast(FloatDType::F32), 2)
+                .gather(2, target)
+                .neg()
+                .sum_dim(1)
+                .reshape([b * nb]);
             code_nll = Some(match code_nll {
                 Some(s) => s + per_block,
                 None => per_block,

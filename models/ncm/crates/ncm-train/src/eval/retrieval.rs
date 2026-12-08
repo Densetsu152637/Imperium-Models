@@ -72,7 +72,10 @@ impl RetrievalConfig {
             return Err(Error::Config("retrieval needs a fact, a key and a value".into()));
         }
         if self.seq < 2 * room {
-            return Err(Error::Config(format!("retrieval seq {} is too short for {} facts", self.seq, self.facts)));
+            return Err(Error::Config(format!(
+                "retrieval seq {} is too short for {} facts",
+                self.seq, self.facts
+            )));
         }
         if self.vocab <= self.symbol_low + 2 {
             return Err(Error::Config("retrieval vocab leaves no symbols".into()));
@@ -101,7 +104,12 @@ fn symbols(cfg: &RetrievalConfig, n: usize, rng: &mut Rng) -> Vec<u16> {
 }
 
 /// Case `index` of the task under `seed`: a function of the config, seed, index and filler.
-pub fn generate_case(cfg: &RetrievalConfig, seed: u64, index: u64, filler: &Filler) -> RetrievalCase {
+pub fn generate_case(
+    cfg: &RetrievalConfig,
+    seed: u64,
+    index: u64,
+    filler: &Filler,
+) -> RetrievalCase {
     let mut rng = Rng::new(seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0xA11));
     let (fl, tail) = (cfg.fact_len(), cfg.tail_len());
     let n = cfg.seq;
@@ -169,7 +177,12 @@ pub fn generate_case(cfg: &RetrievalConfig, seed: u64, index: u64, filler: &Fill
 }
 
 /// `count` cases.
-pub fn generate(cfg: &RetrievalConfig, seed: u64, count: usize, filler: &Filler) -> Result<Vec<RetrievalCase>> {
+pub fn generate(
+    cfg: &RetrievalConfig,
+    seed: u64,
+    count: usize,
+    filler: &Filler,
+) -> Result<Vec<RetrievalCase>> {
     cfg.validate()?;
     Ok((0..count as u64).map(|i| generate_case(cfg, seed, i, filler)).collect())
 }
