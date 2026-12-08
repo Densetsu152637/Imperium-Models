@@ -286,7 +286,7 @@ pub struct TrainTargets {
 enum DecoderOut {
     Full(Tensor<3>),
     Targets(Tensor<2>),
-    Hooked(HookedTokens),
+    Hooked(Box<HookedTokens>),
 }
 
 /// Hooks of [`HybridLm::forward_train_hooked`].
@@ -851,7 +851,7 @@ impl HybridLm {
     ) -> TrainHooked {
         let (code_logits, token, _) = self.forward_inner(tokens, codes, plan, hooks, false);
         let t = match token {
-            DecoderOut::Hooked(t) => t,
+            DecoderOut::Hooked(t) => *t,
             DecoderOut::Targets(target_logp) => {
                 HookedTokens { target_logp, sparse: None, hidden: None }
             }
@@ -1160,7 +1160,13 @@ impl HybridLm {
                     ))
                 }
             } else {
-                DecoderOut::Hooked(self.decode_selected(x, &tokens_all, &dec_memory, plan, hooks))
+                DecoderOut::Hooked(Box::new(self.decode_selected(
+                    x,
+                    &tokens_all,
+                    &dec_memory,
+                    plan,
+                    hooks,
+                )))
             };
         (code_logits, token, gen_memory.unwrap_or(dec_memory))
     }
