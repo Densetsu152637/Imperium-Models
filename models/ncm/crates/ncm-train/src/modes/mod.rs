@@ -21,4 +21,5 @@ pub fn register_fallback(_reg: &mut ModeRegistry<FallbackKind>) {}
 /// Modes the hybrid kind accepts, besides the common ones.
 pub fn register_hybrid(reg: &mut ModeRegistry<HybridKind>) {
     reg.register("patch", patch::ctor::<HybridKind>);
+    reg.register("distill", crate::distill::mode::ctor);
 }

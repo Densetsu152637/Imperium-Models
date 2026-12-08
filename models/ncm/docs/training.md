@@ -28,6 +28,7 @@ One TOML file per run (`RunConfig`, `src/config.rs` has a worked example in its 
 | `kind`, `kinds/` | `TrainKind` trait; `kinds/tok.rs` is the token baseline |
 | `mode` | `TrainMode` trait, `Batch`, `ModeCx`, `PhaseAction`, `ModeRegistry`, `NoopMode` |
 | `modes/` | the arms' modes, one module each; `modes/mod.rs` registers them per kind |
+| `distill/` | arm 8i: the teacher cache file, the teacher pass, the `distill` mode |
 | `checkpoint` | `HostCheckpoint` (host-memory capture, directory write and read, apply) and `RunState` |
 | `trainer` | `Trainer<K>`: the loop, evaluation, checkpoints |
 | `registry` | `KINDS`: name to kind, and `run` |
@@ -189,6 +190,54 @@ training mode that trains the mask embedding and adapter on them (a `TrainMode` 
 kind, with a draft forward over the training memory), a `ncm-train` subcommand that loads a
 checkpoint and writes the rounds file from the held-out prose, code and tool-call slices, and
 CUDA-graph or fast-path support for the draft pass (it runs on the eager reference session).
+
+## Token baseline as a logit teacher (N8, arm 8i)
+
+The block-AR hybrid trains with and without a KL term towards the 20M token baseline (same 32k BPE).
+The teacher is frozen and offline: its distribution is cached once, so the run never holds a
+second model.
+
+**Cache.** `ncm-train distill-cache --config run.toml --teacher tok.safetensors --sequences N
+[--first 0] [--k 16] [--selection topk|sampled] [--draw-seed S] [--micro-batch B] [--out FILE]`
+scores the run's training sequences `first..first + N` (the run file's data, seed and `data.seq`;
+the sequence number is the data cursor, so the cache must be built with the seed the student
+trains with) and writes `out_dir/teacher-cache.bin` (keep it under the run's output directory,
+not on the HDD). The teacher is the weight file's own config as a `TokenLm` on a non-autodiff
+device: no gradient state exists, and positions go through the log-softmax in chunks of 256, so
+only `[256, V]` log-probabilities are live. Per position it keeps `k` entries:
+
+- `topk`: the `k` most probable tokens; `q` is their probability renormalised over the `k` (the
+  tail mass is dropped, a biased but standard truncation);
+- `sampled`: `k` draws from the teacher's distribution (Gumbel-max on the device, seeded per
+  sequence and chunk), `q` the draw frequencies (zero-weight padding where draws repeat). The
+  cross-entropy against the draws is an unbiased estimate of the one against the whole
+  distribution.
+
+File layout: `"NCMTCH01"`, `u64` header length, JSON header (vocab, seq, k, selection, first,
+sequences, data seed, draw seed), then one fixed-size record per sequence: `u64` fingerprint of
+the window's input tokens, `u16` ids and `f32` weights, `[seq, k]` each, little-endian. Records are
+addressed by sequence number, floats keep their bits (the round trip is exact), and a file whose
+size disagrees with the header is refused. Size: `6 k` bytes per token (k = 16: 96 bytes per
+token, 19 GB per 200M tokens).
+
+**Mode.** `[mode] name = "distill"`, `[mode.params] cache = "runs/.../teacher-cache.bin",
+weight = 1.0` (hybrid kind only). `transform_inputs` reads the micro-batch's records, checks each
+fingerprint against its window, and puts the ids in `Batch::sparse_ids`; the hybrid's forward then
+takes the hooked path (`TrainHooks::sparse_ids`) and returns the token decoder's log-probabilities
+at those ids (`HybridOut::sparse_logp`, the final mixture of vocabulary and copy heads, as the
+training loss reads it; no `[B, N, V]` tensor). `extra_loss` adds `weight * mean_positions
+sum_k q_k (ln q_k - ln p_k)`. The KL of `q` (zero outside the cached ids) against the student's
+distribution equals this sum exactly, so nothing is approximated on the student side; the test
+checks it against the dense log-softmax within 1e-5. A sequence outside the cache, or a window the
+cache was not scored on (another data seed), stops the run with a message, since the hooks return
+no errors. The metrics `step` lines carry `distill_weight` and `distill_k`. The mode holds no
+autodiff state between micro-batches (the weights `q` are plain data) and has no state to
+checkpoint: a resume reads the same records.
+
+Tests: `cargo test -p ncm-train --test distill` (CPU): the file round trip and damage refusals,
+top-k against a host sort, sampled frequencies and determinism, the sparse KL against the dense
+reference for both selections, the mode on the kind's forward against the dense KL over the same
+plan, a short run through the trainer, and the wrong-window refusal.
 
 ## Checkpoints
 

@@ -86,6 +86,15 @@ pub struct HybridOut {
     codes: Tensor<2, Int>,
     plan: TrainPlan,
     lm: HybridLm,
+    /// The decoder's log-probabilities at `Batch::sparse_ids` (8i), when it had any.
+    sparse: Option<Tensor<3>>,
+}
+
+impl HybridOut {
+    /// The decoder's log-probabilities `[B, N, k]` at the batch's sparse ids.
+    pub fn sparse_logp(&self) -> Option<&Tensor<3>> {
+        self.sparse.as_ref()
+    }
 }
 
 fn ncm_config(cfg: &RunConfig) -> Result<NcmConfig> {
@@ -129,11 +138,11 @@ impl TrainKind for HybridKind {
         let codes = lm.tokenizer().encode(tokens.clone().reshape([b * n / h.block, h.block]));
         let mut rng = Rng::from_state(hash2(0x9E37_79B9, batch.first_sequence));
         let mut plan = TrainPlan::sample(&h, codes.clone(), &mut || rng.uniform());
-        let targets = match batch.patch {
-            1 => lm.forward_train_targets(tokens.clone(), codes.clone(), &plan),
-            // The patch phase (8e): the encoder reads group averages, everything else is
-            // unchanged, so the token decoder still predicts the block's tokens.
-            k => {
+        let mut sparse = None;
+        let targets = match (batch.patch, &batch.sparse_ids) {
+            (1, None) => lm.forward_train_targets(tokens.clone(), codes.clone(), &plan),
+            // The patch phase (8e) and the sparse gather (8i) take the hooked forward.
+            (k, ids) => {
                 // A group must not straddle a block, or a block's states would carry the next
                 // block's first tokens.
                 assert!(
@@ -147,15 +156,20 @@ impl TrainKind for HybridKind {
                     *p -= *p % k;
                 }
                 let average = move |x: Tensor<3>| patch_average(x, k);
-                let hooks = TrainHooks { input_transform: Some(&average), ..TrainHooks::default() };
+                let hooks = TrainHooks {
+                    input_transform: (k > 1).then_some(&average as &dyn Fn(Tensor<3>) -> Tensor<3>),
+                    sparse_ids: ids.clone(),
+                    ..TrainHooks::default()
+                };
                 let out = lm.forward_train_hooked(tokens.clone(), codes.clone(), &plan, &hooks);
+                sparse = out.sparse_logp;
                 TrainTargets {
                     code_logits: out.code_logits,
                     token_target_logp: out.token_target_logp,
                 }
             }
         };
-        HybridOut { targets, tokens, codes, plan, lm: lm.clone() }
+        HybridOut { targets, tokens, codes, plan, lm: lm.clone(), sparse }
     }
 
     fn loss(out: &HybridOut, _batch: &Batch) -> Tensor<1> {

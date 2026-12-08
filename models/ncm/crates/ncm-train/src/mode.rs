@@ -26,6 +26,9 @@ pub struct Batch {
     /// Tokens per input patch (8e): 1 is token level. A mode's `transform_inputs` sets it; the
     /// kinds read it in `forward`. Evaluation always runs at 1.
     pub patch: usize,
+    /// Token ids `[b, seq, k]` whose log-probabilities the hybrid's forward gathers (8i): set by a
+    /// mode's `transform_inputs`; kinds that cannot gather ignore it.
+    pub sparse_ids: Option<Tensor<3, Int>>,
 }
 
 impl Batch {
@@ -50,6 +53,7 @@ impl Batch {
             first_sequence,
             step,
             patch: 1,
+            sparse_ids: None,
         }
     }
 
