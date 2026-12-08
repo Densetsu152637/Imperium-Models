@@ -372,7 +372,7 @@ impl BlockTokenizer {
     /// The codebooks replaced by `ema`'s (after [`Ema::update`]).
     pub fn with_codebooks(mut self, ema: &Ema) -> Self {
         for (k, book) in self.codebooks.iter_mut().enumerate() {
-            *book = Param::from_tensor(ema.codebook(k));
+            *book = Param::from_tensor(ema.codebook(k).detach());
         }
         self
     }
@@ -549,6 +549,48 @@ impl Ema {
             self.counts[k] = self.counts[k].clone() * d + batch_counts * (1.0 - d);
             self.sums[k] = self.sums[k].clone() * d + batch_sums * (1.0 - d);
         }
+    }
+
+    /// Dead-entry revival (the usual remedy for codebook collapse; not in the paper's recipe, so
+    /// opt-in): every entry whose smoothed count is below `below` is reset to a random vector of
+    /// the batch's level inputs, with count 1. `uniform()` draws from [0, 1). Returns the number
+    /// of entries revived.
+    pub fn revive(
+        &mut self,
+        quantised: &Quantised,
+        below: f64,
+        uniform: &mut dyn FnMut() -> f64,
+    ) -> usize {
+        let mut revived = 0;
+        for (k, level) in quantised.levels.iter().enumerate() {
+            let [b, n, c] = level.inputs.dims();
+            let entries = self.counts[k].dims()[0];
+            let counts: Vec<f32> = self.counts[k]
+                .clone()
+                .cast(burn::tensor::FloatDType::F32)
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("f32 counts");
+            let dead: Vec<f32> =
+                counts.iter().map(|&x| if (x as f64) < below { 1.0 } else { 0.0 }).collect();
+            let count = dead.iter().filter(|&&d| d > 0.0).count();
+            if count == 0 {
+                continue;
+            }
+            revived += count;
+            let pick: Vec<i32> = (0..entries)
+                .map(|_| ((uniform() * (b * n) as f64) as usize).min(b * n - 1) as i32)
+                .collect();
+            let device = self.counts[k].device();
+            let idx = Tensor::<1, Int>::from_data(TensorData::new(pick, [entries]), &device);
+            let mask = Tensor::<1>::from_data(TensorData::new(dead, [entries]), &device);
+            let chosen = level.inputs.clone().detach().reshape([b * n, c]).select(0, idx);
+            let keep = mask.clone().neg() + 1.0;
+            self.sums[k] = self.sums[k].clone() * keep.clone().reshape([entries, 1])
+                + chosen * mask.clone().reshape([entries, 1]);
+            self.counts[k] = self.counts[k].clone() * keep + mask;
+        }
+        revived
     }
 
     /// Level `k`'s codebook: the sums over Laplace-smoothed counts.

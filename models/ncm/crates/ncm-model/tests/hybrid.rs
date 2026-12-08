@@ -194,6 +194,32 @@ fn ema_with_no_memory_moves_entries_to_their_means() {
 }
 
 #[test]
+fn reviving_dead_entries_resets_them_to_batch_inputs() {
+    let _serial = serial();
+    let device = device();
+    device.seed(6);
+    let (cfg, h) = tiny_cfg();
+    let tok = BlockTokenizer::new(&h, cfg.vocab_size, cfg.local_dim, cfg.norm_eps, &device);
+    let blocks = tokens(&device, cfg.vocab_size, 4, h.block, 9);
+    let q = tok.quantise(tok.encode_latents(blocks));
+    // With no memory the counts are the batch's: most of the 16 entries are unused.
+    let mut ema = Ema::new(&tok, 0.0);
+    ema.update(&q);
+    let mut state = 0.5f64;
+    let mut uniform = || {
+        state = (state * 997.0 + 0.1).fract();
+        state
+    };
+    let revived = ema.revive(&q, 0.5, &mut uniform);
+    assert!(revived > 0, "unused entries exist");
+    for k in 0..h.depth() {
+        assert!(values(ema.codebook(k)).iter().all(|v| v.is_finite()));
+    }
+    // Nothing is below a zero threshold.
+    assert_eq!(ema.revive(&q, 0.0, &mut uniform), 0);
+}
+
+#[test]
 fn nested_dropout_never_drops_everything() {
     let _serial = serial();
     let mut state = 0.123f64;
