@@ -148,6 +148,9 @@ pub struct LogConfig {
     pub eval_every: u64,
     /// Windows of each evaluated slice scored in training-time evaluation (all when 0).
     pub eval_windows: usize,
+    /// Windows per evaluation forward pass. 1 by default: the loss is a bf16 number, so many
+    /// small batches average out its rounding where a few large ones do not.
+    pub eval_batch: usize,
     /// Slices evaluated; `best` follows the first.
     pub eval_slices: Vec<String>,
     /// `last` checkpoint every this many steps (and at every stop).
@@ -160,6 +163,7 @@ impl Default for LogConfig {
             log_every: 10,
             eval_every: 0,
             eval_windows: 16,
+            eval_batch: 1,
             eval_slices: vec!["overall".into()],
             ckpt_every: 100,
         }

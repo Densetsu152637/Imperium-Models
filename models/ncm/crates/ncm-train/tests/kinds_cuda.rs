@@ -65,7 +65,7 @@ fn config(scratch: &Path, kind: &str, arch: &str, out: &str, tokens: u64) -> Run
     cfg.schedule.decay = 0.0;
     cfg.log.log_every = 10;
     cfg.log.ckpt_every = 0;
-    cfg.log.eval_windows = 8;
+    cfg.log.eval_windows = 64;
     cfg
 }
 

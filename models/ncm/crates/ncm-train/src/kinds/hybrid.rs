@@ -18,7 +18,7 @@
 //! one would.
 
 use burn::module::{Module, Param};
-use burn::tensor::{Device, Int, Tensor};
+use burn::tensor::{Device, FloatDType, Int, Tensor};
 use ncm_model::hybrid::{HybridLm, TrainPlan, TrainTargets};
 use ncm_model::weights::load_weights;
 use ncm_model::{Config, NcmConfig};
@@ -135,7 +135,7 @@ impl TrainKind for HybridKind {
 
     fn loss(out: &HybridOut, _batch: &Batch) -> Tensor<1> {
         let l = out.lm.loss_targets(&out.targets, out.tokens.clone(), out.codes.clone(), &out.plan);
-        l.code + l.token
+        l.code.cast(FloatDType::F32) + l.token.cast(FloatDType::F32)
     }
 
     fn register_modes(reg: &mut ModeRegistry<Self>) {

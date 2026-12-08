@@ -434,7 +434,7 @@ impl<K: TrainKind> Trainer<K> {
         if n == 0 {
             return Ok(None);
         }
-        let micro = self.cfg.batch.micro_batch;
+        let micro = self.cfg.log.eval_batch.max(1);
         let mut sum = 0.0;
         for (c, chunk) in slice.windows[..n].chunks(micro).enumerate() {
             let rows = self.corpus.read_windows(chunk)?;
