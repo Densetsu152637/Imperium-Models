@@ -120,6 +120,8 @@ impl Guard {
     }
 
     pub fn new(cfg: GuardConfig) -> Self {
+        // The stray-code flag is process-wide: clear one left by an earlier run.
+        ncm_model::hybrid::take_stray_codes();
         let shared = Arc::new(Shared {
             window_start_ms: AtomicU64::new(u64::MAX),
             limit_ms: AtomicU64::new(u64::MAX),
@@ -239,7 +241,7 @@ impl Guard {
         // there, so this costs nothing).
         if ncm_model::hybrid::take_stray_codes() {
             return Err(guard_err(format!(
-                "the hybrid's training draws saw codes outside their codebook by step {step}                  (non-finite activations leave the nearest-entry search no valid answer)"
+                "the hybrid's training draws saw codes outside their codebook by step {step} (non-finite activations leave the nearest-entry search no valid answer)"
             )));
         }
         let flags = match self.flags.take() {
