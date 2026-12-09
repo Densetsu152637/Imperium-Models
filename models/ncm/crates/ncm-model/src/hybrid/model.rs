@@ -350,6 +350,14 @@ pub struct TrainOut {
     pub memory: Memory,
 }
 
+/// What [`HybridLm::forward_train_draft`] returns.
+pub struct DraftTrain {
+    /// The decoder's log-probability of each rollout token `[B, N]`.
+    pub target_logp: Tensor<2>,
+    /// 1 at the mask positions, where the draft pass drafted `[B, N]`.
+    pub positions: Tensor<2>,
+}
+
 /// The two training losses.
 pub struct HybridLoss {
     /// Level-weighted code cross-entropy.
@@ -380,11 +388,13 @@ impl DraftAdapter {
         }
     }
 
-    /// Layer `i`'s residual of `x` `[B, nb, L, d]`, zero outside `mask_rows` `[L]` (1 at mask
-    /// positions).
-    fn delta(&self, i: usize, x: Tensor<4>, mask_rows: &Tensor<1>) -> Tensor<4> {
-        let [_, _, l, _] = x.dims();
-        self.up[i].forward(self.down[i].forward(x)) * mask_rows.clone().reshape([1, 1, l, 1])
+    /// Layer `i`'s residual of `x` `[B, nb, L, d]` at the positions `mask` `[.., L, 1]` marks, and
+    /// exactly zero elsewhere: a selection, not a product, so a non-finite value at an unmarked
+    /// position never reaches the output.
+    fn delta(&self, i: usize, x: Tensor<4>, mask: &Tensor<4, Bool>) -> Tensor<4> {
+        let dims = x.dims();
+        let residual = self.up[i].forward(self.down[i].forward(x));
+        residual.mask_fill(mask.clone().bool_not().expand(dims), 0.0)
     }
 }
 
@@ -762,46 +772,148 @@ impl HybridLm {
     /// Draft-pass inputs `[1, 1, L, d]` for a block of tokens `tokens` `[1, L]` whose first
     /// `known` are fixed: position i <= known reads token i - 1 as on the autoregressive path
     /// (position `known` is then the path's own next token), later positions read the mask
-    /// embedding. Also the mask positions `[L]` (1 after `known`).
+    /// embedding. Also the mask positions `[1, 1, L, 1]` (after `known`).
     pub fn draft_decoder_input(
         &self,
         tokens: Tensor<2, Int>,
         known: usize,
-    ) -> (Tensor<4>, Tensor<1>) {
-        let draft = self.draft.as_ref().expect("a model with a draft adapter");
-        let [_, l] = tokens.dims();
-        let d = self.local_dim;
-        let device = tokens.device();
-        let x = self.decoder_input(tokens, None, 1);
-        let flags: Vec<f32> = (0..l).map(|i| if i > known { 1.0 } else { 0.0 }).collect();
-        let m = Tensor::<1>::from_data(TensorData::new(flags, [l]), &device).cast(x.dtype());
-        let keep = m.clone().neg() + 1.0;
-        let mask = draft.mask.val().reshape([1, 1, 1, d]);
-        let x = x * keep.reshape([1, 1, l, 1]) + mask * m.clone().reshape([1, 1, l, 1]);
-        (x, m)
+    ) -> (Tensor<4>, Tensor<4, Bool>) {
+        self.draft_input_rows(tokens, &[known], 1)
     }
 
-    /// [`Self::run_decoder`] with the draft adapter active at `mask_rows` `[L]`: after each
-    /// decoder layer the adapter's residual is added at the mask positions.
-    pub fn run_decoder_draft(
+    /// [`Self::draft_decoder_input`] for `tokens` `[rows, L]` (`rows` a multiple of `b`), row r
+    /// with `known[r]` fixed tokens: `[b, rows / b, L, d]` and the mask `[b, rows / b, L, 1]`.
+    pub fn draft_input_rows(
+        &self,
+        tokens: Tensor<2, Int>,
+        known: &[usize],
+        b: usize,
+    ) -> (Tensor<4>, Tensor<4, Bool>) {
+        let draft = self.draft.as_ref().expect("a model with a draft adapter");
+        let [rows, l] = tokens.dims();
+        assert_eq!(known.len(), rows, "a known length per row");
+        let d = self.local_dim;
+        let device = tokens.device();
+        let x = self.decoder_input(tokens, None, b);
+        let flags: Vec<i32> =
+            known.iter().flat_map(|&k| (0..l).map(move |i| i32::from(i > k))).collect();
+        let mask =
+            Tensor::<4, Int>::from_data(TensorData::new(flags, [b, rows / b, l, 1]), &device)
+                .bool();
+        let embedding = draft.mask.val().reshape([1, 1, 1, d]).expand(x.dims());
+        let x = x.mask_where(mask.clone().expand([b, rows / b, l, d]), embedding);
+        (x, mask)
+    }
+
+    /// The token decoder's final normed states `[b, nb * L, d]` with the draft adapter active at
+    /// `mask` `[.., L, 1]`: after each decoder layer the adapter's residual is added there.
+    pub fn draft_hidden(
         &self,
         x: Tensor<4>,
         shape: &PassShape,
         kvs: &[LayerKv],
         memory: &Memory,
-        mask_rows: &Tensor<1>,
+        mask: &Tensor<4, Bool>,
     ) -> Tensor<3> {
         let draft = self.draft.as_ref().expect("a model with a draft adapter");
         let [b, nb, l, d] = x.dims();
         let mut x = x;
         for (i, (blk, kv)) in self.dec_blocks.iter().zip(kvs).enumerate() {
             x = blk.forward(x, shape, kv, memory);
-            let delta = draft.delta(i, x.clone(), mask_rows);
+            let delta = draft.delta(i, x.clone(), mask);
             x = x + delta;
         }
-        let h = crate::fused::rms_norm(&self.dec_norm, x).reshape([b, nb * l, d]);
+        crate::fused::rms_norm(&self.dec_norm, x).reshape([b, nb * l, d])
+    }
+
+    /// [`Self::run_decoder`] with the draft adapter active at `mask`: log-probabilities
+    /// `[b, nb * L, V]`.
+    pub fn run_decoder_draft(
+        &self,
+        x: Tensor<4>,
+        shape: &PassShape,
+        kvs: &[LayerKv],
+        memory: &Memory,
+        mask: &Tensor<4, Bool>,
+    ) -> Tensor<3> {
+        let h = self.draft_hidden(x, shape, kvs, memory, mask);
         let logits = crate::fused::linear_transposed(self.emb.weight.val(), h.clone());
         self.copy.mix(h, logits, memory)
+    }
+
+    /// The draft adapter's training forward (arm 8f). `tokens` `[B, N]` is the true text the
+    /// memories are built from (as at decode time, every block sees the true text before it);
+    /// `rollout` `[B, N]` holds in each block its greedy rollout from the autoregressive path,
+    /// whose first `known[row * nb + block]` tokens are the true ones. The draft pass runs on
+    /// every block as at decode time: positions up to the known length read the rollout's tokens
+    /// as the autoregressive path does, later positions read the mask embedding with the adapter.
+    pub fn forward_train_draft(
+        &self,
+        tokens: Tensor<2, Int>,
+        rollout: Tensor<2, Int>,
+        known: &[usize],
+    ) -> DraftTrain {
+        let [b, n] = tokens.dims();
+        let l = self.h.block;
+        assert!(n.is_multiple_of(l) && n >= l, "sequences are whole blocks of {l} tokens");
+        let nb = n / l;
+        let rows = b * nb;
+        assert_eq!(known.len(), rows, "a known length for every block");
+        assert!(known.iter().all(|&k| k < l), "a known prefix is shorter than the block");
+        let device = tokens.device();
+        let (states, pooled, cond) = self.encode_blocks(tokens.clone(), b, nb, None);
+        let seq_next = shifted_tokens(tokens.clone());
+        // Only `known` of the plan is read by the token decoder's memory (it has none).
+        let plan = TrainPlan::exact(Tensor::<2, Int>::zeros([rows, 1], &device));
+        let entries = self.batched_entries(&tokens, &seq_next, &states, pooled, cond, &plan);
+        let (windows, copy_windows) = self.block_windows(nb);
+        let mut memory =
+            entries.memory(false, &states, &windows, &copy_windows, &seq_next, &device);
+        memory.chunk_blocks = self.h.memory_chunk;
+        let (x, mask) = self.draft_input_rows(rollout.clone().reshape([rows, l]), known, b);
+        let (rope, causal) = self.decoder_self(&device);
+        let q_pos: Vec<usize> = (0..n).collect();
+        let shape = PassShape {
+            self_rope: &rope,
+            self_mask: Some(causal),
+            q_pos: &q_pos,
+            rope_base: self.rope_base,
+        };
+        let kvs = self.decoder_kv(&memory);
+        let h = self.draft_hidden(x, &shape, &kvs, &memory, &mask);
+        let logits = crate::fused::linear_transposed(self.emb.weight.val(), h.clone());
+        let target_logp = self.copy.target_logp(h, logits, &memory, rollout);
+        let flags: Vec<f32> = known
+            .iter()
+            .flat_map(|&k| (0..l).map(move |i| if i > k { 1.0 } else { 0.0 }))
+            .collect();
+        let positions = Tensor::<2>::from_data(TensorData::new(flags, [b, n]), &device);
+        DraftTrain { target_logp, positions }
+    }
+
+    /// The draft loss of [`Self::forward_train_draft`]: the mean negative log-probability of
+    /// the rollout's tokens over the mask positions (1 when none: the loss is then 0).
+    pub fn draft_loss(&self, out: &DraftTrain) -> Tensor<1> {
+        let count = out.positions.clone().sum().clamp_min(1.0);
+        (out.target_logp.clone().neg() * out.positions.clone()).sum() / count
+    }
+
+    /// This model with a fresh draft adapter of rank `rank` (the config follows), for training
+    /// one on a base that has none. Replaces an adapter already there.
+    pub fn with_draft(mut self, rank: usize, device: &Device) -> Self {
+        assert!(rank > 0, "an adapter has a positive rank");
+        self.h.draft_rank = rank;
+        self.draft = Some(DraftAdapter::new(self.local_dim, rank, self.dec_blocks.len(), device));
+        self
+    }
+
+    /// Freezes everything but the draft adapter (no gradients reach, no optimiser step moves,
+    /// any other parameter). Needs an adapter.
+    pub fn train_draft_only(mut self) -> Self {
+        let draft = self.draft.take().expect("a model with a draft adapter");
+        let mut frozen = self.no_grad();
+        frozen.draft = Some(draft);
+        frozen
     }
 
     /// Each token-decoder layer's keys and values of `memory`.
@@ -1766,6 +1878,35 @@ mod tests {
         let cfg = tiny_hybrid(tiny_v2(2, 2, 4));
         device.seed(5);
         (HybridLm::new(&cfg, &device), cfg, device)
+    }
+
+    /// The adapter's residual is selected, not multiplied: a non-finite residual at an unmarked
+    /// position (0 * inf would be NaN) leaves that position at exactly zero.
+    #[test]
+    fn the_adapter_delta_selects_instead_of_multiplying() {
+        let _s = serial();
+        let device = Device::flex();
+        device.seed(7);
+        let mut adapter = DraftAdapter::new(8, 2, 1, &device);
+        // An up projection of infinities: the residual is non-finite wherever it is computed.
+        adapter.up[0].weight =
+            Param::from_tensor(Tensor::<2>::full([2, 8], f32::INFINITY, &device));
+        let x = Tensor::<4>::random([1, 2, 4, 8], burn::tensor::Distribution::Default, &device);
+        let flags = vec![0, 0, 1, 0, 0, 1, 0, 0];
+        let mask =
+            Tensor::<4, Int>::from_data(TensorData::new(flags, [1, 2, 4, 1]), &device).bool();
+        let delta: Vec<f32> =
+            adapter.delta(0, x, &mask).into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        for (i, row) in delta.chunks(8).enumerate() {
+            let marked = i == 2 || i == 5;
+            for v in row {
+                if marked {
+                    assert!(v.is_infinite() || v.is_nan(), "row {i} is the adapter's");
+                } else {
+                    assert!(*v == 0.0, "row {i}: an unmarked position got {v}");
+                }
+            }
+        }
     }
 
     fn ints<const D: usize>(t: Tensor<D, Int>) -> Vec<i64> {

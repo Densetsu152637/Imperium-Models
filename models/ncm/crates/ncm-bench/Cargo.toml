@@ -26,3 +26,7 @@ ncm-model = { path = "../ncm-model", features = ["train"] }
 burn = { workspace = true, features = ["flex", "autodiff", "optim"] }
 clap = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+ncm-train = { path = "../ncm-train" }
+tempfile = "3"

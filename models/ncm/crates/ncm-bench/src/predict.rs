@@ -68,7 +68,7 @@ pub struct PredictCli {
     /// by replaying them through the measured pass costs.
     #[arg(long)]
     pub self_draft: Option<std::path::PathBuf>,
-    /// The draft adapter's rank, for its weight reads in the draft pass.
+    /// The draft adapter's rank when the rounds file does not record one.
     #[arg(long, default_value_t = 16)]
     pub draft_rank: usize,
     /// Also write the predictions as JSON.
@@ -280,15 +280,32 @@ impl Histograms {
     }
 }
 
+/// The draft adapter as the replay prices it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AdapterCost {
+    /// Parameters read per draft pass (`2 * d * rank * layers`).
+    pub params: f64,
+    /// Decoder layers the adapter sits after (two extra launches each).
+    pub layers: usize,
+}
+
+impl AdapterCost {
+    pub fn new(d: usize, rank: usize, layers: usize) -> Self {
+        Self { params: 2.0 * d as f64 * rank as f64 * layers as f64, layers }
+    }
+}
+
 /// Recorded self-drafting rounds (arm 8f), written by `ncm-train`'s decode metrics
 /// (`SelfDraftReport::histogram_json`): per decoded block the rounds `(fixed positions at the
 /// round's start, position of the check pass's first rejection)`, the rejection at `block` when
-/// the whole draft was accepted. JSON: `{"block": 32, "rounds": [[[0, 5], [6, 32]], ...]}`
-/// (an optional `"first"` array, the first rounds' rejection histogram in N2b's form, is
-/// ignored here).
+/// the whole draft was accepted. JSON: `{"block": 32, "draft_rank": 16, "rounds": [[[0, 5],
+/// [6, 32]], ...]}` (an optional `"first"` array, the first rounds' rejection histogram in N2b's
+/// form, is ignored here; `draft_rank` sets the adapter's price in the replay).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelfDraftRounds {
     pub block: usize,
+    /// The draft adapter's rank the rounds were recorded with (None: not recorded).
+    pub draft_rank: Option<usize>,
     pub blocks: Vec<Vec<(usize, usize)>>,
 }
 
@@ -323,7 +340,8 @@ impl SelfDraftRounds {
         if blocks.iter().all(Vec::is_empty) {
             return Err("no rounds recorded".into());
         }
-        Ok(Self { block, blocks })
+        let draft_rank = v.get("draft_rank").and_then(Value::as_u64).map(|r| r as usize);
+        Ok(Self { block, draft_rank, blocks })
     }
 
     /// Rounds over all blocks.
@@ -350,19 +368,23 @@ impl SelfDraftRounds {
 
 /// Tokens per second of self-drafting, replaying `rounds` (each block one `fixed` part, then
 /// per round a draft pass and a check pass) through the pass costs. The draft pass costs a
-/// decoder pass plus the adapter's weight reads (`adapter_params`); the whole block is produced
-/// (`block` tokens per recorded block).
+/// decoder pass plus the adapter: two extra launches per decoder layer (`adapter.layers`) and
+/// its weight reads, `adapter.params` read dense at 2 bytes each whatever the model's weight
+/// format (the adapter is never quantised); the whole block is produced (`block` tokens per
+/// recorded block).
 pub fn self_draft_rate(
     h: &HybridCosts,
     cli: &PredictCli,
     bytes: f64,
     context: usize,
     rounds: &SelfDraftRounds,
-    adapter_params: f64,
+    adapter: AdapterCost,
 ) -> f64 {
     let ms = |c: Cost| c.ms(cli, bytes);
     let fixed = ms(h.backbone) + ms(h.memory) + ms(h.encoder) + context_ms(context, h.retrieval);
-    let draft = ms(Cost { passes: h.check.passes, params: h.check.params + adapter_params });
+    let draft =
+        ms(Cost { passes: h.check.passes + 2.0 * adapter.layers as f64, params: h.check.params })
+            + adapter.params * 2.0 / (cli.bandwidth_gbs * 1e6);
     let check = ms(h.check);
     let blocks = rounds.blocks.iter().filter(|b| !b.is_empty());
     let (mut total, mut n) = (0.0, 0usize);
@@ -547,10 +569,8 @@ pub fn run(cli: &PredictCli) -> Value {
                     );
                 }
                 if let Some(rounds) = self_draft.as_ref().filter(|r| r.block == costs.l) {
-                    let adapter = 2.0
-                        * hybrid.local_dim as f64
-                        * cli.draft_rank as f64
-                        * hybrid.dec_layers as f64;
+                    let rank = rounds.draft_rank.unwrap_or(cli.draft_rank);
+                    let adapter = AdapterCost::new(hybrid.local_dim, rank, hybrid.dec_layers);
                     let rate = self_draft_rate(&costs, cli, bytes, context, rounds, adapter);
                     row(
                         format!(
@@ -622,12 +642,19 @@ mod self_draft_tests {
         assert!((rounds.mean_accepted() - 14.0 / 4.0).abs() < 1e-12);
         assert!((rounds.mean_accepted_drafts() - 10.0 / 4.0).abs() < 1e-12);
         let cli = PredictCli::parse_from(["predict"]);
-        let rate = self_draft_rate(&costs(), &cli, 2.0, 2048, &rounds, 0.0);
+        let rate = self_draft_rate(&costs(), &cli, 2.0, 2048, &rounds, AdapterCost::default());
         let want = 1000.0 * 16.0 / 0.41;
         assert!((rate - want).abs() < 1e-6 * want, "{rate} vs {want}");
-        // An adapter's weight reads slow the draft pass.
-        let slower = self_draft_rate(&costs(), &cli, 2.0, 2048, &rounds, 1e9);
-        assert!(slower < rate);
+        // The adapter: 4 layers add 8 launches (8 * 41 µs) to each of the 4 rounds' draft
+        // passes, and 2e9 parameters read dense at 2 bytes cost 4 GB / 960 GB/s = 4.1667 ms.
+        let adapter = AdapterCost { params: 2e9, layers: 4 };
+        let slower = self_draft_rate(&costs(), &cli, 2.0, 2048, &rounds, adapter);
+        let extra = 4.0 * (8.0 * 0.041 + 4e9 / (960.0 * 1e6));
+        let want = 1000.0 * 16.0 / (0.41 + extra);
+        assert!((slower - want).abs() < 1e-6 * want, "{slower} vs {want}");
+        let v = json!({"block": 8, "draft_rank": 16, "rounds": [[[0, 8]]]});
+        assert_eq!(SelfDraftRounds::from_json(&v).unwrap().draft_rank, Some(16));
+        assert_eq!(rounds.draft_rank, None);
     }
 
     #[test]

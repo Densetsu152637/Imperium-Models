@@ -33,8 +33,8 @@ pub use fast::{
 };
 pub use memory::{Memory, RopeTables};
 pub use model::{
-    DraftAdapter, HybridLm, HybridLoss, HybridParts, TrainHooked, TrainHooks, TrainOut, TrainPlan,
-    TrainTargets, chunked_logsumexp, patch_average, take_stray_codes,
+    DraftAdapter, DraftTrain, HybridLm, HybridLoss, HybridParts, TrainHooked, TrainHooks, TrainOut,
+    TrainPlan, TrainTargets, chunked_logsumexp, patch_average, take_stray_codes,
 };
 pub use vq::{BlockTokenizer, Ema, Quantised, TokenizerOut, sample_keep, tokenizer_loss};
 

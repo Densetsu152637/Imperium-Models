@@ -29,6 +29,17 @@ pub struct Batch {
     /// Token ids `[b, seq, k]` whose log-probabilities the hybrid's forward gathers (8i): set by a
     /// mode's `transform_inputs`; kinds that cannot gather ignore it.
     pub sparse_ids: Option<Tensor<3, Int>>,
+    /// Greedy block rollouts of the autoregressive path for the self-draft kind (8f), set by the
+    /// `rollouts` mode; kinds that do not draft ignore it.
+    pub rollout: Option<DraftRollout>,
+}
+
+/// The rollouts of a micro-batch: `tokens` `[b, seq]` (each block's rollout, block after block)
+/// and the known prefix length of every block, row-major `[b * seq / block]`.
+#[derive(Clone)]
+pub struct DraftRollout {
+    pub tokens: Tensor<2, Int>,
+    pub known: Vec<usize>,
 }
 
 impl Batch {
@@ -54,6 +65,7 @@ impl Batch {
             step,
             patch: 1,
             sparse_ids: None,
+            rollout: None,
         }
     }
 

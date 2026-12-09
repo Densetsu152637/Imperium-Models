@@ -139,6 +139,20 @@ impl HostCheckpoint {
         })
     }
 
+    /// Loads only the weights of the checkpoint at `dir` into `model` (built with the same
+    /// architecture), leaving the optimiser state and the run state aside. The load is strict: a
+    /// tensor the model lacks or the file lacks is an error, so a checkpoint written with a
+    /// draft adapter does not load into a model without one, or the other way round.
+    pub fn load_weights_into<M: Module>(dir: &Path, model: M) -> Result<M> {
+        let path = dir.join(WEIGHTS);
+        let bytes = std::fs::read(&path).ctx(format!("reading {}", path.display()))?;
+        let record = ModuleRecord::from_bytes(Bytes::from_bytes_vec(bytes))
+            .map_err(|e| record_err("reading the weights", e))?;
+        model
+            .try_load_record(record)
+            .map_err(|e| record_err("loading the weights into the model", e))
+    }
+
     /// Loads the weights into `model` (built with the same config) and the moments into
     /// `optim`, and returns them with the run state. The host buffers are dropped here.
     pub fn apply<M: Module>(

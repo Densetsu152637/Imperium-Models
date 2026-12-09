@@ -4,10 +4,12 @@
 //! later kinds add their own).
 
 pub mod patch;
+pub mod rollouts;
 pub mod select;
 
 use crate::kinds::fallback::FallbackKind;
 use crate::kinds::hybrid::HybridKind;
+use crate::kinds::selfdraft::SelfDraftKind;
 use crate::kinds::tok::TokKind;
 use crate::mode::ModeRegistry;
 
@@ -18,6 +20,11 @@ pub fn register_tok(reg: &mut ModeRegistry<TokKind>) {
 
 /// Modes the fallback decoder kind accepts, besides the common ones.
 pub fn register_fallback(_reg: &mut ModeRegistry<FallbackKind>) {}
+
+/// Modes the self-draft kind accepts, besides the common ones.
+pub fn register_selfdraft(reg: &mut ModeRegistry<SelfDraftKind>) {
+    reg.register("rollouts", rollouts::ctor);
+}
 
 /// Modes the hybrid kind accepts, besides the common ones.
 pub fn register_hybrid(reg: &mut ModeRegistry<HybridKind>) {

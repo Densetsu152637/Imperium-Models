@@ -151,10 +151,12 @@ pub struct BlockStats {
     /// Tokens written on the autoregressive path one per pass.
     pub ar_tokens: usize,
     /// Self-drafting rounds, in order: `(fixed positions at the round's start, position of the
-    /// check pass's first rejection)`, the rejection at the block's end (`block`) when the
-    /// round's whole draft was accepted. The round accepted `rejection - start` tokens; those
-    /// from `start + 1` on are drafted ones (the draft pass's token at `start` is the path's
-    /// own).
+    /// check pass's first rejected draft)`, `block` when every draft was accepted. A round's
+    /// first token (position `start`) is the autoregressive path's own, sampled from the draft
+    /// pass's first row and never a draft; the drafts are the positions after it. So the round
+    /// accepted `rejection - start` tokens, of which `rejection - start - 1` were drafts, and
+    /// the next round starts at `rejection + 1` (the rejected position takes the check pass's
+    /// own token).
     pub draft_rounds: Vec<(usize, usize)>,
 }
 
@@ -659,22 +661,23 @@ impl HybridSession {
     }
 
     /// The draft pass over the open block: its fixed tokens `fixed` (fewer than the block), then
-    /// mask positions with the draft adapter. Returns the argmax tokens of positions
-    /// `fixed.len()..L`; the first is the autoregressive path's own next token.
+    /// mask positions with the draft adapter. Returns the log-probability rows `[(L - p) * V]`
+    /// of positions `p = fixed.len()..L`; the first is the autoregressive path's own row (its
+    /// inputs are all real tokens), the others are the drafts' distributions.
     pub fn draft_pass(
         &self,
         model: &HybridLm,
         dec: &Memory,
         kvs: &[LayerKv],
         fixed: &[i32],
-    ) -> Vec<i32> {
+    ) -> Vec<f32> {
         let l = model.config().block;
         let start = self.blocks * l;
         let p = fixed.len();
         assert!(p < l, "the open block is incomplete");
         let mut padded = fixed.to_vec();
         padded.resize(l, 0);
-        let (x, mask_rows) = model.draft_decoder_input(ids_tensor(&padded, &self.device), p);
+        let (x, mask) = model.draft_decoder_input(ids_tensor(&padded, &self.device), p);
         let (rope, causal) = model.decoder_self(&self.device);
         let q_pos: Vec<usize> = (start..start + l).collect();
         let shape = PassShape {
@@ -683,10 +686,9 @@ impl HybridSession {
             q_pos: &q_pos,
             rope_base: model.rope_base,
         };
-        let logp = model.run_decoder_draft(x, &shape, kvs, dec, &mask_rows);
+        let logp = model.run_decoder_draft(x, &shape, kvs, dec, &mask);
         let rows: Vec<f32> = logp.into_data().convert::<f32>().try_to_vec::<f32>().expect("f32");
-        let v = model.vocab;
-        (p..l).map(|i| argmax(&rows[i * v..(i + 1) * v]) as i32).collect()
+        rows[p * model.vocab..].to_vec()
     }
 
     /// The open block's memories as the decode loop builds them with known prefix `fixed`
@@ -781,28 +783,45 @@ impl HybridSession {
         // Self-drafting rounds: a draft pass, then a check pass on the autoregressive path.
         while opts.self_draft && fixed.len() < l && !stopped {
             let p = fixed.len();
-            let drafted = self.draft_pass(model, &dec, &dk, &fixed);
-            let mut d = fixed.clone();
-            d.extend_from_slice(&drafted);
-            let rows = self.ar_pass(model, &dec, &dk, &d);
-            stats.check_passes += 1;
             let v = model.vocab;
-            let mut accepted = 0;
+            let draft_rows = self.draft_pass(model, &dec, &dk, &fixed);
+            // The first position is the autoregressive path's own: sampled (or picked) from its
+            // row, not a draft. The others are the drafts, argmax of the mask positions.
+            let first_row = &draft_rows[..v];
+            if let Some(f) = hooks.ar_rows.as_mut() {
+                f(&fixed, p, first_row);
+            }
+            let first = match hooks.pick.as_mut() {
+                Some(pick) => pick(first_row),
+                None => sample(first_row, opts.temperature, opts.top_p, opts.top_k, &mut || {
+                    self.uniform()
+                }) as i32,
+            };
+            let mut d = fixed.clone();
+            d.push(first);
+            d.extend((1..l - p).map(|j| argmax(&draft_rows[j * v..(j + 1) * v]) as i32));
+            // The check pass verifies the drafts (positions after the first) on the
+            // autoregressive path; a block with one position left has none.
+            let mut accepted = 1;
             let mut rejected = None;
-            for i in p..l {
-                let row = &rows[i * v..(i + 1) * v];
-                if let Some(f) = hooks.ar_rows.as_mut() {
-                    f(&d[..i], i, row);
-                }
-                let ok = match hooks.accept.as_mut() {
-                    Some(f) => f(passes, i),
-                    None => self.verify(row, d[i], opts),
-                };
-                if ok {
-                    accepted += 1;
-                } else {
-                    rejected = Some(self.residual_sample(row, d[i], opts) as i32);
-                    break;
+            if p + 1 < l {
+                let rows = self.ar_pass(model, &dec, &dk, &d);
+                stats.check_passes += 1;
+                for i in p + 1..l {
+                    let row = &rows[i * v..(i + 1) * v];
+                    if let Some(f) = hooks.ar_rows.as_mut() {
+                        f(&d[..i], i, row);
+                    }
+                    let ok = match hooks.accept.as_mut() {
+                        Some(f) => f(passes, i),
+                        None => self.verify(row, d[i], opts),
+                    };
+                    if ok {
+                        accepted += 1;
+                    } else {
+                        rejected = Some(self.residual_sample(row, d[i], opts) as i32);
+                        break;
+                    }
                 }
             }
             stats.draft_rounds.push((p, p + accepted));

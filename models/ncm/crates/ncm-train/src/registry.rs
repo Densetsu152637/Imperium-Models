@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::kind::TrainKind;
 use crate::kinds::fallback::FallbackKind;
 use crate::kinds::hybrid::HybridKind;
+use crate::kinds::selfdraft::SelfDraftKind;
 use crate::kinds::tok::TokKind;
 use crate::mode::ModeRegistry;
 use crate::schedule::Clock;
@@ -43,6 +44,11 @@ pub const KINDS: &[KindEntry] = &[
         name: HybridKind::NAME,
         run: run_kind::<HybridKind>,
         modes: modes_of::<HybridKind>,
+    },
+    KindEntry {
+        name: SelfDraftKind::NAME,
+        run: run_kind::<SelfDraftKind>,
+        modes: modes_of::<SelfDraftKind>,
     },
 ];
 

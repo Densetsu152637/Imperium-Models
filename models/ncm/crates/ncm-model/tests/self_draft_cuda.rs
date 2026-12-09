@@ -130,3 +130,42 @@ fn forced_acceptance_gives_the_hand_rounds() {
     assert_eq!(out.stats.draft_rounds, vec![(0, 3), (4, 6), (7, 8)]);
     assert_eq!(out.tokens.len(), s.l);
 }
+
+/// A round's first token is the autoregressive path's own, sampled from its row and never put to
+/// the acceptance test; only the drafts after it are, at every temperature.
+#[test]
+fn a_rounds_first_token_is_not_a_draft() {
+    let _s = serial();
+    let s = setup();
+    let prompt = &s.stream[..2 * s.l];
+    for temperature in [0.0, 0.8] {
+        let mut session = HybridSession::new(&s.model, 8 * s.l, &s.device);
+        session.prefill(&s.model, prompt);
+        let mut tested: Vec<(usize, usize)> = Vec::new();
+        // Reject at the second draft of each round, so a block takes several rounds.
+        let mut starts: Vec<usize> = Vec::new();
+        let mut reject_second = |round: usize, position: usize| {
+            tested.push((round, position));
+            if starts.len() <= round {
+                starts.push(position - 1);
+            }
+            position != starts[round] + 2
+        };
+        let mut hooks = Hooks { accept: Some(&mut reject_second), ..Hooks::default() };
+        let opts = DecodeOptions { temperature, seed: 9, ..self_draft() };
+        let out = session.decode_block(&s.model, s.l, &opts, &mut hooks);
+        drop(hooks);
+        assert!(!tested.is_empty());
+        for &(round, position) in &tested {
+            let (start, _) = out.stats.draft_rounds[round];
+            assert!(
+                position > start,
+                "T = {temperature}: position {position} of round {round} (start {start}) was tested"
+            );
+        }
+        // Each round accepted its first token plus one draft, then rejected the second.
+        for &(start, rejection) in &out.stats.draft_rounds {
+            assert!(rejection == start + 2 || rejection == s.l, "{start} -> {rejection}");
+        }
+    }
+}

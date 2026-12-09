@@ -6,6 +6,8 @@
 //! ncm-train tokenizer-pilot --config pilot.toml [--seed N] [--out-dir DIR]
 //! ncm-train slices --config run.toml
 //! ncm-train distill-cache --config run.toml --teacher tok.safetensors --sequences N [--out F]
+//! ncm-train rollouts --config run.toml --base CKPT --sequences N [--first N] [--out F]
+//! ncm-train self-draft --config run.toml --checkpoint CKPT [--slices S...] [--out-dir DIR]
 //! ncm-train spread report.json... [--markdown]
 //! ```
 
@@ -97,6 +99,48 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 8f: greedy rollouts of a base checkpoint's autoregressive path over the run's training
+    /// sequences (the self-draft kind's data; the eager session makes it slow).
+    Rollouts {
+        #[arg(long)]
+        config: PathBuf,
+        /// A checkpoint directory of a model without a draft adapter (`runs/.../last`).
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        sequences: u64,
+        #[arg(long, default_value_t = 0)]
+        first: u64,
+        /// Seed of the known prefix lengths.
+        #[arg(long, default_value_t = 0)]
+        draw_seed: u64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 8f: self-drafting acceptance of a draft checkpoint on held-out slices; writes the rounds
+    /// and histogram files `ncm-bench predict --self-draft/--histogram` read.
+    SelfDraft {
+        /// The run file whose arch (with `draft_rank`) and data the checkpoint was trained with.
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long, num_args = 1.., default_values_t = ["prose".to_string(), "code".to_string(), "tool_call".to_string()])]
+        slices: Vec<String>,
+        /// Held-out windows per slice (0: all).
+        #[arg(long, default_value_t = 32)]
+        windows: usize,
+        #[arg(long, default_value_t = 8)]
+        prompt_blocks: usize,
+        #[arg(long, default_value_t = 8)]
+        reply_blocks: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f64,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
     /// Print the held-out slices a run file defines (windows per slice).
     Slices {
         #[arg(long)]
@@ -180,6 +224,39 @@ fn real_main() -> ncm_train::Result<()> {
             let out = out.unwrap_or_else(|| cfg.out_dir.join("teacher-cache.bin"));
             let header = ncm_train::distill::teacher::build_cache(&job, &device, &out)?;
             println!("{}", serde_json::to_string_pretty(&header)?);
+        }
+        Cmd::Rollouts { config, base, sequences, first, draw_seed, out } => {
+            let cfg = RunConfig::load(&config)?;
+            let out = out.unwrap_or_else(|| cfg.out_dir.join("rollouts.bin"));
+            let header =
+                ncm_train::drafting::rollouts(&cfg, &base, first, sequences, draw_seed, &out)?;
+            println!("{}", serde_json::to_string_pretty(&header)?);
+        }
+        Cmd::SelfDraft {
+            config,
+            checkpoint,
+            slices,
+            windows,
+            prompt_blocks,
+            reply_blocks,
+            temperature,
+            seed,
+            out_dir,
+        } => {
+            let cfg = RunConfig::load(&config)?;
+            let job = ncm_train::drafting::SelfDraftJob {
+                slices,
+                windows,
+                decode: ncm_train::eval::decode::SelfDraftConfig {
+                    prompt_blocks,
+                    reply_blocks,
+                    temperature,
+                    seed,
+                },
+                out_dir: out_dir.unwrap_or_else(|| cfg.out_dir.join("self-draft")),
+            };
+            let summary = ncm_train::drafting::self_draft(&cfg, &checkpoint, &job)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         Cmd::Slices { config } => {
             let cfg = RunConfig::load(&config)?;

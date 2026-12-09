@@ -353,11 +353,14 @@ impl Default for SelfDraftConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelfDraftReport {
     pub block: usize,
+    /// The draft adapter's rank (the replay prices the adapter by it).
+    pub draft_rank: usize,
     pub temperature: f64,
     pub blocks: u64,
-    /// Tokens accepted per round (the match run including the draft pass's own first token).
+    /// Tokens accepted per round: the first token (the path's own, sampled from the draft
+    /// pass's first row) plus the accepted drafts.
     pub mean_accepted: f64,
-    /// Drafted tokens accepted per round: the run without that first token. Arm 8f fails below
+    /// Drafted tokens accepted per round, counted apart from the first token. Arm 8f fails below
     /// 1.5 on this figure.
     pub mean_accepted_drafts: f64,
     pub mean_rounds: f64,
@@ -373,6 +376,7 @@ impl SelfDraftReport {
     pub fn from_stats(
         stats: &[ncm_model::hybrid::BlockStats],
         l: usize,
+        draft_rank: usize,
         temperature: f64,
     ) -> Result<Self> {
         let mut first = vec![0u64; l + 1];
@@ -398,6 +402,7 @@ impl SelfDraftReport {
         let (n, c) = (stats.len().max(1) as f64, count.max(1) as f64);
         Ok(Self {
             block: l,
+            draft_rank,
             temperature,
             blocks: stats.len() as u64,
             mean_accepted: accepted as f64 / c,
@@ -411,7 +416,10 @@ impl SelfDraftReport {
     /// The input `ncm-bench predict --self-draft` reads (with N2b's `first` array beside the
     /// rounds, no `second`).
     pub fn histogram_json(&self) -> Value {
-        json!({ "block": self.block, "first": self.first, "rounds": self.rounds })
+        json!({
+            "block": self.block, "draft_rank": self.draft_rank,
+            "first": self.first, "rounds": self.rounds,
+        })
     }
 }
 
@@ -461,7 +469,7 @@ pub fn run_self_draft(
             session.prefill(&model, &truth[at..at + l]);
         }
     }
-    SelfDraftReport::from_stats(&all, l, cfg.temperature)
+    SelfDraftReport::from_stats(&all, l, model.config().draft_rank, cfg.temperature)
 }
 
 #[cfg(test)]
@@ -529,7 +537,7 @@ mod tests {
             ..BlockStats::default()
         };
         let stats = vec![block(vec![(0, 3), (4, 6), (7, 8)]), block(vec![(0, 8)])];
-        let r = SelfDraftReport::from_stats(&stats, 8, 0.0).unwrap();
+        let r = SelfDraftReport::from_stats(&stats, 8, 16, 0.0).unwrap();
         assert_eq!(r.blocks, 2);
         // First rounds reject at 3 and (whole block) 8.
         assert_eq!(r.first, vec![0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -539,9 +547,10 @@ mod tests {
         assert!((r.mean_rounds - 2.0).abs() < 1e-12);
         let j = r.histogram_json();
         assert_eq!(j["block"], 8);
+        assert_eq!(j["draft_rank"], 16);
         assert_eq!(j["rounds"][0][1][1], 6);
         assert!(j.get("second").is_none());
         let mid = BlockStats { known: 2, draft_rounds: vec![(2, 4)], ..BlockStats::default() };
-        assert!(SelfDraftReport::from_stats(&[mid], 8, 0.0).is_err());
+        assert!(SelfDraftReport::from_stats(&[mid], 8, 16, 0.0).is_err());
     }
 }

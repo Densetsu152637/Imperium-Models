@@ -116,13 +116,34 @@ impl HybridOut {
     }
 }
 
-fn ncm_config(cfg: &RunConfig) -> Result<NcmConfig> {
+pub(crate) fn ncm_config(cfg: &RunConfig) -> Result<NcmConfig> {
     match cfg.arch()? {
         Config::Ncm(c) if c.hybrid.is_some() => Ok(c),
         _ => Err(Error::Config(
             "kind `hybrid` needs a `model = \"ncm\"` arch with a [hybrid] table".into(),
         )),
     }
+}
+
+/// The hybrid and its codebook EMA state from `ncm` (its own `[hybrid]` table, not necessarily the
+/// run file's arch): the pilot tokenizer loaded when `kind_params.tokenizer_weights` names one,
+/// the tokenizer frozen.
+pub(crate) fn build_hybrid(
+    ncm: &NcmConfig,
+    cfg: &RunConfig,
+    device: &Device,
+) -> Result<HybridTrain> {
+    let mut lm = HybridLm::new(ncm, device);
+    if let Some(path) = cfg.kind_params.get("tokenizer_weights").and_then(|v| v.as_str()) {
+        let dtype = cfg.float_dtype()?;
+        let tok = load_weights(lm.tokenizer().clone(), std::path::Path::new(path), dtype)
+            .map_err(|e| Error::Config(format!("pilot tokenizer: {e}")))?;
+        lm = lm.with_tokenizer(tok);
+    }
+    let tok = lm.tokenizer().clone().no_grad();
+    let lm = lm.with_tokenizer(tok);
+    let ema = EmaState::from_codebooks(&lm);
+    Ok(HybridTrain { lm, ema })
 }
 
 impl TrainKind for HybridKind {
@@ -132,17 +153,7 @@ impl TrainKind for HybridKind {
     const NAME: &'static str = "hybrid";
 
     fn build(cfg: &RunConfig, device: &Device) -> Result<HybridTrain> {
-        let mut lm = HybridLm::new(&ncm_config(cfg)?, device);
-        if let Some(path) = cfg.kind_params.get("tokenizer_weights").and_then(|v| v.as_str()) {
-            let dtype = cfg.float_dtype()?;
-            let tok = load_weights(lm.tokenizer().clone(), std::path::Path::new(path), dtype)
-                .map_err(|e| Error::Config(format!("pilot tokenizer: {e}")))?;
-            lm = lm.with_tokenizer(tok);
-        }
-        let tok = lm.tokenizer().clone().no_grad();
-        let lm = lm.with_tokenizer(tok);
-        let ema = EmaState::from_codebooks(&lm);
-        Ok(HybridTrain { lm, ema })
+        build_hybrid(&ncm_config(cfg)?, cfg, device)
     }
 
     fn vocab_size(cfg: &RunConfig) -> Result<usize> {

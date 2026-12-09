@@ -4345,7 +4345,9 @@ dependencies = [
  "burn",
  "clap",
  "ncm-model",
+ "ncm-train",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

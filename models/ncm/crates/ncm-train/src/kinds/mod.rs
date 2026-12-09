@@ -3,4 +3,5 @@
 
 pub mod fallback;
 pub mod hybrid;
+pub mod selfdraft;
 pub mod tok;
