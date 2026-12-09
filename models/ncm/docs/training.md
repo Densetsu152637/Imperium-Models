@@ -92,17 +92,41 @@ default dtype, so `MasterAdamW` casts the moments back to f32 on the first step 
 (they pass through bf16 once). The loss is a bf16 number, so training-time evaluation scores
 windows in batches of `log.eval_batch` (default 1) and the hybrid sums its two losses in f32.
 
-Hybrid training on the GPU is not reproducible run to run: a few generator-block gradients differ
-in the last bf16 bit from the first step on (`kinds_cuda` `hybrid_step_determinism`, run by hand),
-and the difference grows through the early steps, so two identical uninterrupted runs differ in
-held-out loss by 0.02 RMS (about 2e-3 relative) over steps 10 to 80. A resume is therefore
-checked in two parts (`kinds_cuda` `hybrid_joint_resume_...`): after the load the f32 master
-weights and the codebook EMA state equal the saved ones exactly, and the optimiser state has the
-same tensor count (240; only the count is compared, since the moments pass through bf16 on
-reload); and the resumed run's held-out losses stay within twice the run-to-run RMS of an
-uninterrupted run's (a noise band taken from one A/B pair of runs, plus a 1e-3 relative floor).
-The tok kind's 1M-token resume (`resume_cuda`) is asserted to reach the uninterrupted run's final
-held-out loss within 1e-3 relative.
+**GPU determinism.** Training on the GPU is bit-reproducible run to run (`kinds_cuda`
+`hybrid_step_determinism`, run by hand: 0 of 163 parameters differ after 1 and after 4 steps;
+two identical uninterrupted hybrid runs have run-to-run RMS 0 in held-out loss). What controls it:
+
+- Burn's autotune and fusion are off (`burn-cubecl` is built without default features; the
+  `autotune` feature of `ncm-model` is for throughput A/B runs only and breaks the guarantee).
+  Matmul and the other kernels then use fixed heuristics.
+- A whole-tensor `Tensor::sum()` / `mean()` is *not* reproducible: CubeCL runs it as up to four
+  cubes that each add a partial sum into one output with an atomic f32 add, in an order that
+  depends on scheduling (clocks, load), so the last bits of the total vary. This is what made the
+  GPU resume tests flaky: Burn's norm gradient clipping reads the norm with such a `sum()`, the
+  hybrid's tied code logits divide by a whole-tensor `mean()` and its codebook by a `sum()` of the
+  EMA counts, and the losses are means. Use `ncm_model::ordered::{ordered_sum, ordered_mean}`
+  (an axis reduction, fixed order) for any whole-tensor reduction that feeds training.
+- This holds only while `burn-cubecl`'s autotune stays off: no dependency may re-enable its
+  default features (check: `cargo tree -e features -i burn-cubecl --features cuda,train` lists no
+  `autotune` or `fusion`). `kinds_cuda` `two_identical_runs_have_bit_equal_parameters` guards it.
+- Gradient clipping is done in the optimiser, `precision::MasterAdamW(adamw, clip)`
+  (`clip_by_norm`, Burn's semantics with an axis-reduction norm), for both the trainer and the
+  tokenizer pilot; do not use `with_grad_clipping`.
+- Still atomic and not used in training: scatter-add (`gather` backward with repeated indices;
+  the training `gather`s pick one index per row) and the decode kernels' counters and histograms.
+
+A resume is not bit-identical to the uninterrupted run: Burn rebuilds a loaded optimiser state in
+the device's default dtype, so `MasterAdamW` casts the moments back to f32 on the first step after
+a resume and they pass through bf16 once. The resume checks therefore compare held-out losses:
+`resume_cuda` (1M-token tok run, reaches the uninterrupted final held-out loss within 1e-3
+relative; measured 2.7e-5, the same on every run) and `kinds_cuda`
+`hybrid_joint_resume_...` (after the load the f32 master weights and the codebook EMA equal the
+saved ones exactly, and the optimiser has the same 240 tensors, each equal to the saved f32
+moment rounded to bf16 (asserted; 41,318,321 of 41,468,352 values change); the resumed run's held-out losses
+stay within 1e-3 relative RMS over the eight evals, measured 7.7e-4, and its final loss within
+3e-3, measured 2.15e-3, identical on every run; the plan's 1e-3 final-loss criterion is not met by
+the hybrid because of the bf16 moment reload, which a fix in how Burn rebuilds a loaded optimiser
+state would remove).
 
 ## Adding a kind (N1b)
 

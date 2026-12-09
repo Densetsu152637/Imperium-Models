@@ -1,5 +1,6 @@
 //! A 1M-token token-baseline smoke run on the GPU, stopped at half and resumed, reaches the
-//! uninterrupted run's final held-out loss within 1e-3 relative (not bit-identical: GPU atomics).
+//! uninterrupted run's final held-out loss within 1e-3 relative (not bit-identical: the
+//! moments pass through bf16 on reload; GPU training itself is reproducible).
 //!
 //! Runs on the stage 2 shards when they are at `NCM_TOKENS_DIR` (default: the Imperium-Models
 //! checkout's `models/ncm/data/tokens`); otherwise on synthetic shards of the same vocabulary.

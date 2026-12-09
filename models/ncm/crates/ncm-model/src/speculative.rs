@@ -187,7 +187,7 @@ pub fn draft_loss(draft_logits: Tensor<3>, tokens: Tensor<2, Int>, k: usize) -> 
     let targets = tokens.narrow(1, k, t).unsqueeze_dim::<3>(2);
     let nll = log_softmax(draft_logits, 2).gather(2, targets).neg();
     let per_slot = nll.reshape([b, t / k, k]).mean_dim(0).mean_dim(1).reshape([k]);
-    DraftLoss { mean: per_slot.clone().mean(), per_slot }
+    DraftLoss { mean: crate::ordered::ordered_mean(per_slot.clone()), per_slot }
 }
 
 // ------------------------------------------------------------------------------ decoding

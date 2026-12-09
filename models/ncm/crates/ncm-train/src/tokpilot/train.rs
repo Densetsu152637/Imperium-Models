@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use burn::module::Module;
-use burn::optim::grad_clipping::GradientClippingConfig;
 use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
 use burn::tensor::{Device, FloatDType, Tensor};
 use ncm_model::hybrid::train::training_device;
@@ -18,6 +17,7 @@ use crate::data::{Corpus, HeldOut};
 use crate::error::{Error, IoContext, Result};
 use crate::guard::Guard;
 use crate::metrics::Metrics;
+use crate::precision::MasterAdamW;
 use crate::rng::{Rng, hash2};
 use crate::schedule::{Clock, Schedule};
 
@@ -53,15 +53,14 @@ fn scalar(t: Tensor<1>) -> f64 {
 }
 
 fn build_optim(cfg: &PilotConfig) -> ModuleOptimizer {
-    let mut optim = AdamWConfig::new()
+    let adamw = AdamWConfig::new()
         .with_beta_1(cfg.optim.beta1)
         .with_beta_2(cfg.optim.beta2)
         .with_epsilon(cfg.optim.eps)
-        .with_weight_decay(cfg.optim.weight_decay);
-    if let Some(clip) = cfg.optim.grad_clip {
-        optim = optim.with_grad_clipping(Some(GradientClippingConfig::Norm(clip)));
-    }
-    optim.init()
+        .with_weight_decay(cfg.optim.weight_decay)
+        .build();
+    // Clipping in the optimiser with a reproducible norm (`precision::clip_by_norm`).
+    ModuleOptimizer::from(MasterAdamW(adamw, cfg.optim.grad_clip))
 }
 
 /// Trains to the budget, evaluates the configured slices on every window, writes the report and
@@ -139,8 +138,9 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         let log_now = cfg.log.log_every > 0 && (step + 1).is_multiple_of(cfg.log.log_every);
         let train_stats = log_now.then(|| {
             let hits = out.logits.clone().detach().argmax(2).reshape([n_blocks, block]);
-            let acc: f32 =
-                hits.equal(input.clone()).float().mean().cast(FloatDType::F32).into_scalar();
+            let acc: f32 = ncm_model::ordered::ordered_mean(hits.equal(input.clone()).float())
+                .cast(FloatDType::F32)
+                .into_scalar();
             (scalar(loss.clone().detach()), scalar(out.quantised.loss.clone().detach()), acc as f64)
         });
         let grads = GradientsParams::from_grads(loss.backward(), &model);

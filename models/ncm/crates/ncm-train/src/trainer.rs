@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use burn::module::Module;
-use burn::optim::grad_clipping::GradientClippingConfig;
 use burn::optim::{AdamWConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer};
 use burn::tensor::{Device, FloatDType, Tensor};
 use ncm_model::hybrid::train::training_device;
@@ -78,11 +77,9 @@ pub fn build_optim(cfg: &RunConfig) -> ModuleOptimizer {
         .with_epsilon(cfg.optim.eps)
         .with_weight_decay(cfg.optim.weight_decay)
         .build();
-    let mut optim = ModuleOptimizer::from(MasterAdamW(adamw));
-    if let Some(clip) = cfg.optim.grad_clip {
-        optim = optim.with_grad_clipping(GradientClippingConfig::Norm(clip).init());
-    }
-    optim
+    // Clipping lives in the optimiser (`precision::clip_by_norm`): Burn's own reads the norm with
+    // an atomic whole-tensor sum, which is not reproducible.
+    ModuleOptimizer::from(MasterAdamW(adamw, cfg.optim.grad_clip))
 }
 
 fn scalar(t: Tensor<1>) -> f64 {
@@ -247,6 +244,23 @@ impl<K: TrainKind> Trainer<K> {
     /// Tensors in the optimiser's state (moments of every parameter that has had a step).
     pub fn optimiser_len(&self) -> usize {
         self.optim.to_record().len()
+    }
+
+    /// Every tensor of the optimiser's state, by record name (`"{param id}.{field}"`), as f32
+    /// (for tests comparing a reloaded state with the saved one).
+    pub fn optimiser_moments(&self) -> std::collections::BTreeMap<String, Vec<f32>> {
+        use burn::store::burn_pack::Reader;
+        let bytes = self.optim.to_record().into_bytes().expect("serialising the optimiser");
+        Reader::from_bytes(bytes)
+            .and_then(Reader::into_tensors)
+            .expect("reading the optimiser record")
+            .into_iter()
+            .map(|t| {
+                let (name, dtype, shape, _, bytes) = t.into_parts().expect("a record tensor");
+                let data = burn::tensor::TensorData::from_bytes(bytes, shape, dtype);
+                (name, data.convert::<f32>().try_to_vec::<f32>().expect("f32 values"))
+            })
+            .collect()
     }
 
     /// The weights the optimiser updates and checkpoints save.

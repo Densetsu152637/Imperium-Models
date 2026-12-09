@@ -74,10 +74,10 @@ pub fn sparse_kl(logp: Tensor<3>, q: Tensor<3>, selected: Option<Tensor<3>>) -> 
     let [b, n, _] = term.dims();
     let mut count = (b * n) as f32;
     if let Some(sel) = selected {
-        count = sel.clone().sum().into_scalar::<f32>().max(1.0);
+        count = ncm_model::ordered::ordered_sum(sel.clone()).into_scalar::<f32>().max(1.0);
         term = term * sel;
     }
-    term.sum().div_scalar(count)
+    ncm_model::ordered::ordered_sum(term).div_scalar(count)
 }
 
 impl TrainMode<HybridKind> for DistillMode {
