@@ -122,13 +122,13 @@ fn evals(dir: &Path) -> Vec<(u64, f64)> {
 /// *Exact:* a run stopped at half and resumed restores everything: the f32 master weights, the
 /// optimiser's tensors and the codebook EMA state are identical after the load.
 ///
-/// *Statistical:* the final loss cannot be compared at 1e-3 to one uninterrupted run, because
-/// hybrid training on the GPU is not reproducible: two identical uninterrupted runs differ at
-/// the 1e-3 to 4e-3 relative level (the cause: a few gradients of the generator blocks differ in
-/// the last bf16 bit from the first step on, `hybrid_step_determinism`, and the difference
-/// grows through the early steps). So the resumed run is held to the spread of two uninterrupted
-/// runs: over the held-out losses every ten steps, its RMS distance from run A is at most twice
-/// the RMS distance between runs A and B.
+/// *Statistical:* a resume is not bit-identical (the optimiser moments pass through bf16 once on
+/// reload), so the resumed run is held to the spread of two uninterrupted runs: over the
+/// held-out losses every ten steps, its RMS distance from run A is at most twice the RMS
+/// distance between runs A and B, plus a 1e-3 relative floor. GPU training is reproducible
+/// (`hybrid_step_determinism`; see "GPU determinism" in docs/training.md), so the run-to-run RMS
+/// is 0 and the floor is what the gap is checked against; it used to be nonzero when whole-tensor
+/// atomic sums fed the gradient clipping and the generator head.
 #[test]
 fn hybrid_joint_resume_restores_state_exactly_and_tracks_the_uninterrupted_runs() {
     let _gpu = gpu_serial();
