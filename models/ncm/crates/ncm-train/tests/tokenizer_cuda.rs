@@ -215,3 +215,44 @@ fn pilot(budget: u64, floor: f64) {
         tokpilot::evaluate_slice(&reloaded, &corpus, slice, 0, 32, &device).unwrap().unwrap();
     assert_eq!(&again, &summary.slices["code"]);
 }
+
+/// Diagnostic (root, 2026-12-09): where does reconstruction accuracy go? Loads the export at
+/// `NCM_DIAG_EXPORT` and reports, on held-out blocks, the decoder's accuracy from the unquantised
+/// latents and after each quantiser level, with the relative residual left after each level.
+#[test]
+#[ignore = "diagnostic; needs NCM_DIAG_EXPORT"]
+fn diag_accuracy_by_level() {
+    let device = burn::tensor::Device::cuda(0);
+    let path = PathBuf::from(std::env::var("NCM_DIAG_EXPORT").unwrap());
+    let (m, _) = tokpilot::load_pilot(&path, &device, FloatDType::F32).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let cfg = config(scratch.path(), 1);
+    let corpus = ncm_train::data::Corpus::open(&cfg.data).unwrap();
+    let held = ncm_train::data::HeldOut::build(&corpus, &cfg.data.heldout);
+    for name in ["overall", "code"] {
+        let slice = held.slice(name).unwrap();
+        let rows = corpus.read_windows(&slice.windows[..32.min(slice.windows.len())]).unwrap();
+        let blocks = tokpilot::eval::blocks_of(&rows, SEQ, 32, &device);
+        let want = blocks.clone().into_data().convert::<i64>().try_to_vec::<i64>().unwrap();
+        let tok = m.tokenizer();
+        let emb = m.embedding();
+        let acc = |zhat: burn::tensor::Tensor<3>| {
+            let got = tok.draft(zhat, emb.clone()).into_data().convert::<i64>().try_to_vec::<i64>().unwrap();
+            got.iter().zip(&want).filter(|(a, b)| a == b).count() as f64 / want.len() as f64
+        };
+        let norm = |t: burn::tensor::Tensor<3>| -> f64 {
+            t.powf_scalar(2.0).sum().into_scalar::<f32>() as f64
+        };
+        let z = tok.encode_latents(blocks.clone());
+        let zn = norm(z.clone());
+        println!("[{name}] blocks {} unquantised acc {:.4}", want.len() / 32, acc(z.clone()));
+        let q = tok.quantise(z.clone());
+        let mut sum: Option<burn::tensor::Tensor<3>> = None;
+        for (k, level) in q.levels.iter().enumerate() {
+            let s = match sum.take() { Some(s) => s + level.contribution.clone(), None => level.contribution.clone() };
+            let rel = (norm(z.clone() - s.clone()) / zn).sqrt();
+            println!("[{name}] after level {k} (l={}): acc {:.4}  residual {:.4}", tok.levels()[k], acc(s.clone()), rel);
+            sum = Some(s);
+        }
+    }
+}
