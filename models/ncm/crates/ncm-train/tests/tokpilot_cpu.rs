@@ -158,3 +158,43 @@ fn codebook_param_ids_survive_the_ema_swap_and_optimiser_state_stays_constant() 
     assert!(counts[0] > 0);
     assert!(counts.iter().all(|&c| c == counts[0]), "optimiser state grew: {counts:?}");
 }
+
+/// The EMA anneal, the intermediate exports and the per-level diagnostic on the tiny model.
+#[test]
+fn the_ema_anneals_exports_land_and_the_diagnostic_reads_them() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut cfg = config(scratch.path());
+    cfg.ema.decay_start = Some(0.9);
+    cfg.ema.decay_end = Some(0.99);
+    cfg.schedule.decay = 0.5;
+    cfg.log.export_every = 16 * 8 * 10;
+    cfg.log.log_every = 1;
+    let summary = tokpilot::run(&cfg, &ManualClock::new(0.01)).unwrap();
+    let log = std::fs::read_to_string(cfg.out_dir.join("metrics.jsonl")).unwrap();
+    let decays: Vec<f64> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["event"] == "step")
+        .map(|v| v["ema_decay"].as_f64().unwrap())
+        .collect();
+    assert!(decays.windows(2).all(|w| w[1] > w[0]), "the decay rises: {decays:?}");
+    assert!((decays[0] - 0.9).abs() < 0.01 && decays.last().unwrap() > &0.98, "{decays:?}");
+    let exports: Vec<_> = std::fs::read_dir(&cfg.out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tokenizer-"))
+        .collect();
+    assert!(!exports.is_empty(), "an intermediate export was written");
+
+    let device = Device::flex();
+    let (model, _) = tokpilot::load_pilot(&summary.export, &device, FloatDType::F32).unwrap();
+    let corpus = Corpus::open(&cfg.data).unwrap();
+    let held = HeldOut::build(&corpus, &cfg.data.heldout);
+    let table =
+        tokpilot::diag::level_table(&model, &corpus, held.slice("code").unwrap(), 6, 4, &device)
+            .unwrap();
+    assert_eq!(table.len(), 5, "unquantised plus four levels");
+    assert_eq!(table[0].after, "unquantised");
+    assert!(table.iter().all(|r| (0.0..=1.0).contains(&r.token_accuracy)));
+    assert!(table[4].residual <= table[1].residual + 1e-9, "finer levels leave less: {table:?}");
+}

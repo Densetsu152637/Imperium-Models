@@ -34,7 +34,8 @@ pub struct PilotSummary {
     pub export: std::path::PathBuf,
 }
 
-fn float_device(dtype: FloatDType) -> Device {
+/// The float device for `dtype` (CUDA when built with it): plain, without autodiff.
+pub fn float_device(dtype: FloatDType) -> Device {
     #[cfg(feature = "cuda")]
     let mut device = Device::cuda(0);
     #[cfg(not(feature = "cuda"))]
@@ -120,6 +121,7 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
     let mut unsynced = 0u64;
     let (mut step, mut tokens, mut seconds, mut cursor) = (0u64, 0u64, 0.0f64, 0u64);
     let mut last_loss = None;
+    let mut next_export = cfg.log.export_every;
     while !cfg.budget.exhausted(tokens, seconds) {
         let progress = cfg.budget.progress(tokens, seconds);
         let lr = schedule.lr(progress);
@@ -143,6 +145,8 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         });
         let grads = GradientsParams::from_grads(loss.backward(), &model);
         model = optim.step(lr, model, grads);
+        let decay = cfg.ema.at(progress, hybrid.ema_decay);
+        ema.set_decay(decay);
         ema.update(&out.quantised);
         let revived = if cfg.revive.every > 0 && (step + 1).is_multiple_of(cfg.revive.every) {
             ema.revive(&out.quantised, cfg.revive.below, &mut || rng.uniform())
@@ -173,7 +177,7 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
                 "step",
                 json!({
                     "step": step, "tokens": tokens, "seconds": seconds, "lr": lr,
-                    "loss": total, "quantiser_loss": quant, "train_token_accuracy": acc,
+                    "loss": total, "quantiser_loss": quant, "ema_decay": decay, "train_token_accuracy": acc,
                     "revived_last": revived, "progress": progress, "tok_s": cfg.tokens_per_step() as f64 / dt,
                 }),
             )?;
@@ -197,6 +201,17 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
             }
             metrics.write("eval", json!({"step": step, "tokens": tokens, "slices": scores}))?;
             window_t0 = clock.now();
+        }
+        if cfg.log.export_every > 0 && tokens >= next_export {
+            let tag = if tokens >= 1_000_000 {
+                format!("{}M", tokens / 1_000_000)
+            } else {
+                tokens.to_string()
+            };
+            let path = cfg.out_dir.join(format!("tokenizer-{tag}.safetensors"));
+            export(&model, &arch, &path)?;
+            metrics.write("export", json!({"step": step, "tokens": tokens, "path": path}))?;
+            next_export = (tokens / cfg.log.export_every + 1) * cfg.log.export_every;
         }
     }
 
