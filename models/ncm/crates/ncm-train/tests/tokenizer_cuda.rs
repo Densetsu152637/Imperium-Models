@@ -237,7 +237,12 @@ fn diag_accuracy_by_level() {
         let tok = m.tokenizer();
         let emb = m.embedding();
         let acc = |zhat: burn::tensor::Tensor<3>| {
-            let got = tok.draft(zhat, emb.clone()).into_data().convert::<i64>().try_to_vec::<i64>().unwrap();
+            let got = tok
+                .draft(zhat, emb.clone())
+                .into_data()
+                .convert::<i64>()
+                .try_to_vec::<i64>()
+                .unwrap();
             got.iter().zip(&want).filter(|(a, b)| a == b).count() as f64 / want.len() as f64
         };
         let norm = |t: burn::tensor::Tensor<3>| -> f64 {
@@ -249,9 +254,17 @@ fn diag_accuracy_by_level() {
         let q = tok.quantise(z.clone());
         let mut sum: Option<burn::tensor::Tensor<3>> = None;
         for (k, level) in q.levels.iter().enumerate() {
-            let s = match sum.take() { Some(s) => s + level.contribution.clone(), None => level.contribution.clone() };
+            let s = match sum.take() {
+                Some(s) => s + level.contribution.clone(),
+                None => level.contribution.clone(),
+            };
             let rel = (norm(z.clone() - s.clone()) / zn).sqrt();
-            println!("[{name}] after level {k} (l={}): acc {:.4}  residual {:.4}", tok.levels()[k], acc(s.clone()), rel);
+            println!(
+                "[{name}] after level {k} (l={}): acc {:.4}  residual {:.4}",
+                tok.levels()[k],
+                acc(s.clone()),
+                rel
+            );
             sum = Some(s);
         }
     }
