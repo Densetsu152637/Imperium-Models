@@ -59,6 +59,22 @@ enum Cmd {
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
+    /// Per-level diagnostic of a pilot export: the decoder's token accuracy from the unquantised
+    /// latents and after each quantiser level, with the residual each leaves.
+    TokenizerDiag {
+        /// The pilot's run file (for the data and the held-out slices).
+        #[arg(long)]
+        config: PathBuf,
+        /// The export (`tokenizer.safetensors` or an intermediate `tokenizer-<N>M.safetensors`).
+        #[arg(long)]
+        export: PathBuf,
+        /// Held-out slices to score.
+        #[arg(long, value_delimiter = ',', default_value = "overall,code,json")]
+        slices: Vec<String>,
+        /// Windows of each slice.
+        #[arg(long, default_value_t = 32)]
+        windows: usize,
+    },
     /// List the kinds and their modes.
     Kinds,
     /// The seed-spread report over saved `EvalReport` JSON files (one per arm and seed).
@@ -131,6 +147,24 @@ fn real_main() -> ncm_train::Result<()> {
             }
             let summary = ncm_train::tokpilot::run(&cfg, &SystemClock::new())?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Cmd::TokenizerDiag { config, export, slices, windows } => {
+            use ncm_train::tokpilot;
+            let cfg = tokpilot::PilotConfig::load(&config)?;
+            let device = tokpilot::train::float_device(burn::tensor::FloatDType::F32);
+            let (model, _) = tokpilot::load_pilot(&export, &device, burn::tensor::FloatDType::F32)?;
+            let corpus = Corpus::open(&cfg.data)?;
+            let held = HeldOut::build(&corpus, &cfg.data.heldout);
+            let mut out = serde_json::Map::new();
+            for name in &slices {
+                let slice = held.slice(name).ok_or_else(|| {
+                    ncm_train::Error::Config(format!("no held-out slice `{name}`"))
+                })?;
+                let table =
+                    tokpilot::diag::level_table(&model, &corpus, slice, windows, 8, &device)?;
+                out.insert(name.clone(), serde_json::to_value(table)?);
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Spread { reports, markdown } => {
             let mut all = Vec::new();

@@ -534,6 +534,11 @@ pub struct Ema {
 }
 
 impl Ema {
+    /// Changes the decay of later updates (an annealed EMA).
+    pub fn set_decay(&mut self, decay: f64) {
+        self.decay = decay;
+    }
+
     /// Starts from the tokenizer's codebooks (sums = entries, counts = 1).
     pub fn new(tok: &BlockTokenizer, decay: f64) -> Self {
         let sums: Vec<Tensor<2>> = (0..tok.levels.len()).map(|k| tok.codebook(k)).collect();

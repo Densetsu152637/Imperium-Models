@@ -152,3 +152,78 @@ What to run next (GPU, after the weekly reset), in order:
 3. If the unquantised accuracy is high but the level-7 residual stays above about 0.2: latent
    384 (the plan's fallback) or an encoder block (the plan's other fallback), which gives the
    coarse levels smoother, contextual latents to quantise.
+
+## The 200M-token run (2026-12-09)
+
+p7's recipe at the pilot's planned budget: `ncm-train tokenizer-pilot`, 200,001,536 tokens in 4,817 s
+(97,657 steps, 42k tok/s throughout, 5.2 GB VRAM peak, guard clean: no TRIP, memory clock 15,001
+MHz, graphics at most 2,947 MHz). 4 sequences of 512, peak lr 1e-3, WSD with a 35% decay phase
+(floor 0.1), revival 5/0.05, nested dropout 0.25, EMA decay annealed 0.95 to 0.99 linearly over the
+run (`[ema] decay_start`, `decay_end`), held-out slices 256/128/128 windows, an eval and an export
+(`tokenizer-<N>M.safetensors`, `[log] export_every`) every 25M tokens. New in code: the EMA anneal,
+`[log] export_every`, and `ncm-train tokenizer-diag --config pilot.toml --export FILE` (the
+per-level diagnostic as a CLI; `tokpilot::diag::level_table`).
+
+Held-out token accuracy (first 32 windows per slice at each checkpoint) and the final
+report (all windows):
+
+| Tokens | Overall | Code | JSON | Exact blocks (overall) |
+| ------ | ------- | ---- | ---- | ---------------------- |
+| 25M | 0.670 | 0.623 | 0.718 | 0.0000 |
+| 50M | 0.701 | 0.649 | 0.750 | 0.0000 |
+| 75M | 0.722 | 0.665 | 0.774 | 0.0020 |
+| 100M | 0.742 | 0.691 | 0.790 | 0.0000 |
+| 125M | 0.753 | 0.706 | 0.803 | 0.0000 |
+| 150M | 0.764 | 0.716 | 0.808 | 0.0020 |
+| 175M | 0.774 | 0.732 | 0.817 | 0.0039 |
+| 200M | 0.783 | 0.741 | 0.828 | 0.0039 |
+
+Final report over all windows:
+
+| Slice | Token accuracy | Exact-block rate | Codebook entries used per level (of 4,096) |
+| ----- | -------------- | ---------------- | ------------------------------------------ |
+| code | 0.7491 | 0.0063 | 394 / 694 / 1196 / 2049 / 2699 / 3002 / 3201 / 3394 |
+| json | 0.8368 | 0.0317 | 323 / 603 / 1223 / 2155 / 2888 / 3272 / 3467 / 3593 |
+| overall | 0.7929 | 0.0088 | 660 / 1008 / 1673 / 2820 / 3481 / 3893 / 3988 / 4075 |
+
+Per-level diagnostic (32 windows, 512 blocks; each cell is accuracy / residual `||z - zhat_k|| / ||z||`):
+
+| Export, slice | Unquantised | Level 0 | Level 3 | Level 5 | Level 6 | Level 7 |
+| ------------- | ----------- | ------- | ------- | ------- | ------- | ------- |
+| 25M overall | 0.758 / 0.000 | 0.065 / 0.985 | 0.230 / 0.908 | 0.443 / 0.752 | 0.529 / 0.683 | 0.671 / 0.347 |
+| 25M code | 0.705 / 0.000 | 0.057 / 0.983 | 0.195 / 0.910 | 0.395 / 0.762 | 0.469 / 0.694 | 0.623 / 0.374 |
+| 100M overall | 0.805 / 0.000 | 0.057 / 0.976 | 0.237 / 0.900 | 0.493 / 0.744 | 0.585 / 0.681 | 0.741 / 0.390 |
+| 100M code | 0.758 / 0.000 | 0.055 / 0.971 | 0.204 / 0.898 | 0.438 / 0.752 | 0.519 / 0.690 | 0.692 / 0.411 |
+| 200M overall | 0.838 / 0.000 | 0.060 / 0.969 | 0.251 / 0.891 | 0.527 / 0.733 | 0.630 / 0.670 | 0.784 / 0.387 |
+| 200M code | 0.793 / 0.000 | 0.057 / 0.963 | 0.225 / 0.887 | 0.479 / 0.738 | 0.574 / 0.677 | 0.740 / 0.404 |
+
+Findings:
+
+- **200M tokens do not reach 0.90**: overall 0.793, code 0.749, JSON 0.837 over the whole
+  held-out slices (0.783 on the checkpoint windows). Accuracy rises about 3 points per doubling
+  of the budget (0.670 at 25M, 0.743 at 100M, 0.783 at 200M) and is not close to flattening, but
+  the log-linear rate puts 0.90 well beyond the pilot's budget.
+- **The unquantised accuracy is 0.84 and is not the main limit.** It climbs 0.758, 0.805, 0.838 over
+  the run, below the 0.95 mark. But the decoder only ever sees straight-through quantised
+  reconstructions in training, never exact latents, so this row measures a decoder run off its
+  training distribution, not its capacity.
+- **The level-7 residual does not fall**: 0.35 at 25M, 0.39 at 100M, 0.39 at 200M (0.38 to 0.41 on
+  code), above the 0.2 mark and slightly rising; levels 0 to 5 leave 0.73 to 0.97 of the latent
+  at every checkpoint. The coarse levels carry almost nothing and the finest level carries it all.
+- **The latents grow.** The logged quantiser loss rose from 0.001 at the start to 3.3 at step 9,800,
+  12 by step 50,000 and 13 at the end (the total loss from 5.7 to 15.8 with train accuracy flat at
+  about 0.65): the encoder inflates the latent scale (the shared embedding is unconstrained and the
+  token loss rewards separating tokens), and the MSE terms scale with it. A latent whose norm keeps
+  growing is harder to quantise coarsely, which fits the flat level-7 residual and a loss that
+  does not fall. Revival, the EMA anneal and a longer decay did not change it.
+- Codebook use at the finest level: 4,075 of 4,096 overall (3,394 on code); coarse levels use fewer
+  entries because they have few positions, and use is not the limit.
+
+Recommendation: the budget was not the gap by itself. The diagnostic's own rule sends this to the
+latent: the unquantised accuracy stalls below 0.95 and the level-7 residual stays above 0.2, so
+the plan's two fallbacks apply (latent 384 and an encoder block); but first fix the scale. Try, in
+this order, each at 25M tokens against this run's 0.670: normalise the encoder latents (an RMSNorm
+on `z`, or a weight decay or norm penalty on the encoder embedding) so the quantiser loss stays
+near its starting scale; then train the decoder on exact `z` for part of each batch (so the
+unquantised row is meaningful); then latent 384 or an encoder block. The pilot's own 200M budget
+should only be spent again on the recipe that wins that 25M comparison.
