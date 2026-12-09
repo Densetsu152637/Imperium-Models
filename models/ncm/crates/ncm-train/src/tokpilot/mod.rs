@@ -17,6 +17,7 @@
 //! carries the architecture), `report.json` (the metrics below, per slice), `metrics.jsonl`
 //! (the training trail), `config.json` (the run file as parsed).
 
+pub mod diag;
 pub mod eval;
 pub mod train;
 
@@ -88,6 +89,27 @@ pub struct PilotLog {
     pub eval_windows: usize,
     /// The slices reported (training-time and final). The final report scores all their windows.
     pub eval_slices: Vec<String>,
+    /// Write `out_dir/tokenizer-<N>M.safetensors` each time this many training tokens have been
+    /// consumed (0: only the final export), so the diagnostic can track progress.
+    pub export_every: u64,
+}
+
+/// An EMA decay annealed linearly over training progress, from `decay_start` to `decay_end`
+/// (either one alone holds the other at the arch's `ema_decay`). None of them: the arch's
+/// constant decay, so existing run files are unchanged.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PilotEma {
+    pub decay_start: Option<f64>,
+    pub decay_end: Option<f64>,
+}
+
+impl PilotEma {
+    /// The decay at `progress` (clamped to [0, 1]) given the arch's constant decay.
+    pub fn at(&self, progress: f64, arch: f64) -> f64 {
+        let (a, b) = (self.decay_start.unwrap_or(arch), self.decay_end.unwrap_or(arch));
+        a + (b - a) * progress.clamp(0.0, 1.0)
+    }
 }
 
 /// Dead-codebook-entry revival (`Ema::revive`), against the collapse EMA codebooks show early.
@@ -113,6 +135,7 @@ impl Default for PilotLog {
             eval_every: 0,
             eval_windows: 32,
             eval_slices: vec!["overall".into(), "code".into(), "json".into()],
+            export_every: 0,
         }
     }
 }
@@ -165,6 +188,8 @@ pub struct PilotConfig {
     pub log: PilotLog,
     #[serde(default)]
     pub revive: PilotRevive,
+    #[serde(default)]
+    pub ema: PilotEma,
 }
 
 fn default_dtype() -> String {
@@ -225,6 +250,11 @@ impl PilotConfig {
         self.budget.validate()?;
         self.schedule.validate()?;
         self.float_dtype()?;
+        for d in [self.ema.decay_start, self.ema.decay_end].into_iter().flatten() {
+            if !(0.0..1.0).contains(&d) {
+                return Err(Error::Config(format!("ema decay {d} must be in [0, 1)")));
+            }
+        }
         let arch = self.arch()?;
         let block = arch.hybrid.as_ref().map_or(0, |h| h.block);
         if self.batch.sequences == 0 {
@@ -314,6 +344,16 @@ pub fn load_pilot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ema_decay_anneals_linearly_and_defaults_to_the_arch() {
+        let none = PilotEma::default();
+        assert_eq!(none.at(0.3, 0.99), 0.99);
+        let e = PilotEma { decay_start: Some(0.95), decay_end: Some(0.99) };
+        assert!((e.at(0.0, 0.5) - 0.95).abs() < 1e-12 && (e.at(1.0, 0.5) - 0.99).abs() < 1e-12);
+        assert!((e.at(0.5, 0.5) - 0.97).abs() < 1e-12);
+        assert!((e.at(2.0, 0.5) - 0.99).abs() < 1e-12);
+    }
 
     #[test]
     fn parses_and_validates_a_pilot_file() {
