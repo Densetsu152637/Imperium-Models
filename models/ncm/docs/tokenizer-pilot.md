@@ -104,3 +104,51 @@ Findings:
   levers: a lower peak lr or a longer decay phase (the stable phase was constant 1e-3 to 80%),
   commitment weight, a learned-rate encoder, 384 latent width (the plan's fallback), and an
   encoder block (the plan's note for below 99%). The probe budget of 8 GPU runs is spent.
+
+## Why p7 stops at 0.67 (diagnostic, 2026-12-09)
+
+`cargo test -p ncm-train --features cuda,train --test tokenizer_cuda diag_accuracy_by_level -- --ignored --nocapture`
+with `NCM_DIAG_EXPORT` pointing at an export reports, on 512 held-out blocks, the decoder's token
+accuracy from the unquantised latents and after each quantiser level, with the relative residual
+`||z - ẑ_k|| / ||z||`. On p7's export (10M tokens):
+
+| After | Overall acc | Residual | Code acc | Residual |
+| ----- | ----------- | -------- | -------- | -------- |
+| level 0 (ℓ = 1) | 0.071 | 0.984 | 0.061 | 0.980 |
+| level 3 (ℓ = 8) | 0.221 | 0.903 | 0.182 | 0.904 |
+| level 5 (ℓ = 16) | 0.416 | 0.750 | 0.363 | 0.762 |
+| level 6 (ℓ = 24) | 0.497 | 0.680 | 0.443 | 0.692 |
+| level 7 (ℓ = 32) | 0.666 | 0.322 | 0.617 | 0.353 |
+| unquantised `z` | 0.768 | 0 | 0.720 | 0 |
+
+Findings:
+
+- **The decoder is the first ceiling.** Fed the encoder's exact latents (no quantisation at
+  all) it reconstructs only 77% of tokens (72% on code). With `z = emb(token) + pos` the decoder
+  must learn a 32,000-way map from the encoder embedding back to the shared token embedding, and
+  after 10M tokens (about 300 occurrences per vocabulary entry on average, far fewer for most) it
+  has not seen most tokens often enough to learn theirs. This is a training-budget limit: the
+  design's pilot budget is 200M tokens (plan step 7) and the paper's tokenizer saw about 6.8B
+  token positions; p7 ran 10M, 5% of the pilot budget.
+- **The quantiser costs about 10 more points, and its coarse levels carry little.** The first
+  seven levels (ℓ up to 24) leave 68% of the latent's norm, so almost all information rides on
+  the finest level, one 4,096-entry code (12 bits) per token for a 32,000-token vocabulary
+  (15 bits). Area-pooled averages of un-contextualised token embeddings cancel out, so the
+  coarse-to-fine structure only pays once the embedding has learned a geometry that sums well
+  across scales, which again needs far more tokens.
+- **"Plateau" is not settled.** p7's training loss was flat from step 850 at the stable
+  learning rate of 1e-3 with a fast codebook EMA (0.95); both keep the latents and codebooks
+  moving and can hold the loss on a noise floor. The decay phase only covered the last 20%.
+
+What to run next (GPU, after the weekly reset), in order:
+
+1. The pilot's own budget: 200M tokens at p7's recipe (about 80 minutes at 42k tok/s), with
+   the EMA decay annealed from 0.95 to 0.99 over the run and a longer decay phase. Track the
+   unquantised accuracy and the per-level residuals with the diagnostic every 25M tokens. If the
+   unquantised accuracy climbs towards 99% and the residual falls, the design holds and the gap
+   was budget.
+2. If the unquantised accuracy stalls below about 95%: the decoder is too small for the map
+   (one bidirectional block); add a second block or widen its MLP.
+3. If the unquantised accuracy is high but the level-7 residual stays above about 0.2: latent
+   384 (the plan's fallback) or an encoder block (the plan's other fallback), which gives the
+   coarse levels smoother, contextual latents to quantise.
