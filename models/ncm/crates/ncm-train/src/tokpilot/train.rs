@@ -130,7 +130,14 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         let input = blocks_of(&rows, seq, block, &device);
         let n_blocks = input.dims()[0];
         let keep = sample_keep(n_blocks, depth, hybrid.nested_dropout, &mut || rng.uniform());
-        let out = model.tokenizer().forward_train(input.clone(), Some(&keep), model.embedding());
+        let exact: Option<Vec<bool>> = (cfg.exact_share > 0.0)
+            .then(|| (0..n_blocks).map(|_| rng.uniform() < cfg.exact_share).collect());
+        let out = model.tokenizer().forward_train_exact(
+            input.clone(),
+            Some(&keep),
+            exact.as_deref(),
+            model.embedding(),
+        );
         let loss = tokenizer_loss(&out, input.clone());
         guard.record_loss(&loss);
         for (k, level) in out.quantised.levels.iter().enumerate() {
@@ -141,7 +148,12 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
             let hits = out.logits.clone().detach().argmax(2).reshape([n_blocks, block]);
             let acc: f32 =
                 hits.equal(input.clone()).float().mean().cast(FloatDType::F32).into_scalar();
-            (scalar(loss.clone().detach()), scalar(out.quantised.loss.clone().detach()), acc as f64)
+            (
+                scalar(loss.clone().detach()),
+                scalar(out.quantised.loss.clone().detach()),
+                acc as f64,
+                scalar(out.latent_norm.clone()),
+            )
         });
         let grads = GradientsParams::from_grads(loss.backward(), &model);
         model = optim.step(lr, model, grads);
@@ -166,7 +178,7 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
             unsynced = 0;
         }
         let dt = if log_now { guard.last_window_seconds().max(1e-9) } else { f64::NAN };
-        if let Some((total, quant, acc)) = train_stats {
+        if let Some((total, quant, acc, z_norm)) = train_stats {
             if !total.is_finite() || !quant.is_finite() {
                 return Err(Error::Config(format!(
                     "the loss went non-finite at step {step} (loss {total}, quantiser {quant}); lower the learning rate"
@@ -177,7 +189,7 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
                 "step",
                 json!({
                     "step": step, "tokens": tokens, "seconds": seconds, "lr": lr,
-                    "loss": total, "quantiser_loss": quant, "ema_decay": decay, "train_token_accuracy": acc,
+                    "loss": total, "quantiser_loss": quant, "latent_norm": z_norm, "ema_decay": decay, "train_token_accuracy": acc,
                     "revived_last": revived, "progress": progress, "tok_s": cfg.tokens_per_step() as f64 / dt,
                 }),
             )?;

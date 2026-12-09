@@ -198,3 +198,47 @@ fn the_ema_anneals_exports_land_and_the_diagnostic_reads_them() {
     assert!(table.iter().all(|r| (0.0..=1.0).contains(&r.token_accuracy)));
     assert!(table[4].residual <= table[1].residual + 1e-9, "finer levels leave less: {table:?}");
 }
+
+/// The latent normalisation, the encoder block and the exact-latent share together: the run is
+/// finite, logs the latent norm, and its export reloads (the header config carries the flags).
+#[test]
+fn the_new_switches_train_and_export() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut cfg = config(scratch.path());
+    let mut arch = cfg.arch.take().unwrap();
+    let hybrid = arch.get_mut("hybrid").and_then(|h| h.as_table_mut()).unwrap();
+    hybrid.insert("latent_norm".into(), true.into());
+    hybrid.insert("encoder_block".into(), true.into());
+    cfg.arch = Some(arch);
+    cfg.exact_share = 0.25;
+    cfg.log.log_every = 5;
+    let (trained, summary) = tokpilot::run_keeping(&cfg, &ManualClock::new(0.01)).unwrap();
+    assert!(summary.final_train_loss.is_some_and(f64::is_finite));
+    let log = std::fs::read_to_string(cfg.out_dir.join("metrics.jsonl")).unwrap();
+    let norms: Vec<f64> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["event"] == "step")
+        .map(|v| v["latent_norm"].as_f64().unwrap())
+        .collect();
+    assert!(!norms.is_empty());
+    // Unit RMS over 16 latent channels: norm 4 at every step.
+    assert!(norms.iter().all(|n| (n - 4.0).abs() < 0.05), "{norms:?}");
+    let device = Device::flex();
+    let (reloaded, arch) = tokpilot::load_pilot(&summary.export, &device, FloatDType::F32).unwrap();
+    let h = arch.hybrid.unwrap();
+    assert!(h.latent_norm && h.encoder_block);
+    let blocks = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(
+        burn::tensor::TensorData::new(
+            (0..16).map(|i| (i * 5 % 200) as i32).collect::<Vec<_>>(),
+            [2, 8],
+        ),
+        &device,
+    );
+    let (ca, ta) = trained.reconstruct_tokens(blocks.clone());
+    let (cb, tb) = reloaded.reconstruct_tokens(blocks);
+    let ints = |t: burn::tensor::Tensor<2, burn::tensor::Int>| {
+        t.into_data().convert::<i64>().try_to_vec::<i64>().unwrap()
+    };
+    assert_eq!((ints(ca), ints(ta)), (ints(cb), ints(tb)));
+}

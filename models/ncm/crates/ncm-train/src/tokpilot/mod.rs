@@ -190,6 +190,10 @@ pub struct PilotConfig {
     pub revive: PilotRevive,
     #[serde(default)]
     pub ema: PilotEma,
+    /// Share of blocks per batch whose decoder input is the exact, unquantised latent (no
+    /// straight-through), so the decoder learns the token map directly. 0: none.
+    #[serde(default)]
+    pub exact_share: f64,
 }
 
 fn default_dtype() -> String {
@@ -250,6 +254,9 @@ impl PilotConfig {
         self.budget.validate()?;
         self.schedule.validate()?;
         self.float_dtype()?;
+        if !(0.0..=1.0).contains(&self.exact_share) {
+            return Err(Error::Config("exact_share must be within 0..=1".into()));
+        }
         for d in [self.ema.decay_start, self.ema.decay_end].into_iter().flatten() {
             if !(0.0..1.0).contains(&d) {
                 return Err(Error::Config(format!("ema decay {d} must be in [0, 1)")));

@@ -193,6 +193,14 @@ pub struct HybridConfig {
     /// mask positions (with the mask embedding). 0: no adapter and no mask embedding, so the
     /// model has exactly the parameters it had without the arm.
     pub draft_rank: usize,
+    /// Tokenizer: parameter-free RMS normalisation of the encoder's latents to unit RMS per
+    /// position, so the latents and the codebooks stay on a fixed scale (the unconstrained
+    /// encoder inflated them in the 200M pilot run). False: the latents as embedded.
+    pub latent_norm: bool,
+    /// Tokenizer: one bidirectional transformer block over the block's embeddings before
+    /// quantisation (contextual latents for the coarse levels). Training only, like the rest
+    /// of the encoder. False: no encoder block.
+    pub encoder_block: bool,
 }
 
 impl Default for HybridConfig {
@@ -230,6 +238,8 @@ impl Default for HybridConfig {
             checkpointing: false,
             block_ar: false,
             draft_rank: 0,
+            latent_norm: false,
+            encoder_block: false,
         }
     }
 }

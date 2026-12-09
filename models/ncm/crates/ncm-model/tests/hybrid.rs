@@ -223,6 +223,39 @@ fn reviving_dead_entries_resets_them_to_batch_inputs() {
 }
 
 #[test]
+fn the_tokenizer_switches_normalise_add_a_block_and_feed_exact_latents() {
+    let _serial = serial();
+    let device = device();
+    device.seed(8);
+    let (cfg, h) = tiny_cfg();
+    let plain = BlockTokenizer::new(&h, cfg.vocab_size, cfg.local_dim, cfg.norm_eps, &device);
+    let on = HybridConfig { latent_norm: true, encoder_block: true, ..h.clone() };
+    let tok = BlockTokenizer::new(&on, cfg.vocab_size, cfg.local_dim, cfg.norm_eps, &device);
+    assert!(tok.encoder_params() > plain.encoder_params(), "the encoder block adds parameters");
+    assert_eq!(tok.inference_params(), plain.inference_params(), "inference is unchanged");
+    let blocks = tokens(&device, cfg.vocab_size, 3, h.block, 4);
+    // Unit RMS per position, whatever the embedding scale.
+    let z = values(tok.encode_latents(blocks.clone()));
+    for row in z.chunks(h.latent) {
+        let ms = row.iter().map(|v| v * v).sum::<f32>() / h.latent as f32;
+        assert!((ms - 1.0).abs() < 1e-2, "mean square {ms}");
+    }
+    // Exact blocks feed the decoder z itself: all flagged equals decoding z directly.
+    let emb = Tensor::<2>::random(
+        [cfg.vocab_size, cfg.local_dim],
+        burn::tensor::Distribution::Normal(0.0, 0.02),
+        &device,
+    );
+    let all = tok.forward_train_exact(blocks.clone(), None, Some(&[true; 3]), emb.clone());
+    let direct = tok.decode(tok.encode_latents(blocks.clone()), emb.clone());
+    assert_close(&values(all.logits), &values(direct), 1e-5, 1e-4);
+    let none = tok.forward_train_exact(blocks.clone(), None, Some(&[false; 3]), emb.clone());
+    let default = tok.forward_train(blocks, None, emb);
+    assert_close(&values(none.logits), &values(default.logits), 1e-6, 1e-5);
+    assert!(values(default.latent_norm)[0] > 0.0);
+}
+
+#[test]
 fn nested_dropout_never_drops_everything() {
     let _serial = serial();
     let mut state = 0.123f64;

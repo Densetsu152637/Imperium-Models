@@ -117,6 +117,8 @@ impl Quantised {
 
 /// The tokenizer's training outputs for a batch of blocks.
 pub struct TokenizerOut {
+    /// Mean L2 norm of the encoder's latents (a scale monitor).
+    pub latent_norm: Tensor<1>,
     /// Decoder logits `[B, L, V]`.
     pub logits: Tensor<3>,
     pub quantised: Quantised,
@@ -127,6 +129,8 @@ pub struct BlockTokenizer {
     /// Encoder: token embedding `[V, C]` (training only) and positions within the block.
     emb: Embedding,
     pos: Param<Tensor<2>>,
+    /// The optional encoder block (`HybridConfig::encoder_block`): norm, attention, norm, MLP.
+    enc: Option<EncoderBlock>,
     /// One codebook `[n, C]` per level; trained by EMA, never by gradients.
     codebooks: Vec<Param<Tensor<2>>>,
     phis: Vec<Conv1d>,
@@ -144,6 +148,19 @@ pub struct BlockTokenizer {
     head_dim: usize,
     phi_ratio: f64,
     commitment: f64,
+    #[module(skip)]
+    latent_norm: bool,
+    #[module(skip)]
+    eps: f64,
+}
+
+/// One bidirectional transformer block over a block's embeddings (the encoder block).
+#[derive(Module, Debug)]
+struct EncoderBlock {
+    n1: RmsNorm,
+    attn: Attention,
+    n2: RmsNorm,
+    mlp: Mlp,
 }
 
 impl BlockTokenizer {
@@ -168,6 +185,19 @@ impl BlockTokenizer {
         Self {
             emb: EmbeddingConfig::new(vocab, c).with_initializer(init_normal()).init(device),
             pos: init_normal().init([cfg.block, c], device),
+            enc: cfg.encoder_block.then(|| EncoderBlock {
+                n1: rms_norm(c, eps, device),
+                attn: Attention::new(
+                    c,
+                    cfg.tok_heads,
+                    cfg.tok_heads,
+                    cfg.tok_head_dim,
+                    None,
+                    device,
+                ),
+                n2: rms_norm(c, eps, device),
+                mlp: Mlp::new(c, cfg.tok_ff_dim, device),
+            }),
             codebooks: (0..cfg.depth()).map(codebook).collect(),
             phis: (0..cfg.phi_count).map(phi).collect(),
             n1: rms_norm(c, eps, device),
@@ -182,6 +212,8 @@ impl BlockTokenizer {
             head_dim: cfg.tok_head_dim,
             phi_ratio: cfg.phi_ratio,
             commitment: cfg.commitment,
+            latent_norm: cfg.latent_norm,
+            eps,
         }
     }
 
@@ -200,7 +232,9 @@ impl BlockTokenizer {
 
     /// The encoder's parameters (token and position embeddings; training only).
     pub fn encoder_params(&self) -> usize {
-        self.emb.num_params() + self.pos.num_params()
+        self.emb.num_params()
+            + self.pos.num_params()
+            + self.enc.as_ref().map_or(0, Module::num_params)
     }
 
     /// The phi convolutions' parameters.
@@ -223,7 +257,19 @@ impl BlockTokenizer {
         let [b, l] = tokens.dims();
         assert_eq!(l, self.block, "the tokenizer takes whole blocks");
         let c = self.latent;
-        self.emb.forward(tokens) + self.pos.val().reshape([1, l, c]).expand([b, l, c])
+        let mut x = self.emb.forward(tokens) + self.pos.val().reshape([1, l, c]).expand([b, l, c]);
+        if let Some(enc) = &self.enc {
+            let rope = Rope::new(0, l, self.head_dim, 10_000.0, 1.0, &x.device());
+            x = x.clone()
+                + enc.attn.forward_masked(crate::fused::rms_norm(&enc.n1, x), &rope, None);
+            x = x.clone() + enc.mlp.forward(crate::fused::rms_norm(&enc.n2, x));
+        }
+        if self.latent_norm {
+            // Unit RMS per position, no learned scale: the scale cannot drift.
+            let ms = x.clone().powf_scalar(2.0).mean_dim(2);
+            x = x / (ms + self.eps).sqrt();
+        }
+        x
     }
 
     /// Level `k`'s nearest codebook entries for `x` `[B, n, C]`: codes `[B, n]`.
@@ -342,6 +388,19 @@ impl BlockTokenizer {
         keep: Option<&[usize]>,
         emb: Tensor<2>,
     ) -> TokenizerOut {
+        self.forward_train_exact(tokens, keep, None, emb)
+    }
+
+    /// [`Self::forward_train`] where the blocks flagged in `exact` (one flag per block) feed the
+    /// decoder their unquantised latents `z` (no straight-through), so the decoder also learns
+    /// the token map from exact latents; the quantiser terms still train on every block.
+    pub fn forward_train_exact(
+        &self,
+        tokens: Tensor<2, Int>,
+        keep: Option<&[usize]>,
+        exact: Option<&[bool]>,
+        emb: Tensor<2>,
+    ) -> TokenizerOut {
         let [b, _] = tokens.dims();
         let depth = self.levels.len();
         let z = self.encode_latents(tokens);
@@ -365,8 +424,15 @@ impl BlockTokenizer {
             }
         };
         // Straight through: the forward value is ẑ, the gradient goes to z.
-        let zhat = z.clone() + (zhat - z).detach();
-        TokenizerOut { logits: self.decode(zhat, emb), quantised }
+        let mut zhat = z.clone() + (zhat - z.clone()).detach();
+        if let Some(exact) = exact {
+            assert_eq!(exact.len(), b, "one flag per block");
+            let m: Vec<f32> = exact.iter().map(|&e| if e { 1.0 } else { 0.0 }).collect();
+            let m = Tensor::<3>::from_data(TensorData::new(m, [b, 1, 1]), &z.device());
+            zhat = zhat * (m.clone().neg() + 1.0) + z.clone() * m;
+        }
+        let latent_norm = z.detach().powf_scalar(2.0).sum_dim(2).sqrt().mean().reshape([1]);
+        TokenizerOut { latent_norm, logits: self.decode(zhat, emb), quantised }
     }
 
     /// The codebooks replaced by `ema`'s (after [`Ema::update`]).
