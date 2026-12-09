@@ -94,7 +94,9 @@ fn a_self_drafted_reply_equals_the_greedy_reply() {
         let mut produced = 0;
         for block in &stats {
             assert_eq!(block.generator_runs, 0, "no generator in self-drafting");
-            assert_eq!(block.check_passes, block.draft_rounds.len());
+            // A round at the block's last position has only its own token: no check pass.
+            let lone = block.draft_rounds.iter().filter(|r| r.0 + 1 == s.l).count();
+            assert_eq!(block.check_passes + lone, block.draft_rounds.len());
             let mut at = block.known;
             for &(start, rejection) in &block.draft_rounds {
                 assert_eq!(start, at, "a round starts where the previous one ended");
@@ -154,7 +156,6 @@ fn a_rounds_first_token_is_not_a_draft() {
         let mut hooks = Hooks { accept: Some(&mut reject_second), ..Hooks::default() };
         let opts = DecodeOptions { temperature, seed: 9, ..self_draft() };
         let out = session.decode_block(&s.model, s.l, &opts, &mut hooks);
-        drop(hooks);
         assert!(!tested.is_empty());
         for &(round, position) in &tested {
             let (start, _) = out.stats.draft_rounds[round];

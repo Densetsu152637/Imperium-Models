@@ -144,7 +144,7 @@ fn adapter_training_moves_only_the_adapter_and_checkpoints_load_strictly() {
     let base = base_checkpoint(dir.path());
     let rollout_cfg = config(dir.path(), "hybrid", 0, "r", 1);
     let file = dir.path().join("rollouts.bin");
-    rollouts(&rollout_cfg, &base, 0, 12, 1, &file).unwrap();
+    rollouts(&rollout_cfg, &base, 0, 24, 1, &file).unwrap();
 
     let mut cfg = config(dir.path(), "selfdraft", 4, "draft", 6);
     cfg.mode.name = "rollouts".into();
@@ -200,7 +200,7 @@ fn self_draft_tool_writes_valid_files() {
     let base = base_checkpoint(dir.path());
     let rollout_cfg = config(dir.path(), "hybrid", 0, "r", 1);
     let file = dir.path().join("rollouts.bin");
-    rollouts(&rollout_cfg, &base, 0, 4, 1, &file).unwrap();
+    rollouts(&rollout_cfg, &base, 0, 8, 1, &file).unwrap();
     let mut cfg = config(dir.path(), "selfdraft", 4, "draft", 2);
     cfg.mode.name = "rollouts".into();
     cfg.mode.params.insert("file".into(), file.to_string_lossy().to_string().into());
