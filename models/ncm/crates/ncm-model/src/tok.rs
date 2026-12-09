@@ -591,9 +591,11 @@ pub fn next_token_loss(logits: Tensor<3>, targets: Tensor<2, Int>) -> Tensor<1> 
             logits.reshape([b * t, v]),
             targets.reshape([b * t]),
         );
-        return rows.mean();
+        return crate::ordered::ordered_mean(rows);
     }
     let _ = v;
     let targets = targets.reshape([b, t, 1]);
-    burn::tensor::activation::log_softmax(logits, 2).gather(2, targets).neg().mean()
+    crate::ordered::ordered_mean(
+        burn::tensor::activation::log_softmax(logits, 2).gather(2, targets).neg(),
+    )
 }

@@ -282,8 +282,12 @@ impl BlockTokenizer {
                 None => contribution.clone(),
             };
             rest = rest - contribution.clone();
-            let term = (sum.clone().detach() - z.clone()).powf_scalar(2.0).mean() * self.commitment
-                + (sum.clone() - z.clone().detach()).powf_scalar(2.0).mean();
+            let term =
+                crate::ordered::ordered_mean((sum.clone().detach() - z.clone()).powf_scalar(2.0))
+                    * self.commitment
+                    + crate::ordered::ordered_mean(
+                        (sum.clone() - z.clone().detach()).powf_scalar(2.0),
+                    );
             loss = Some(match loss {
                 Some(l) => l + term,
                 None => term,
@@ -391,7 +395,7 @@ impl BlockTokenizer {
         let e = self.codebook(k);
         let entries = e.dims()[0];
         let norms = e.clone().powf_scalar(2.0).sum_dim(1).reshape([1, entries]);
-        let scale = norms.clone().mean().reshape([1, 1]);
+        let scale = crate::ordered::ordered_mean(norms.clone()).reshape([1, 1]);
         let scores = (z.reshape([b * n, c]).matmul(e.transpose()) * 2.0 - norms) / scale;
         scores.reshape([b, n, entries])
     }
@@ -418,7 +422,7 @@ impl BlockTokenizer {
             let e = self.codebook(k);
             let entries = e.dims()[0];
             let sq = e.powf_scalar(2.0).sum_dim(1).reshape([1, entries]);
-            let mean = sq.clone().mean().reshape([1, 1]);
+            let mean = crate::ordered::ordered_mean(sq.clone()).reshape([1, 1]);
             norms.push((sq, mean));
         }
         Resampler { down, up, norms }
@@ -502,7 +506,7 @@ impl BlockTokenizer {
 /// The tokenizer's training loss: token cross-entropy of the decoder plus the quantiser loss.
 pub fn tokenizer_loss(out: &TokenizerOut, tokens: Tensor<2, Int>) -> Tensor<1> {
     let nll = log_softmax(out.logits.clone(), 2).gather(2, tokens.unsqueeze_dim::<3>(2)).neg();
-    nll.mean() + out.quantised.loss.clone()
+    crate::ordered::ordered_mean(nll) + out.quantised.loss.clone()
 }
 
 /// Nested dropout cut-offs for `blocks` blocks: with probability `p` a block keeps a random
@@ -620,7 +624,7 @@ impl Ema {
         const EPS: f64 = 1e-5;
         let counts = self.counts[k].clone();
         let entries = counts.dims()[0];
-        let total = counts.clone().sum();
+        let total = crate::ordered::ordered_sum(counts.clone());
         let smoothed = (counts + EPS) / (total.clone() + entries as f64 * EPS) * total;
         self.sums[k].clone() / smoothed.reshape([entries, 1])
     }

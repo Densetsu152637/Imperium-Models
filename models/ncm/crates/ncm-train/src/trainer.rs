@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use burn::module::Module;
-use burn::optim::grad_clipping::GradientClippingConfig;
 use burn::optim::{AdamWConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer};
 use burn::tensor::{Device, FloatDType, Tensor};
 use ncm_model::hybrid::train::training_device;
@@ -78,11 +77,9 @@ pub fn build_optim(cfg: &RunConfig) -> ModuleOptimizer {
         .with_epsilon(cfg.optim.eps)
         .with_weight_decay(cfg.optim.weight_decay)
         .build();
-    let mut optim = ModuleOptimizer::from(MasterAdamW(adamw));
-    if let Some(clip) = cfg.optim.grad_clip {
-        optim = optim.with_grad_clipping(GradientClippingConfig::Norm(clip).init());
-    }
-    optim
+    // Clipping lives in the optimiser (`precision::clip_by_norm`): Burn's own reads the norm with
+    // an atomic whole-tensor sum, which is not reproducible.
+    ModuleOptimizer::from(MasterAdamW(adamw, cfg.optim.grad_clip))
 }
 
 fn scalar(t: Tensor<1>) -> f64 {

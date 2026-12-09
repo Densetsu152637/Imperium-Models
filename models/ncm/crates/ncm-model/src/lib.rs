@@ -45,6 +45,7 @@ pub mod layers;
 #[cfg(feature = "cuda")]
 pub mod mlp_fused;
 pub mod ncm;
+pub mod ordered;
 pub mod quant;
 pub mod retrieval;
 #[cfg(feature = "cuda")]

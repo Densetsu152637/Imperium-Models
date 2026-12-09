@@ -1476,7 +1476,9 @@ impl HybridLm {
         for (k, logits) in code_logits.iter().enumerate() {
             let n_k = self.h.levels[k];
             let target = codes.clone().narrow(1, self.h.level_offset(k), n_k).unsqueeze_dim::<3>(2);
-            let ce = log_softmax(logits.clone(), 2).gather(2, target).neg().mean();
+            let ce = crate::ordered::ordered_mean(
+                log_softmax(logits.clone(), 2).gather(2, target).neg(),
+            );
             let w = (n_k as f64).powf(-alpha) * n_k as f64;
             total += w;
             weighted = Some(match weighted {
@@ -1499,7 +1501,8 @@ impl HybridLm {
             })
             .collect();
         let mask = Tensor::<2>::from_data(TensorData::new(mask, [b, n]), &device);
-        let token = (nll * mask.clone()).sum() / mask.sum().clamp_min(1.0);
+        let token = crate::ordered::ordered_sum(nll * mask.clone())
+            / crate::ordered::ordered_sum(mask).clamp_min(1.0);
         HybridLoss { code, token, per_level }
     }
 }

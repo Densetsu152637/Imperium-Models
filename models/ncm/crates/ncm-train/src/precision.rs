@@ -10,7 +10,7 @@
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::optim::{AdamW, AdamWState, GradientsParams, LearningRate, Optimizer};
-use burn::tensor::{Device, FloatDType, Tensor};
+use burn::tensor::{DType, Device, FloatDType, Tensor};
 
 /// Casts every float parameter to a dtype, as a fresh leaf with the parameter's gradient
 /// setting (a frozen parameter stays frozen).
@@ -56,8 +56,29 @@ pub fn grads_to_f32<M: Module>(mut grads: GradientsParams, module: &M) -> Gradie
 /// Burn rebuilds a loaded optimiser state on the device's default float dtype (bf16 in a bf16
 /// run), so a resumed run's moments arrive in bf16 beside f32 gradients. This casts the moments
 /// to the gradient's dtype before each update; they pass through bf16 once, at the resume.
+///
+/// It also clips each gradient tensor to a norm (the second field), as Burn's
+/// `GradientClippingConfig::Norm` does but with a reproducible norm: Burn's reads the norm with a
+/// whole-tensor `sum()`, which CubeCL runs as a few cubes adding their partial sums into one
+/// output atomically, so the f32 total (and with it every clipped gradient) differs in the last
+/// bits from run to run. This one sums along an axis, which is a fixed-order reduction.
 #[derive(Clone)]
-pub struct MasterAdamW(pub AdamW);
+pub struct MasterAdamW(pub AdamW, pub Option<f32>);
+
+/// `grad` scaled so its L2 norm is at most `threshold` (Burn's `clip_by_norm`, with the sum of
+/// squares taken by a fixed-order axis reduction instead of the atomic whole-tensor `sum()`).
+pub fn clip_by_norm<const D: usize>(grad: Tensor<D>, threshold: f32) -> Tensor<D> {
+    let dtype = grad.dtype();
+    let grad = match dtype {
+        DType::F16 | DType::BF16 => grad.cast(FloatDType::F32),
+        _ => grad,
+    };
+    let n: usize = grad.dims().iter().product();
+    let norm = grad.clone().square().reshape([n]).sum_dim(0).sqrt();
+    let min_positive = grad.dtype().finfo().unwrap_or(FloatDType::F32.finfo()).min_positive;
+    let coef = (norm.add_scalar(min_positive).recip() * threshold).clamp_max(1.0);
+    grad.mul(coef.unsqueeze()).cast(dtype)
+}
 
 impl Optimizer for MasterAdamW {
     type State<const D: usize> = AdamWState<D>;
@@ -69,6 +90,10 @@ impl Optimizer for MasterAdamW {
         grad: Tensor<D>,
         state: Option<AdamWState<D>>,
     ) -> (Tensor<D>, Option<AdamWState<D>>) {
+        let grad = match self.1 {
+            Some(threshold) => clip_by_norm(grad, threshold),
+            None => grad,
+        };
         let dtype = FloatDType::from(grad.dtype());
         let state = state.map(|mut s| {
             let m = &mut s.momentum;
