@@ -5,8 +5,10 @@
 //! on by default): each step the forward and backward passes run on a bf16 copy of the master
 //! weights, the bf16 gradients are cast to f32 (and accumulated in f32), AdamW updates the f32
 //! master weights, and the bf16 copy is refreshed from them. The two copies share parameter
-//! ids, so gradients of one are the other's, and checkpoints (master weights and f32 moments)
-//! restore the pair exactly. Frozen parameters stay frozen in both.
+//! ids, so gradients of one are the other's. Checkpoints hold the master weights and the f32
+//! moments; the weights restore exactly, but Burn rebuilds a loaded optimiser state in the
+//! device's default dtype, so the moments come back rounded through bf16 (see [`MasterAdamW`]).
+//! Frozen parameters stay frozen in both.
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::optim::{AdamW, AdamWState, GradientsParams, LearningRate, Optimizer};

@@ -121,7 +121,8 @@ a resume and they pass through bf16 once. The resume checks therefore compare he
 `resume_cuda` (1M-token tok run, reaches the uninterrupted final held-out loss within 1e-3
 relative; measured 2.7e-5, the same on every run) and `kinds_cuda`
 `hybrid_joint_resume_...` (after the load the f32 master weights and the codebook EMA equal the
-saved ones exactly and the optimiser has the same 240 tensors; the resumed run's held-out losses
+saved ones exactly, and the optimiser has the same 240 tensors, each equal to the saved f32
+moment rounded to bf16 (asserted; 41,318,321 of 41,468,352 values change); the resumed run's held-out losses
 stay within 1e-3 relative RMS over the eight evals, measured 7.7e-4, and its final loss within
 3e-3, measured 2.15e-3, identical on every run; the plan's 1e-3 final-loss criterion is not met by
 the hybrid because of the bf16 moment reload, which a fix in how Burn rebuilds a loaded optimiser

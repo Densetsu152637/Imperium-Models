@@ -119,8 +119,10 @@ fn evals(dir: &Path) -> Vec<(u64, f64)> {
 
 /// The hybrid-joint resume, in two parts.
 ///
-/// *Exact:* a run stopped at half and resumed restores everything: the f32 master weights, the
-/// optimiser's tensors and the codebook EMA state are identical after the load.
+/// *Exact:* a run stopped at half and resumed restores the f32 master weights and the codebook
+/// EMA state bit for bit, and the optimiser's tensors by count; each reloaded moment equals the
+/// saved f32 moment rounded to bf16 (Burn rebuilds a loaded optimiser state in the device's
+/// default dtype), which is asserted, and the number of moments that rounding changed is printed.
 ///
 /// *Statistical:* a resume is not bit-identical (the optimiser moments pass through bf16 once on
 /// reload), so the resumed run is held to the spread of two uninterrupted runs: over the
@@ -163,12 +165,30 @@ fn hybrid_joint_resume_restores_state_exactly_and_tracks_the_uninterrupted_runs(
     assert!(h.stopped_early);
     let (weights, ema, tensors) =
         (flatten_floats(t.weights()), t.weights().ema.flatten(), t.optimiser_len());
+    let saved_moments = t.optimiser_moments();
     drop(t);
     let second = RunOptions { resume: true, stop_after_tokens: None };
     let mut t = Trainer::<HybridKind>::new(&split, &second).unwrap();
     assert!(flatten_floats(t.weights()) == weights, "master weights restored exactly");
     assert_eq!(t.weights().ema.flatten(), ema, "the codebook EMA state survives the checkpoint");
     assert_eq!(t.optimiser_len(), tensors, "every optimiser tensor is restored");
+    let loaded = t.optimiser_moments();
+    assert_eq!(loaded.len(), saved_moments.len(), "the same moment tensors");
+    let (mut changed, mut total) = (0usize, 0usize);
+    for (name, saved) in &saved_moments {
+        let got = loaded.get(name).unwrap_or_else(|| panic!("moment {name} missing after reload"));
+        assert_eq!(got.len(), saved.len(), "moment {name}: length");
+        for (g, s) in got.iter().zip(saved) {
+            assert_eq!(
+                g.to_bits(),
+                bf16_round(*s).to_bits(),
+                "moment {name}: not the bf16 of saved"
+            );
+            total += 1;
+            changed += usize::from(g.to_bits() != s.to_bits());
+        }
+    }
+    println!("reloaded moments: {changed} of {total} values changed by the bf16 rounding");
     assert_eq!(t.state().step, 40);
     let b = t.run(&second, &clock).unwrap();
     assert_eq!(t.weights().ema.flatten(), ema_whole, "a frozen tokenizer never moves the EMA");
@@ -225,6 +245,15 @@ impl burn::module::ModuleVisitor for Named {
     }
 }
 
+/// `x` rounded to the nearest bf16 (ties to even) and widened back to f32.
+fn bf16_round(x: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    let bits = x.to_bits();
+    f32::from_bits(bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000)
+}
+
 fn named<M: burn::module::Module>(m: &M) -> Vec<(String, Vec<f32>)> {
     let mut v = Named { path: Vec::new(), out: Vec::new() };
     m.visit(&mut v);
@@ -258,6 +287,7 @@ fn two_identical_runs_have_bit_equal_parameters() {
             runs.push(named(t.weights()));
         }
         let (a, b) = (&runs[0], &runs[1]);
+        assert_eq!(a.len(), b.len(), "{kind}: the same parameters in both runs");
         for ((n, x), (_, y)) in a.iter().zip(b) {
             assert!(x == y, "{kind}: parameter {n} differs between two identical runs");
         }

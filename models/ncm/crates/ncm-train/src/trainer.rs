@@ -246,6 +246,23 @@ impl<K: TrainKind> Trainer<K> {
         self.optim.to_record().len()
     }
 
+    /// Every tensor of the optimiser's state, by record name (`"{param id}.{field}"`), as f32
+    /// (for tests comparing a reloaded state with the saved one).
+    pub fn optimiser_moments(&self) -> std::collections::BTreeMap<String, Vec<f32>> {
+        use burn::store::burn_pack::Reader;
+        let bytes = self.optim.to_record().into_bytes().expect("serialising the optimiser");
+        Reader::from_bytes(bytes)
+            .and_then(Reader::into_tensors)
+            .expect("reading the optimiser record")
+            .into_iter()
+            .map(|t| {
+                let (name, dtype, shape, _, bytes) = t.into_parts().expect("a record tensor");
+                let data = burn::tensor::TensorData::from_bytes(bytes, shape, dtype);
+                (name, data.convert::<f32>().try_to_vec::<f32>().expect("f32 values"))
+            })
+            .collect()
+    }
+
     /// The weights the optimiser updates and checkpoints save.
     pub fn weights(&self) -> &K::Model {
         self.weights.as_ref().expect("the weights are present between steps")
