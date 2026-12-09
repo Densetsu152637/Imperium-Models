@@ -106,6 +106,9 @@ two identical uninterrupted hybrid runs have run-to-run RMS 0 in held-out loss).
   hybrid's tied code logits divide by a whole-tensor `mean()` and its codebook by a `sum()` of the
   EMA counts, and the losses are means. Use `ncm_model::ordered::{ordered_sum, ordered_mean}`
   (an axis reduction, fixed order) for any whole-tensor reduction that feeds training.
+- This holds only while `burn-cubecl`'s autotune stays off: no dependency may re-enable its
+  default features (check: `cargo tree -e features -i burn-cubecl --features cuda,train` lists no
+  `autotune` or `fusion`). `kinds_cuda` `two_identical_runs_have_bit_equal_parameters` guards it.
 - Gradient clipping is done in the optimiser, `precision::MasterAdamW(adamw, clip)`
   (`clip_by_norm`, Burn's semantics with an axis-reduction norm), for both the trainer and the
   tokenizer pilot; do not use `with_grad_clipping`.
@@ -119,7 +122,10 @@ a resume and they pass through bf16 once. The resume checks therefore compare he
 relative; measured 2.7e-5, the same on every run) and `kinds_cuda`
 `hybrid_joint_resume_...` (after the load the f32 master weights and the codebook EMA equal the
 saved ones exactly and the optimiser has the same 240 tensors; the resumed run's held-out losses
-stay within twice the run-to-run RMS of two uninterrupted runs plus a 1e-3 relative floor).
+stay within 1e-3 relative RMS over the eight evals, measured 7.7e-4, and its final loss within
+3e-3, measured 2.15e-3, identical on every run; the plan's 1e-3 final-loss criterion is not met by
+the hybrid because of the bf16 moment reload, which a fix in how Burn rebuilds a loaded optimiser
+state would remove).
 
 ## Adding a kind (N1b)
 

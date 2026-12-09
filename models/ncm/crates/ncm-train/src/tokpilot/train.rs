@@ -138,8 +138,9 @@ pub fn run_keeping(cfg: &PilotConfig, clock: &dyn Clock) -> Result<(PilotModel, 
         let log_now = cfg.log.log_every > 0 && (step + 1).is_multiple_of(cfg.log.log_every);
         let train_stats = log_now.then(|| {
             let hits = out.logits.clone().detach().argmax(2).reshape([n_blocks, block]);
-            let acc: f32 =
-                hits.equal(input.clone()).float().mean().cast(FloatDType::F32).into_scalar();
+            let acc: f32 = ncm_model::ordered::ordered_mean(hits.equal(input.clone()).float())
+                .cast(FloatDType::F32)
+                .into_scalar();
             (scalar(loss.clone().detach()), scalar(out.quantised.loss.clone().detach()), acc as f64)
         });
         let grads = GradientsParams::from_grads(loss.backward(), &model);
