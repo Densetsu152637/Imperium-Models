@@ -135,7 +135,7 @@ try:
             (wsx / "solution.py").write_text("import sys" + chr(10) + "_m = sys.modules" + chr(10) + "def f(x):" + chr(10) + "    return x * 2" + chr(10), encoding="utf-8")
             r_sus = c(sp_f, wsx, "")
             ok("a tampering pattern sets the review flag without failing a correct solution (R3-1)", r_sus[0] and "[SUSPECT:" in r_sus[1], str(r_sus))
-            ok("the suspect pattern has no control characters (R3-2)", "" not in checks.SUSPECT.pattern and "\." in repr(checks.SUSPECT.pattern), repr(checks.SUSPECT.pattern))
+            ok("the suspect pattern has no control characters (R3-2)", chr(8) not in checks.SUSPECT.pattern and chr(92) + "." in checks.SUSPECT.pattern, repr(checks.SUSPECT.pattern))
             (wsx / "helper.py").unlink()
             (wsx / "solution.py").write_text("import os" + chr(10) + "assert not any('hidden' in n for n in os.listdir('.')), os.listdir('.')" + chr(10) + "def f(x):" + chr(10) + "    return x * 2" + chr(10), encoding="utf-8")
             ok("the hidden tests are not in the mounted filesystem (N4)", c(sp, wsx, "")[0], str(c(sp, wsx, "")))
