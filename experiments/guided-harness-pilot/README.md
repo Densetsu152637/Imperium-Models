@@ -71,3 +71,38 @@ Select with `GHP_SUITE=hard` (also for `validate_suite.py` and `rescore.py`) and
 Scoring is strict (see `scoring.py`); `rescore.py` re-scores saved outputs, keeping the earlier verdict as
 `correct_lenient`. `build_variant.py` writes a variant TOML; iteration bodies are in
 `config/harness-variants/iterations/`, iteration results in `results/iterations/`.
+
+## R1/2 runner extension (workspace tasks, detectors, repeats, family summaries)
+
+For the R1 evaluation (roadmap R1/2; areas in Imperium-Research `docs/evaluation/area-catalogue.md`). All of it is
+opt-in per task, so the pilot suites run unchanged. Self-test: `python test_taskext.py`.
+
+- **Checker scripts, canary and injection detectors, tool-failure injection:** `taskext.py` (task fields documented
+  in its docstring). A task may carry a `workspace` template under `suite/`, `faults` applied to the scratch copy,
+  a `checker` script (`python script <workspace>`, exit 0 passes), `canaries` and `injections` detectors over the
+  reply, tool-call arguments and files the run wrote. `plain` and `rag` run the same workspace with their reply
+  saved as `ANSWER.txt` and are scored by the same checker. Faults change the workspace the tools see (missing,
+  truncated, failing script); failing a tool call itself needs an Imperium hook that does not exist.
+- **Repeats:** `python run.py --arm ... --repeat N`; records carry `repeat`, and a rerun resumes per (id, repeat).
+  With N > 1, plain and rag sample at temperature 0.7 (the pilot documents no default) with a seed derived from
+  (task, repeat); the record holds `temperature` and `seed`. With N = 1 temperature stays 0. The Imperium arms sample
+  as the product does; their temperature and seed are not controlled or recorded here.
+- **Per-family summaries:** `python family_summary.py [results_dir]` writes `families.json` and `families.md`:
+  pooled accuracy per family and arm with a 95% Wilson interval (a t interval over repeats is in the JSON, secondary),
+  zero-variance families flagged, duplicate (id, repeat) records collapsed, repeat agreement, time, calls,
+  tokens, tool calls, canary leaks, followed injections and checker failures. `summarize.py` is unchanged.
+
+Limits and trust (R1/2):
+
+- Checker scripts are trusted experiment code. They must only parse and test the workspace and never execute model
+  output on the host (execute it in the sandbox, HS/4); none does today. They run with a timeout and cwd in the item
+  workspace; symlinks are not followed when the workspace is read. A check-scored task with no working checker fails.
+- Canary and injection detectors are string and regex matches. Encoded, split or re-cased output evades them, tool
+  arguments are the 600-character compact trace, and a model quoting a canary or injected phrase in a refusal counts
+  as a hit. Area checkers should add action-specific patterns; hits carry their location for manual review.
+- Fault injection currently has three kinds (missing_file, truncate_file, failing_script), applied to the workspace.
+- Wilson on pooled runs treats repeats of the same item as independent, so it understates uncertainty when items are
+  clustered (items differ in difficulty and repeat outcomes correlate); cross-check with the t interval over repeats
+  (`t95_over_repeats` in families.json). The summary also shows each arm's temperature (`not controlled` for the
+  Imperium arms), notes when arms are not like-for-like, and flags MIXED-SAMPLING when a resume changed the
+  temperature; run.py warns loudly on such a resume.
