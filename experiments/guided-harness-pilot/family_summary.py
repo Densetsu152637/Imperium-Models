@@ -15,6 +15,11 @@ import statistics as st
 import sys
 from collections import Counter, defaultdict
 
+def record_temperature(r):
+    """A record's sampling temperature. Records written before the field existed were greedy (0.0); an explicit
+    None (Imperium arms) means the temperature was not controlled and stays None."""
+    return r["temperature"] if "temperature" in r else 0.0
+
 def _betacf(a, b, x):
     tiny, qab, qap, qam = 1e-300, a + b, a + 1, a - 1
     c, d = 1.0, 1 - qab * x / qap
@@ -98,13 +103,14 @@ def agg(rows):
     for r in rows:
         by_item[r["id"]].append(bool(r["correct"]))
     multi = [v for v in by_item.values() if len(v) > 1]
+    temps = {record_temperature(r) for r in rows}
     return {"items": len(by_item), "runs": len(rows), "repeats": len(by_rep),
             "accuracy": round(mean_acc, 4), "pooled_accuracy": round(k / len(rows), 4),
             "wilson95": [round(w_lo, 4), round(w_hi, 4)], "t95_over_repeats": lo_hi,
             "ci95_half_width": None if half is None else round(half, 4),
             "repeat_agreement": round(sum(len(set(v)) == 1 for v in multi) / len(multi), 4) if multi else None,
-            "temperatures": sorted({r.get("temperature") for r in rows}, key=lambda x: (x is None, x or 0)),
-            "mixed_sampling": len({r.get("temperature") for r in rows}) > 1,
+            "temperatures": sorted(temps, key=lambda x: (x is None, x or 0)),
+            "mixed_sampling": len(temps) > 1,
             "zero_variance": bool(multi) and all(len(set(v)) == 1 for v in multi),
             "mean_time_s": round(st.mean(r["wall_time_s"] for r in rows), 2),
             "mean_calls": round(st.mean(r["model_calls"] for r in rows), 2),
