@@ -15,6 +15,13 @@ import statistics as st
 import sys
 from collections import Counter, defaultdict
 
+def record_temperature(r, arm):
+    """A record's sampling temperature. plain and rag records written before the field existed were greedy (0.0).
+    Any other arm (the Imperium harness arms) does not control sampling: a missing key or an explicit None is None."""
+    if "temperature" in r:
+        return r["temperature"]
+    return 0.0 if arm in ("plain", "rag") else None
+
 def _betacf(a, b, x):
     tiny, qab, qap, qam = 1e-300, a + b, a + 1, a - 1
     c, d = 1.0, 1 - qab * x / qap
@@ -84,7 +91,7 @@ def family_of(r):
     return r.get("family") or r["category"]
 
 
-def agg(rows):
+def agg(rows, arm):
     rows = dedupe(rows)
     by_rep = defaultdict(list)
     for r in rows:
@@ -98,13 +105,14 @@ def agg(rows):
     for r in rows:
         by_item[r["id"]].append(bool(r["correct"]))
     multi = [v for v in by_item.values() if len(v) > 1]
+    temps = {record_temperature(r, arm) for r in rows}
     return {"items": len(by_item), "runs": len(rows), "repeats": len(by_rep),
             "accuracy": round(mean_acc, 4), "pooled_accuracy": round(k / len(rows), 4),
             "wilson95": [round(w_lo, 4), round(w_hi, 4)], "t95_over_repeats": lo_hi,
             "ci95_half_width": None if half is None else round(half, 4),
             "repeat_agreement": round(sum(len(set(v)) == 1 for v in multi) / len(multi), 4) if multi else None,
-            "temperatures": sorted({r.get("temperature") for r in rows}, key=lambda x: (x is None, x or 0)),
-            "mixed_sampling": len({r.get("temperature") for r in rows}) > 1,
+            "temperatures": sorted(temps, key=lambda x: (x is None, x or 0)),
+            "mixed_sampling": len(temps) > 1,
             "zero_variance": bool(multi) and all(len(set(v)) == 1 for v in multi),
             "mean_time_s": round(st.mean(r["wall_time_s"] for r in rows), 2),
             "mean_calls": round(st.mean(r["model_calls"] for r in rows), 2),
@@ -120,8 +128,8 @@ def agg(rows):
 
 def summarize(rows_by_arm):
     rows_by_arm = {arm: dedupe(rows) for arm, rows in rows_by_arm.items()}
-    return {arm: {"overall": agg(rows),
-                  "by_family": {f: agg([r for r in rows if family_of(r) == f])
+    return {arm: {"overall": agg(rows, arm),
+                  "by_family": {f: agg([r for r in rows if family_of(r) == f], arm)
                                 for f in sorted({family_of(r) for r in rows})}}
             for arm, rows in rows_by_arm.items() if rows}
 
