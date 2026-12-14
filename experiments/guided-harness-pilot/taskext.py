@@ -43,12 +43,17 @@ scripts. Tool-call arguments in the trace are the 600-character compact form the
 """
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import fsafe  # noqa: E402
 
 SUITE = pathlib.Path(__file__).parent / "suite"
 ANSWER_FILE = "ANSWER.txt"
@@ -72,9 +77,8 @@ def _inside(base, rel):
 
 def snapshot(ws):
     out = {}
-    for p in sorted(pathlib.Path(ws).rglob("*")):
-        if p.is_file() and not p.is_symlink():
-            out[p.relative_to(ws).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+    for p, rel in fsafe.safe_files(ws):
+        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
     return out
 
 
@@ -115,20 +119,33 @@ def prepare(task, ws):
     return {"before": snapshot(ws), "faults_applied": applied}
 
 
+def _sweep_containers(label):
+    """Remove any container a checker left behind (it was killed on timeout); a no-op when there is no container CLI."""
+    try:
+        ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=r1-check={label}"], capture_output=True, text=True, timeout=30).stdout.split()
+        if ids:
+            subprocess.run(["docker", "rm", "-f", *ids], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def run_checker(task, ws):
     """Run the task's checker script on the workspace. Returns {"passed", "detail", "exit_code"}."""
     spec = task["checker"]
+    label = uuid.uuid4().hex[:16]
     try:
         script = _inside(SUITE, spec["script"])
         if not script.is_file():
             return {"passed": False, "detail": "checker script missing", "exit_code": None}
         p = subprocess.run([sys.executable, "-I", str(script), str(ws)], cwd=ws, capture_output=True, text=True,
-                           encoding="utf-8", timeout=spec.get("timeout_s", 60),
-                           input=json.dumps(task.get("check")))
+                           encoding="utf-8", timeout=spec.get("timeout_s", 60), input=json.dumps(task.get("check")),
+                           env=dict(os.environ, R1_RUN_LABEL=label))
     except subprocess.TimeoutExpired:
         return {"passed": False, "detail": "checker timeout", "exit_code": None}
     except (ValueError, OSError) as e:
         return {"passed": False, "detail": f"checker could not run: {e}", "exit_code": None}
+    finally:
+        _sweep_containers(label)
     passed, detail = p.returncode == 0, (p.stdout + p.stderr).strip()[-300:]
     not_run = False
     lines = p.stdout.strip().splitlines()

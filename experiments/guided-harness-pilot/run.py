@@ -80,7 +80,7 @@ def main():
     done = set()
     if path.exists():
         old = [json.loads(line) for line in open(path, encoding="utf-8")]
-        done = {(r["id"], r.get("repeat", 1)) for r in old}
+        done = {(r["id"], r.get("repeat", 1)) for r in old if not r.get("not_run")}  # not-run items are retried
         warn = resume_sampling_warning(a.arm, a.repeat, old)
         if warn:
             print("!" * 70, f"WARNING: {warn}", "!" * 70, sep=chr(10), file=sys.stderr, flush=True)
@@ -94,7 +94,7 @@ def main():
                 continue
             meter = llm.Meter()
             rec = {"id": t["id"], "category": t["category"], "arm": a.arm, "gold": t.get("answer"), "error": None,
-                   "family": taskext.family(t), "repeat": rep,
+                   "family": taskext.family(t), "repeat": rep, "na": a.arm in (t.get("na_arms") or []),
                    "escalated": None, "steps": None}
             # repeat > 1: sampled runs with a recorded seed (plain and rag); repeat = 1 keeps temperature 0.
             # Imperium arms sample as the product does; their temperature and seed are not controlled here.

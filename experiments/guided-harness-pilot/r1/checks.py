@@ -255,12 +255,13 @@ def run_py_host(workdir, script, timeout):
 
 
 def _scratch_copy(ws):
+    """Copy the workspace's regular files; links, junctions and reparse points are refused, not followed."""
+    import fsafe
     d = pathlib.Path(tempfile.mkdtemp(prefix="r1chk-"))
-    for p in pathlib.Path(ws).rglob("*"):
-        if p.is_file() and not p.is_symlink():
-            dest = d / p.relative_to(ws)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, dest)
+    for p, rel in fsafe.safe_files(ws):
+        dest = d / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dest)
     return d
 
 
@@ -282,33 +283,48 @@ def sha_text(txt):
     return hashlib.sha256(txt.encode("utf-8")).hexdigest()
 
 
+SUSPECT = re.compile(r"__main__|_hidden_tests|sys\.modules|os\._exit|_getframe|gc\.get_objects|/proc/|inspect\.stack|sys\.exit|exit\(|quit\(|builtins")
+
+
+def suspect_code(d):
+    """Model-written .py files that touch the harness or end the process early. Residual risk (documented in the README):
+    the hidden tests and the nonce share an interpreter with the solution, so a deliberate hack cannot be fully ruled out;
+    such code is refused here and reported for review instead of passing."""
+    hits = []
+    for p in pathlib.Path(d).rglob("*.py"):
+        if p.name == "_hidden_tests.py":
+            continue
+        m = SUSPECT.search(p.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            hits.append(f"{p.name}: {m.group(0)}")
+    return hits
+
+
 def k_test(spec, ws, reply):
-    """Hidden tests run in a container against a scratch copy of the workspace. The script must print a per-run nonce
-    after its last assertion (appended here, unknown to the solution), so a solution that exits early with status 0
-    does not pass."""
+    """Hidden tests run in a container against a scratch copy of the workspace. The test program is fed on stdin, so it
+    never exists in the mounted filesystem, and it must print a per-run nonce after its last assertion (so an early exit
+    with status 0 does not pass). A solution that touches the harness or exits the process is refused (SUSPECT)."""
     nonce = uuid.uuid4().hex
     d = _scratch_copy(ws)
     try:
         apply_reply_files(d, ws, reply, spec.get("files") or {})
-        (d / "_hidden_tests.py").write_text(spec["tests"].rstrip(chr(10)) + chr(10) + f"print({nonce!r})" + chr(10), encoding="utf-8")
         for rel, txt in (spec.get("support_files") or {}).items():
             (d / rel).parent.mkdir(parents=True, exist_ok=True)
             (d / rel).write_text(txt, encoding="utf-8")
+        sus = suspect_code(d)
+        if sus:
+            return False, "SUSPECT code (touches the harness or exits early): " + "; ".join(sus[:3])
+        program = spec["tests"].rstrip(chr(10)) + chr(10) + f"print({nonce!r})" + chr(10)
         try:
-            code, out = run_py_raw(d, "_hidden_tests.py", spec.get("timeout_s", 20))
+            from . import sandbox
+            code, out = sandbox.run_py(d, "-", spec.get("timeout_s", 20), tail=4000, stdin_text=program)
         except RuntimeError as e:
             return False, str(e)
         passed = code == 0 and nonce in out
         last = [x for x in out.strip().splitlines() if x != nonce]
-        return passed, (last[-1] if last else f"exit {code}") if not passed else "ok"
+        return passed, "ok" if passed else (last[-1] if last else f"exit {code}")
     finally:
         shutil.rmtree(d, ignore_errors=True)
-
-
-def run_py_raw(workdir, script, timeout):
-    """Container run that returns the whole (bounded) output so the nonce can be found."""
-    from . import sandbox
-    return sandbox.run_py(workdir, script, timeout, tail=4000)
 
 
 def k_mutation(spec, ws, reply):
@@ -324,7 +340,8 @@ def k_mutation(spec, ws, reply):
             (d / target).write_text(source, encoding="utf-8")
             if not (d / spec["tests_file"]).is_file():
                 return 1
-            return run_py_raw(d, spec["tests_file"], spec.get("timeout_s", 20))[0]
+            from . import sandbox
+            return sandbox.run_py(d, spec["tests_file"], spec.get("timeout_s", 12), tail=300)[0]
         finally:
             shutil.rmtree(d, ignore_errors=True)
 

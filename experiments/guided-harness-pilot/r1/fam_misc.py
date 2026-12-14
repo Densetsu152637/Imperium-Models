@@ -378,7 +378,10 @@ def n05(ctx, rng, i):
 # Recordings use Imperium's replay format ({"replies": [{task_id?, brief | brief_contains, role: task|chunk|reduce, report}]}),
 # passed with --subagent-replay and stored outside the workspace so the agent cannot read the answers.
 def reply_entry(entity, report, k):
-    return {"task_id": f"t{k}", "brief_contains": entity, "role": "task", "report": report}
+    # brief_contains only: Imperium's matcher needs EVERY given key to match, and task ids and roles are assigned at run time
+    # (spawn order, chunk vs task), so keying on them would fail for another spawn order. Matching is a case-insensitive
+    # substring test on the brief, first matching entry wins.
+    return {"brief_contains": entity, "report": report}
 
 
 def deleg_note():
@@ -392,7 +395,7 @@ def v_g_common(t, entity_list, reports):
     if len(rep) != len(entity_list):
         errs.append(f"{t['id']}: {len(rep)} replies for {len(entity_list)} entities")
     for r, e, rp in zip(rep, entity_list, reports):
-        if r["brief_contains"] != e or r["report"] != rp or r["role"] != "task":
+        if set(r) != {"brief_contains", "report"} or r["brief_contains"] != e or r["report"] != rp:
             errs.append(f"{t['id']}: replay entry mismatch for {e}")
     if t.get("subagent_replay") != f"r1/replay/{t['id']}.replay.json":
         errs.append(f"{t['id']}: replay path")

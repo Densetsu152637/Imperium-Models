@@ -18,6 +18,9 @@ _COUNTRY_END = ["oria", "land", "ania", "stan", "mark", "ia"]
 _THING_END = ["kettle", "lantern", "gauge", "valve", "loom", "compass", "anvil", "dial", "prism", "bellows"]
 
 
+NA_TOOLLESS = {"S05", "S06", "S07", "G01", "G03", "G04"}
+
+
 class Area:
     def __init__(self, id, family, name, scoring, n, note, gen, validate, judged, measures):
         self.id, self.family, self.name, self.scoring, self.n = id, family, name, scoring, n
@@ -102,6 +105,8 @@ class Ctx:
             t["check"] = check
             t["scoring"] = "check"
         t["kb_prefix"] = tid + "-f"  # the item's own store: rag retrieves from it, the agent workspace holds only it
+        if self.area_id in NA_TOOLLESS:  # the tool-less arms fail or pass by construction here: excluded, reported as n/a
+            t["na_arms"] = ["plain", "rag"]
         t.update(extra)
         return t
 

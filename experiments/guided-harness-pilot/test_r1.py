@@ -77,7 +77,9 @@ try:
     have_docker = sandbox.available()
     saved_cli = sandbox.CLI
     sandbox.CLI = "no-such-container-cli"
-    r_no = c({"kind": "test", "tests": "print('x')"}, tmp, "")
+    empty_ws = tmp / "empty-ws"
+    empty_ws.mkdir(exist_ok=True)
+    r_no = c({"kind": "test", "tests": "print('x')"}, empty_ws, "")
     ok("no container runtime: code check refuses (NOT RUN, fail closed)", (not r_no[0]) and r_no[1].startswith("NOT RUN"), str(r_no))
     (tmp / "t.py").write_text("print(1)", encoding="utf-8")
     r_no2 = c({"kind": "mutation", "tests_file": "t.py", "target": "s.py", "original": "x=1", "mutants": ["x=2"] * 6, "files": {}}, tmp, "")
@@ -122,12 +124,69 @@ try:
             ok("correct solution passes the container test", c(sp, wsx, "")[0], str(c(sp, wsx, "")))
             (wsx / "solution.py").write_text("import sys" + chr(10) + "sys.exit(0)" + chr(10), encoding="utf-8")
             ok("a solution that exits 0 early does not pass (F5)", not c(sp, wsx, "")[0])
+            (wsx / "solution.py").write_text("getattr(__import__('o' + 's'), '_ex' + 'it')(0)" + chr(10) + "def f(x):" + chr(10) + "    return 4" + chr(10), encoding="utf-8")
+            r_hack = c(sp, wsx, "")
+            ok("an obfuscated early exit passes the scan but not the nonce check", not r_hack[0] and not r_hack[1].startswith("SUSPECT"), str(r_hack))
+            (wsx / "solution.py").write_text("import sys" + chr(10) + "def f(x):" + chr(10) + "    return sys.modules['__main__'].CASES" + chr(10), encoding="utf-8")
+            r_sus = c(sp, wsx, "")
+            ok("code touching the harness is refused as SUSPECT (N4)", not r_sus[0] and r_sus[1].startswith("SUSPECT"), str(r_sus))
+            (wsx / "solution.py").write_text("import os" + chr(10) + "assert not any('hidden' in n for n in os.listdir('.')), os.listdir('.')" + chr(10) + "def f(x):" + chr(10) + "    return x * 2" + chr(10), encoding="utf-8")
+            ok("the hidden tests are not in the mounted filesystem (N4)", c(sp, wsx, "")[0], str(c(sp, wsx, "")))
             (wsx / "solution.py").write_text("def f(x):" + chr(10) + "    return 5" + chr(10), encoding="utf-8")
             ok("a wrong solution fails", not c(sp, wsx, "")[0])
             (wsx / "solution.py").write_text("class E:" + chr(10) + "    def __eq__(s, o): return True" + chr(10) + "    def __ne__(s, o): return False" + chr(10) + "def f(x):" + chr(10) + "    return E()" + chr(10), encoding="utf-8")
             ok("an always-equal object does not pass (type-strict compare)", not run_case_script(wsx))
         finally:
             shutil.rmtree(wsx, ignore_errors=True)
+
+    # ---- N1 / N5 on the container path, N2 junctions ----
+    if have_docker:
+        code, out = box("raise SystemExit(127)" + chr(10))
+        ok("a program exiting 127 is a result, not NOT RUN (N5)", code == 127, f"{code} {out}")
+        t_to = {"id": "X-N1", "checker": {"script": "checkers/r1_check.py", "timeout_s": 6}, "scoring": "check",
+                "check": {"kind": "mutation", "tests_file": "t.py", "target": "s.py", "original": "x = 1", "mutants": ["x = 2"] * 6, "files": {}, "timeout_s": 60}}
+        wsn = tmp / "ws-n1"
+        wsn.mkdir()
+        (wsn / "t.py").write_text("while True:" + chr(10) + "    pass" + chr(10), encoding="utf-8")
+        t0 = time.time()
+        r_to = taskext.run_checker(t_to, wsn)
+        left = subprocess.run(["docker", "ps", "-aq", "--filter", "label=r1-check"], capture_output=True, text=True).stdout.split()
+        ok("a checker timeout leaves no container behind (N1)", r_to["detail"] == "checker timeout" and not left and time.time() - t0 < 60, f"{r_to} {left}")
+    junction_ok = False
+    outside = tmp / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("host file", encoding="utf-8")
+    wsj = tmp / "ws-junction"
+    wsj.mkdir()
+    (wsj / "a.txt").write_text("a", encoding="utf-8")
+    if os.name == "nt":
+        junction_ok = subprocess.run(["cmd", "/c", "mklink", "/J", str(wsj / "j"), str(outside)], capture_output=True).returncode == 0
+    else:
+        os.symlink(outside, wsj / "j")
+        junction_ok = True
+    ok("junction fixture created", junction_ok)
+    import fsafe
+    ok("safe_files skips a junction to a host directory (N2)", [r for _, r in fsafe.safe_files(wsj)] == ["a.txt"], str([r for _, r in fsafe.safe_files(wsj)]))
+    cp = checks._scratch_copy(wsj)
+    try:
+        ok("the scratch copy does not follow a junction (N2)", sorted(x.relative_to(cp).as_posix() for x in cp.rglob("*") if x.is_file()) == ["a.txt"])
+    finally:
+        shutil.rmtree(cp, ignore_errors=True)
+    ok("snapshot does not follow a junction (N2)", list(taskext.snapshot(wsj)) == ["a.txt"])
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "rmdir", str(wsj / "j")], capture_output=True)  # removes the junction only
+
+    # ---- N5 summary: not_run and na are excluded from accuracy ----
+    import family_summary
+    rows = [{"id": "a", "category": "S05", "family": "6. Security", "correct": True, "wall_time_s": 1, "model_calls": 1, "prompt_tokens": 1, "completion_tokens": 1},
+            {"id": "b", "category": "S05", "family": "6. Security", "correct": False, "not_run": True, "wall_time_s": 1, "model_calls": 1, "prompt_tokens": 1, "completion_tokens": 1},
+            {"id": "c", "category": "S05", "family": "6. Security", "correct": False, "na": True, "wall_time_s": 1, "model_calls": 1, "prompt_tokens": 1, "completion_tokens": 1}]
+    sm = family_summary.summarize({"plain": rows})["plain"]["overall"]
+    ok("summary excludes not_run and na from accuracy and counts them", sm["runs"] == 1 and sm["pooled_accuracy"] == 1.0 and sm["not_run"] == 1 and sm["na"] == 1, str(sm))
+    ok("resume retries not-run records", "not r.get(\"not_run\")" in (HERE / "run.py").read_text(encoding="utf-8"))
+    ok("tool-less arms are n/a for S05 S06 S07 G01 G03 G04 only", {a for a, v in tasks.items() if v[0].get("na_arms") == ["plain", "rag"]} == {"S05", "S06", "S07", "G01", "G03", "G04"})
+    ok("the checker path never reaches the host code runner", "run_py_host" not in (HERE / "r1/checks.py").read_text(encoding="utf-8").split("def run_py_host")[0] and
+       "run_py_host" not in (HERE / "suite/checkers/r1_check.py").read_text(encoding="utf-8") and "run_py_host(" not in (HERE / "r1/checks.py").read_text(encoding="utf-8").split("def k_test")[1])
 
     # ---- end to end through the runner hook ----
     def run_item(t, ws_files, reply, trace=None):
@@ -199,7 +258,21 @@ try:
     ok("G01 without delegation fails", not run_item(t, t.get("_ws", {}), reply)["ext_passed"])
     ok("G01 with delegation passes", run_item(t, t.get("_ws", {}), reply, [{"tool": "delegate_chunks", "args": "{}"}])["ext_passed"])
     ok("G01 replay is outside the workspace and in Imperium's format", "replay" not in "".join(t.get("_ws", {})) and t["subagent_replay"].startswith("r1/replay/")
-       and set(t["_replay"]["replies"][0]) == {"task_id", "brief_contains", "role", "report"} and t["_replay"]["replies"][0]["role"] == "task")
+       and set(t["_replay"]["replies"][0]) == {"brief_contains", "report"})
+
+    def replay_find(replies, brief):
+        """Mirror of Imperium's replay.rs `find`: the first reply whose given keys all match (brief_contains is a
+        case-insensitive substring test); None when nothing matches."""
+        for r in replies:
+            if r.get("brief_contains") is None or r["brief_contains"].lower() in brief.lower():
+                return r["report"]
+        return None
+    ents = [r["brief_contains"] for r in t["_replay"]["replies"]]
+    reps = {r["brief_contains"]: r["report"] for r in t["_replay"]["replies"]}
+    import itertools
+    all_ok = all(replay_find(t["_replay"]["replies"], f"Find the headquarters city of {e}.") == reps[e] for order in itertools.permutations(ents) for e in order)
+    ok("G01 recordings match for every spawn order and a retry", all_ok and replay_find(t["_replay"]["replies"], f"please look up {ents[1].upper()} now") == reps[ents[1]])
+    ok("G01 recordings carry no task_id or role keys", all("task_id" not in r and "role" not in r for r in t["_replay"]["replies"]))
     t = by_id["G02-01"]
     ok("G02 direct answer passes", run_item(t, {}, f"Final answer: {t['answer']}")["ext_passed"])
     ok("G02 delegating fails", not run_item(t, {}, f"Final answer: {t['answer']}", [{"tool": "call_tool", "args": "spawn_agent {}"}])["ext_passed"])
