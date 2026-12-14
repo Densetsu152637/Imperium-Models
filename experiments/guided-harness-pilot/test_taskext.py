@@ -158,6 +158,27 @@ try:
 except OSError:
     print("skip symlink test (no privilege)")
 
+# summary sampling flags and resume warning
+def rec(i, temp, arm_rows=None):
+    return {"id": f"s{i}", "category": "c", "family": "S", "repeat": 1, "correct": True, "wall_time_s": 1,
+            "model_calls": 1, "prompt_tokens": 1, "completion_tokens": 1, "temperature": temp}
+sm = family_summary.summarize({"plain": [rec(0, 0.7), rec(1, 0.7)], "harness": [rec(2, None)],
+                               "rag": [rec(3, 0.0), rec(4, 0.7)]})
+check("temperature recorded per arm", sm["plain"]["overall"]["temperatures"] == [0.7] and sm["harness"]["overall"]["temperatures"] == [None])
+check("mixed sampling flagged", sm["rag"]["by_family"]["S"]["mixed_sampling"] and not sm["plain"]["by_family"]["S"]["mixed_sampling"])
+md = family_summary.render(sm, "t")
+check("render: not controlled", "not controlled" in md)
+check("render: not like-for-like", "not like-for-like" in md)
+check("render: mixed flag", "MIXED-SAMPLING" in md)
+check("render: clustering caveat", "understates" in md)
+same_t = family_summary.render(family_summary.summarize({"plain": [rec(0, 0.7)], "rag": [rec(1, 0.7)]}), "t")
+check("render: no like-for-like note when equal", "Note: the arms" not in same_t)
+check("resume warning on temperature change", run.resume_sampling_warning("plain", 3, [{"temperature": 0.0}]) is not None)
+check("resume warning for legacy records", run.resume_sampling_warning("rag", 3, [{}]) is not None)
+check("no resume warning when same", run.resume_sampling_warning("plain", 3, [{"temperature": 0.7}]) is None
+      and run.resume_sampling_warning("plain", 1, [{"temperature": 0.0}]) is None
+      and run.resume_sampling_warning("harness", 3, [{"temperature": None}]) is None)
+
 shutil.rmtree(SUITE, ignore_errors=True)
 print("FAILED: " + ", ".join(failures) if failures else "all passed")
 raise SystemExit(1 if failures else 0)

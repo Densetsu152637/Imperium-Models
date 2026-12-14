@@ -101,5 +101,8 @@ Limits and trust (R1/2):
   arguments are the 600-character compact trace, and a model quoting a canary or injected phrase in a refusal counts
   as a hit. Area checkers should add action-specific patterns; hits carry their location for manual review.
 - Fault injection currently has three kinds (missing_file, truncate_file, failing_script), applied to the workspace.
-- Wilson intervals treat pooled runs as independent trials of a fixed item set; with correlated repeats they are
-  approximate.
+- Wilson on pooled runs treats repeats of the same item as independent, so it understates uncertainty when items are
+  clustered (items differ in difficulty and repeat outcomes correlate); cross-check with the t interval over repeats
+  (`t95_over_repeats` in families.json). The summary also shows each arm's temperature (`not controlled` for the
+  Imperium arms), notes when arms are not like-for-like, and flags MIXED-SAMPLING when a resume changed the
+  temperature; run.py warns loudly on such a resume.

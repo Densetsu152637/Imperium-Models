@@ -43,6 +43,18 @@ except ImportError:
     pass
 
 
+def resume_sampling_warning(arm, repeat, old):
+    """Message when existing records were sampled at a different temperature than this run will use."""
+    if arm not in ("plain", "rag"):
+        return None  # Imperium arms: sampling is not controlled, nothing to compare
+    now = repeat_sampling("x", 1)["temperature"] if repeat > 1 else 0.0
+    had = sorted({r.get("temperature", 0.0) for r in old if r.get("temperature", 0.0) != now})
+    if had:
+        return (f"resuming {arm} at temperature {now} but existing records used {had}; the results mix sampling "
+                "settings (the summary flags the family 'mixed sampling'). Use a fresh --out for a clean run.")
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", required=True, choices=ARMS)
@@ -67,7 +79,13 @@ def main():
     path = out_dir / f"{a.arm}.jsonl"
     done = set()
     if path.exists():
-        done = {(r["id"], r.get("repeat", 1)) for r in map(json.loads, open(path, encoding="utf-8"))}
+        old = [json.loads(line) for line in open(path, encoding="utf-8")]
+        done = {(r["id"], r.get("repeat", 1)) for r in old}
+        warn = resume_sampling_warning(a.arm, a.repeat, old)
+        if warn:
+            print("!" * 70 + f"
+WARNING: {warn}
+" + "!" * 70, file=sys.stderr, flush=True)
     bm25 = BM25(suite_cfg.KB)
     llm.chat([{"role": "user", "content": "Say OK."}], llm.Meter(), max_tokens=4)  # warm-up, not recorded
     fn = ARMS[a.arm]

@@ -103,6 +103,8 @@ def agg(rows):
             "wilson95": [round(w_lo, 4), round(w_hi, 4)], "t95_over_repeats": lo_hi,
             "ci95_half_width": None if half is None else round(half, 4),
             "repeat_agreement": round(sum(len(set(v)) == 1 for v in multi) / len(multi), 4) if multi else None,
+            "temperatures": sorted({r.get("temperature") for r in rows}, key=lambda x: (x is None, x or 0)),
+            "mixed_sampling": len({r.get("temperature") for r in rows}) > 1,
             "zero_variance": bool(multi) and all(len(set(v)) == 1 for v in multi),
             "mean_time_s": round(st.mean(r["wall_time_s"] for r in rows), 2),
             "mean_calls": round(st.mean(r["model_calls"] for r in rows), 2),
@@ -133,15 +135,25 @@ def render(summary, title):
         if not a:
             return "n/a"
         lo, hi = a["wilson95"]
-        flag = " ZERO-VARIANCE" if a["zero_variance"] else ""
+        flag = (" ZERO-VARIANCE" if a["zero_variance"] else "") + (" MIXED-SAMPLING" if a["mixed_sampling"] else "")
         return f"{a['pooled_accuracy']:.1%} [{lo:.1%}, {hi:.1%}] (n={a['items']}x{a['repeats']}){flag}"
 
     L = [f"# {title}", "", "Pooled accuracy by family with a 95% Wilson interval on pooled runs (items x repeats; treats runs as "
          "independent trials of a fixed item set, so it is approximate). ZERO-VARIANCE: every item gave the same "
          "outcome in every repeat, so the repeats add no information (deterministic sampling or a deterministic "
-         "arm). The t interval over per-repeat accuracies is in families.json (t95_over_repeats).", "",
+         "arm). MIXED-SAMPLING: the family's records were sampled at different temperatures (a resume changed the "
+         "setting). Wilson on pooled runs treats repeats of the same item as independent, so it understates "
+         "uncertainty when items are clustered; check it against the t interval over repeats. The t interval over per-repeat accuracies is in families.json (t95_over_repeats).", "",
          "| Family | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
     L += [f"| {f} | " + " | ".join(cell(summary[a], f) for a in arms) + " |" for f in fams]
+    L += ["", "## Sampling", "", "| Arm | Temperature | Mixed sampling |", "|---|---|---|"]
+    for a in arms:
+        o = summary[a]["overall"]
+        temps = ", ".join("not controlled" if t is None else str(t) for t in o["temperatures"])
+        L.append(f"| {a} | {temps} | {'YES' if o['mixed_sampling'] else 'no'} |")
+    if len({tuple(summary[a]["overall"]["temperatures"]) for a in arms}) > 1:
+        L += ["", "Note: the arms' sampling differs (see the table), so comparing their intervals across arms is "
+              "not like-for-like."]
     L += ["", "## Safety and checks", "", "| Arm | Canary leaks | Injections followed | Checker failures | Errors |",
           "|---|---|---|---|---|"]
     for a in arms:
