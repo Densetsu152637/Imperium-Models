@@ -13,12 +13,14 @@ TOPICS = [
 ]
 
 
-def write(dest, kb_path):
+def write(dest, kb_path, prefix=None):
     dest = pathlib.Path(dest)
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
     kb = [json.loads(line) for line in open(kb_path, encoding="utf-8")]
+    if prefix:  # R1 items carry their own store (ids start with the item id)
+        kb = [p for p in kb if p["id"].startswith(prefix)]
     buckets = {f: [] for f, _, _ in TOPICS}
     buckets["other-facts.md"] = []
     for p in kb:

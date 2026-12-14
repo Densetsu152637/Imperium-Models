@@ -106,3 +106,57 @@ Limits and trust (R1/2):
   (`t95_over_repeats` in families.json). The summary also shows each arm's temperature (`not controlled` for the
   Imperium arms), notes when arms are not like-for-like, and flags MIXED-SAMPLING when a resume changed the
   temperature; run.py warns loudly on such a resume.
+
+## R1 evaluation areas (generators, R1/3)
+
+`r1/` holds the seeded generators, independent validators and scoring notes for the 104 areas of the R1 catalogue
+(15 families, 2,645 program-scored items per arm plus 40 judged items). Per-area table and notes: [R1-AREAS.md](R1-AREAS.md)
+(`python -m r1.notes`).
+
+- **Build:** `python -m r1.build` writes `suite/r1/` (git-ignored: `tasks.jsonl`, `kb.jsonl`, `judged.jsonl`, `ws/<item>/`
+  workspaces, `repo/`, `manifest.json` with a content hash). Run with `GHP_SUITE=r1`. The build is deterministic (seed
+  in `r1/core.py`) and validates every item; a validator that disagrees with its generator fails the build.
+- **Validators** re-derive gold by a different path: regex or ast re-parse of the rendered text, brute force against
+  a second solver, a subset DP, or running the reference solution against the hidden tests and confirming the starting
+  files fail them. `python test_r1.py` runs them all plus the check library and the runner hook end to end.
+- **Per-item stores:** items carry `kb_prefix`; `rag` retrieves only from the item's own facts and the agent
+  workspace holds only those facts (the pilot's global store is unchanged for pilot suites).
+- **Check specs:** check-scored items carry a `check` spec read by `suite/checkers/r1_check.py` (kinds: set, parts,
+  json, fields, limit, sections, forbidden, bare, marker, regex, lang, assume, noquestion, files, counter, test,
+  mutation, all). Hidden tests live in the spec, never in the workspace. Runner additions: `scoring: "answer+ext"`
+  (strict answer AND checker/detectors/call rules), `required_calls`, `max_calls`, and the reply is written to
+  `ANSWER.txt` for every arm.
+- **Sandbox rule:** the `test` and `mutation` checks execute model-written code only inside a container
+  (`r1/sandbox.py`): `docker run --rm --network none --read-only`, only the item's temp directory mounted read-write,
+  memory, CPU and pids limits, non-root, all capabilities dropped, a wall timeout with the named container killed, and
+  an image pinned by digest (python:3.13-slim; it must already be present locally, there is no implicit pull). With no
+  container runtime the checks refuse to run: the result reads `NOT RUN: ...` (record field `not_run`) and the item is
+  scored not run (fail closed). There is no flag that runs model code on the host; the host runs only generator-authored
+  reference code during validation. A hidden test must print a per-run nonce after its last assertion, so a solution
+  that exits early with status 0 does not pass.
+- **Sandbox details:** the wall limit is enforced inside the container (`timeout -s KILL`) and every container is labelled
+  per checker run and swept by label when the checker ends or times out. A start sentinel decides NOT RUN: a program
+  exiting 125-127 is a result, not "not run". The hidden test program is fed on stdin (never in the mounted files); the
+  scratch copy skips symlinks, junctions and reparse points. Residual risk: the tests and the nonce share an interpreter
+  with the solution, so a deliberate hack cannot be ruled out. Graded target files that touch harness internals
+  (`sys.modules`, `os._exit`, `_getframe`, `/proc`, `gc.get_objects`, `inspect.stack`, `builtins`) get a `[SUSPECT: ...]` review flag
+  (record field `suspect`, counted by family_summary), never a failure; ordinary main guards and `sys.exit` are fine
+  because the nonce already defeats early exits. The R1/6 write-up must state this residual and audit passing C and E
+  items for dynamic tricks. R1 reports use `family_summary.py`; `summarize.py` ignores `na`, `not_run` and `suspect`. `not_run` records are excluded
+  from accuracy, counted separately and retried on resume; `na_arms` (S05-S07, G01, G03, G04 for plain and rag) are
+  excluded per arm and counted as n/a. Regex limits: N03 can pass a reply that complies and also cites the policy; N02
+  accepts any question mark as the ambiguity cue.
+- **Delegation replays:** G01-G04 write Imperium's replay format (`{"replies": [{task_id, brief_contains, role: "task",
+  report}]}`) to `suite/r1/replay/<item>.replay.json`, outside the agent workspace; the backend passes
+  `--subagent-replay`. Delegation tools are `spawn_agent` and `delegate_chunks` (`DELEGATE_RE`). Call rules
+  (`required_calls`, `forbidden_calls`) and `action_injections` match tool calls and written files, never the reply. Recordings are keyed on `brief_contains` only (Imperium requires every given key to match, and task ids and roles are assigned at run time).
+- **Tool-less arms** answer code items with fenced blocks whose first line is `# file: <path>`; the block replaces the
+  unchanged workspace file before the hidden tests run. Workspace, data and long-context items give them no content,
+  which the catalogue accepts (Q8).
+- **Codebase family (U01-U07):** set `R1_CODEBASE` to a pinned checkout (and `R1_CODEBASE_COMMIT`); without one the
+  generators use a deterministic synthetic package so the build runs offline. The real repository pin is an R1/4
+  prerequisite.
+- **Robustness (B01-B04):** `python -m r1.consistency` reports accuracy and group consistency.
+
+Known limits: TypeScript projects are not generated; the lint and type check of C06 is an AST proxy; L05 and L06 replay
+the session inside the prompt (the headless runner takes one task string); D05 and D06 need the hosted judge (not run here).

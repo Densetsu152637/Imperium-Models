@@ -33,6 +33,6 @@ def run_plain(task, bm25, meter):
 
 
 def run_rag(task, bm25, meter, k=5):
-    hits = bm25.search(task["question"], k)
+    hits = bm25.search(task["question"], k, prefix=task.get("kb_prefix"))
     text = llm.chat(rag_messages(task["question"], hits), meter, **sampling(task))
     return {"output": text, "final_text": text, "retrieved": [d for _, d, _ in hits]}

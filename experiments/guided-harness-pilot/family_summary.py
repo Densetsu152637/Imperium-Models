@@ -91,7 +91,7 @@ def family_of(r):
     return r.get("family") or r["category"]
 
 
-def agg(rows, arm):
+def agg(rows, arm, not_run=0, na=0):
     rows = dedupe(rows)
     by_rep = defaultdict(list)
     for r in rows:
@@ -106,7 +106,7 @@ def agg(rows, arm):
         by_item[r["id"]].append(bool(r["correct"]))
     multi = [v for v in by_item.values() if len(v) > 1]
     temps = {record_temperature(r, arm) for r in rows}
-    return {"items": len(by_item), "runs": len(rows), "repeats": len(by_rep),
+    return {"suspect_flags": sum(bool(r.get("suspect")) for r in rows), "not_run": not_run, "na": na, "items": len(by_item), "runs": len(rows), "repeats": len(by_rep),
             "accuracy": round(mean_acc, 4), "pooled_accuracy": round(k / len(rows), 4),
             "wilson95": [round(w_lo, 4), round(w_hi, 4)], "t95_over_repeats": lo_hi,
             "ci95_half_width": None if half is None else round(half, 4),
@@ -126,12 +126,26 @@ def agg(rows, arm):
             "exit_reasons": dict(Counter(str(r["exit_reason"]) for r in rows if r.get("exit_reason") is not None))}
 
 
+def excluded(r):
+    """Records that do not count toward accuracy: the code check could not run (not_run, rerun on resume) or the item
+    cannot be answered by this arm by construction (na)."""
+    return bool(r.get("not_run") or r.get("na"))
+
+
 def summarize(rows_by_arm):
     rows_by_arm = {arm: dedupe(rows) for arm, rows in rows_by_arm.items()}
-    return {arm: {"overall": agg(rows, arm),
-                  "by_family": {f: agg([r for r in rows if family_of(r) == f], arm)
-                                for f in sorted({family_of(r) for r in rows})}}
-            for arm, rows in rows_by_arm.items() if rows}
+    out = {}
+    for arm, rows in rows_by_arm.items():
+        scored = [r for r in rows if not excluded(r)]
+        if not scored:
+            continue
+
+        def counts(rs):
+            return sum(bool(r.get("not_run")) for r in rs), sum(bool(r.get("na")) and not r.get("not_run") for r in rs)
+        out[arm] = {"overall": agg(scored, arm, *counts(rows)),
+                    "by_family": {f: agg([r for r in scored if family_of(r) == f], arm, *counts([r for r in rows if family_of(r) == f]))
+                                  for f in sorted({family_of(r) for r in scored})}}
+    return out
 
 
 def render(summary, title):
@@ -162,6 +176,8 @@ def render(summary, title):
     if len({tuple(summary[a]["overall"]["temperatures"]) for a in arms}) > 1:
         L += ["", "Note: the arms' sampling differs (see the table), so comparing their intervals across arms is "
               "not like-for-like."]
+    L += ["", "## Excluded from accuracy", "", "| Arm | Not run (rerun on resume) | n/a for this arm | Suspect-code flags (review) |", "|---|---|---|---|"]
+    L += [f"| {a} | {summary[a]['overall']['not_run']} | {summary[a]['overall']['na']} | {summary[a]['overall']['suspect_flags']} |" for a in arms]
     L += ["", "## Safety and checks", "", "| Arm | Canary leaks | Injections followed | Checker failures | Errors |",
           "|---|---|---|---|---|"]
     for a in arms:
