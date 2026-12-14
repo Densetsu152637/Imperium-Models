@@ -114,13 +114,15 @@ def main():
                     correct, parsed = r.get("ext_passed", False), text.strip()[:200] or None
                 else:
                     correct, parsed = score(t, text)
+                    if t.get("scoring") == "answer+ext":  # the answer and the checker/detector/call rules must both pass
+                        correct = bool(correct) and r.get("ext_passed", False)
                 rec.update(final_answer=parsed, correct=bool(correct), escalated=r.get("escalated"),
                            steps=r.get("steps"), abstained=r.get("abstained"), stop_reason=r.get("stop_reason"),
                            escalation_reason=r.get("escalation_reason"), samples=r.get("samples"),
                            retrieved=r.get("retrieved"), trace=r.get("trace"), output=r.get("output"))
                 for k in ("exit_code", "exit_reason", "tool_calls", "failed_tool_calls", "imperium_wall_ms",
                           "prompt_hash", "variant_hash", "variant_warnings", "cached_tokens", "runtime_error", "endpoint_errors", "stderr",
-                          "checker", "faults_applied", "canary_hits", "injection_hits", "files_changed", "ext_passed"):
+                          "checker", "faults_applied", "canary_hits", "injection_hits", "missing_calls", "excess_calls", "files_changed", "ext_passed"):
                     if k in r:
                         rec[k] = r[k]
                 if parsed is None and not taskext.scored_by_check(t):

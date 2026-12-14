@@ -49,7 +49,7 @@ def _compact_trace(transcript):
 
 def run_imperium(task, bm25, meter, note=False, variant=None, permission="default"):
     ws = _scratch / task["id"]
-    kb_files.write(ws, suite_cfg.KB)
+    kb_files.write(ws, suite_cfg.KB, prefix=task.get("kb_prefix"))
     state = taskext.prepare(task, ws) if taskext.has_ext(task) else None
     prompt = f"{INSTRUCTION}{NOTE if note else ''}\n\nQuestion: {task['question']}"
     cmd = [IMPERIUM, "run", "--headless", "--json", "--root-model", ENDPOINT, "--model-id", MODEL_ID,

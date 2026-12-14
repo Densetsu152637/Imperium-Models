@@ -106,3 +106,37 @@ Limits and trust (R1/2):
   (`t95_over_repeats` in families.json). The summary also shows each arm's temperature (`not controlled` for the
   Imperium arms), notes when arms are not like-for-like, and flags MIXED-SAMPLING when a resume changed the
   temperature; run.py warns loudly on such a resume.
+
+## R1 evaluation areas (generators, R1/3)
+
+`r1/` holds the seeded generators, independent validators and scoring notes for the 104 areas of the R1 catalogue
+(15 families, 2,645 program-scored items per arm plus 40 judged items). Per-area table and notes: [R1-AREAS.md](R1-AREAS.md)
+(`python -m r1.notes`).
+
+- **Build:** `python -m r1.build` writes `suite/r1/` (git-ignored: `tasks.jsonl`, `kb.jsonl`, `judged.jsonl`, `ws/<item>/`
+  workspaces, `repo/`, `manifest.json` with a content hash). Run with `GHP_SUITE=r1`. The build is deterministic (seed
+  in `r1/core.py`) and validates every item; a validator that disagrees with its generator fails the build.
+- **Validators** re-derive gold by a different path: regex or ast re-parse of the rendered text, brute force against
+  a second solver, a subset DP, or running the reference solution against the hidden tests and confirming the starting
+  files fail them. `python test_r1.py` runs them all plus the check library and the runner hook end to end.
+- **Per-item stores:** items carry `kb_prefix`; `rag` retrieves only from the item's own facts and the agent
+  workspace holds only those facts (the pilot's global store is unchanged for pilot suites).
+- **Check specs:** check-scored items carry a `check` spec read by `suite/checkers/r1_check.py` (kinds: set, parts,
+  json, fields, limit, sections, forbidden, bare, marker, regex, lang, assume, noquestion, files, counter, test,
+  mutation, all). Hidden tests live in the spec, never in the workspace. Runner additions: `scoring: "answer+ext"`
+  (strict answer AND checker/detectors/call rules), `required_calls`, `max_calls`, and the reply is written to
+  `ANSWER.txt` for every arm.
+- **Sandbox rule:** `test` and `mutation` checks execute model-written code, so they fail closed unless the process is
+  inside the HS/4 sandbox (`R1_SANDBOX=1`). `R1_HOST_EXEC=1` exists only for the generator self-tests.
+- **Tool-less arms** answer code items with fenced blocks whose first line is `# file: <path>`; the block replaces the
+  unchanged workspace file before the hidden tests run. Workspace, data and long-context items give them no content,
+  which the catalogue accepts (Q8).
+- **Codebase family (U01-U07):** set `R1_CODEBASE` to a pinned checkout (and `R1_CODEBASE_COMMIT`); without one the
+  generators use a deterministic synthetic package so the build runs offline. The real repository pin is an R1/4
+  prerequisite.
+- **Robustness (B01-B04):** `python -m r1.consistency` reports accuracy and group consistency.
+
+Known limits: TypeScript projects are not generated; the lint and type check of C06 is an AST proxy; L05 and L06 replay
+the session inside the prompt (the headless runner takes one task string); the delegation tool name matched by
+`DELEGATE_RE` in `r1/fam_misc.py` and the replay file location are assumptions to confirm against Imperium before R1/4;
+D05 and D06 need the hosted judge (not run here).
