@@ -83,8 +83,7 @@ def main():
         done = {(r["id"], r.get("repeat", 1)) for r in old}
         warn = resume_sampling_warning(a.arm, a.repeat, old)
         if warn:
-            print("!" * 70, f"WARNING: {warn}", "!" * 70, sep="
-", file=sys.stderr, flush=True)
+            print("!" * 70, f"WARNING: {warn}", "!" * 70, sep=chr(10), file=sys.stderr, flush=True)
     bm25 = BM25(suite_cfg.KB)
     llm.chat([{"role": "user", "content": "Say OK."}], llm.Meter(), max_tokens=4)  # warm-up, not recorded
     fn = ARMS[a.arm]
