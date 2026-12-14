@@ -14,5 +14,5 @@ if not isinstance(spec, dict):
     print(json.dumps({"passed": False, "detail": "no check spec"}))
     sys.exit(1)
 ok, detail = checks.check(spec, ws, checks.read_reply(ws))
-print(json.dumps({"passed": bool(ok), "detail": detail, "not_run": str(detail).startswith("NOT RUN")}))
+print(json.dumps({"passed": bool(ok), "detail": detail, "not_run": str(detail).startswith("NOT RUN"), "suspect": "[SUSPECT:" in str(detail)}))
 sys.exit(0 if ok else 1)

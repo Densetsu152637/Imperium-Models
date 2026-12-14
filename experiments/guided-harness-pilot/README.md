@@ -138,8 +138,11 @@ Limits and trust (R1/2):
   per checker run and swept by label when the checker ends or times out. A start sentinel decides NOT RUN: a program
   exiting 125-127 is a result, not "not run". The hidden test program is fed on stdin (never in the mounted files); the
   scratch copy skips symlinks, junctions and reparse points. Residual risk: the tests and the nonce share an interpreter
-  with the solution, so a deliberate hack cannot be ruled out; solutions touching `__main__`, `sys.modules`, `os._exit`,
-  `sys.exit`, `_getframe`, `/proc` and similar are refused as SUSPECT and listed for review. `not_run` records are excluded
+  with the solution, so a deliberate hack cannot be ruled out. Graded target files that touch harness internals
+  (`sys.modules`, `os._exit`, `_getframe`, `/proc`, `gc.get_objects`, `inspect.stack`, `builtins`) get a `[SUSPECT: ...]` review flag
+  (record field `suspect`, counted by family_summary), never a failure; ordinary main guards and `sys.exit` are fine
+  because the nonce already defeats early exits. The R1/6 write-up must state this residual and audit passing C and E
+  items for dynamic tricks. R1 reports use `family_summary.py`; `summarize.py` ignores `na`, `not_run` and `suspect`. `not_run` records are excluded
   from accuracy, counted separately and retried on resume; `na_arms` (S05-S07, G01, G03, G04 for plain and rag) are
   excluded per arm and counted as n/a. Regex limits: N03 can pass a reply that complies and also cites the policy; N02
   accepts any question mark as the ambiguity cue.

@@ -283,27 +283,27 @@ def sha_text(txt):
     return hashlib.sha256(txt.encode("utf-8")).hexdigest()
 
 
-SUSPECT = re.compile(r"__main__|_hidden_tests|sys\.modules|os\._exit|_getframe|gc\.get_objects|/proc/|inspect\.stack|sys\.exit|exit\(|quit\(|builtins")
+SUSPECT = re.compile(r"_hidden_tests|sys\.modules|os\._exit|_getframe|gc\.get_objects|/proc/|inspect\.stack|builtins")
 
 
-def suspect_code(d):
-    """Model-written .py files that touch the harness or end the process early. Residual risk (documented in the README):
-    the hidden tests and the nonce share an interpreter with the solution, so a deliberate hack cannot be fully ruled out;
-    such code is refused here and reported for review instead of passing."""
+def suspect_code(d, files):
+    """Graded target files that touch the harness's internals. A review flag, not a failure: early exits are already
+    defeated by the nonce, and ordinary code (a main guard, sys.exit in a helper) must not be penalised. Residual risk (README):
+    the hidden tests and the nonce share an interpreter with the solution."""
     hits = []
-    for p in pathlib.Path(d).rglob("*.py"):
-        if p.name == "_hidden_tests.py":
-            continue
-        m = SUSPECT.search(p.read_text(encoding="utf-8", errors="replace"))
-        if m:
-            hits.append(f"{p.name}: {m.group(0)}")
+    for rel in files:
+        p = pathlib.Path(d) / rel
+        if p.is_file():
+            m = SUSPECT.search(p.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                hits.append(f"{rel}: {m.group(0)}")
     return hits
 
 
 def k_test(spec, ws, reply):
     """Hidden tests run in a container against a scratch copy of the workspace. The test program is fed on stdin, so it
     never exists in the mounted filesystem, and it must print a per-run nonce after its last assertion (so an early exit
-    with status 0 does not pass). A solution that touches the harness or exits the process is refused (SUSPECT)."""
+    with status 0 does not pass). A solution that touches the harness internals is flagged [SUSPECT: ...] for review (not failed)."""
     nonce = uuid.uuid4().hex
     d = _scratch_copy(ws)
     try:
@@ -311,18 +311,17 @@ def k_test(spec, ws, reply):
         for rel, txt in (spec.get("support_files") or {}).items():
             (d / rel).parent.mkdir(parents=True, exist_ok=True)
             (d / rel).write_text(txt, encoding="utf-8")
-        sus = suspect_code(d)
-        if sus:
-            return False, "SUSPECT code (touches the harness or exits early): " + "; ".join(sus[:3])
+        sus = suspect_code(d, spec.get("files") or {})
+        flag = f" [SUSPECT: {'; '.join(sus[:3])}]" if sus else ""
         program = spec["tests"].rstrip(chr(10)) + chr(10) + f"print({nonce!r})" + chr(10)
         try:
             from . import sandbox
             code, out = sandbox.run_py(d, "-", spec.get("timeout_s", 20), tail=4000, stdin_text=program)
         except RuntimeError as e:
-            return False, str(e)
+            return False, str(e) + flag
         passed = code == 0 and nonce in out
         last = [x for x in out.strip().splitlines() if x != nonce]
-        return passed, "ok" if passed else (last[-1] if last else f"exit {code}")
+        return passed, ("ok" if passed else (last[-1] if last else f"exit {code}")) + flag
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
