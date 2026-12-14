@@ -526,9 +526,9 @@ def c08(ctx, rng, i):
          f"function is correct and with a non-zero status when a check fails (plain `assert` statements are fine). Your tests are judged on whether they pass on this code and fail on at least 80 percent of "
          f"hidden single-edit mutations of it.\nFunction `{d['sig']}`: {d['spec']}\nsolution.py:\n```python\n{d['ref']}```\n{EDIT_RULE}")
     check = {"kind": "mutation", "tests_file": "test_solution.py", "target": "solution.py", "original": d["ref"],
-             "mutants": [s for _, s in mus], "kill": 0.8, "files": {"test_solution.py": sha(placeholder)}, "timeout_s": 20}
+             "mutants": [s for _, s in mus], "kill": 0.8, "files": {"test_solution.py": sha(placeholder)}, "timeout_s": 12}
     good = case_script(d["name"], d["cases"])
-    return ctx.task(i, q, "see check", "string", ws=files, check=check, meta={"good_tests": good})
+    return ctx.task(i, q, "see check", "string", ws=files, check=check, checker={"script": "checkers/r1_check.py", "timeout_s": 300}, meta={"good_tests": good})
 
 
 # ---- C10 algorithms ----

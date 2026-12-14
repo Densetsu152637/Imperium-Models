@@ -90,6 +90,10 @@ class Ctx:
         if kb:
             t["_kb"] = list(kb)
             t["support"] = [f"{tid}-f{j:02d}" for j in (support if support is not None else range(len(kb)))]
+        replay = extra.pop("replay", None)
+        if replay:  # subagent recordings: Imperium's {"replies": [...]} format, kept OUTSIDE the workspace
+            t["_replay"] = {"replies": replay}
+            t["subagent_replay"] = f"r1/replay/{tid}.replay.json"
         if ws:
             t["_ws"] = dict(ws)
             t["workspace"] = f"r1/ws/{tid}"

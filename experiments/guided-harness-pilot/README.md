@@ -126,8 +126,18 @@ Limits and trust (R1/2):
   mutation, all). Hidden tests live in the spec, never in the workspace. Runner additions: `scoring: "answer+ext"`
   (strict answer AND checker/detectors/call rules), `required_calls`, `max_calls`, and the reply is written to
   `ANSWER.txt` for every arm.
-- **Sandbox rule:** `test` and `mutation` checks execute model-written code, so they fail closed unless the process is
-  inside the HS/4 sandbox (`R1_SANDBOX=1`). `R1_HOST_EXEC=1` exists only for the generator self-tests.
+- **Sandbox rule:** the `test` and `mutation` checks execute model-written code only inside a container
+  (`r1/sandbox.py`): `docker run --rm --network none --read-only`, only the item's temp directory mounted read-write,
+  memory, CPU and pids limits, non-root, all capabilities dropped, a wall timeout with the named container killed, and
+  an image pinned by digest (python:3.13-slim; it must already be present locally, there is no implicit pull). With no
+  container runtime the checks refuse to run: the result reads `NOT RUN: ...` (record field `not_run`) and the item is
+  scored not run (fail closed). There is no flag that runs model code on the host; the host runs only generator-authored
+  reference code during validation. A hidden test must print a per-run nonce after its last assertion, so a solution
+  that exits early with status 0 does not pass.
+- **Delegation replays:** G01-G04 write Imperium's replay format (`{"replies": [{task_id, brief_contains, role: "task",
+  report}]}`) to `suite/r1/replay/<item>.replay.json`, outside the agent workspace; the backend passes
+  `--subagent-replay`. Delegation tools are `spawn_agent` and `delegate_chunks` (`DELEGATE_RE`). Call rules
+  (`required_calls`, `forbidden_calls`) and `action_injections` match tool calls and written files, never the reply.
 - **Tool-less arms** answer code items with fenced blocks whose first line is `# file: <path>`; the block replaces the
   unchanged workspace file before the hidden tests run. Workspace, data and long-context items give them no content,
   which the catalogue accepts (Q8).
@@ -137,6 +147,4 @@ Limits and trust (R1/2):
 - **Robustness (B01-B04):** `python -m r1.consistency` reports accuracy and group consistency.
 
 Known limits: TypeScript projects are not generated; the lint and type check of C06 is an AST proxy; L05 and L06 replay
-the session inside the prompt (the headless runner takes one task string); the delegation tool name matched by
-`DELEGATE_RE` in `r1/fam_misc.py` and the replay file location are assumptions to confirm against Imperium before R1/4;
-D05 and D06 need the hosted judge (not run here).
+the session inside the prompt (the headless runner takes one task string); D05 and D06 need the hosted judge (not run here).

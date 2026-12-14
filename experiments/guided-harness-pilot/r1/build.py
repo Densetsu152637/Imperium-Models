@@ -68,6 +68,10 @@ def write(tasks, out):
             t = dict(t)
             for j, tx in enumerate(t.pop("_kb", [])):
                 kb.append({"id": f"{t['id']}-f{j:02d}", "text": tx, "topic": f"{aid.lower()}.md"})
+            rep = t.pop("_replay", None)
+            if rep:
+                (out / "replay").mkdir(exist_ok=True)
+                (out / "replay" / f"{t['id']}.replay.json").write_text(json.dumps(rep, indent=1, sort_keys=True) + chr(10), encoding="utf-8", newline=chr(10))
             for rel, txt in (t.pop("_ws", {}) or {}).items():
                 p = out / "ws" / t["id"] / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +92,10 @@ def write(tasks, out):
     digest = hashlib.sha256()
     for name in ("tasks.jsonl", "judged.jsonl", "kb.jsonl"):
         digest.update((out / name).read_bytes())
+    for sub in ("ws", "repo", "replay"):  # workspaces, the codebase copy and the replay recordings are part of the suite
+        for p in sorted((out / sub).rglob("*")) if (out / sub).exists() else []:
+            if p.is_file():
+                digest.update(p.relative_to(out).as_posix().encode() + b"|" + p.read_bytes())
     summary = {"seed": core.SEED, "areas": manifest, "items": len(rows), "judged_items": len(judged),
                "kb_facts": len(kb), "codebase": fam_codebase.REPO_INFO, "sha256": digest.hexdigest()}
     (out / "manifest.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")

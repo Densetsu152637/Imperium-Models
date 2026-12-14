@@ -58,6 +58,8 @@ def run_imperium(task, bm25, meter, note=False, variant=None, permission="defaul
         # `full` lets the agent run commands (python3 for arithmetic) in its scratch workspace copy; the engine's
         # safety floor still stops destructive commands. In `default`, commands ask and are denied headless.
         cmd[cmd.index("--permission-mode") + 1] = permission
+    if task.get("subagent_replay"):  # recorded subagent reports, outside the agent's workspace; no subagent model calls
+        cmd += ["--subagent-replay", str(taskext.SUITE / task["subagent_replay"])]
     if variant:
         cmd += ["--config-home", str(HERE), "--variant", variant]
     try:

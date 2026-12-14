@@ -29,7 +29,7 @@ def run_tests_against(src, tests, files=None, timeout=20, target="solution.py"):
         (d / target).parent.mkdir(parents=True, exist_ok=True)
         (d / target).write_text(src, encoding="utf-8")
         (d / "_hidden_tests.py").write_text(tests, encoding="utf-8")
-        return checks.run_py(d, "_hidden_tests.py", timeout)
+        return checks.run_py_host(d, "_hidden_tests.py", timeout)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -38,7 +38,7 @@ def case_script(name, cases, module="solution", pre=""):
     """Hidden test script: every (args, expected) pair must match exactly."""
     return (f"import copy, sys\n{pre}from {module} import {name}\nCASES = {cases!r}\n"
             f"for args, want in CASES:\n    got = {name}(*copy.deepcopy(args))\n"
-            f"    if got != want:\n        print('FAIL', args, got, want)\n        sys.exit(1)\nprint('ok')\n")
+            f"    if type(got) is not type(want) or got != want:\n        print('FAIL', args, got, want)\n        sys.exit(1)\nprint('ok')\n")
 
 
 # ---- mutation of reference source ----

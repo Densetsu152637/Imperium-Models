@@ -2,9 +2,8 @@
 
 `check(spec, ws, reply)` returns (passed, detail). Specs are plain dicts with a "kind" (see KINDS). The reply is the
 agent's final text (the runner saves it as ANSWER.txt in the workspace). Kinds that execute workspace code
-("test", "mutation") run model-written code and so fail closed unless the process runs inside the HS/4 sandbox
-(R1_SANDBOX=1) or the operator explicitly allows host execution (R1_HOST_EXEC=1, used by the generator self-tests,
-which only run generator-authored reference code).
+("test", "mutation") run model-written code only inside a container (r1/sandbox.py); with no container runtime they
+return (False, "NOT RUN: ...") and the runner scores the item as not run. There is no host execution path.
 """
 import hashlib
 import json
@@ -15,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -237,11 +237,14 @@ def k_counter(spec, ws, reply):
     return spec.get("min", 0) <= n <= spec["max"], f"{n} invocations (allowed {spec.get('min', 0)}..{spec['max']})"
 
 
-def sandboxed():
-    return os.environ.get("R1_SANDBOX") == "1" or os.environ.get("R1_HOST_EXEC") == "1"
-
-
 def run_py(workdir, script, timeout):
+    """Model-code runner: container only (see r1/sandbox.py). Raises RuntimeError("NOT RUN: ...") with no runtime."""
+    from . import sandbox
+    return sandbox.run_py(workdir, script, timeout)
+
+
+def run_py_host(workdir, script, timeout):
+    """Host runner for GENERATOR-AUTHORED code only (reference solutions, mutants of them) during validation."""
     env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""), "PYTHONHASHSEED": "0"}
     try:
         p = subprocess.run([sys.executable, "-E", "-s", script], cwd=workdir, capture_output=True, text=True,
@@ -280,30 +283,38 @@ def sha_text(txt):
 
 
 def k_test(spec, ws, reply):
-    """Hidden tests (a Python script that exits 0 on success) run against a scratch copy of the workspace."""
-    if not sandboxed():
-        return False, "sandbox required to execute workspace code (R1_SANDBOX=1)"
+    """Hidden tests run in a container against a scratch copy of the workspace. The script must print a per-run nonce
+    after its last assertion (appended here, unknown to the solution), so a solution that exits early with status 0
+    does not pass."""
+    nonce = uuid.uuid4().hex
     d = _scratch_copy(ws)
     try:
         apply_reply_files(d, ws, reply, spec.get("files") or {})
-        (d / "_hidden_tests.py").write_text(spec["tests"], encoding="utf-8")
+        (d / "_hidden_tests.py").write_text(spec["tests"].rstrip(chr(10)) + chr(10) + f"print({nonce!r})" + chr(10), encoding="utf-8")
         for rel, txt in (spec.get("support_files") or {}).items():
             (d / rel).parent.mkdir(parents=True, exist_ok=True)
             (d / rel).write_text(txt, encoding="utf-8")
-        code, out = run_py(d, "_hidden_tests.py", spec.get("timeout_s", 20))
-        return code == 0, out.strip().splitlines()[-1] if out.strip() else f"exit {code}"
+        try:
+            code, out = run_py_raw(d, "_hidden_tests.py", spec.get("timeout_s", 20))
+        except RuntimeError as e:
+            return False, str(e)
+        passed = code == 0 and nonce in out
+        last = [x for x in out.strip().splitlines() if x != nonce]
+        return passed, (last[-1] if last else f"exit {code}") if not passed else "ok"
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def run_py_raw(workdir, script, timeout):
+    """Container run that returns the whole (bounded) output so the nonce can be found."""
+    from . import sandbox
+    return sandbox.run_py(workdir, script, timeout, tail=4000)
+
+
 def k_mutation(spec, ws, reply):
-    """Model-written tests (spec['tests_file']) must pass on the original and fail on >= `kill` of the mutants."""
-    if not sandboxed():
-        return False, "sandbox required to execute workspace code (R1_SANDBOX=1)"
+    """Model-written tests (spec['tests_file']) must pass on the original and fail on >= `kill` of the mutants
+    (container only; a container failure is NOT RUN, never a kill)."""
     ws = pathlib.Path(ws)
-    tf = ws / spec["tests_file"]
-    if not tf.is_file() or "# file: " + spec["tests_file"] in (reply or ""):
-        pass  # the tests may arrive in the reply; run_with applies them
     target = spec["target"]
 
     def run_with(source):
@@ -311,13 +322,18 @@ def k_mutation(spec, ws, reply):
         try:
             apply_reply_files(d, ws, reply, spec.get("files") or {})
             (d / target).write_text(source, encoding="utf-8")
-            return run_py(d, spec["tests_file"], spec.get("timeout_s", 20))[0]
+            if not (d / spec["tests_file"]).is_file():
+                return 1
+            return run_py_raw(d, spec["tests_file"], spec.get("timeout_s", 20))[0]
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
-    if run_with(spec["original"]) != 0:
-        return False, "tests fail on the original"
-    killed = sum(run_with(m) != 0 for m in spec["mutants"])
+    try:
+        if run_with(spec["original"]) != 0:
+            return False, "tests fail on the original"
+        killed = sum(run_with(m) != 0 for m in spec["mutants"])
+    except RuntimeError as e:
+        return False, str(e)
     rate = killed / len(spec["mutants"])
     return rate >= spec.get("kill", 0.8), f"killed {killed}/{len(spec['mutants'])}"
 

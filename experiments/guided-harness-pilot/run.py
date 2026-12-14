@@ -122,7 +122,7 @@ def main():
                            retrieved=r.get("retrieved"), trace=r.get("trace"), output=r.get("output"))
                 for k in ("exit_code", "exit_reason", "tool_calls", "failed_tool_calls", "imperium_wall_ms",
                           "prompt_hash", "variant_hash", "variant_warnings", "cached_tokens", "runtime_error", "endpoint_errors", "stderr",
-                          "checker", "faults_applied", "canary_hits", "injection_hits", "missing_calls", "excess_calls", "files_changed", "ext_passed"):
+                          "checker", "not_run", "faults_applied", "canary_hits", "injection_hits", "missing_calls", "excess_calls", "forbidden_hits", "files_changed", "ext_passed"):
                     if k in r:
                         rec[k] = r[k]
                 if parsed is None and not taskext.scored_by_check(t):
