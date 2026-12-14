@@ -167,12 +167,16 @@ sm = family_summary.summarize({"plain": [rec(0, 0.7), rec(1, 0.7)], "harness": [
 check("temperature recorded per arm", sm["plain"]["overall"]["temperatures"] == [0.7] and sm["harness"]["overall"]["temperatures"] == [None])
 check("mixed sampling flagged", sm["rag"]["by_family"]["S"]["mixed_sampling"] and not sm["plain"]["by_family"]["S"]["mixed_sampling"])
 legacy = {k: v for k, v in rec(5, 0.0).items() if k != "temperature"}  # record from before the field existed
-check("legacy record reads as temperature 0.0", family_summary.record_temperature(legacy) == 0.0
-      and family_summary.record_temperature(rec(6, None)) is None)
+check("legacy record reads as temperature 0.0", family_summary.record_temperature(legacy, "plain") == 0.0
+      and family_summary.record_temperature(rec(6, None), "plain") is None)
 sl = family_summary.summarize({"plain": [legacy, rec(7, 0.0)], "rag": [legacy, rec(8, 0.7)]})
 check("legacy + temp-0 records are not mixed", sl["plain"]["overall"]["temperatures"] == [0.0]
       and not sl["plain"]["by_family"]["S"]["mixed_sampling"])
 check("legacy + sampled records are mixed", sl["rag"]["by_family"]["S"]["mixed_sampling"])
+check("legacy harness record reads as not controlled", family_summary.record_temperature(legacy, "harness_x") is None)
+sh = family_summary.summarize({"harness_x": [legacy, rec(9, None)]})
+check("legacy harness + explicit None is not mixed", sh["harness_x"]["overall"]["temperatures"] == [None]
+      and not sh["harness_x"]["by_family"]["S"]["mixed_sampling"])
 md = family_summary.render(sm, "t")
 check("render: not controlled", "not controlled" in md)
 check("render: not like-for-like", "not like-for-like" in md)
