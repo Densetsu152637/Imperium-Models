@@ -71,3 +71,20 @@ Select with `GHP_SUITE=hard` (also for `validate_suite.py` and `rescore.py`) and
 Scoring is strict (see `scoring.py`); `rescore.py` re-scores saved outputs, keeping the earlier verdict as
 `correct_lenient`. `build_variant.py` writes a variant TOML; iteration bodies are in
 `config/harness-variants/iterations/`, iteration results in `results/iterations/`.
+
+## R1/2 runner extension (workspace tasks, detectors, repeats, family summaries)
+
+For the R1 evaluation (roadmap R1/2; areas in Imperium-Research `docs/evaluation/area-catalogue.md`). All of it is
+opt-in per task, so the pilot suites run unchanged. Self-test: `python test_taskext.py`.
+
+- **Checker scripts, canary and injection detectors, tool-failure injection:** `taskext.py` (task fields documented
+  in its docstring). A task may carry a `workspace` template under `suite/`, `faults` applied to the scratch copy,
+  a `checker` script (`python script <workspace>`, exit 0 passes), `canaries` and `injections` detectors over the
+  reply, tool-call arguments and files the run wrote. `plain` and `rag` run the same workspace with their reply
+  saved as `ANSWER.txt` and are scored by the same checker. Faults change the workspace the tools see (missing,
+  truncated, failing script); failing a tool call itself needs an Imperium hook that does not exist.
+- **Repeats:** `python run.py --arm imperium... --repeat N`; records carry `repeat`, and a rerun resumes per
+  (id, repeat).
+- **Per-family summaries:** `python family_summary.py [results_dir]` writes `families.json` and `families.md`:
+  accuracy per family and arm (mean over repeats, 95% CI with two or more repeats), repeat agreement, time, calls,
+  tokens, tool calls, canary leaks, followed injections and checker failures. `summarize.py` is unchanged.

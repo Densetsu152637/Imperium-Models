@@ -13,6 +13,7 @@ import tempfile
 
 import kb_files
 import suite_cfg
+import taskext
 
 HERE = pathlib.Path(__file__).parent
 IMPERIUM = os.environ.get("IMPERIUM_EXE", r"C:\Users\Nicholas\AppData\Local\Imperium\imperium.exe")
@@ -49,6 +50,7 @@ def _compact_trace(transcript):
 def run_imperium(task, bm25, meter, note=False, variant=None, permission="default"):
     ws = _scratch / task["id"]
     kb_files.write(ws, suite_cfg.KB)
+    state = taskext.prepare(task, ws) if taskext.has_ext(task) else None
     prompt = f"{INSTRUCTION}{NOTE if note else ''}\n\nQuestion: {task['question']}"
     cmd = [IMPERIUM, "run", "--headless", "--json", "--root-model", ENDPOINT, "--model-id", MODEL_ID,
            "--workspace", str(ws), "--task", prompt] + FLAGS
@@ -64,10 +66,10 @@ def run_imperium(task, bm25, meter, note=False, variant=None, permission="defaul
     except subprocess.TimeoutExpired:
         shutil.rmtree(ws, ignore_errors=True)
         return {"final_text": "", "exit_code": None, "exit_reason": "outer_timeout", "stop_reason": "outer_timeout"}
-    shutil.rmtree(ws, ignore_errors=True)
     try:
         j = json.loads(stdout)
     except Exception:
+        shutil.rmtree(ws, ignore_errors=True)
         return {"final_text": "", "exit_code": code, "exit_reason": "no_json", "stop_reason": "no_json",
                 "stderr": (stderr or "")[:500]}
     tot = j.get("ledger", {}).get("total", {})
@@ -75,13 +77,17 @@ def run_imperium(task, bm25, meter, note=False, variant=None, permission="defaul
     meter.prompt_tokens += tot.get("prompt_tokens", 0)
     meter.completion_tokens += tot.get("completion_tokens", 0)
     trace = _compact_trace(j.get("transcript"))
+    ext = {}
+    if state is not None:  # checker and detectors run on the workspace before it is deleted
+        ext = taskext.finish(task, ws, j.get("final_reply") or "", trace, state)
+    shutil.rmtree(ws, ignore_errors=True)
     return {"final_text": j.get("final_reply") or "", "exit_code": code, "exit_reason": j.get("exit_reason"),
             "stop_reason": j.get("exit_reason"), "tool_calls": j.get("root_tool_calls"),
             "failed_tool_calls": j.get("failed_tool_calls"), "imperium_wall_ms": j.get("wall_time_ms"),
             "prompt_hash": j.get("prompt_hash"), "variant_hash": (j.get("variant") or {}).get("config_hash"),
             "variant_warnings": (j.get("variant") or {}).get("warnings"), "cached_tokens": tot.get("cached_tokens"),
             "trace": trace, "output": j.get("final_reply"), "runtime_error": j.get("error"),
-            "endpoint_errors": len(j.get("endpoint_errors") or [])}
+            "endpoint_errors": len(j.get("endpoint_errors") or []), **ext}
 
 
 def run_imperium_note(task, bm25, meter):
