@@ -112,6 +112,52 @@ m, h = family_summary.ci95([0.5, 0.5, 0.5])
 check("ci95 zero spread", m == 0.5 and h == 0)
 check("render runs", "| F1 |" in family_summary.render({"plain": s}, "t"))
 
+# F2: Wilson and t quantiles against known values
+lo, hi = family_summary.wilson(0, 10)
+check("wilson 0/10 nonzero upper", lo == 0.0 and abs(hi - 0.2775) < 1e-3)
+lo, hi = family_summary.wilson(50, 100)
+check("wilson 50/100", abs(lo - 0.4038) < 1e-3 and abs(hi - 0.5962) < 1e-3)
+check("wilson 100/100 clamped", family_summary.wilson(100, 100)[1] == 1.0)
+for df, want in ((1, 12.706), (2, 4.303), (10, 2.228), (20, 2.086), (30, 2.042), (100, 1.984)):
+    check(f"t quantile df={df}", abs(family_summary.t_quantile(0.975, df) - want) < 2e-3)
+
+# F7: duplicates collapse, last wins
+d = [{"id": "a", "category": "c", "repeat": 1, "correct": False, "wall_time_s": 1, "model_calls": 1,
+      "prompt_tokens": 1, "completion_tokens": 1},
+     {"id": "a", "category": "c", "repeat": 1, "correct": True, "wall_time_s": 1, "model_calls": 1,
+      "prompt_tokens": 1, "completion_tokens": 1}]
+a = family_summary.summarize({"x": d})["x"]["overall"]
+check("dedupe by (id, repeat)", a["runs"] == 1 and a["pooled_accuracy"] == 1.0)
+
+# F1: zero-variance flag and repeat sampling
+same = [dict(rows[0], id=f"z{i}", family="Z", repeat=rep, correct=True) for i in range(3) for rep in (1, 2)]
+check("zero-variance flagged", family_summary.summarize({"x": same})["x"]["by_family"]["Z"]["zero_variance"])
+check("varying family not flagged", not family_summary.summarize({"x": rows})["x"]["by_family"]["F1"]["zero_variance"])
+import run
+s1, s2, s1b = run.repeat_sampling("k1", 1), run.repeat_sampling("k1", 2), run.repeat_sampling("k1", 1)
+check("repeat sampling: temp>0, seed per repeat, deterministic",
+      s1["temperature"] > 0 and s1["seed"] != s2["seed"] and s1 == s1b)
+import arms
+check("arms: temperature 0 by default", arms.sampling({"id": "x"}) == {"temperature": 0.0})
+check("arms: uses _sampling", arms.sampling({"_sampling": s1}) == s1)
+
+# F5: check-scored task without a checker fails; missing script fails
+nochk = {"id": "n", "category": "c", "workspace": "tpl", "scoring": "check"}
+ws, st = ws_for(nochk)
+check("check task without checker fails", not taskext.finish(nochk, ws, "x", [], st)["ext_passed"])
+bad = {"id": "m", "category": "c", "workspace": "tpl", "checker": {"script": "checkers/nope.py"}}
+ws, st = ws_for(bad)
+check("missing checker script fails", not taskext.finish(bad, ws, "x", [], st)["ext_passed"])
+
+# F3: symlinks are not followed
+import os
+ws, st = ws_for({"id": "l", "category": "c", "workspace": "tpl"})
+try:
+    os.symlink(ws / "run.py", ws / "link.py")
+    check("symlink not snapshotted", "link.py" not in taskext.snapshot(ws))
+except OSError:
+    print("skip symlink test (no privilege)")
+
 shutil.rmtree(SUITE, ignore_errors=True)
 print("FAILED: " + ", ".join(failures) if failures else "all passed")
 raise SystemExit(1 if failures else 0)

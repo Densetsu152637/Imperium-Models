@@ -5,6 +5,7 @@ Records carry "repeat" (1-based); a rerun resumes per (id, repeat). Workspace ta
 Requires llama-server on 127.0.0.1:8099 (see README.md).
 """
 import argparse
+import hashlib
 import json
 import pathlib
 import sys
@@ -20,6 +21,13 @@ import suite_cfg
 import taskext
 
 HERE = pathlib.Path(__file__).parent
+REPEAT_TEMPERATURE = 0.7  # the pilot documents no sampling default; used only when --repeat > 1
+
+
+def repeat_sampling(task_id, rep):
+    """Seed deterministic from (task, repeat), so a rerun reproduces a repeat but repeats differ."""
+    seed = int.from_bytes(hashlib.sha256(f"{task_id}:{rep}".encode()).digest()[:4], "big") & 0x7FFFFFFF
+    return {"temperature": REPEAT_TEMPERATURE, "seed": seed}
 # Pluggable backends: fn(task, bm25, meter) -> {"final_text": str, ...optional extras}. The harness arm is
 # registered below once its backend (Imperium headless) is available.
 ARMS = {"plain": arms.run_plain, "rag": arms.run_rag}
@@ -72,6 +80,13 @@ def main():
             rec = {"id": t["id"], "category": t["category"], "arm": a.arm, "gold": t.get("answer"), "error": None,
                    "family": taskext.family(t), "repeat": rep,
                    "escalated": None, "steps": None}
+            # repeat > 1: sampled runs with a recorded seed (plain and rag); repeat = 1 keeps temperature 0.
+            # Imperium arms sample as the product does; their temperature and seed are not controlled here.
+            sam = repeat_sampling(t["id"], rep) if a.repeat > 1 else {"temperature": 0.0}
+            if a.repeat > 1:
+                t = dict(t, _sampling=sam)
+            rec["temperature"] = sam["temperature"] if a.arm in ("plain", "rag") else None
+            rec["seed"] = sam.get("seed") if a.arm in ("plain", "rag") else None
             t0 = time.perf_counter()
             try:
                 if taskext.has_ext(t) and a.arm in ("plain", "rag"):

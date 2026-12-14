@@ -22,12 +22,17 @@ def plain_messages(question):
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": f"Question: {question}"}]
 
 
+def sampling(task):
+    """llm.chat sampling kwargs: temperature 0 unless run.py set `_sampling` for a repeat run."""
+    return task.get("_sampling") or {"temperature": 0.0}
+
+
 def run_plain(task, bm25, meter):
-    text = llm.chat(plain_messages(task["question"]), meter, temperature=0.0)
+    text = llm.chat(plain_messages(task["question"]), meter, **sampling(task))
     return {"output": text, "final_text": text}
 
 
 def run_rag(task, bm25, meter, k=5):
     hits = bm25.search(task["question"], k)
-    text = llm.chat(rag_messages(task["question"], hits), meter, temperature=0.0)
+    text = llm.chat(rag_messages(task["question"], hits), meter, **sampling(task))
     return {"output": text, "final_text": text, "retrieved": [d for _, d, _ in hits]}
