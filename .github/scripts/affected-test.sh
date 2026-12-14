@@ -10,7 +10,6 @@ git init -q .
 git config user.email t@example.com
 git config user.name t
 git config core.autocrlf false
-git config core.autocrlf false
 out="$work.out"
 mkdir -p models/emperor models/consul models/ncm experiments archive .github
 for f in models/emperor/a models/consul/a models/ncm/a experiments/a archive/a README.md LICENSE .github/w; do echo x > "$f"; done

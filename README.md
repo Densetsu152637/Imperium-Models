@@ -89,19 +89,15 @@ The data pipeline, the benchmark and CUDA builds are covered in
 - Evaluation sets in `experiments/` and the Python eval harnesses are evaluation data, not
   training data, and are scored deterministically.
 
-## Licence
-
-Apache-2.0. See [`LICENSE`](LICENSE).
-
-### CI speed
+## CI speed
 
 - **Affected models only on a pull request.** The `changes` job also runs
   `.github/scripts/affected.sh` (again the copy at the base revision) and passes the result to the
   check matrix: `models/emperor/**` runs Emperor and Consul (Consul depends on the Emperor
   package), `models/consul/**` runs Consul, `models/ncm/**` runs the NCM, and `experiments/**`,
   `archive/**`, `README.md` and `LICENSE` run nothing. Any other path (`.github/`, a root file, a
-  new model folder), a push, a manual run or any error runs every model. The `CI gate` accepts the
-  skipped checks when no model is affected. `.github/scripts/affected-test.sh` tests the script and
+  new model folder), a push, a manual run or any error runs every model. The `checks (<model>)` jobs of unaffected models are absent from the run, not failed, and the
+  `CI gate` accepts the skipped checks when no model is affected. `.github/scripts/affected-test.sh` tests the script and
   runs in the `changes` job.
 - **Full run on `main` and on the merge train.** A push to `main` or to `train/**` runs every
   model; the train's run is the merge evidence for the pull requests it carries. Train pushes run
@@ -115,3 +111,7 @@ Apache-2.0. See [`LICENSE`](LICENSE).
   the guarded owner-pull-request routing from Imperium-AI's `docs/11-ci-cd.md` (with its
   `vars.IMPERIUM_LOCAL_RUNNERS != 'off'` kill switch and allow-list guard) rather than a bare
   `runs-on`.
+
+## Licence
+
+Apache-2.0. See [`LICENSE`](LICENSE).

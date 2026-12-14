@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # The documentation fast path (.github/scripts/docs-only.sh): a change that touches only
@@ -103,11 +103,18 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-      # Compiler cache for the Rust job (hosted runners only). A cache outage falls back to plain
-      # compilation. check.sh already turns incremental compilation off.
-      - if: matrix.model == 'ncm'
+      # Compiler cache for the Rust job (hosted runners only). A failure to install it must not
+      # fail the job: the wrapper is set only when the install succeeded, else plain compilation.
+      # check.sh already turns incremental compilation off.
+      - name: Install sccache
+        id: sccache
+        if: matrix.model == 'ncm'
+        continue-on-error: true
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - if: matrix.model == 'ncm'
+        with:
+          version: v0.10.0
+      - name: Use sccache
+        if: matrix.model == 'ncm' && steps.sccache.outcome == 'success'
         shell: bash
         run: |
           {
@@ -119,7 +126,7 @@ jobs:
         shell: bash
         run: bash models/${{ matrix.model }}/scripts/check.sh
       - name: Compiler cache statistics
-        if: always() && matrix.model == 'ncm'
+        if: always() && matrix.model == 'ncm' && steps.sccache.outcome == 'success'
         shell: bash
         run: sccache --show-stats || true
 
