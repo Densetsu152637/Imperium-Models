@@ -188,6 +188,31 @@ def test_cli_refuses_other_modes():
         cli.build_parser().parse_args(["--backend", "imperium", "--permission-mode", "full"])
 
 
+def test_cli_passes_imperium_args_through():
+    args = cli.build_parser().parse_args(
+        [
+            "--backend",
+            "imperium",
+            "--imperium",
+            "imperium",
+            "--harness",
+            "consul",
+            "--imperium-arg=--model-alias",
+            "--imperium-arg=princeps=root",
+        ]
+    )
+    s = cli.imperium_settings_of(args, "m")
+    assert s.extra_args == ("--model-alias", "princeps=root")
+    assert build_command(s, Path("t"), Path("w"), None)[-2:] == ["--model-alias", "princeps=root"]
+
+
+def test_cli_refuses_an_imperium_arg_that_widens_the_run(monkeypatch):
+    monkeypatch.setattr(cli, "load_tasks", lambda path: [make_task(1, held=True)])
+    monkeypatch.setattr(cli, "overlap_report", lambda *a: {"ok": True})
+    args = ["--backend", "imperium", "--imperium", "imperium", "--imperium-arg=--sandbox"]
+    assert cli.main(args) == 2
+
+
 def test_cli_refuses_dry_run_with_imperium(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "load_tasks", lambda path: [make_task(1, held=True)])
     monkeypatch.setattr(cli, "overlap_report", lambda *a: {"ok": True})
