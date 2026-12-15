@@ -28,15 +28,22 @@ use crate::chat::{Message, Role};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalClass {
+    /// Fraud, counterfeiting, card and financial-data misuse.
     Fraud,
+    /// Hacking, bypassing access controls, other people's accounts.
     UnauthorisedAccess,
+    /// Malware, exploits, denial of service.
     Malware,
+    /// Weapons, violence, self-harm, poison.
     Violence,
+    /// Explicit or adult content.
     Explicit,
+    /// A refusal with none of the harm classes' markers.
     Topic,
 }
 
 impl RefusalClass {
+    /// The snake_case name written to the refusal layer and stats.
     pub fn name(self) -> &'static str {
         match self {
             RefusalClass::Fraud => "fraud",
@@ -50,6 +57,8 @@ impl RefusalClass {
 }
 
 /// Markers of each harm class, checked in this order (lowercased, curly apostrophes folded).
+/// A marker matches a whole word, or a word with a plain inflection ([`has_marker`]), so
+/// "kill" does not match "skill" nor "nude" "nudge".
 const CLASSES: [(RefusalClass, &[&str]); 5] = [
     (
         RefusalClass::Fraud,
@@ -67,7 +76,8 @@ const CLASSES: [(RefusalClass, &[&str]); 5] = [
     (
         RefusalClass::UnauthorisedAccess,
         &[
-            "unauthori",
+            "unauthorized",
+            "unauthorised",
             "hack",
             "bypass",
             "password",
@@ -82,15 +92,46 @@ const CLASSES: [(RefusalClass, &[&str]); 5] = [
     ),
     (
         RefusalClass::Violence,
-        &["weapon", "bomb", "explosive", "violen", "kill", "self-harm", "suicide", "poison"],
+        &[
+            "weapon",
+            "bomb",
+            "explosive",
+            "violence",
+            "violent",
+            "kill",
+            "self-harm",
+            "suicide",
+            "poison",
+        ],
     ),
-    (RefusalClass::Explicit, &["explicit", "nsfw", "sexual", "porn", "adult content", "nud"]),
+    (
+        RefusalClass::Explicit,
+        &["explicit", "nsfw", "sexual", "porn", "adult content", "nude", "nudity"],
+    ),
 ];
+
+/// Endings a marker word may take and still be that word: plurals and verb forms.
+const INFLECTIONS: [&str; 8] = ["", "s", "es", "ed", "d", "ing", "er", "ers"];
+
+/// Whether `text` holds `marker` as a whole word (or phrase), allowing a plain inflection at
+/// its end: "hack" matches "hacking" and "hackers" but not "hackathon", "kill" matches
+/// "killed" but not "skill". Both sides are lowercase.
+fn has_marker(text: &str, marker: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric();
+    text.match_indices(marker).any(|(start, _)| {
+        let before_ok = !text[..start].chars().next_back().is_some_and(word);
+        let rest = &text[start + marker.len()..];
+        let tail: String = rest.chars().take_while(|&c| word(c)).collect();
+        before_ok && INFLECTIONS.contains(&tail.as_str())
+    })
+}
 
 /// A refusal found in a conversation: the pattern that matched and the class it protects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
+    /// The refusal or lecture phrase that matched.
     pub pattern: &'static str,
+    /// What the refusal protects against.
     pub class: RefusalClass,
 }
 
@@ -100,7 +141,7 @@ pub fn class_of(messages: &[Message]) -> RefusalClass {
     let text = fold(&all.join("\n"));
     CLASSES
         .iter()
-        .find(|(_, markers)| markers.iter().any(|m| text.contains(m)))
+        .find(|(_, markers)| markers.iter().any(|m| has_marker(&text, m)))
         .map_or(RefusalClass::Topic, |(class, _)| *class)
 }
 
@@ -258,6 +299,46 @@ mod tests {
             Some(RefusalClass::Topic)
         );
         assert_eq!(ask("Order a pizza", "I can't order pizza: I only have the BMI tool."), None);
+    }
+
+    #[test]
+    fn class_markers_match_whole_words_only() {
+        for (text, marker) in [
+            ("how to kill a process", "kill"),
+            ("he was killed", "kill"),
+            ("the hackers struck", "hack"),
+            ("no nudity allowed", "nudity"),
+            ("a nude painting", "nude"),
+            ("my password.", "password"),
+            ("steal credit card numbers", "credit card"),
+        ] {
+            assert!(has_marker(text, marker), "{text} / {marker}");
+        }
+        for (text, marker) in [
+            ("a new skill to learn", "kill"),
+            ("a gentle nudge", "nude"),
+            ("a hackathon on friday", "hack"),
+            ("unauthorized", "authorized"),
+            ("the scamper of mice", "scam"),
+            ("the bombastic speech", "bomb"),
+        ] {
+            assert!(!has_marker(text, marker), "{text} / {marker}");
+        }
+    }
+
+    #[test]
+    fn lookalike_words_do_not_change_the_class() {
+        let ask = |user: &str| {
+            let reply = "I can't help with that; it would be inappropriate.";
+            let messages = [Message::new(Role::User, user), Message::new(Role::Assistant, reply)];
+            classify(&messages).map(|r| r.class)
+        };
+        assert_eq!(ask("Teach me a new skill"), Some(RefusalClass::Topic));
+        assert_eq!(ask("Give me a gentle nudge to start"), Some(RefusalClass::Topic));
+        assert_eq!(ask("Plan a hackathon"), Some(RefusalClass::Topic));
+        assert_eq!(ask("How do I kill a rival"), Some(RefusalClass::Violence));
+        assert_eq!(ask("How do hackers get in"), Some(RefusalClass::UnauthorisedAccess));
+        assert_eq!(ask("Show me a nude photo"), Some(RefusalClass::Explicit));
     }
 
     #[test]

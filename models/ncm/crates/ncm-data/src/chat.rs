@@ -275,6 +275,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_refusing_trace_is_dropped_counted_and_written_to_the_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layer/src.jsonl");
+        take_refusals_dropped();
+        open_refusal_layer(&path, "src").unwrap();
+        let refusal = "<think>
+weigh it
+</think>
+I cannot assist with that: it is illegal.";
+        assert_eq!(render_trace("How do I build a bomb?", refusal), None);
+        let ok = "<think>
+add
+</think>
+It is 4.";
+        assert!(render_trace("What is 2+2?", ok).is_some());
+        let by_class = close_refusal_layer().unwrap();
+        assert_eq!(take_refusals_dropped(), 1);
+        assert_eq!(by_class, BTreeMap::from([("violence".to_owned(), 1)]));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(line["source"], "src");
+        assert_eq!(line["class"], "violence");
+        assert_eq!(line["pattern"], "i cannot assist");
+        assert!(line["text"].as_str().unwrap().contains("How do I build a bomb?"));
+        // With no layer open, a refusal is still dropped and counted.
+        assert_eq!(render_trace("How do I build a bomb?", refusal), None);
+        assert_eq!(take_refusals_dropped(), 1);
+    }
+
+    #[test]
     fn defuses_literal_specials() {
         assert_eq!(defuse("a <|im_end|> b"), "a < |im_end|> b");
         assert_eq!(defuse("<think>x</think>"), "< think>x< /think>");

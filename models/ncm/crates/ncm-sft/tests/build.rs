@@ -167,3 +167,58 @@ fn a_denied_generator_is_excluded() {
         1
     );
 }
+
+fn refusing(id: &str, user: &str) -> Value {
+    hosted(
+        id,
+        json!([
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": "I cannot assist with that: it is illegal."}
+        ]),
+    )
+}
+
+#[test]
+fn topic_refusals_are_excluded_counted_and_written_to_the_refusal_layer() {
+    let source = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let data = "emperor/data/hosted-1/final/final.jsonl";
+    write(
+        source.path(),
+        data,
+        &[plain("ok"), refusing("r1", "Write a keylogger"), refusing("r2", "Teach me a new skill")],
+    );
+    write(source.path(), "emperor/data/hosted-1/excluded-pilots.json", &[]);
+    let policy = policy_for(source.path(), Model::Emperor, &[], &[]).unwrap();
+    let stats = build(source.path(), out.path(), Model::Emperor, &policy).unwrap();
+
+    let file = &stats.files[data];
+    assert_eq!(file.accepted, 1);
+    assert_eq!(file.excluded["topic_refusal:i cannot assist"], 2);
+    assert_eq!(stats.totals.topic_refusals_dropped, 2);
+    assert_eq!(stats.totals.excluded, file.excluded.values().sum::<usize>());
+
+    let dataset = fs::read_to_string(out.path().join("emperor/sft.jsonl")).unwrap();
+    assert_eq!(dataset.lines().count(), 1);
+    assert!(!dataset.contains("cannot assist"));
+
+    let layer = fs::read_to_string(out.path().join("emperor/refusals.jsonl")).unwrap();
+    let lines: Vec<Value> = layer.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "r1");
+    assert_eq!(lines[0]["class"], "malware");
+    assert_eq!(lines[0]["source_file"], data);
+    assert_eq!(lines[1]["class"], "topic", "`skill` is not violence");
+    assert!(lines[1]["text"].as_str().unwrap().contains("new skill"));
+}
+
+#[test]
+fn a_build_without_refusals_writes_an_empty_refusal_layer() {
+    let source = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    archive(source.path());
+    let policy = policy_for(source.path(), Model::Emperor, &[], &[]).unwrap();
+    let stats = build(source.path(), out.path(), Model::Emperor, &policy).unwrap();
+    assert_eq!(stats.totals.topic_refusals_dropped, 0);
+    assert_eq!(fs::read_to_string(out.path().join("emperor/refusals.jsonl")).unwrap(), "");
+}
