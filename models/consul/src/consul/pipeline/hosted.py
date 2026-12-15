@@ -8,6 +8,7 @@ Consul has no retry rounds: each task already gets up to two draws.
 
 import sys
 
+from emperor.data.parallel import RunControl
 from emperor.data.records import fingerprint
 from emperor.pipeline import hosted as base
 
@@ -36,12 +37,14 @@ class ConsulHostedRun(base.HostedRun):
         return data.run_generation(
             self.data_dir,
             teacher,
-            should_stop=self.should_stop,
-            log=base.log.debug,
             teacher_model=self.names["teacher"],
-            workers=self.workers("teacher"),
-            limit=self.args.limit,
             provenance={"host": self.host, "licence": self.licence, **self.provenance()},
+            control=RunControl(
+                limit=self.args.limit,
+                should_stop=self.should_stop,
+                log=base.log.debug,
+                workers=self.workers("teacher"),
+            ),
         )
 
     def phase_judge(self) -> dict:
@@ -51,11 +54,13 @@ class ConsulHostedRun(base.HostedRun):
             self.data_dir,
             judge,
             threshold=self.args.threshold,
-            should_stop=self.should_stop,
-            log=base.log.debug,
             model=self.names["judge"],
-            workers=self.workers("judge"),
             settings=self.judge_settings(),
+            control=RunControl(
+                should_stop=self.should_stop,
+                log=base.log.debug,
+                workers=self.workers("judge"),
+            ),
         )
 
     def provenance(self) -> dict:

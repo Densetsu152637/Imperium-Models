@@ -11,9 +11,11 @@ cards are Emperor's code, driven by this repository's `configs/sft.toml`.
 import argparse
 import logging
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from emperor.data.parallel import RunControl
 from emperor.data.shards import done_ids, iter_records
 from emperor.data.teacher import ChatClient
 from emperor.pipeline import cli as base
@@ -25,25 +27,29 @@ MODULE = "consul.pipeline.cli"
 log = logging.getLogger("consul")
 
 
+@dataclass(frozen=True)
+class ConsulOptions:
+    """Consul's own pipeline options: the held-out set, the teacher's effort, judge thinking."""
+
+    eval_tasks: int = 60
+    eval_seed: int = data.HELDOUT_SEED_OFFSET
+    generate_effort: str = data.GENERATE_EFFORT
+    judge_thinking: bool = data.JUDGE_THINKING
+
+
+DEFAULT_OPTIONS = ConsulOptions()
+
+
 class ConsulPipeline(Pipeline):
     """The local pipeline for Consul: critique tasks, a thinking judge and Consul's own eval."""
 
-    def __init__(
-        self,
-        settings,
-        gate,
-        own,
-        eval_tasks: int = 60,
-        eval_seed: int = data.HELDOUT_SEED_OFFSET,
-        generate_effort: str = data.GENERATE_EFFORT,
-        judge_thinking: bool = data.JUDGE_THINKING,
-    ):
+    def __init__(self, settings, gate, own, options: ConsulOptions = DEFAULT_OPTIONS):
         """Set up the pipeline with Consul's held-out and judging options."""
         super().__init__(settings, gate, own)
-        self.eval_tasks = eval_tasks
-        self.eval_seed = eval_seed
-        self.generate_effort = generate_effort
-        self.judge_thinking = judge_thinking
+        self.eval_tasks = options.eval_tasks
+        self.eval_seed = options.eval_seed
+        self.generate_effort = options.generate_effort
+        self.judge_thinking = options.judge_thinking
 
     def thinks(self) -> bool:
         """Whether the judge thinks: enabled by both the option and the settings."""
@@ -70,9 +76,8 @@ class ConsulPipeline(Pipeline):
                 counts = data.run_generation(
                     directory,
                     client,
-                    should_stop=should_stop,
-                    log=log.debug,
                     teacher_model=data.model_name(self.s.teacher_gguf),
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                 )
             finally:
                 client.close()
@@ -97,9 +102,8 @@ class ConsulPipeline(Pipeline):
                     directory,
                     client,
                     threshold=self.s.threshold,
-                    should_stop=should_stop,
-                    log=log.debug,
                     model=judge,
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                 )
             finally:
                 client.close()
@@ -181,10 +185,12 @@ def main(argv: list[str] | None = None) -> int:
             settings,
             gate,
             own,
-            known.eval_tasks,
-            known.eval_seed,
-            known.generate_reasoning_effort,
-            known.judge_thinking,
+            ConsulOptions(
+                known.eval_tasks,
+                known.eval_seed,
+                known.generate_reasoning_effort,
+                known.judge_thinking,
+            ),
         )
 
     return base.main(

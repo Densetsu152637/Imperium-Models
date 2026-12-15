@@ -16,7 +16,7 @@ from emperor.train.config import load_config
 from consul import data, prompts
 from consul.eval.cli import main as eval_main
 from consul.overlap import OverlapIndex, overlap_report
-from consul.pipeline.cli import ConsulPipeline
+from consul.pipeline.cli import ConsulOptions, ConsulPipeline
 from consul.schema import (
     CritiqueParseError,
     citation_errors,
@@ -260,7 +260,9 @@ def make_pipeline(root: Path, **kwargs) -> ConsulPipeline:
     run_dir = root / "runs" / "r1"
     run_dir.mkdir(parents=True)
     settings = Settings(root=root, run_dir=run_dir, data_dir=root / "data", prompts=30, **kwargs)
-    return ConsulPipeline(settings, IdleGate(asleep=True), OwnProcesses(), eval_tasks=6)
+    return ConsulPipeline(
+        settings, IdleGate(asleep=True), OwnProcesses(), ConsulOptions(eval_tasks=6)
+    )
 
 
 def test_pipeline_prompts_filter_and_eval_command(tmp_path):

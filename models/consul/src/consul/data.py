@@ -6,13 +6,13 @@ hosted API: the teacher and the judge are the local open-weight model behind lla
 
 import json
 from collections import Counter
-from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from emperor.data.build import provenance
 from emperor.data.generate import Chat
 from emperor.data.judge import judge_answer
-from emperor.data.parallel import run_items
+from emperor.data.parallel import NO_CONTROL, RunControl, run_items
 from emperor.data.records import current, exclusions, fingerprint
 from emperor.data.shards import ShardWriter, read_jsonl
 from emperor.data.teacher import (
@@ -160,15 +160,23 @@ GENERATE_ATTEMPTS = 2
 ATTEMPT_SEED_STEP = 1_000_003
 
 
+@dataclass(frozen=True)
+class TeachOptions:
+    """How one critique is drawn: sampling, draws allowed, and what the sample records.
+    `notes`, when given, is a list that collects what each failed draw got wrong."""
+
+    temperature: float = 0.4
+    attempts: int = GENERATE_ATTEMPTS
+    notes: list | None = None
+    teacher_model: str = TEACHER_MODEL
+    provenance: dict | None = None
+
+
+DEFAULT_TEACHING = TeachOptions()
+
+
 def teach_one(
-    task: CritiqueTask,
-    teacher: Chat,
-    *,
-    temperature: float = 0.4,
-    attempts: int = GENERATE_ATTEMPTS,
-    notes: list | None = None,
-    teacher_model: str = TEACHER_MODEL,
-    provenance: dict | None = None,
+    task: CritiqueTask, teacher: Chat, options: TeachOptions = DEFAULT_TEACHING
 ) -> tuple[dict | None, str | None]:
     """One critique from the teacher with its reasoning, or (None, reason).
 
@@ -181,17 +189,9 @@ def teach_one(
     failed draw got wrong (finding locations and impacts), for the reject record.
     """
     reason = "no_attempt"
-    for attempt in range(attempts):
+    for attempt in range(options.attempts):
         try:
-            sample, reason = _draw(
-                task,
-                teacher,
-                temperature,
-                task.seed + attempt * ATTEMPT_SEED_STEP,
-                notes,
-                teacher_model,
-                provenance,
-            )
+            sample, reason = _draw(task, teacher, task.seed + attempt * ATTEMPT_SEED_STEP, options)
         except TeacherOutputError:  # one unparsable output costs this draw, not the task's rest
             sample, reason = None, "teacher_output_unparsable"
         if sample is not None:
@@ -201,14 +201,10 @@ def teach_one(
 
 
 def _draw(
-    task: CritiqueTask,
-    teacher: Chat,
-    temperature: float,
-    seed: int,
-    notes: list | None = None,
-    teacher_model: str = TEACHER_MODEL,
-    provenance: dict | None = None,
+    task: CritiqueTask, teacher: Chat, seed: int, options: TeachOptions
 ) -> tuple[dict | None, str]:
+    temperature, notes = options.temperature, options.notes
+    teacher_model, provenance = options.teacher_model, options.provenance
     reply = teacher.chat(
         [
             {"role": "system", "content": prompts.teacher_system()},
@@ -252,14 +248,17 @@ def run_generation(
     data_dir: Path,
     teacher: Chat,
     *,
-    limit: int | None = None,
-    should_stop: Callable[[], bool] = lambda: False,
-    log: Callable[[str], None] = lambda _: None,
     teacher_model: str = TEACHER_MODEL,
-    workers: int = 1,
     provenance: dict | None = None,
+    control: RunControl = NO_CONTROL,
 ) -> dict:
     """Critiques for every task not yet done; `workers` tasks at once (hosted teachers)."""
+    limit, should_stop, log, workers = (
+        control.limit,
+        control.should_stop,
+        control.log,
+        control.workers,
+    )
     traces = ShardWriter(data_dir / "traces", "traces")
     rejects = ShardWriter(data_dir / "rejects", "rejects")
     # The latest record per id counts, and an excluded pilot's tasks are done again.
@@ -273,7 +272,9 @@ def run_generation(
         notes: list = []
         try:
             sample, reason = teach_one(
-                task, teacher, notes=notes, teacher_model=teacher_model, provenance=provenance
+                task,
+                teacher,
+                TeachOptions(notes=notes, teacher_model=teacher_model, provenance=provenance),
             )
         except TeacherError:
             raise  # the server is gone or the budget is spent: stop, the id stays to do
@@ -357,16 +358,19 @@ def run_judging(
     client: Chat,
     *,
     threshold: float = JUDGE_MEAN,
-    limit: int | None = None,
-    should_stop: Callable[[], bool] = lambda: False,
-    log: Callable[[str], None] = lambda _: None,
     model: str = JUDGE_MODEL,
     thinking: bool | None = None,
-    workers: int = 1,
     settings: dict | None = None,
+    control: RunControl = NO_CONTROL,
 ) -> dict:
     """`thinking` defaults to the client's `enable_thinking` template option; `workers`
     critiques are judged at once (hosted judges)."""
+    limit, should_stop, log, workers = (
+        control.limit,
+        control.should_stop,
+        control.log,
+        control.workers,
+    )
     if thinking is None:
         thinking = bool(getattr(client, "template_kwargs", {}).get("enable_thinking", True))
     writer = ShardWriter(data_dir / "judged", "judged")

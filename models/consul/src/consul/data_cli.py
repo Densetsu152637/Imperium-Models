@@ -13,6 +13,8 @@ import json
 import sys
 from pathlib import Path
 
+from emperor.data.parallel import RunControl
+
 from consul import data
 
 
@@ -74,16 +76,18 @@ def main(argv: list[str] | None = None) -> int:
             served = data.served_model(client)
             if args.command == "generate":
                 result = data.run_generation(
-                    d, client, limit=args.limit, log=print, teacher_model=served or TEACHER_MODEL
+                    d,
+                    client,
+                    teacher_model=served or TEACHER_MODEL,
+                    control=RunControl(limit=args.limit, log=print),
                 )
             else:
                 result = data.run_judging(
                     d,
                     client,
                     threshold=args.threshold,
-                    limit=args.limit,
-                    log=print,
                     model=served or JUDGE_MODEL,
+                    control=RunControl(limit=args.limit, log=print),
                 )
         finally:
             client.close()
