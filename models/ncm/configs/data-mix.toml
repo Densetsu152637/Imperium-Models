@@ -1,4 +1,4 @@
-# NCM pretraining data mix (plan stage 2). Every source is an ungated Hugging Face dataset pinned
+# NCM pretraining data mix. Every source is an ungated Hugging Face dataset pinned
 # to a commit revision, with a licence that allows training and redistributing derived models.
 #
 # Rules applied to every source:
@@ -14,7 +14,7 @@
 # sampled in the last `anneal.fraction` of pretraining; `anneal.shares` is the mix for that phase
 # (it reuses main-phase sources with more weight on maths, papers and reasoning).
 # `est_tokens` estimates the tokens, in this tokenizer, that the selected files hold (stride and
-# max_files choose them): the tokens measured on the stage 2 proof sample, scaled by file size. It
+# max_files choose them): the tokens measured on the proof sample, scaled by file size. It
 # should exceed the target `share` x `budget_tokens`, so tokenising meets every target.
 
 budget_tokens = 20_000_000_000

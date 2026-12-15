@@ -1,4 +1,4 @@
-//! Stage 3 of the NCM plan: fine-tuning data. Converts the archived token-era Emperor and
+//! Fine-tuning data. Converts the archived token-era Emperor and
 //! Consul teacher data (DeepSeek V4 Pro traces judged by Kimi K3.1 Pro) to the NCM chat format.
 //! No teacher calls and no training happen here.
 

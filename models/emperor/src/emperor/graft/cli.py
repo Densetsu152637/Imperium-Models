@@ -24,7 +24,7 @@ from pathlib import Path
 from emperor.data.prompts import HeldoutIndex
 from emperor.graft import fetch
 from emperor.graft.convert import BLOCKED, convert
-from emperor.graft.generators import KINDS, PAPER_KINDS, load_heldout_papers
+from emperor.graft.generators import KINDS, PAPER_KINDS, Holdout, load_heldout_papers
 from emperor.graft.generators import run as run_generator
 from emperor.graft.mix import mix, read_jsonl
 from emperor.graft.sources import BUCKETS, SOURCES, Source
@@ -38,10 +38,8 @@ AGENT_MAX_THINKING_TOKENS = 8192
 DEFAULT_LEDGER = Path("data/hosted-1/spend.jsonl")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="graft", description=__doc__.strip().splitlines()[0])
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("sources", help="list the sources, their licences and generators")
+def _add_fetch(sub) -> None:
+    """The `fetch` subcommand."""
     f = sub.add_parser("fetch", help="sample, convert and filter the usable sources")
     f.add_argument("--out", type=Path, default=Path("data/graft"))
     f.add_argument("--source", action="append", choices=sorted(SOURCES), help="only these")
@@ -58,6 +56,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="training config whose base tokenizer and training length every sample must fit "
         "(needs the train group), e.g. configs/emperor-4b.toml",
     )
+
+
+def _add_mix(sub) -> None:
+    """The `mix` subcommand."""
     m = sub.add_parser("mix", help="mix the hosted data with the grafts at the target shares")
     m.add_argument(
         "--model",
@@ -70,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--research", type=Path, action="append", default=[], help="solved records")
     m.add_argument("--out", type=Path, default=Path("data/mix"))
     m.add_argument("--seed", type=int, default=1337)
+
+
+def _add_generate(sub) -> None:
+    """The `generate` subcommand."""
     g = sub.add_parser("generate", help="DeepSeek-generated records (spends money)")
     g.add_argument("kind", choices=sorted(KINDS))
     g.add_argument("--input", type=Path, required=True, help="JSONL rows for the generator")
@@ -97,10 +103,21 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--confirm-spend", action="store_true", help="required: the teacher is a paid API"
     )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `graft` command."""
+    parser = argparse.ArgumentParser(prog="graft", description=__doc__.strip().splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("sources", help="list the sources, their licences and generators")
+    _add_fetch(sub)
+    _add_mix(sub)
+    _add_generate(sub)
     return parser
 
 
 def generate(args) -> int:
+    """The `graft generate` command; returns the process exit code."""
     if not args.confirm_spend:
         print("graft: generate calls the paid DeepSeek API; pass --confirm-spend", file=sys.stderr)
         return 2
@@ -136,8 +153,7 @@ def generate(args) -> int:
             lambda m: client.chat(m, max_tokens=16384),
             role.model,
             done,
-            heldout_papers=heldout,
-            heldout_tasks=HeldoutIndex.bundled(),
+            holdout=Holdout(papers=heldout, tasks=HeldoutIndex.bundled()),
         ):
             if record is None:
                 failed += 1
@@ -151,6 +167,7 @@ def generate(args) -> int:
 
 
 def describe(source: Source) -> dict:
+    """A JSON-ready description of `source`."""
     return {
         "dataset": source.dataset,
         "revision": source.revision,
@@ -181,6 +198,7 @@ def records_of(source: Source, args, cache: Path):
 
 
 def interleave(streams):
+    """Yield from the streams in turn until every one is exhausted."""
     streams = list(streams)
     while streams:
         for stream in list(streams):
@@ -195,6 +213,7 @@ class FitCheck:
     template (the same encoder the trainer uses); loaded only when asked for."""
 
     def __init__(self, config_path: Path):
+        """Load the tokenizer and encoder for the training config at `config_path`."""
         from transformers import AutoTokenizer
 
         from emperor.train.config import load_config
@@ -210,6 +229,7 @@ class FitCheck:
         self._encode = encode_sample
 
     def __call__(self, sample: dict) -> str | None:
+        """None if `sample` fits the config's length, else the reason it does not."""
         try:
             row, reason = self._encode(
                 sample, self.tokenizer, self.length, template_kwargs=self.template_kwargs
@@ -220,6 +240,7 @@ class FitCheck:
 
 
 def fetch_source(source: Source, args, out: Path, fit=None) -> dict:
+    """Fetch, convert and filter one source into `out`; returns its report."""
     cap = args.max_thinking if source.kind == "openthoughts" else args.agent_max_thinking
     kept: list[dict] = []
     seen: set[str] = set()
@@ -271,6 +292,7 @@ def fetch_source(source: Source, args, out: Path, fit=None) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `graft` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     if args.command == "sources":
         print(json.dumps({k: describe(s) for k, s in SOURCES.items()}, indent=2))

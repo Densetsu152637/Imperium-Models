@@ -19,6 +19,7 @@ from pathlib import Path
 
 
 def project_entrypoint(name: str, directory: Path | None = None) -> Callable | None:
+    """The entrypoint `name` the project's pyproject.toml maps under [tool.emperor], or None."""
     path = (directory or Path.cwd()) / "pyproject.toml"
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))

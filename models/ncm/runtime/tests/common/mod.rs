@@ -29,7 +29,13 @@ pub fn vocab() -> Arc<Vocab> {
     Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).expect("byte tokenizer"))
 }
 
+/// Engines seed the CPU device and draw their weights from its one random stream: two built at
+/// once (tests run in parallel) would interleave their draws and get other weights than the
+/// seed gives. Every test engine is built under this lock.
+static BUILD: Mutex<()> = Mutex::new(());
+
 pub fn engine(config: Config, ctx: usize) -> Engine {
+    let _build = BUILD.lock().unwrap_or_else(|e| e.into_inner());
     let options = EngineOptions {
         config,
         ctx,

@@ -1,14 +1,17 @@
 # Emperor
 
+> **Retired line.** Emperor is no longer a separate model. It is now a harness profile (the
+> root profile) running over Princeps, Imperium's one local model; see the
+> [top-level README](../../README.md). This project is the earlier Qwen3.5 LoRA pipeline, kept as
+> history, and its eval harness is shared with the other projects.
+
 Training, evaluation, and export for **Emperor**, an open-weight model built to be the root
 agent of an [Imperium](https://github.com/Densetsu152637/Imperium-AI) session on a 16 GB GPU:
 it plans, writes compact briefs, and delegates the work to hosted and local subagents through
 Imperium's `spawn_agent` and `await_tasks` tools.
 
 > **Status:** stage 2b (eval harness), plus a first dataset, training and pipeline
-> implementation for stages 4 to 6. The plan of record is
-> [`docs/plans/emperor.md`](https://github.com/Densetsu152637/Imperium-AI/blob/docs/dispatcher-model-plan/docs/plans/emperor.md)
-> in the Imperium repository. The step-by-step procedure from baselines to publication is
+> implementation for stages 4 to 6. The step-by-step procedure from baselines to publication is
 > [`docs/runbook.md`](docs/runbook.md).
 
 ## Layout
@@ -228,7 +231,7 @@ directory is ignored by Git. The weights go to the Hugging Face Hub only through
 ## Evaluation harness
 
 `uv run eval` plays held-out tasks with the model under test as the root agent and scores the
-plan's goals into a JSON report.
+goals into a JSON report.
 
 ```bash
 # No model server needed: a scripted fake model plays each task's reference turns.
@@ -279,7 +282,7 @@ goes over it. `--suite e2e --dry-run` is free.
 | `plan` | G10 | Rubric 0-5 on the last `update_plan`: measurable goal, complete decomposition, correct dependencies, stated assumptions, executable steps (target 4.0) |
 | `clarify` | G11 | Recall of gaps labelled `user_decision`; the over-ask rate on `researchable`/`safe_default` gaps (≤ 0.1) and more than one question batch before work also fail it |
 
-Self-containment and the plan rubric use deterministic heuristics (`"judge": "heuristic"`);
+Self-containment and the plan-quality rubric use deterministic heuristics (`"judge": "heuristic"`);
 stage 3 may add a judge model without changing the report shape. Tokens are estimated at four
 characters each.
 
@@ -320,4 +323,4 @@ from the new commit and update `SOURCE`.
 
 ## Licence
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](../../LICENSE)

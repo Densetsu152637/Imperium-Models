@@ -25,15 +25,21 @@ def records(lengths):
 
 def test_a_stage_takes_its_length_band_once_plus_a_short_replay():
     train, lengths = records([1000, 2000, 3000, 13000, 13300, 14000, 0])
-    long, replay = stages.plan_stage(train, lengths, 12288, 13312, set(), 12288, 1.0, 1)
+    long, replay = stages.plan_stage(
+        train, lengths, set(), stages.StageBand(12288, 13312, 12288, 1.0, 1)
+    )
     assert [r["id"] for r in long] == ["s3", "s4"]
     assert len(replay) == 2 and all(lengths[r["id"]] <= 12288 for r in replay)
-    again, _ = stages.plan_stage(train, lengths, 12288, 13312, {"s3"}, 12288, 1.0, 1)
+    again, _ = stages.plan_stage(
+        train, lengths, {"s3"}, stages.StageBand(12288, 13312, 12288, 1.0, 1)
+    )
     assert [r["id"] for r in again] == ["s4"]  # never trained twice
-    long, replay = stages.plan_stage(train, lengths, 13312, 14336, set(), 12288, 0.5, 1)
+    long, replay = stages.plan_stage(
+        train, lengths, set(), stages.StageBand(13312, 14336, 12288, 0.5, 1)
+    )
     assert [r["id"] for r in long] == ["s5"] and len(replay) == 0  # round(0.5) == 0
-    one, _ = stages.plan_stage(train, lengths, 12288, 13312, set(), 12288, 1.0, 1)
-    two, _ = stages.plan_stage(train, lengths, 12288, 13312, set(), 12288, 1.0, 1)
+    one, _ = stages.plan_stage(train, lengths, set(), stages.StageBand(12288, 13312, 12288, 1.0, 1))
+    two, _ = stages.plan_stage(train, lengths, set(), stages.StageBand(12288, 13312, 12288, 1.0, 1))
     assert one == two  # deterministic
 
 

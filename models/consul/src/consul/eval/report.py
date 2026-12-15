@@ -28,6 +28,8 @@ def run_task(
         text = answer(task)
     except ModelError as error:
         return score_critique(task, None), str(error)
+    except Exception as error:  # noqa: BLE001 - one task's fault must not lose the others
+        return score_critique(task, None), f"{type(error).__name__}: {error}"
     try:
         critique = extract_answer(text)
     except CritiqueParseError:
@@ -36,6 +38,7 @@ def run_task(
 
 
 def aggregate(scores: list[CritiqueScore]) -> dict:
+    """Aggregate critique scores over the suite: recall, false findings and citations."""
     defects = sum(s.defects for s in scores)
     found = sum(len(s.found) for s in scores)
     blocking = sum(s.blocking_findings for s in scores)
@@ -100,11 +103,22 @@ def run_suite(
     context_tier: str,
     context_tokens: int,
     overlap: dict | None,
+    workers: int = 1,
 ) -> dict:
-    scores, entries = [], []
-    for task in tasks:
-        score, error = run_task(task, answer)
+    """`workers` > 1 asks that many tasks at once (threads; each answer is a subprocess or an HTTP
+    call). Results keep task order, so a report does not depend on the worker count."""
+    if workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda t: run_task(t, answer), tasks))
+    else:
+        results = [run_task(t, answer) for t in tasks]
+    scores, entries, completed = [], [], []
+    for task, (score, error) in zip(tasks, results, strict=True):
         scores.append(score)
+        if error is None:
+            completed.append(score)
         entries.append({"id": task.id, "class": task.task_class, "error": error, **score.to_dict()})
     return {
         "schema_version": SCHEMA_VERSION,
@@ -114,6 +128,7 @@ def run_suite(
         "dry_run": dry_run,
         "context_tier": context_tier,
         "context_tokens": context_tokens,
+        "workers": workers,
         "goals": "C1, C2, C3 (C4 is not implemented)",
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
         "judge": "deterministic (seeded ground truth)",
@@ -122,5 +137,9 @@ def run_suite(
         "tasks_failed": sum(1 for e in entries if e["error"]),
         "overflows": 0,
         "metrics": aggregate(scores),
+        # The same metrics over the tasks that completed: a failed run scores as a miss above,
+        # which mixes harness or engine failures into recall. Gates read `metrics`.
+        "tasks_completed": len(completed),
+        "metrics_completed": aggregate(completed),
         "tasks": entries,
     }

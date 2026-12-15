@@ -44,10 +44,12 @@ def tool_schemas() -> dict[str, dict]:
 
 @cache
 def prompt(name: str) -> str:
+    """The text of the vendored Imperium prompt `name`."""
     return (VENDOR / "prompts" / f"{name}.md").read_text(encoding="utf-8")
 
 
 def contract_source() -> dict[str, str]:
+    """The vendored contract's SOURCE file as a key/value mapping."""
     source = {}
     for line in (VENDOR / "SOURCE").read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition(":")

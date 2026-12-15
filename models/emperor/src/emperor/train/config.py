@@ -15,6 +15,8 @@ class ConfigError(ValueError):
 
 @dataclass
 class ModelConfig:
+    """The base model and its loading options."""
+
     base: str = "F:/AI-Models/Qwen/Qwen3.5-4B"
     attn_implementation: str = "sdpa"
     min_free_vram_gib: float = 13.5  # Qwen3.5 peaks at 13.0 GiB at 8192 tokens, plus CUDA context
@@ -31,6 +33,8 @@ class ModelConfig:
 
 @dataclass
 class DataConfig:
+    """The training data files and how samples are split and truncated."""
+
     path: str = "data/final/final.jsonl"
     extra_paths: list[str] = field(default_factory=list)  # more rounds, merged and deduped by id
     max_length: int = 8192
@@ -47,6 +51,8 @@ class DataConfig:
 
 @dataclass
 class LoraConfig:
+    """The LoRA adapter's rank, scaling, dropout and target modules."""
+
     r: int = 32
     alpha: int = 64
     dropout: float = 0.05
@@ -68,6 +74,8 @@ class LoraConfig:
 
 @dataclass
 class TrainConfig:
+    """The trainer's schedule, batch, checkpointing and offloading settings."""
+
     output_dir: str = "outputs/sft"
     epochs: float = 2.0
     learning_rate: float = 1.0e-4
@@ -102,6 +110,8 @@ class TrainConfig:
 
 @dataclass
 class MergeConfig:
+    """Where the merged model is written and the adapter it is merged from."""
+
     output_dir: str = "weights/emperor-4b-bf16"
     adapter_dir: str = "outputs/sft/adapter"
 
@@ -169,6 +179,8 @@ class ReleaseConfig:
 
 @dataclass
 class SftConfig:
+    """The whole training configuration, one section per concern."""
+
     model: ModelConfig = field(default_factory=ModelConfig)
     data: DataConfig = field(default_factory=DataConfig)
     lora: LoraConfig = field(default_factory=LoraConfig)
@@ -178,6 +190,7 @@ class SftConfig:
 
     @property
     def dtype(self) -> str:
+        """The weight precision: always bfloat16, as quantised training is not supported."""
         return "bfloat16"
 
 
@@ -199,6 +212,7 @@ def _section(cls, raw: dict, name: str):
 
 
 def parse_config(raw: dict) -> SftConfig:
+    """Build a validated SftConfig from parsed TOML; raises ConfigError on unknown keys."""
     sections = {
         "model": ModelConfig,
         "data": DataConfig,
@@ -245,6 +259,7 @@ def parse_config(raw: dict) -> SftConfig:
 
 
 def load_config(path: Path | str) -> SftConfig:
+    """Read and validate the TOML config at `path`; raises ConfigError on any problem."""
     try:
         raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as error:

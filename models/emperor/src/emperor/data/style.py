@@ -147,6 +147,7 @@ transcript are simulated; do not penalise them for being invented, only Emperor'
 
 
 def judge_system(task_class: str | None = None) -> str:
+    """The judge's system prompt: Emperor's root prompt plus the criteria for `task_class`."""
     criteria = "\n".join(f"- {name}: {text}" for name, text in CRITERIA.items())
     note = CLASS_NOTES.get(task_class or "")
     extra = f"\n\nTask class: {task_class}. {note}" if note else ""

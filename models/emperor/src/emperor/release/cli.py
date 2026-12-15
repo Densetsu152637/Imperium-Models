@@ -10,13 +10,20 @@ import logging
 import sys
 from pathlib import Path
 
-from emperor.export.gguf import DEFAULT_CACHE, ExportError, export_gguf, gguf_dir_for
+from emperor.export.gguf import (
+    DEFAULT_CACHE,
+    ExportError,
+    ExportTools,
+    export_gguf,
+    gguf_dir_for,
+)
 from emperor.release.card import write_cards
 from emperor.release.publish import PublishRefused, Upload, publish
 from emperor.train.config import ConfigError, load_config
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `release` command."""
     parser = argparse.ArgumentParser(prog="release", description=__doc__.strip().splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("export", "card", "publish"):
@@ -39,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `release` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     root = args.root.resolve()
@@ -59,10 +67,12 @@ def main(argv: list[str] | None = None) -> int:
                 gguf_dir,
                 release.name,
                 args.types or release.gguf_types,
-                cache=cache,
-                llama_cpp=args.llama_cpp,
-                quantize_binary=args.quantize,
-                log=logging.getLogger("release").info,
+                ExportTools(
+                    cache=cache,
+                    llama_cpp=args.llama_cpp,
+                    quantize_binary=args.quantize,
+                    log=logging.getLogger("release").info,
+                ),
             )
             for item in result.files:
                 print(f"{item['file']}  {item['bytes']} bytes")

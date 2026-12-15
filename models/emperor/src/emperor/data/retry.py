@@ -21,6 +21,7 @@ NO_RETRY_REASONS = frozenset({"too_long"})
 
 
 def round_dir(data_dir: Path, k: int) -> Path:
+    """The directory of retry round `k`: the data directory itself for round 0."""
     return data_dir if k == 0 else data_dir / f"retry-{k}"
 
 
@@ -31,6 +32,7 @@ def retry_dirs(data_dir: Path) -> list[Path]:
 
 
 def kept_ids(directory: Path) -> set[str]:
+    """The ids of samples in `directory` that the judge kept."""
     return {
         i
         for i, s in current(directory / "judged").items()

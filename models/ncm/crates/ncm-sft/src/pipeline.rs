@@ -1,4 +1,4 @@
-//! The stage 3 build: read a model's accepted token-era files, convert every record, write the
+//! The fine-tuning dataset build: read a model's accepted token-era files, convert every record, write the
 //! dataset, the needs-regeneration list and the stats.
 
 use crate::convert::{Policy, Rejection, convert};

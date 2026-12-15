@@ -1,10 +1,9 @@
 # Runbook: from baselines to publication
 
-The step-by-step procedure for stages 3–8 of the
-[Emperor plan](https://github.com/Densetsu152637/Imperium-AI/blob/docs/dispatcher-model-plan/docs/plans/emperor.md)
-on one Windows machine: an RTX 5080 (16 GB VRAM) and 64 GB of RAM. The plan holds the goals
-(G1–G17), the context tiers and the teacher licence table; this file only says how to carry the
-stages out. Record each stage's outcome in the plan when it is done.
+The step-by-step procedure for stages 3–8 of Emperor's path from baselines to publication
+on one Windows machine: an RTX 5080 (16 GB VRAM) and 64 GB of RAM. The goals are named G1–G17 in
+the eval harness's reports (`src/emperor/eval/metrics.py`); this file only says how to carry the
+stages out.
 
 ## Ground rules
 
@@ -18,7 +17,7 @@ stages out. Record each stage's outcome in the plan when it is done.
   local teacher.
 - **Offload.** A model too large for 16 GB may train with CPU/RAM offload. Prefer GPU-only when
   it fits.
-- **Teachers.** Only the allowed open-licence teachers in the plan's table produce training
+- **Teachers.** Only the allowed open-licence teachers produce training
   data. A closed frontier model may be *evaluated* (stage 3 reference) but its outputs never
   enter the dataset.
 - **Imperium checks.** Imperium-AI's full Rust checks run in PR CI; locally run only
@@ -74,7 +73,7 @@ placeholder name), and real (not recorded) subagents in the eval's harness backe
 3. Measure the frontier reference for G3 once the harness backend runs real subagents, with
    `--suite e2e --api-ceiling <USD>`. This is evaluation only.
 4. Commit a table of every candidate × metric (`eval/results/README.md`), pick the base, set
-   the final numeric targets for G1–G4, G10 and G11, and record both in the plan with reasons.
+   the final numeric targets for G1–G4, G10 and G11, and record both with reasons.
 
 If the 8B model wins, download its bf16 weights (`unsloth/Qwen3-8B`) into `D:/AI-Models/` and
 plan for offload in stage 5, because 8B bf16 weights alone take about 16 GB.
@@ -85,7 +84,7 @@ Target: 20,000–50,000 trajectories, disjoint from the held-out set by task fam
 in `data/`; the dataset goes to a private Hugging Face repository (`<org>/emperor-traces`).
 
 1. **Teacher server.** Run gpt-oss-20b as the teacher with `llama-server --jinja`, overnight.
-   Only allowed teachers from the plan's licence table may be used.
+   Only allowed open-licence teachers may be used.
 2. **Sources** (record the teacher and host for every sample, so a licence problem can be
    removed later):
    1. Teacher traces: the teacher plays root in real Imperium sessions on generated tasks
@@ -199,8 +198,7 @@ but records those phases as skipped; `--only` leaves them untouched for the late
 
 ## Stage 5: supervised fine-tuning (bf16 LoRA)
 
-The plan says QLoRA; per the user, use bf16 LoRA instead and update the plan's stage 5 text
-when starting. Code lives in `train/`.
+Use bf16 LoRA, never QLoRA. Code lives in `train/`.
 
 1. Load the base in bf16 with Unsloth (`load_in_4bit=False`). Add LoRA adapters on the attention
    and MLP projections (rank 16–64 to start). Enable gradient checkpointing.
@@ -227,7 +225,7 @@ when starting. Code lives in `train/`.
    `nvidia-smi` and long-context quality with `--suite longctx`. Emulate smaller cards on the
    16 GB GPU; the peak usage is the measurement.
 5. **Accept** when G1, G2, G4, G5, G6, G10, G11 and G12 are met and G3 is measured on `e2e`.
-   Replace the plan's estimated VRAM table with the measured one.
+   Record the measured VRAM table.
 
 ## Stage 7: Imperium integration
 
@@ -239,7 +237,7 @@ In Imperium-AI, on a branch off `experimental`:
 2. Teach the memory planner the context tiers and q8_0/q4_0 KV caches.
 3. Make `imperium models pull <org>/emperor-GGUF` work and show the model in the desktop Models
    panel.
-4. Accept per the plan: G8 with a fresh `IMPERIUM_HOME`, and the `context_tier` tests picking
+4. Accept when G8 holds with a fresh `IMPERIUM_HOME`, and the `context_tier` tests picking
    64K, 128K and 256K at 8, 12 and 16 GB. CI runs the full checks.
 
 ## Stage 8: publication
@@ -262,12 +260,9 @@ Ask the user before publishing anything.
    Without `--confirm` it refuses and uploads nothing. Repos are created private; `--public`
    makes them public.
 5. **Recipe**: publish the training recipe and data pipeline from this repository.
-6. **Fold the plan** into Imperium's docs 03, 04, 12 (roadmap row) and 13 (decision record,
-   including the NCM decision), then delete the plan. `markdownlint-cli2` must be clean.
 
 ## Consul
 
-Consul (the critic model) follows the same pipeline once Emperor's is proven. Its own plan is
-in the [consul repository](https://github.com/Densetsu152637/consul/blob/main/docs/plans/consul.md).
+Consul (the critic model) follows the same pipeline once Emperor's is proven.
 Use the same ground rules, harness pattern, training and export steps, and publication
 go-ahead.
