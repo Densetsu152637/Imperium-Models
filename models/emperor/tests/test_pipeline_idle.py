@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from emperor.pipeline.gated import GatedResource, GateWatcher, Pacing, run_gated
 from emperor.pipeline.idle import (
     IdleGate,
     IdleProbes,
@@ -7,7 +8,6 @@ from emperor.pipeline.idle import (
     parse_total_utilisation,
     wait_until_idle,
 )
-from emperor.pipeline.run import GatedResource, GateWatcher, Pacing, run_gated
 
 
 def gate(idle=None, gpu=None, **kwargs):
