@@ -6,13 +6,13 @@ hosted API: the teacher and the judge are the local open-weight model behind lla
 
 import json
 from collections import Counter
-from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from emperor.data.build import provenance
 from emperor.data.generate import Chat
 from emperor.data.judge import judge_answer
-from emperor.data.parallel import run_items
+from emperor.data.parallel import NO_CONTROL, RunControl, run_items
 from emperor.data.records import current, exclusions, fingerprint
 from emperor.data.shards import ShardWriter, read_jsonl
 from emperor.data.teacher import (
@@ -67,6 +67,7 @@ def served_model(client) -> str | None:
 
 
 def load_tasks(path: Path) -> list[CritiqueTask]:
+    """The tasks in a JSONL file, or none if it does not exist."""
     return [CritiqueTask.from_dict(r) for r in read_jsonl(path)] if path.exists() else []
 
 
@@ -159,15 +160,23 @@ GENERATE_ATTEMPTS = 2
 ATTEMPT_SEED_STEP = 1_000_003
 
 
+@dataclass(frozen=True)
+class TeachOptions:
+    """How one critique is drawn: sampling, draws allowed, and what the sample records.
+    `notes`, when given, is a list that collects what each failed draw got wrong."""
+
+    temperature: float = 0.4
+    attempts: int = GENERATE_ATTEMPTS
+    notes: list | None = None
+    teacher_model: str = TEACHER_MODEL
+    provenance: dict | None = None
+
+
+DEFAULT_TEACHING = TeachOptions()
+
+
 def teach_one(
-    task: CritiqueTask,
-    teacher: Chat,
-    *,
-    temperature: float = 0.4,
-    attempts: int = GENERATE_ATTEMPTS,
-    notes: list | None = None,
-    teacher_model: str = TEACHER_MODEL,
-    provenance: dict | None = None,
+    task: CritiqueTask, teacher: Chat, options: TeachOptions = DEFAULT_TEACHING
 ) -> tuple[dict | None, str | None]:
     """One critique from the teacher with its reasoning, or (None, reason).
 
@@ -180,17 +189,9 @@ def teach_one(
     failed draw got wrong (finding locations and impacts), for the reject record.
     """
     reason = "no_attempt"
-    for attempt in range(attempts):
+    for attempt in range(options.attempts):
         try:
-            sample, reason = _draw(
-                task,
-                teacher,
-                temperature,
-                task.seed + attempt * ATTEMPT_SEED_STEP,
-                notes,
-                teacher_model,
-                provenance,
-            )
+            sample, reason = _draw(task, teacher, task.seed + attempt * ATTEMPT_SEED_STEP, options)
         except TeacherOutputError:  # one unparsable output costs this draw, not the task's rest
             sample, reason = None, "teacher_output_unparsable"
         if sample is not None:
@@ -200,14 +201,10 @@ def teach_one(
 
 
 def _draw(
-    task: CritiqueTask,
-    teacher: Chat,
-    temperature: float,
-    seed: int,
-    notes: list | None = None,
-    teacher_model: str = TEACHER_MODEL,
-    provenance: dict | None = None,
+    task: CritiqueTask, teacher: Chat, seed: int, options: TeachOptions
 ) -> tuple[dict | None, str]:
+    temperature, notes = options.temperature, options.notes
+    teacher_model, provenance = options.teacher_model, options.provenance
     reply = teacher.chat(
         [
             {"role": "system", "content": prompts.teacher_system()},
@@ -251,14 +248,17 @@ def run_generation(
     data_dir: Path,
     teacher: Chat,
     *,
-    limit: int | None = None,
-    should_stop: Callable[[], bool] = lambda: False,
-    log: Callable[[str], None] = lambda _: None,
     teacher_model: str = TEACHER_MODEL,
-    workers: int = 1,
     provenance: dict | None = None,
+    control: RunControl = NO_CONTROL,
 ) -> dict:
     """Critiques for every task not yet done; `workers` tasks at once (hosted teachers)."""
+    limit, should_stop, log, workers = (
+        control.limit,
+        control.should_stop,
+        control.log,
+        control.workers,
+    )
     traces = ShardWriter(data_dir / "traces", "traces")
     rejects = ShardWriter(data_dir / "rejects", "rejects")
     # The latest record per id counts, and an excluded pilot's tasks are done again.
@@ -272,7 +272,9 @@ def run_generation(
         notes: list = []
         try:
             sample, reason = teach_one(
-                task, teacher, notes=notes, teacher_model=teacher_model, provenance=provenance
+                task,
+                teacher,
+                TeachOptions(notes=notes, teacher_model=teacher_model, provenance=provenance),
             )
         except TeacherError:
             raise  # the server is gone or the budget is spent: stop, the id stays to do
@@ -311,6 +313,7 @@ def run_generation(
 
 
 def parse_judge(text: str) -> dict:
+    """Parse the judge's answer into scores, a verdict and a reason; raises CritiqueParseError."""
     data = extract_json_object(text)
     scores = data.get("scores")
     if not isinstance(scores, dict):
@@ -350,21 +353,40 @@ def decide(
     return not reasons, reasons
 
 
+@dataclass(frozen=True)
+class JudgeOptions:
+    """How critiques are judged: the pass mean, the judge model's name, whether it thinks
+    (None: as the client's template says) and the settings that stamp each verdict."""
+
+    threshold: float = JUDGE_MEAN
+    model: str = JUDGE_MODEL
+    thinking: bool | None = None
+    settings: dict | None = None
+
+
+DEFAULT_JUDGING = JudgeOptions()
+
+
 def run_judging(
     data_dir: Path,
     client: Chat,
-    *,
-    threshold: float = JUDGE_MEAN,
-    limit: int | None = None,
-    should_stop: Callable[[], bool] = lambda: False,
-    log: Callable[[str], None] = lambda _: None,
-    model: str = JUDGE_MODEL,
-    thinking: bool | None = None,
-    workers: int = 1,
-    settings: dict | None = None,
+    options: JudgeOptions = DEFAULT_JUDGING,
+    control: RunControl = NO_CONTROL,
 ) -> dict:
     """`thinking` defaults to the client's `enable_thinking` template option; `workers`
     critiques are judged at once (hosted judges)."""
+    limit, should_stop, log, workers = (
+        control.limit,
+        control.should_stop,
+        control.log,
+        control.workers,
+    )
+    threshold, model, thinking, settings = (
+        options.threshold,
+        options.model,
+        options.thinking,
+        options.settings,
+    )
     if thinking is None:
         thinking = bool(getattr(client, "template_kwargs", {}).get("enable_thinking", True))
     writer = ShardWriter(data_dir / "judged", "judged")
@@ -431,6 +453,7 @@ def run_judging(
 
 
 def filter_kept(data_dir: Path) -> dict:
+    """Write the final training set: judged-kept, deduplicated traces; returns the counts."""
     out = data_dir / "final"
     out.mkdir(parents=True, exist_ok=True)
     target = out / "final.jsonl"
@@ -459,6 +482,7 @@ def filter_kept(data_dir: Path) -> dict:
 
 
 def build_report(data_dir: Path) -> dict:
+    """The data report: counts of generated, rejected, judged and kept samples, by class."""
     traces = list(current(data_dir / "traces").values())
     rejects = list(current(data_dir / "rejects").values())
     judged = list(current(data_dir / "judged").values())
@@ -490,6 +514,7 @@ def build_report(data_dir: Path) -> dict:
 
 
 def write_report(data_dir: Path) -> dict:
+    """Write report.json for the data directory and return the report."""
     report = build_report(data_dir)
     (data_dir / "report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"

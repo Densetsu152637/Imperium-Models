@@ -12,6 +12,8 @@ from emperor.eval.contract import estimate_tokens
 
 @dataclass
 class ToolCall:
+    """One tool call of a model reply."""
+
     id: str
     name: str
     arguments: str  # raw JSON text, exactly as the model produced it
@@ -19,6 +21,8 @@ class ToolCall:
 
 @dataclass
 class Reply:
+    """A model's reply: its answer, tool calls and token counts."""
+
     content: str | None  # the answer, with any thinking block removed
     tool_calls: list[ToolCall] = field(default_factory=list)
     prompt_tokens: int = 0
@@ -58,7 +62,10 @@ class ModelError(RuntimeError):
 
 
 class ChatModel(Protocol):
-    def complete(self, messages: list[dict], tools: list[dict]) -> Reply: ...
+    """What the eval runner needs of a model: one completion per call."""
+
+    def complete(self, messages: list[dict], tools: list[dict]) -> Reply:
+        """Complete the conversation; returns the reply."""
 
 
 def _estimate_messages(messages: list[dict]) -> int:
@@ -82,10 +89,12 @@ class ScriptedModel:
     """
 
     def __init__(self, turns: list[dict]):
+        """Play back `turns` as the model's replies."""
         self.turns = list(turns)
         self.calls = 0
 
     def complete(self, messages: list[dict], tools: list[dict]) -> Reply:
+        """The next scripted reply; an empty message once the script has run out."""
         turn = self.turns[self.calls] if self.calls < len(self.turns) else {"content": ""}
         self.calls += 1
         calls = []
@@ -131,6 +140,7 @@ class OpenAICompatModel:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         api_key: str | None = None,
     ):
+        """Connect to the chat-completions endpoint at `base_url` for `model`."""
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.timeout = timeout
@@ -138,6 +148,7 @@ class OpenAICompatModel:
         self.api_key = api_key if api_key is not None else os.environ.get("EMPEROR_EVAL_API_KEY")
 
     def complete(self, messages: list[dict], tools: list[dict]) -> Reply:
+        """Send the conversation and tools to the endpoint; returns its reply."""
         body: dict = {
             "model": self.model,
             "messages": messages,

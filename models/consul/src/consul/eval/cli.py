@@ -8,12 +8,12 @@ Consul is a thinking model: its `<think>` block is removed before the answer is 
 Before any scoring the held-out set is checked against the training tasks and the run refuses
 if they overlap.
 
-`--backend imperium` asks Consul through Imperium's headless agent loop instead (R5 eval H2,
-`consul.eval.imperium`): `--harness <profile>` once Imperium has harness profiles, otherwise the
-stock loop with Consul's prompt as an overlay. Runs are plan-only (the user's sandbox-only rule
-for headless runs). The report records the run settings under `imperium` and each run's exit
-reason, prompt hash and engine version under `runs`; a run that did not complete counts in
-`tasks_failed` instead of being scored.
+`--backend imperium` asks Consul through Imperium's headless agent loop instead (the held-out
+critic eval, `consul.eval.imperium`): `--harness <profile>` once Imperium has harness profiles,
+otherwise the stock loop with Consul's prompt as an overlay. Runs are plan-only (headless runs are
+sandbox-only). The report records the run settings under `imperium` and each run's exit reason,
+prompt hash and engine version under `runs`; a run that did not complete counts in `tasks_failed`
+instead of being scored.
 """
 
 import argparse

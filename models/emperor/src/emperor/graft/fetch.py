@@ -27,6 +27,7 @@ def _request(url: str, headers: dict | None = None):
 
 
 def remote_size(url: str) -> int:
+    """The size in bytes of the file at `url`, from a one-byte ranged request."""
     with _request(url, {"Range": "bytes=0-0"}) as response:
         span = response.headers.get("Content-Range", "")
         if "/" in span:
@@ -35,6 +36,7 @@ def remote_size(url: str) -> int:
 
 
 def read_range(url: str, start: int, end: int) -> bytes:
+    """The bytes `start` to `end` (inclusive) of the file at `url`."""
     with _request(url, {"Range": f"bytes={start}-{end}"}) as response:
         return response.read()
 
@@ -87,6 +89,7 @@ def download(url: str, out: Path) -> Path:
 
 
 def parquet_rows(path: Path, columns: list[str] | None = None) -> Iterator[dict]:
+    """Yield the rows of a Parquet file as dicts, reading only `columns` when given."""
     import pyarrow.parquet as pq  # the `graft` dependency group
 
     table = pq.ParquetFile(path)

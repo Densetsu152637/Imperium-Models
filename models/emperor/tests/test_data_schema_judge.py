@@ -12,6 +12,7 @@ from emperor.data.judge import (
     render_transcript,
     run_judging,
 )
+from emperor.data.parallel import RunControl
 from emperor.data.schema import validate_sample
 from emperor.data.shards import ShardWriter, done_ids, iter_records
 
@@ -129,7 +130,7 @@ def test_judging_is_resumable_and_records_scores(tmp_path):
     for i in range(3):
         traces.write(make_sample(f"p-{i}"))
     client = FakeJudge([json.dumps(GOOD), "garbage", "still garbage", json.dumps(GOOD)])
-    counts = run_judging(tmp_path, client, limit=2)
+    counts = run_judging(tmp_path, client, control=RunControl(limit=2))
     assert counts["judged"] == 2
     assert done_ids(tmp_path / "judged") == {"p-0", "p-1"}
     run_judging(tmp_path, client)  # resumes with p-2 only

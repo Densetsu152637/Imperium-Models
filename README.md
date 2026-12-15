@@ -1,19 +1,117 @@
 # Imperium-Models
 
-Open-weight models trained for [Imperium](https://github.com/Densetsu152637/Imperium-AI)'s
-agent roles. Each model has its own folder, with its own Python project, configs, tests and
-release cards:
+Training code, evaluation harnesses and a local inference runtime for the models behind
+[Imperium](https://github.com/Densetsu152637/Imperium-AI)'s agent roles.
 
-| Folder | Model | Role |
-| --- | --- | --- |
-| [`models/emperor`](models/emperor) | Emperor (4B) and Emperor Lite (2B) | Root agent: plans, delegates, checks |
-| [`models/consul`](models/consul) | Consul (9B) and Consul Lite (4B) | Critic of plans, diffs and agent reports |
+**Status:** no model has been trained or released yet. The repository holds the code, configs,
+tests and data tooling; weights do not exist. When training is done, weights are planned for
+Hugging Face under Apache-2.0.
 
-The shared data, training, eval and release pipeline lives in the `emperor` package. Other models
-depend on it as a sibling path package, so a change to the pipeline lands in one commit. A new,
-more specialised model gets its own `models/<name>` folder with the same layout.
+## Direction
 
-- Plan from now to release and v2: [models/emperor/docs/plan.md](models/emperor/docs/plan.md)
-- How to run each step: [models/emperor/docs/runbook.md](models/emperor/docs/runbook.md)
-- Checks for one model: `bash models/<name>/scripts/check.sh` (CI runs each model)
-- The Emperor, Consul and worker harnesses (Ratio source for the one model Princeps) live in the app repository, [Imperium-AI `harnesses/`](https://github.com/Densetsu152637/Imperium-AI/tree/experimental/harnesses); the evals that score them stay here
+- **One model family, Princeps.** A 250M "Princeps-Lite" comes first, and a larger final model
+  follows. The Next Concept Modelling (NCM) code in [`models/ncm`](models/ncm) is its home.
+- **Emperor and Consul are harness profiles, not separate models.** Emperor is the root profile
+  and Consul the critic profile, both running over the one local model. The harnesses live in the
+  [Imperium-AI](https://github.com/Densetsu152637/Imperium-AI/tree/experimental/harnesses)
+  repository; the evals that score them stay here.
+- **The earlier Qwen3.5 LoRA line is retired.** Emperor (4B and 2B) and Consul (4B and 2B) were
+  planned as LoRA fine-tunes of Qwen3.5. Their pipelines remain in `models/emperor` and
+  `models/consul` as history and for the shared tooling described below.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| [`models/ncm`](models/ncm) | Rust workspace on Burn: the NCM and a same-size token baseline (`ncm-model`), a decode-speed benchmark (`ncm-bench`), the pretraining data pipeline (`ncm-data`), fine-tuning dataset builders (`ncm-sft`) and `ncm-server`, an OpenAI-compatible inference server |
+| [`models/emperor`](models/emperor) | Python project: the retired Qwen LoRA pipeline for Emperor (data, training, GGUF export, eval harness, release). Its eval harness is still used by the other projects |
+| [`models/consul`](models/consul) | Python project: the retired Qwen LoRA pipeline for Consul, a critic scored on seeded-defect plans, diffs and reports. Builds on the `emperor` package |
+| [`experiments/guided-harness-pilot`](experiments/guided-harness-pilot) | Pilot measuring a small model with and without Imperium's agent loop |
+| [`experiments/h1c-delegation`](experiments/h1c-delegation) | A deterministic multi-step delegation task set |
+| [`archive`](archive) | Notes on cached data from the earlier model generation (the data itself is local only) |
+| [`.github/workflows/checks.yml`](.github/workflows/checks.yml) | CI |
+
+## The NCM
+
+The NCM in [`models/ncm`](models/ncm) is a local encoder that groups tokens into concepts of `k`
+tokens, a global backbone over the concepts, and a local decoder that produces the tokens. The
+250M config is [`ncm-250m.toml`](models/ncm/configs/ncm-250m.toml), next to
+[`tok-250m.toml`](models/ncm/configs/tok-250m.toml) for the token baseline it is compared with.
+
+`ncm-server` is launched the way Imperium launches `llama-server` and serves
+`/v1/chat/completions`. It runs with random weights today and loads trained weights once they
+exist. See [`models/ncm/runtime/README.md`](models/ncm/runtime/README.md) for the endpoints and
+the options that are not implemented.
+
+## Build and run
+
+Each model folder has its own toolchain and a `scripts/check.sh` that CI runs:
+
+```sh
+bash models/ncm/scripts/check.sh        # Rust: fmt, clippy, tests, tiny benchmark (CPU)
+bash models/emperor/scripts/check.sh    # Python (uv): ruff, pytest, CLI smoke tests
+bash models/consul/scripts/check.sh
+```
+
+A change that only edits documentation takes a fast path in CI. The `changes` job runs
+`.github/scripts/docs-only.sh` (on a pull request, the copy at the base revision, so a pull
+request cannot change its own classification). The model checks are skipped only when every
+changed file is an added or modified file on its allow-list (this `README.md`,
+`archive/README.md`, `experiments/**/*.md`, `models/*/docs/**/*.md`, `models/ncm/README.md` and
+`models/ncm/runtime/README.md`, which no build or test reads) and `checks.yml` passed on the base
+commit (the pull request's merge base, or the commit before a push). A base run that finished with
+any other result, cancellation aside, means every check runs. Only when no run on the base has
+finished, or every finished one was cancelled, do the checks of the pull request merged as the
+base, judged on its final head, decide instead. The Emperor and Consul READMEs are not on the
+list because their packages include them. The `CI gate` job accepts skipped checks only on the
+fast path and is the one check to require. Any other change or any error in the decision runs
+every check. `.github/scripts/docs-only-test.sh` tests the script and runs in the `changes` job.
+Before adding a path to the allow-list, check with `git grep` that nothing embeds, reads or
+packages it.
+
+To try the server with random weights (CPU):
+
+```sh
+cd models/ncm
+cargo run --release -p ncm-server -- --arch ncm --random-weights -c 4096 --port 8080
+```
+
+The data pipeline, the benchmark and CUDA builds are covered in
+[`models/ncm/README.md`](models/ncm/README.md), and the Python pipelines in
+[`models/emperor/docs/runbook.md`](models/emperor/docs/runbook.md).
+
+## Data and evaluation
+
+- Pretraining sources are pinned in
+  [`models/ncm/configs/data-mix.toml`](models/ncm/configs/data-mix.toml). They need no gated
+  access and carry licences that allow training and redistribution; the rules are in the NCM
+  README.
+- Evaluation sets in `experiments/` and the Python eval harnesses are evaluation data, not
+  training data, and are scored deterministically.
+
+## CI speed
+
+- **Affected models only on a pull request.** The `changes` job also runs
+  `.github/scripts/affected.sh` (again the copy at the base revision) and passes the result to the
+  check matrix: `models/emperor/**` runs Emperor and Consul (Consul depends on the Emperor
+  package), `models/consul/**` runs Consul, `models/ncm/**` runs the NCM, and `experiments/**`,
+  `archive/**`, `README.md` and `LICENSE` run nothing. Any other path (`.github/`, a root file, a
+  new model folder), a push, a manual run or any error runs every model. The `checks (<model>)` jobs of unaffected models are absent from the run, not failed, and the
+  `CI gate` accepts the skipped checks when no model is affected. `.github/scripts/affected-test.sh` tests the script and
+  runs in the `changes` job.
+- **Full run on `main` and on the merge train.** A push to `main` or to `train/**` runs every
+  model; the train's run is the merge evidence for the pull requests it carries. Train pushes run
+  on hosted runners only.
+- **Caches.** The Python checks use the `uv` cache (`setup-uv`, keyed by the lockfile); the NCM
+  check compiles through `sccache` on the GitHub cache backend and prints its statistics at the
+  end of the job.
+- **Runners.** All jobs run on GitHub-hosted runners. Routing owner pull requests to local
+  self-hosted runners is not set up: the longest job (NCM, up to 25 minutes cold) is cached and
+  the rest finish within minutes. If local runners are registered for this repository later, add
+  the guarded owner-pull-request routing from Imperium-AI's `docs/11-ci-cd.md` (with its
+  `vars.IMPERIUM_LOCAL_RUNNERS != 'off'` kill switch and allow-list guard) rather than a bare
+  `runs-on`.
+
+## Licence
+
+Apache-2.0. See [`LICENSE`](LICENSE).

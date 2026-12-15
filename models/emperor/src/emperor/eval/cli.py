@@ -1,4 +1,4 @@
-"""Command line for the evaluation harness (plan stage 2b).
+"""Command line for the evaluation harness.
 
 `--dry-run` replays every task with a scripted fake model that plays the task's reference
 turns, so it needs no model server and still emits every metric. Without it, the model behind an
@@ -23,7 +23,7 @@ from pathlib import Path
 from emperor.eval.harness import BackendUnavailable, HarnessBackend, HarnessConfig
 from emperor.eval.metrics import METRICS as METRIC_DEFS
 from emperor.eval.models import DEFAULT_MAX_TOKENS, OpenAICompatModel, ScriptedModel
-from emperor.eval.report import CeilingExceeded, CostMeter, run_suite
+from emperor.eval.report import CeilingExceeded, CostMeter, SuiteSpec, run_suite
 from emperor.eval.tasks import TaskError, load_suite, load_tasks
 
 # Metric name -> plan goal it verifies.
@@ -61,11 +61,8 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="eval",
-        description="Score a model as the root agent of Imperium sessions.",
-    )
+def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    """What to run: the model, suite, context tier, metrics and dry-run."""
     parser.add_argument("--model", help="model spec as Imperium names it, e.g. llamacpp:emperor")
     parser.add_argument("--suite", choices=sorted(SUITES), default="heldout")
     parser.add_argument(
@@ -85,6 +82,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="score the tasks' reference turns with a scripted fake model; no server needed",
     )
+
+
+def _add_harness_options(parser: argparse.ArgumentParser) -> None:
+    """How to run it: the backend and the harness passthroughs."""
     parser.add_argument(
         "--backend",
         choices=["harness", "replay"],
@@ -110,6 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="the root model is not on this machine (the harness's `--local` is left off)",
     )
+
+
+def _add_endpoint_options(parser: argparse.ArgumentParser) -> None:
+    """The replay endpoint, the task source, the spend ceiling and the output."""
     parser.add_argument(
         "--base-url",
         default=os.environ.get("EMPEROR_EVAL_BASE_URL", DEFAULT_BASE_URL),
@@ -133,6 +138,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--suite e2e refuses to run while it is 0",
     )
     parser.add_argument("--output", type=Path, help="write the report here instead of stdout")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `eval` command."""
+    parser = argparse.ArgumentParser(
+        prog="eval",
+        description="Score a model as the root agent of Imperium sessions.",
+    )
+    _add_run_options(parser)
+    _add_harness_options(parser)
+    _add_endpoint_options(parser)
     return parser
 
 
@@ -141,36 +157,34 @@ def _fail(message: str) -> int:
     return 2
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    metrics = args.metric or list(METRICS)
-    context_tokens = CONTEXT_TIERS[args.context_tier]
+class _Refusal(Exception):
+    """A usage error to report (exit status 2): the message names what to change."""
 
-    spends_money = args.suite == "e2e" and not args.dry_run
-    if spends_money and args.api_ceiling <= 0:
-        return _fail(
+
+def _check_spend(args) -> None:
+    """Refuse an `e2e` run that would spend money (it needs a ceiling, and real subagents)."""
+    if args.suite != "e2e" or args.dry_run:
+        return
+    if args.api_ceiling <= 0:
+        raise _Refusal(
             "--suite e2e uses real hosted subagents and spends money; set --api-ceiling "
             "(or EMPEROR_EVAL_API_CEILING) to the most it may spend"
         )
-    if spends_money:
-        return _fail("--suite e2e needs real subagents, which the eval does not run yet")
+    raise _Refusal("--suite e2e needs real subagents, which the eval does not run yet")
 
-    try:
-        tasks = load_tasks(args.tasks, args.suite) if args.tasks else load_suite(args.suite)
-    except (TaskError, OSError) as error:
-        return _fail(f"cannot load tasks: {error}")
 
-    harness = None
-    backend = "replay" if args.dry_run else args.backend
+def _scripted(task):
+    return ScriptedModel(task.reference)
 
-    def model_for(task):
-        return ScriptedModel(task.reference)
 
+def _backend(args, context_tokens: int):
+    """(model_for, harness): the scripted reference for a dry run, the Imperium harness, or an
+    OpenAI-compatible endpoint, as the arguments choose."""
     if args.dry_run:
-        pass
-    elif args.backend == "harness":
-        if not args.model:
-            return _fail("--model is required without --dry-run")
+        return _scripted, None
+    if not args.model:
+        raise _Refusal("--model is required without --dry-run")
+    if args.backend == "harness":
         harness = HarnessBackend(
             HarnessConfig(
                 binary=[args.imperium],
@@ -183,41 +197,57 @@ def main(argv: list[str] | None = None) -> int:
                 local=not args.remote_model,
             )
         )
-    else:
-        if not args.model:
-            return _fail("--model is required without --dry-run")
-        client = OpenAICompatModel(
-            args.base_url, args.model.split(":", 1)[-1], max_tokens=args.max_tokens
-        )
+        return _scripted, harness
+    client = OpenAICompatModel(
+        args.base_url, args.model.split(":", 1)[-1], max_tokens=args.max_tokens
+    )
+    return (lambda task: client), None
 
-        def model_for(task):
-            return client
 
-    try:
-        report = run_suite(
-            tasks,
-            model_for,
-            model=args.model,
-            suite=args.suite,
-            tier=args.context_tier,
-            context_tokens=context_tokens,
-            metrics=metrics,
-            backend=backend,
-            dry_run=args.dry_run,
-            goals=SUITES[args.suite],
-            meter=CostMeter(args.api_ceiling),
-            harness=harness,
-        )
-    except (CeilingExceeded, BackendUnavailable) as error:
-        return _fail(str(error))
-
+def _write_report(report: dict, output) -> None:
+    """Print the report as JSON, or write it to `output`."""
     text = json.dumps(report, indent=2, ensure_ascii=False)
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(text + "\n", encoding="utf-8")
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text + "\n", encoding="utf-8")
     else:
         print(text)
+
+
+def _run(args) -> int:
+    """Run the suite for parsed arguments; raises _Refusal for a usage error."""
+    context_tokens = CONTEXT_TIERS[args.context_tier]
+    _check_spend(args)
+    try:
+        tasks = load_tasks(args.tasks, args.suite) if args.tasks else load_suite(args.suite)
+    except (TaskError, OSError) as error:
+        raise _Refusal(f"cannot load tasks: {error}") from error
+    model_for, harness = _backend(args, context_tokens)
+    spec = SuiteSpec(
+        model=args.model,
+        suite=args.suite,
+        tier=args.context_tier,
+        context_tokens=context_tokens,
+        metrics=args.metric or list(METRICS),
+        backend="replay" if args.dry_run else args.backend,
+        dry_run=args.dry_run,
+        goals=SUITES[args.suite],
+    )
+    try:
+        report = run_suite(tasks, model_for, spec, CostMeter(args.api_ceiling), harness=harness)
+    except (CeilingExceeded, BackendUnavailable) as error:
+        raise _Refusal(str(error)) from error
+    _write_report(report, args.output)
     return 1 if report["tasks_failed"] else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the `eval` command; returns the process exit code."""
+    args = build_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except _Refusal as refusal:
+        return _fail(str(refusal))
 
 
 if __name__ == "__main__":

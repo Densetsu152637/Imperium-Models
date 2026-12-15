@@ -458,7 +458,11 @@ def test_run_resumes_skips_heldout_papers_and_survives_teacher_errors():
     assert list(generators.run("ask-dpo", rows, chat, "deepseek-v4-pro", done=every)) == []
     held = list(
         generators.run(
-            "research", [research_paper()], chat, "deepseek-v4-pro", heldout_papers={"p1"}
+            "research",
+            [research_paper()],
+            chat,
+            "deepseek-v4-pro",
+            holdout=generators.Holdout(papers={"p1"}),
         )
     )
     assert held == [(None, "p1: paper p1 is held out for the eval split")]
@@ -470,7 +474,13 @@ def test_run_resumes_skips_heldout_papers_and_survives_teacher_errors():
             return "do x" in text
 
     out = list(
-        generators.run("ask-dpo", rows[:1], chat, "deepseek-v4-pro", heldout_tasks=Heldout())
+        generators.run(
+            "ask-dpo",
+            rows[:1],
+            chat,
+            "deepseek-v4-pro",
+            holdout=generators.Holdout(tasks=Heldout()),
+        )
     )
     assert out == [(None, "t1: overlaps a held-out eval task")]
 
@@ -546,3 +556,29 @@ def test_the_card_credits_grafts_and_does_not_call_them_judged():
     assert "questions nvidia/OpenCodeReasoning: CC-BY-4.0" in text
     plain = card.render_card(card.CardInputs(config=parse_config({})), "bf16")
     assert "grafts" not in plain.lower()
+
+
+def test_malformed_nemotron_records_are_dropped_as_malformed():
+    source = SOURCES["nemotron-v2-tool-calling"]
+    record = nemotron_record(metadata={"sdg_model": "GLM-4.6"})
+    unknown_role = {**record, "messages": [*record["messages"][:2], {"role": "robot"}]}
+    assert cv.convert(unknown_role, source, 8192) == (None, cv.MALFORMED)
+    stray_tool = {**record, "messages": [record["messages"][1], {"role": "tool", "content": "x"}]}
+    assert cv.convert(stray_tool, source, 8192) == (None, cv.MALFORMED)
+    no_messages = {k: v for k, v in record.items() if k != "messages"}
+    assert cv.convert(no_messages, source, 8192) == (None, cv.MALFORMED)
+    ends_on_user = {**record, "messages": record["messages"][:2]}
+    assert cv.convert(ends_on_user, source, 8192) == (None, cv.MALFORMED)
+    # Tool replies without ids answer the calls in order; an explicit id removes that call.
+    two_calls = nemotron_record(metadata={"sdg_model": "GLM-4.6"})
+    call = two_calls["messages"][2]["tool_calls"][0]
+    two_calls["messages"][2]["tool_calls"] = [call, {**call, "id": "c2"}]
+    two_calls["messages"][3:4] = [
+        {"role": "tool", "tool_call_id": "c2", "content": "a"},
+        {"role": "tool", "content": "b"},
+    ]
+    sample, reason = cv.convert(two_calls, source, 8192)
+    assert reason is None
+    assert [m["tool_call_id"] for m in sample["messages"] if m["role"] == "tool"] == ["c2", "c1"]
+    two_calls["messages"].insert(5, {"role": "tool", "content": "one reply too many"})
+    assert cv.convert(two_calls, source, 8192) == (None, cv.MALFORMED)

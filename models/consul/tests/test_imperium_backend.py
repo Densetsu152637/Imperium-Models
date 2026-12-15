@@ -1,4 +1,4 @@
-"""The Imperium backend of `uv run eval` (R5 eval H2), with a fake `imperium` process."""
+"""The Imperium backend of `uv run eval` (held-out critic eval), with a fake `imperium` process."""
 
 import json
 import subprocess

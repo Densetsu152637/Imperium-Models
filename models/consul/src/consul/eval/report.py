@@ -38,6 +38,7 @@ def run_task(
 
 
 def aggregate(scores: list[CritiqueScore]) -> dict:
+    """Aggregate critique scores over the suite: recall, false findings and citations."""
     defects = sum(s.defects for s in scores)
     found = sum(len(s.found) for s in scores)
     blocking = sum(s.blocking_findings for s in scores)

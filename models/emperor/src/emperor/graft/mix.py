@@ -12,12 +12,13 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-# The plan's mix: ~45% hosted, ~30% research planning, ~15% Nemotron, ~10% OpenThoughts.
+# The mix: ~45% hosted, ~30% research planning, ~15% Nemotron, ~10% OpenThoughts.
 TARGET_SHARES = {"hosted": 0.45, "research": 0.30, "nemotron": 0.15, "openthoughts": 0.10}
 ANCHOR = "hosted"
 
 
 def read_jsonl(paths: Sequence[Path]) -> list[dict]:
+    """All rows of the JSONL files that exist, in order; missing files are skipped."""
     rows = []
     for path in paths:
         if not Path(path).is_file():
@@ -85,6 +86,7 @@ MODELS = ("emperor", "consul")
 
 
 def user_text(row: dict) -> str:
+    """The text of a row's user messages joined by newlines."""
     return "\n".join(
         m.get("content") or ""
         for m in row.get("messages") or []

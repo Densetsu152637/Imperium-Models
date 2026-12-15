@@ -7,8 +7,23 @@ already started finishes and is kept.
 
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 
 from emperor.data.teacher import TeacherError
+
+
+@dataclass(frozen=True)
+class RunControl:
+    """How a generation or judging run is driven: how many items, how many at once, when to
+    stop and where to report each one."""
+
+    limit: int | None = None
+    should_stop: Callable[[], bool] = lambda: False
+    log: Callable[[str], None] = lambda _: None
+    workers: int = 1
+
+
+NO_CONTROL = RunControl()  # the defaults: no limit, one worker, never asked to stop
 
 
 def run_items[T, R](
@@ -71,15 +86,19 @@ class Streak:
     the same HTTP failure means the setup is wrong (a retired model), not the samples."""
 
     def __init__(self, limit: int = 20):
+        """Trip after `limit` consecutive bad outcomes."""
         self.limit = limit
         self.count = 0
 
     def add(self, bad: bool) -> None:
+        """Count `bad` toward the streak; a good outcome resets it."""
         self.count = self.count + 1 if bad else 0
 
     @property
     def tripped(self) -> bool:
+        """Whether the streak has reached its limit."""
         return self.count >= self.limit
 
     def error(self, what: str) -> str:
+        """The message to report when the streak trips, naming what kept failing."""
         return f"{self.count} {what} in a row: the setup, not the samples, is failing"

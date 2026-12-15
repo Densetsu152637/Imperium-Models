@@ -11,38 +11,49 @@ cards are Emperor's code, driven by this repository's `configs/sft.toml`.
 import argparse
 import logging
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from emperor.data.parallel import RunControl
 from emperor.data.shards import done_ids, iter_records
 from emperor.data.teacher import ChatClient
 from emperor.pipeline import cli as base
 from emperor.pipeline.run import TEACHER_SLOT, Pipeline
 
 from consul import data
+from consul.data import JudgeOptions
 
 MODULE = "consul.pipeline.cli"
 log = logging.getLogger("consul")
 
 
+@dataclass(frozen=True)
+class ConsulOptions:
+    """Consul's own pipeline options: the held-out set, the teacher's effort, judge thinking."""
+
+    eval_tasks: int = 60
+    eval_seed: int = data.HELDOUT_SEED_OFFSET
+    generate_effort: str = data.GENERATE_EFFORT
+    judge_thinking: bool = data.JUDGE_THINKING
+
+
+DEFAULT_OPTIONS = ConsulOptions()
+
+
 class ConsulPipeline(Pipeline):
-    def __init__(
-        self,
-        settings,
-        gate,
-        own,
-        eval_tasks: int = 60,
-        eval_seed: int = data.HELDOUT_SEED_OFFSET,
-        generate_effort: str = data.GENERATE_EFFORT,
-        judge_thinking: bool = data.JUDGE_THINKING,
-    ):
+    """The local pipeline for Consul: critique tasks, a thinking judge and Consul's own eval."""
+
+    def __init__(self, settings, gate, own, options: ConsulOptions = DEFAULT_OPTIONS):
+        """Set up the pipeline with Consul's held-out and judging options."""
         super().__init__(settings, gate, own)
-        self.eval_tasks = eval_tasks
-        self.eval_seed = eval_seed
-        self.generate_effort = generate_effort
-        self.judge_thinking = judge_thinking
+        self.eval_tasks = options.eval_tasks
+        self.eval_seed = options.eval_seed
+        self.generate_effort = options.generate_effort
+        self.judge_thinking = options.judge_thinking
 
     def thinks(self) -> bool:
+        """Whether the judge thinks: enabled by both the option and the settings."""
         return self.judge_thinking and self.s.judge_thinking
 
     def phase_prompts(self) -> dict:
@@ -66,9 +77,8 @@ class ConsulPipeline(Pipeline):
                 counts = data.run_generation(
                     directory,
                     client,
-                    should_stop=should_stop,
-                    log=log.debug,
                     teacher_model=data.model_name(self.s.teacher_gguf),
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                 )
             finally:
                 client.close()
@@ -92,10 +102,8 @@ class ConsulPipeline(Pipeline):
                 counts = data.run_judging(
                     directory,
                     client,
-                    threshold=self.s.threshold,
-                    should_stop=should_stop,
-                    log=log.debug,
-                    model=judge,
+                    JudgeOptions(threshold=self.s.threshold, model=judge),
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                 )
             finally:
                 client.close()
@@ -117,11 +125,13 @@ class ConsulPipeline(Pipeline):
         return sum(1 for r in iter_records(directory / source) if r["id"] not in finished)
 
     def phase_filter(self) -> dict:
+        """Keep the passed critiques and write the data report."""
         result = data.filter_kept(self.s.data_dir)
         report = data.write_report(self.s.data_dir)
         return {"status": "done", **result, "pass_rate": report["pass_rate"]}
 
     def eval_command(self, report: Path) -> list[str]:
+        """The process that scores the served model with Consul's eval."""
         return [
             sys.executable, "-m", "consul.eval.cli",
             "--model", f"llamacpp:{self.sft.release.eval_alias}",
@@ -156,6 +166,7 @@ def split_extra(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `pipeline` command; returns the process exit code."""
     argv = list(sys.argv[1:] if argv is None else argv)
     known, rest = split_extra(argv)
     parser = base.build_parser("pipeline", __doc__.strip().splitlines()[0])
@@ -174,10 +185,12 @@ def main(argv: list[str] | None = None) -> int:
             settings,
             gate,
             own,
-            known.eval_tasks,
-            known.eval_seed,
-            known.generate_reasoning_effort,
-            known.judge_thinking,
+            ConsulOptions(
+                known.eval_tasks,
+                known.eval_seed,
+                known.generate_reasoning_effort,
+                known.judge_thinking,
+            ),
         )
 
     return base.main(

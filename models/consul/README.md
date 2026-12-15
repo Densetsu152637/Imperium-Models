@@ -1,5 +1,10 @@
 # Consul
 
+> **Retired line.** Consul is no longer a separate model. It is now a harness profile (the
+> critic profile) running over Princeps, Imperium's one local model; see the
+> [top-level README](../../README.md). This project is the earlier Qwen3.5 LoRA pipeline, kept as
+> history.
+
 Training, evaluation, and export for **Consul**, an open-weight critic model for
 [Imperium](https://github.com/Densetsu152637/Imperium-AI). Consul keeps
 [Emperor](https://github.com/Densetsu152637/emperor), Imperium's orchestrator model, in check:
@@ -13,15 +18,14 @@ teacher's reasoning as `reasoning_content` on the assistant turn (Emperor's trai
 as the `<think>` block), and the eval removes the thinking before it scores the answer.
 
 > **Status:** the data, training and evaluation pipeline is implemented and tested without a
-> GPU. Nothing has been trained or evaluated on a model yet. The plan is
-> [`docs/plans/consul.md`](docs/plans/consul.md).
+> GPU. Nothing has been trained or evaluated on a model yet.
 
 ## Layout
 
 | Path | Holds |
 | ---- | ----- |
 | `src/consul/schema.py`, `prompts.py` | The critique result schema and Consul's system prompt |
-| `src/consul/tasks.py` | Seeded-defect plans, diffs and reports with recorded ground truth |
+| `src/consul/tasks/` | Seeded-defect plans, diffs and reports with recorded ground truth (one module per kind) |
 | `src/consul/data.py`, `data_cli.py` | Teacher critiques, schema, citation, ground-truth and judge checks, final set |
 | `src/consul/score.py`, `overlap.py` | Scoring a critique against ground truth; held-out vs training overlap |
 | `src/consul/eval/` | The held-out harness: C1 (recall, false findings), C3 (format), C2 (citations) |
@@ -124,7 +128,7 @@ one of the defect's keywords; critiques that word a defect very differently are 
 recall is a lower bound. The eval refuses to run if the held-out tasks overlap the training
 tasks.
 
-### Through Imperium (R5 eval H2)
+### Through Imperium (held-out critic eval)
 
 `--backend imperium` asks Consul through Imperium's headless agent loop (`imperium run --headless
 --json`) instead of calling the endpoint directly, so the result counts for the harness, not just
@@ -141,8 +145,8 @@ uv run eval --backend imperium --imperium <path to imperium> --root-model http:/
   (the Ratio harness in Imperium-AI `harnesses/consul`, once Imperium runs Ratio) it is
   `imperium-harness:consul`. The two are never pooled.
 - **Plan only.** Every run is in `plan` permission mode, where Imperium refuses edits, commands
-  and any tool that would ask; no other mode is accepted, and `extra_args` may not change it (the
-  user's sandbox-only rule for headless runs). Each task runs in an empty scratch workspace,
+  and any tool that would ask; no other mode is accepted, and `extra_args` may not change it
+  (headless runs are sandbox-only). Each task runs in an empty scratch workspace,
   passed as a task file (`id`, `prompt`, `persona`) so no command line grows too long.
 - **Failures.** A run with a nonzero exit, an exit reason other than `completed`, an `error`, an
   empty reply, unreadable output, a timeout, or an executable that will not start is counted in

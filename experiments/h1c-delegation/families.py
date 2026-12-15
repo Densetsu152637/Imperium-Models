@@ -1,4 +1,4 @@
-"""The four H1c task families: multi-step work where planning, delegation and checks should pay.
+"""The four delegation task families: multi-step work where planning, delegation and checks should pay.
 
 Each family is a seeded generator `make(seed, held) -> Task`. A task is a scratch workspace
 (`files`), the prompt the agent gets, the reference workspace a correct solution leaves
@@ -7,7 +7,6 @@ Each family is a seeded generator `make(seed, held) -> Task`. A task is a scratc
 `held=True` draws from the held-out quarter of every vocabulary list, so held-out tasks carry
 names the dev tasks never have (the Consul generator's rule).
 
-Design: Imperium-Research docs/emperor-consul-harnesses/evals.md, "H1c families".
 Python 3.13, standard library only.
 """
 

@@ -30,10 +30,13 @@ class BM25:
         n = len(self.docs)
         self.idf = {t: math.log(1 + (n - d + 0.5) / (d + 0.5)) for t, d in df.items()}
 
-    def search(self, query, k=5):
+    def search(self, query, k=5, prefix=None):
+        """Top-k passages; with `prefix` only documents whose id starts with it (a per-item store)."""
         q = set(tokens(query))
         scored = []
         for i, c in enumerate(self.tf):
+            if prefix and not self.docs[i]["id"].startswith(prefix):
+                continue
             s = 0.0
             for t in q:
                 f = c.get(t, 0)

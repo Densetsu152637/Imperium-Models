@@ -1,4 +1,4 @@
-//! `ncm-data`: the stage 2 data pipeline. See `models/ncm/README.md` for the full flow.
+//! `ncm-data`: the pretraining data pipeline. See `models/ncm/README.md` for the full flow.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

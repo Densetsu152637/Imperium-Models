@@ -9,6 +9,7 @@ import pytest
 
 from emperor.data.hosted import (
     BudgetExceeded,
+    ClientHooks,
     HostedClient,
     Ledger,
     load_config,
@@ -75,8 +76,9 @@ def client(role, responses, *, ledger=None, clock=lambda: OFFPEAK, sleeps=None, 
         ledger or Ledger(None),
         key=KEY,
         http=http,
-        sleep=(sleeps.append if sleeps is not None else lambda s: None),
-        clock=clock,
+        hooks=ClientHooks(
+            sleep=(sleeps.append if sleeps is not None else lambda s: None), clock=clock
+        ),
     )
     return made, http
 
@@ -344,8 +346,8 @@ def test_a_peak_request_waits_and_reports_when_it_resumes():
         seen.append(teacher.waiting_until)
 
     r, p = CONFIG.role("teacher")
-    teacher = HostedClient(r, p, Ledger(None), key=KEY, http=Http([ok()]), sleep=sleep,
-                           clock=lambda: next(times))  # fmt: skip
+    teacher = HostedClient(r, p, Ledger(None), key=KEY, http=Http([ok()]),
+                           hooks=ClientHooks(sleep=sleep, clock=lambda: next(times)))  # fmt: skip
     teacher.chat([{"role": "user", "content": "x"}])
     assert seen and all(t == PEAK.replace(hour=4) for t in seen)
     assert teacher.waiting_until is None
@@ -405,8 +407,8 @@ def test_a_timeout_is_charged_an_estimate_so_the_budget_holds(tmp_path):
 
     ledger = Ledger(tmp_path / "spend.jsonl")
     r, p = CONFIG.role("teacher")
-    made = HostedClient(r, p, ledger, key=KEY, http=Hanging([]), sleep=lambda s: None,
-                        clock=lambda: OFFPEAK)  # fmt: skip
+    made = HostedClient(r, p, ledger, key=KEY, http=Hanging([]),
+                        hooks=ClientHooks(sleep=lambda s: None, clock=lambda: OFFPEAK))  # fmt: skip
     made.chat([{"role": "user", "content": "x" * 3000}])
     rows = [json.loads(line) for line in (tmp_path / "spend.jsonl").read_text().splitlines()]
     assert rows[0]["tokens"]["estimated"] == 1 and rows[0]["tokens"]["output"] == 16384

@@ -1,10 +1,10 @@
-"""Deterministic H1c checkers: they decide pass or fail from the workspace and the final reply,
+"""Deterministic checkers for the delegation set: they decide pass or fail from the workspace and the final reply,
 and never ask a model.
 
 Two families (multi-file fix, refactor) can only be checked by running the workspace's tests,
 which means running code the agent wrote. That code is never run on the host: the checker runs
-it through a `Sandbox`, a command prefix the runner is given (the R1 headless sandbox, the
-user's sandbox-only rule). `HOST` runs commands directly and is for the self-test alone, where
+it through a `Sandbox`, a command prefix the runner is given (Imperium's headless
+sandbox). `HOST` runs commands directly and is for the self-test alone, where
 the workspace holds only this repository's reference solutions.
 """
 

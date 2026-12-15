@@ -1,6 +1,6 @@
-"""Summarises H1c results: the pass rate per arm and family, tokens per pass, and time per pass.
+"""Summarises delegation-set results: the pass rate per arm and family, tokens per pass, and time per pass.
 
-H1 acceptance (design.md): Emperor's pass rate on H1c is at least `std:default`'s, with fewer
+Acceptance: Emperor's pass rate on this set is at least `std:default`'s, with fewer
 tokens per pass. Noise is the spread between two repeat runs of `std:default`; put the second
 run in a separate `--out` folder and summarise both.
 

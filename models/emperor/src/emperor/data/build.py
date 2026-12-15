@@ -123,6 +123,7 @@ def build_report(data_dir: Path) -> dict:
 
 
 def write_report(data_dir: Path) -> dict:
+    """Write the data directory's report.json and return the report."""
     report = build_report(data_dir)
     (data_dir / "report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"

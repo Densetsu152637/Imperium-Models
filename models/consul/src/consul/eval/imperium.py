@@ -1,6 +1,6 @@
 """Imperium backend for `uv run eval`: Consul answers through Imperium's headless agent loop.
 
-This is the R5 eval H2 (Imperium-Research `docs/emperor-consul-harnesses/design.md`). Each
+This is the held-out critic eval. Each
 held-out task runs as one `imperium run --headless --json` turn:
 - The task's artifact and sources go in the user message, exactly as `prompts.user_message`
   builds them.
@@ -13,8 +13,8 @@ sit outside it. The agent runs in `plan` permission mode, the only mode this run
 In plan mode Imperium's policy (`imperium-policy` `decide_call`) refuses every edit, every
 command, and every tool that would ask: only reads run.
 
-No run executes a command on the host, as the user's sandbox-only rule for headless runs
-requires. `extra_args` may not set the permission mode or a sandbox flag; that would need a
+No run executes a command on the host, as sandbox-only headless runs
+require. `extra_args` may not set the permission mode or a sandbox flag; that would need a
 sandboxed build and a new rule here.
 
 **Harness.** The Consul harness is chosen with `harness` (`--harness <profile>`) once Imperium
@@ -57,6 +57,8 @@ FORBIDDEN_EXTRA = ("--permission-mode", "--sandbox", "--dangerously-skip-permiss
 
 @dataclass
 class ImperiumSettings:
+    """How to run an Imperium headless session: the executable, root model, harness and limits."""
+
     exe: Path
     root_model: str  # an OpenAI-compatible endpoint, as `--root-model` takes it
     model_id: str | None = None
@@ -66,10 +68,11 @@ class ImperiumSettings:
     thinking: str | None = None  # "on" | "off" | None (leave the model's default)
     context_tokens: int | None = None
     timeout_s: int = DEFAULT_TIMEOUT_S
-    persona: bool = True  # the Consul harness's persona slot (eval H2 runs both)
+    persona: bool = True  # the Consul harness's persona slot (the eval runs both arms)
     extra_args: Sequence[str] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
+        """Refuse a permission mode or extra argument that would widen what the run may do."""
         if self.permission_mode not in PERMISSION_MODES:
             raise ValueError(
                 f"permission mode {self.permission_mode!r} is refused: headless eval runs are "
@@ -81,10 +84,12 @@ class ImperiumSettings:
 
     @property
     def backend(self) -> str:
+        """The backend name: the harness profile, or the prompt-overlay stand-in."""
         return f"imperium-harness:{self.harness}" if self.harness else "imperium-overlay"
 
 
 def overlay_sha256() -> str:
+    """The hash of the overlay prompt the stand-in runs with."""
     return "sha256:" + hashlib.sha256((prompts.CONSUL_SYSTEM + "\n").encode("utf-8")).hexdigest()
 
 
@@ -121,6 +126,7 @@ class RunRecord:
 def build_command(
     s: ImperiumSettings, task_file: Path, workspace: Path, overlay: Path | None
 ) -> list[str]:
+    """The `imperium run` command line for one task in `workspace`, with the overlay if any."""
     cmd = [str(s.exe), "run", "--headless", "--json", "--root-model", s.root_model]
     if s.model_id:
         cmd += ["--model-id", s.model_id]
@@ -226,6 +232,7 @@ def imperium_answer(
 
 
 def runs_by_exit_reason(records: list[RunRecord]) -> dict[str, int]:
+    """Count the runs by their exit reason."""
     counts: dict[str, int] = {}
     for r in records:
         key = r.exit_reason or "unknown"

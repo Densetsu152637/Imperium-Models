@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from emperor.data.build import filter_kept, write_report
+from emperor.data.parallel import RunControl
 from emperor.data.prompts import HeldoutIndex, generate_prompts, normalise
 from emperor.data.retry import DEFAULT_RETRIES
 from emperor.data.schema import validate_sample
@@ -20,7 +21,46 @@ DEFAULT_DATA_DIR = Path("data")
 DEFAULT_BASE_URL = "http://127.0.0.1:8081/v1"
 
 
+def _add_generate_options(p: argparse.ArgumentParser) -> None:
+    """The options only `data generate` takes."""
+    p.add_argument(
+        "--reasoning-effort",
+        default=GENERATE_EFFORT,
+        choices=EFFORTS,
+        help="teacher effort while generating; its reasoning is stored in the traces",
+    )
+    p.add_argument(
+        "--environment-reasoning-effort",
+        default=ENVIRONMENT_EFFORT,
+        choices=EFFORTS,
+        help="effort of the call that simulates tool results",
+    )
+    p.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_RETRIES,
+        help="extra tries per prompt (new seed) after a failed schema check or judgement",
+    )
+    p.add_argument(
+        "--no-force-tool",
+        action="store_true",
+        help="do not send tool_choice=required on the first turn",
+    )
+
+
+def _add_judge_options(p: argparse.ArgumentParser) -> None:
+    """The options only `data judge` takes."""
+    p.add_argument("--threshold", type=float, default=4.0)
+    p.add_argument("--judge-reasoning-effort", default=JUDGE_EFFORT, choices=EFFORTS)
+    p.add_argument(
+        "--no-judge-thinking",
+        action="store_true",
+        help="ask the judge to answer without thinking first",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `data` command."""
     parser = argparse.ArgumentParser(prog="data", description=__doc__.splitlines()[0])
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -40,37 +80,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--base-url", default=DEFAULT_BASE_URL)
         p.add_argument("--limit", type=int)
         if name == "generate":
-            p.add_argument(
-                "--reasoning-effort",
-                default=GENERATE_EFFORT,
-                choices=EFFORTS,
-                help="teacher effort while generating; its reasoning is stored in the traces",
-            )
-            p.add_argument(
-                "--environment-reasoning-effort",
-                default=ENVIRONMENT_EFFORT,
-                choices=EFFORTS,
-                help="effort of the call that simulates tool results",
-            )
-            p.add_argument(
-                "--retries",
-                type=int,
-                default=DEFAULT_RETRIES,
-                help="extra tries per prompt (new seed) after a failed schema check or judgement",
-            )
-            p.add_argument(
-                "--no-force-tool",
-                action="store_true",
-                help="do not send tool_choice=required on the first turn",
-            )
-        if name == "judge":
-            p.add_argument("--threshold", type=float, default=4.0)
-            p.add_argument("--judge-reasoning-effort", default=JUDGE_EFFORT, choices=EFFORTS)
-            p.add_argument(
-                "--no-judge-thinking",
-                action="store_true",
-                help="ask the judge to answer without thinking first",
-            )
+            _add_generate_options(p)
+        else:
+            _add_judge_options(p)
 
     sub.add_parser("filter", help="keep judged passes in data/final/final.jsonl")
     sub.add_parser("report", help="write data/report.json")
@@ -80,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_prompts(args) -> int:
+    """The `data prompts` command: generate unseen prompts; returns the exit code."""
     path = args.data_dir / "prompts.jsonl"
     existing = [normalise(r["text"]) for r in read_jsonl(path)] if path.exists() else []
     index = HeldoutIndex.bundled()
@@ -93,6 +106,7 @@ def cmd_prompts(args) -> int:
 
 
 def cmd_generate(args) -> int:
+    """The `data generate` command: generate traces with a local teacher; returns the exit code."""
     from emperor.data.generate import run_generation
     from emperor.data.teacher import ChatClient, TeacherSetupError
 
@@ -105,8 +119,7 @@ def cmd_generate(args) -> int:
             client,
             environment,
             config=generation_config(args, client.served_model()),
-            limit=args.limit,
-            log=lambda line: print(line, file=sys.stderr),
+            control=RunControl(limit=args.limit, log=lambda line: print(line, file=sys.stderr)),
         )
     except TeacherSetupError as error:
         print(f"generate: {error}", file=sys.stderr)
@@ -119,6 +132,7 @@ def cmd_generate(args) -> int:
 
 
 def generation_config(args, served: str | None = None):
+    """The GenerationConfig for the parsed arguments, naming the served model if given."""
     from emperor.data.generate import GenerationConfig
     from emperor.data.teacher import TEACHER_MODEL
 
@@ -130,6 +144,7 @@ def generation_config(args, served: str | None = None):
 
 
 def judge_chat_client(args):
+    """The ChatClient for the judge, built from the parsed arguments."""
     from emperor.data.teacher import ChatClient
 
     return ChatClient(
@@ -140,6 +155,7 @@ def judge_chat_client(args):
 
 
 def cmd_judge(args) -> int:
+    """The `data judge` command: judge generated traces; returns the exit code."""
     from emperor.data.judge import run_judging
     from emperor.data.teacher import JUDGE_MODEL
 
@@ -151,8 +167,7 @@ def cmd_judge(args) -> int:
             # Whatever the running server reports, so the verdict names the real judge.
             model=client.served_model() or JUDGE_MODEL,
             threshold=args.threshold,
-            limit=args.limit,
-            log=lambda line: print(line, file=sys.stderr),
+            control=RunControl(limit=args.limit, log=lambda line: print(line, file=sys.stderr)),
         )
     finally:
         client.close()
@@ -161,6 +176,7 @@ def cmd_judge(args) -> int:
 
 
 def cmd_validate(args) -> int:
+    """The `data validate` command: check samples against the schema; returns the exit code."""
     directory = args.directory or args.data_dir / "traces"
     total = bad = 0
     reasons: dict[str, int] = {}
@@ -176,6 +192,7 @@ def cmd_validate(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `data` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     if args.command == "prompts":
         return cmd_prompts(args)

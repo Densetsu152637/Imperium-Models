@@ -64,7 +64,13 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+select = ["E", "F", "I", "B", "UP", "D1"]  # D1: every public item in src/ has a docstring
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D1"]
+# Baseline: three public functions undocumented. Open PR #54 edits that file; document them in
+# that PR (or after it merges) and delete this line, so the list of exceptions only shrinks.
+"src/consul/eval/cli.py" = ["D1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

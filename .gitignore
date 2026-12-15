@@ -24,3 +24,6 @@ build/
 .env
 .env.*
 !.env.example
+
+# Generated R1 evaluation items (python -m r1.build in experiments/guided-harness-pilot)
+/experiments/guided-harness-pilot/suite/r1/

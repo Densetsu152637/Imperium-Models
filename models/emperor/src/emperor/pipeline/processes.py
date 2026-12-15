@@ -172,14 +172,17 @@ class OwnProcesses:
     python.exe is a launcher that runs the real interpreter as its child."""
 
     def add(self, proc: subprocess.Popen) -> None:
+        """Track `proc` as launched by the pipeline."""
         self._procs[proc.pid] = proc
 
     def __init__(self, parents=process_parents, created=process_created) -> None:
+        """Start with no processes; `parents` and `created` read the OS process table."""
         self._procs: dict[int, subprocess.Popen] = {}
         self._parents = parents
         self._created = created
 
     def pids(self) -> tuple[int, ...]:
+        """The PIDs of the running tracked processes and their descendants."""
         alive = {pid: p for pid, p in self._procs.items() if p.poll() is None}
         self._procs = alive
         if not alive:
@@ -201,6 +204,7 @@ class ManagedProcess:
     """A child process with a log file; `stop` terminates it by PID (and nothing else)."""
 
     def __init__(self, command: list[str], log_path: Path, own: OwnProcesses, env=None):
+        """Prepare to run `command`, logging its output to `log_path` and tracking it in `own`."""
         self.command = command
         self.log_path = log_path
         self.own = own
@@ -209,6 +213,7 @@ class ManagedProcess:
         self._log = None
 
     def start(self) -> "ManagedProcess":
+        """Launch the process, appending its output to the log; returns self."""
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log = self.log_path.open("ab")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -225,18 +230,22 @@ class ManagedProcess:
 
     @property
     def pid(self) -> int | None:
+        """The process id, or None before start."""
         return self.proc.pid if self.proc else None
 
     def poll(self) -> int | None:
+        """The exit code, or None while running or not started."""
         return self.proc.poll() if self.proc else None
 
     def wait(self, timeout: float) -> int | None:
+        """Wait up to `timeout` seconds; returns the exit code, or None on timeout."""
         try:
             return self.proc.wait(timeout) if self.proc else None
         except subprocess.TimeoutExpired:
             return None
 
     def stop(self, grace: float = 20.0) -> None:
+        """Terminate the process, killing it if it outlives the `grace` seconds."""
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:
