@@ -533,9 +533,8 @@ class HostedRun:
         return outcome
 
 
-def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
-    """The argument parser of the hosted run."""
-    parser = argparse.ArgumentParser(prog=prog, description=__doc__.strip().splitlines()[0])
+def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    """Where the run lives and what it generates."""
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--data-dir", type=Path, default=Path("data/hosted"))
@@ -554,6 +553,10 @@ def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
     )
     parser.add_argument("--workers", type=int, help="parallel tasks (default: the provider's)")
     parser.add_argument("--judge-workers", type=int, help="parallel judgements")
+
+
+def _add_pacing_options(parser: argparse.ArgumentParser) -> None:
+    """Peak hours, phases, budgets and outage waits."""
     hours = parser.add_mutually_exclusive_group()
     hours.add_argument(
         "--offpeak-only", action="store_true", help="send DeepSeek requests only off-peak"
@@ -581,6 +584,10 @@ def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
         help="times a phase waits 15 minutes for a provider that stopped answering "
         "(default -1: it never gives the phase up)",
     )
+
+
+def _add_pilot_options(parser: argparse.ArgumentParser) -> None:
+    """The pilot options."""
     pilots = parser.add_argument_group("pilots (they write into the full run's data dir)")
     pilots.add_argument("--pilot", type=int, help="pilot number, recorded with every sample")
     pilots.add_argument(
@@ -593,6 +600,14 @@ def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
         metavar="N=REASON",
         help="exclude a pilot's samples (its tasks are generated again); recorded in the data dir",
     )
+
+
+def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
+    """The argument parser of the hosted run."""
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__.strip().splitlines()[0])
+    _add_run_options(parser)
+    _add_pacing_options(parser)
+    _add_pilot_options(parser)
     return parser
 
 

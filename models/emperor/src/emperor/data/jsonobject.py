@@ -11,36 +11,40 @@ class UnterminatedObject(ValueError):
     """The first `{` is never balanced by a `}`."""
 
 
+_DEPTH_CHANGE = {"{": 1, "}": -1}
 _FENCE = re.compile(r"```(?:json)?")
+
+
+def _string_end(text: str, quote: int) -> int:
+    """The index of the quote that closes the string opened at `quote` (len(text) if none).
+
+    A backslash escapes the next character."""
+    i = quote + 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == '"':
+            return i
+        else:
+            i += 1
+    return len(text)
 
 
 def _end_of_object(text: str, start: int) -> int | None:
     """The index of the `}` that closes the object opened at `start`, or None.
 
-    Braces inside strings do not count; a backslash escapes the next character in a string."""
-    depth, in_string, escaped = 0, False, False
-    for i in range(start, len(text)):
+    Braces inside strings do not count."""
+    depth, i = 0, start
+    while i < len(text):
         ch = text[i]
-        if in_string:
-            escaped, in_string = _in_string(ch, escaped)
-        elif ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
+        if ch == '"':
+            i = _string_end(text, i)
+        else:
+            depth += _DEPTH_CHANGE.get(ch, 0)
+            if ch == "}" and depth == 0:
                 return i
+        i += 1
     return None
-
-
-def _in_string(ch: str, escaped: bool) -> tuple[bool, bool]:
-    """(escaped, still in string) after `ch` inside a JSON string."""
-    if escaped:
-        return False, True
-    if ch == "\\":
-        return True, True
-    return False, ch != '"'
 
 
 def first_object(text: str) -> str:

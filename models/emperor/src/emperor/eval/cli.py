@@ -61,12 +61,8 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """The argument parser of the `eval` command."""
-    parser = argparse.ArgumentParser(
-        prog="eval",
-        description="Score a model as the root agent of Imperium sessions.",
-    )
+def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    """What to run: the model, suite, context tier, metrics and dry-run."""
     parser.add_argument("--model", help="model spec as Imperium names it, e.g. llamacpp:emperor")
     parser.add_argument("--suite", choices=sorted(SUITES), default="heldout")
     parser.add_argument(
@@ -86,6 +82,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="score the tasks' reference turns with a scripted fake model; no server needed",
     )
+
+
+def _add_harness_options(parser: argparse.ArgumentParser) -> None:
+    """How to run it: the backend and the harness passthroughs."""
     parser.add_argument(
         "--backend",
         choices=["harness", "replay"],
@@ -111,6 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="the root model is not on this machine (the harness's `--local` is left off)",
     )
+
+
+def _add_endpoint_options(parser: argparse.ArgumentParser) -> None:
+    """The replay endpoint, the task source, the spend ceiling and the output."""
     parser.add_argument(
         "--base-url",
         default=os.environ.get("EMPEROR_EVAL_BASE_URL", DEFAULT_BASE_URL),
@@ -134,6 +138,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--suite e2e refuses to run while it is 0",
     )
     parser.add_argument("--output", type=Path, help="write the report here instead of stdout")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `eval` command."""
+    parser = argparse.ArgumentParser(
+        prog="eval",
+        description="Score a model as the root agent of Imperium sessions.",
+    )
+    _add_run_options(parser)
+    _add_harness_options(parser)
+    _add_endpoint_options(parser)
     return parser
 
 
