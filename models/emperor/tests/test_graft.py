@@ -458,7 +458,11 @@ def test_run_resumes_skips_heldout_papers_and_survives_teacher_errors():
     assert list(generators.run("ask-dpo", rows, chat, "deepseek-v4-pro", done=every)) == []
     held = list(
         generators.run(
-            "research", [research_paper()], chat, "deepseek-v4-pro", heldout_papers={"p1"}
+            "research",
+            [research_paper()],
+            chat,
+            "deepseek-v4-pro",
+            holdout=generators.Holdout(papers={"p1"}),
         )
     )
     assert held == [(None, "p1: paper p1 is held out for the eval split")]
@@ -470,7 +474,13 @@ def test_run_resumes_skips_heldout_papers_and_survives_teacher_errors():
             return "do x" in text
 
     out = list(
-        generators.run("ask-dpo", rows[:1], chat, "deepseek-v4-pro", heldout_tasks=Heldout())
+        generators.run(
+            "ask-dpo",
+            rows[:1],
+            chat,
+            "deepseek-v4-pro",
+            holdout=generators.Holdout(tasks=Heldout()),
+        )
     )
     assert out == [(None, "t1: overlaps a held-out eval task")]
 

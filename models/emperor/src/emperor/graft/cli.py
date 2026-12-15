@@ -24,7 +24,7 @@ from pathlib import Path
 from emperor.data.prompts import HeldoutIndex
 from emperor.graft import fetch
 from emperor.graft.convert import BLOCKED, convert
-from emperor.graft.generators import KINDS, PAPER_KINDS, load_heldout_papers
+from emperor.graft.generators import KINDS, PAPER_KINDS, Holdout, load_heldout_papers
 from emperor.graft.generators import run as run_generator
 from emperor.graft.mix import mix, read_jsonl
 from emperor.graft.sources import BUCKETS, SOURCES, Source
@@ -138,8 +138,7 @@ def generate(args) -> int:
             lambda m: client.chat(m, max_tokens=16384),
             role.model,
             done,
-            heldout_papers=heldout,
-            heldout_tasks=HeldoutIndex.bundled(),
+            holdout=Holdout(papers=heldout, tasks=HeldoutIndex.bundled()),
         ):
             if record is None:
                 failed += 1
