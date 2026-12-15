@@ -92,6 +92,7 @@ TEACHER_VRAM_MARGIN_MIB = 512
 @dataclass
 class Settings:
     """The settings of one pipeline run: paths, phase selection and limits."""
+
     root: Path
     run_dir: Path
     data_dir: Path
@@ -264,6 +265,7 @@ def run_gated(
 
 class Pipeline:
     """The local pipeline: phases run in order, resumably, yielding the GPU to the user."""
+
     def __init__(self, settings: Settings, gate: IdleGate, own: OwnProcesses):
         """Run `settings`, gated by `gate`; launched processes are tracked in `own`."""
         self.s = settings
@@ -784,6 +786,7 @@ class Pipeline:
 
 def install_signal_handlers(pipeline: Pipeline) -> None:
     """Make the stop signals (SIGINT, SIGTERM, SIGBREAK) ask `pipeline` to stop after this step."""
+
     def handler(signum, frame):
         pipeline.interrupted = True
         log.warning("signal %s: stopping after the current step", signum)

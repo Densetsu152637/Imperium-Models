@@ -79,6 +79,7 @@ class Rates:
 @dataclass
 class Provider:
     """A hosted API provider: endpoint, key lookup, budget, rates, peak pricing, request shape."""
+
     name: str
     base_url: str
     key_user: str
@@ -141,6 +142,7 @@ class Provider:
 @dataclass
 class Role:
     """A named job (teacher, simulator, judge) mapped to a provider's model and its options."""
+
     name: str
     provider: str
     model: str
@@ -157,6 +159,7 @@ class Role:
 @dataclass
 class HostedConfig:
     """The hosted setup: its providers and the roles that use them."""
+
     providers: dict[str, Provider]
     roles: dict[str, Role]
     source: Path | None = None

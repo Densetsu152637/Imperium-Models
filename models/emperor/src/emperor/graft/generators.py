@@ -480,6 +480,7 @@ def solve_records(record: dict, answer: dict, model: str) -> list[dict]:
 @dataclass(frozen=True)
 class Kind:
     """How to ask a teacher for one kind of graft and how to turn its answer into records."""
+
     messages: Callable[..., list[dict]]
     records: Callable[..., list[dict]]
 

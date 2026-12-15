@@ -22,6 +22,7 @@ TIERS = ["basic", "standard", "strong", "frontier"]
 @dataclass
 class TaskScore:
     """One task's score for a metric, with the details behind it."""
+
     score: float
     details: dict = field(default_factory=dict)
 
@@ -29,6 +30,7 @@ class TaskScore:
 @dataclass
 class Metric:
     """A goal-numbered metric: how to score a task, how to aggregate, and what it measures."""
+
     goal: str
     scorer: Callable[[Task, Transcript], TaskScore | None]
     aggregate: Callable[[list[tuple[Task, TaskScore]], str], dict]
