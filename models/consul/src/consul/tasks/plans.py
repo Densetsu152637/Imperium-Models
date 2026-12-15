@@ -129,6 +129,7 @@ IMPROVEMENT_PLAN = {
 
 
 def plan_task(rng: random.Random, seed: int, clean: bool) -> CritiqueTask:
+    """A plan task: steps and acceptance checks with seeded defects (none if `clean`)."""
     name = pick(rng, sorted(PLAN_FAMILIES))
     family = PLAN_FAMILIES[name]
     # An embedded store is no candidate for thousands of writes a second across nodes: in pilot 14

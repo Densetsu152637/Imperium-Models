@@ -17,6 +17,7 @@ from consul import data
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `data` command."""
     parser = argparse.ArgumentParser(prog="data", description=__doc__.strip().splitlines()[0])
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     sub = parser.add_subparsers(dest="command", required=True)
@@ -49,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `data` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     d = args.data_dir
     if args.command == "tasks":

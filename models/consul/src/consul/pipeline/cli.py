@@ -26,6 +26,7 @@ log = logging.getLogger("consul")
 
 
 class ConsulPipeline(Pipeline):
+    """The local pipeline for Consul: critique tasks, a thinking judge and Consul's own eval."""
     def __init__(
         self,
         settings,
@@ -36,6 +37,7 @@ class ConsulPipeline(Pipeline):
         generate_effort: str = data.GENERATE_EFFORT,
         judge_thinking: bool = data.JUDGE_THINKING,
     ):
+        """Set up the pipeline with Consul's held-out and judging options."""
         super().__init__(settings, gate, own)
         self.eval_tasks = eval_tasks
         self.eval_seed = eval_seed
@@ -43,6 +45,7 @@ class ConsulPipeline(Pipeline):
         self.judge_thinking = judge_thinking
 
     def thinks(self) -> bool:
+        """Whether the judge thinks: enabled by both the option and the settings."""
         return self.judge_thinking and self.s.judge_thinking
 
     def phase_prompts(self) -> dict:
@@ -117,11 +120,13 @@ class ConsulPipeline(Pipeline):
         return sum(1 for r in iter_records(directory / source) if r["id"] not in finished)
 
     def phase_filter(self) -> dict:
+        """Keep the passed critiques and write the data report."""
         result = data.filter_kept(self.s.data_dir)
         report = data.write_report(self.s.data_dir)
         return {"status": "done", **result, "pass_rate": report["pass_rate"]}
 
     def eval_command(self, report: Path) -> list[str]:
+        """The process that scores the served model with Consul's eval."""
         return [
             sys.executable, "-m", "consul.eval.cli",
             "--model", f"llamacpp:{self.sft.release.eval_alias}",
@@ -156,6 +161,7 @@ def split_extra(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `pipeline` command; returns the process exit code."""
     argv = list(sys.argv[1:] if argv is None else argv)
     known, rest = split_extra(argv)
     parser = base.build_parser("pipeline", __doc__.strip().splitlines()[0])

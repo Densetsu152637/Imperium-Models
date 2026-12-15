@@ -16,7 +16,9 @@ DEFAULT_THRESHOLD = 0.6
 
 
 class OverlapIndex:
+    """An index of tasks by their distinctive 3-grams, to find a task that resembles another."""
     def __init__(self, tasks: Iterable[CritiqueTask] = ()):
+        """Index `tasks`."""
         self.ids: list[str] = []
         self.sizes: list[int] = []
         self.postings: dict[tuple[str, ...], list[int]] = defaultdict(list)
@@ -25,6 +27,7 @@ class OverlapIndex:
             self.add(task)
 
     def add(self, task: CritiqueTask) -> None:
+        """Add `task` to the index."""
         index = len(self.ids)
         grams = shingles(task.artifact)
         self.ids.append(task.id)
@@ -59,6 +62,7 @@ class OverlapIndex:
 def overlap_report(
     train: Iterable[CritiqueTask], heldout: Iterable[CritiqueTask], threshold: float
 ) -> dict:
+    """Compare held-out with training tasks; reports the closest pair and any duplicates."""
     index = OverlapIndex(train)
     worst, worst_pair, duplicates = 0.0, None, []
     count = 0

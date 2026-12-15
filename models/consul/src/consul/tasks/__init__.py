@@ -71,4 +71,5 @@ def generate_tasks(
 
 
 def dumps(task: CritiqueTask) -> str:
+    """The task as one compact JSON line."""
     return json.dumps(task.to_dict(), ensure_ascii=False, separators=(",", ":"))

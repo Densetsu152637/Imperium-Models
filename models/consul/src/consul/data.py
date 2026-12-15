@@ -67,6 +67,7 @@ def served_model(client) -> str | None:
 
 
 def load_tasks(path: Path) -> list[CritiqueTask]:
+    """The tasks in a JSONL file, or none if it does not exist."""
     return [CritiqueTask.from_dict(r) for r in read_jsonl(path)] if path.exists() else []
 
 
@@ -311,6 +312,7 @@ def run_generation(
 
 
 def parse_judge(text: str) -> dict:
+    """Parse the judge's answer into scores, a verdict and a reason; raises CritiqueParseError."""
     data = extract_json_object(text)
     scores = data.get("scores")
     if not isinstance(scores, dict):
@@ -431,6 +433,7 @@ def run_judging(
 
 
 def filter_kept(data_dir: Path) -> dict:
+    """Write the final training set: judged-kept, deduplicated traces; returns the counts."""
     out = data_dir / "final"
     out.mkdir(parents=True, exist_ok=True)
     target = out / "final.jsonl"
@@ -459,6 +462,7 @@ def filter_kept(data_dir: Path) -> dict:
 
 
 def build_report(data_dir: Path) -> dict:
+    """The data report: counts of generated, rejected, judged and kept samples, by class."""
     traces = list(current(data_dir / "traces").values())
     rejects = list(current(data_dir / "rejects").values())
     judged = list(current(data_dir / "judged").values())
@@ -490,6 +494,7 @@ def build_report(data_dir: Path) -> dict:
 
 
 def write_report(data_dir: Path) -> dict:
+    """Write report.json for the data directory and return the report."""
     report = build_report(data_dir)
     (data_dir / "report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"

@@ -172,6 +172,7 @@ def citation_errors(critique: dict, allowed_urls: set[str]) -> list[str]:
 
 
 def urls_in(text: str) -> set[str]:
+    """The URLs in `text`, without trailing punctuation."""
     return {u.rstrip(".,;") for u in _URL.findall(text)}
 
 

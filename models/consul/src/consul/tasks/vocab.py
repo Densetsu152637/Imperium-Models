@@ -23,6 +23,7 @@ UNITS = ["rows", "events", "messages", "documents"]
 
 
 def pick(rng: random.Random, items):
+    """A random item of `items`."""
     return items[rng.randrange(len(items))]
 
 
@@ -34,6 +35,7 @@ def part(rng: random.Random, items: list) -> list:
 
 
 def make_source(rng: random.Random, topic: str, body: str) -> Source:
+    """A source document for `topic` from a seeded vendor name."""
     vendor = pick(rng, part(rng, VENDORS))
     slug = topic.lower().replace(" ", "-")
     return Source(
@@ -44,6 +46,7 @@ def make_source(rng: random.Random, topic: str, body: str) -> Source:
 
 
 def filler_sources(rng: random.Random, count: int) -> list[Source]:
+    """`count` background-fact sources that are distractors, not obligations."""
     topics = [
         ("backups", "Backups run nightly and are kept for {n} days; restores are tested monthly."),
         # Background facts, not obligations: as rules ("deploys only before 11:00", "N approving
@@ -63,4 +66,5 @@ def filler_sources(rng: random.Random, count: int) -> list[Source]:
 
 
 def task_id(kind: str, artifact: str) -> str:
+    """A stable task id from the artifact's content."""
     return f"ct-{kind}-{hashlib.sha1(artifact.encode()).hexdigest()[:10]}"

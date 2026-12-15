@@ -19,6 +19,7 @@ def _numbers(text: str) -> list[int]:
 
 
 def anchor_hit(location: str, where: str) -> bool:
+    """Whether a finding's location names the defect's location (any `|` alternative)."""
     loc = location.lower()
     loc_numbers = _numbers(loc)
     for alt in where.split("|"):
@@ -43,16 +44,19 @@ def anchor_hit(location: str, where: str) -> bool:
 
 
 def keyword_hit(finding: dict, defect: Defect) -> bool:
+    """Whether the finding's impact or fix mentions one of the defect's keywords."""
     text = f"{finding.get('impact', '')} {finding.get('fix_or_check', '')}".lower()
     return any(k.lower() in text for k in defect.keywords)
 
 
 def matches(finding: dict, defect: Defect) -> bool:
+    """Whether the finding points at the defect: right place and right subject."""
     return anchor_hit(finding.get("location", ""), defect.where) and keyword_hit(finding, defect)
 
 
 @dataclass
 class CritiqueScore:
+    """The score of one critique: format, defects found, false findings and clean-task flags."""
     parsed: bool = False
     format_ok: bool = False
     format_errors: list[str] = field(default_factory=list)
@@ -66,13 +70,16 @@ class CritiqueScore:
 
     @property
     def recall(self) -> float | None:
+        """The share of seeded defects found, or None when none were seeded."""
         return len(self.found) / self.defects if self.defects else None
 
     @property
     def false_rate(self) -> float | None:
+        """The share of blocking findings that were false, or None when there were none."""
         return len(self.false_findings) / self.blocking_findings if self.blocking_findings else None
 
     def to_dict(self) -> dict:
+        """The score as a JSON-ready dict."""
         return {
             "parsed": self.parsed,
             "format_ok": self.format_ok,

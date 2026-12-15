@@ -35,6 +35,7 @@ REPORT_JOBS = [
 
 
 def report_task(rng: random.Random, seed: int, clean: bool) -> CritiqueTask:
+    """An agent-report task: claims checked against its sources, with defects unless `clean`."""
     template, family = pick(rng, REPORT_JOBS)
     fill = {"system": pick(rng, part(rng, SYSTEMS)), "a": pick(rng, part(rng, STORES))}
     job = template.format(**fill)

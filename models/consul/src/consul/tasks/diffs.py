@@ -191,6 +191,7 @@ def _rename(rng: random.Random, spec: dict) -> None:
 
 
 def diff_task(rng: random.Random, seed: int, clean: bool) -> CritiqueTask:
+    """A diff task: a small code change with a seeded bug (none if `clean`)."""
     templates = [t for t in DIFF_TEMPLATES if (t[1] is _t_await) == getattr(rng, "held", False)]
     templates = templates or DIFF_TEMPLATES
     family, builder = pick(rng, templates)
