@@ -37,6 +37,7 @@ class TaskError(ValueError):
 
 @dataclass
 class Task:
+    """One evaluation task: its prompt, tools, scripted replies and scoring expectations."""
     id: str
     suite: str
     prompt: str = ""
@@ -58,6 +59,7 @@ class Task:
 
 
 def task_from_dict(data: dict, suite: str) -> Task:
+    """Build a Task from its JSON form; raises TaskError for a malformed or unknown key."""
     if not isinstance(data, dict) or not isinstance(data.get("id"), str):
         raise TaskError("every task needs a string id")
     where = f"task {data['id']!r}"
@@ -117,6 +119,7 @@ def load_tasks(path: Path | str, suite: str) -> list[Task]:
 
 
 def load_suite(suite: str) -> list[Task]:
+    """The bundled tasks of `suite`."""
     with resources.as_file(BUNDLED / suite) as path:
         return load_tasks(path, suite)
 

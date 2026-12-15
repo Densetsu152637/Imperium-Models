@@ -32,6 +32,7 @@ class ExportError(RuntimeError):
 
 
 def find_converter(llama_cpp: Path | str | None = None) -> Path | None:
+    """The llama.cpp `convert_hf_to_gguf.py` under `llama_cpp` or $EMPEROR_LLAMA_CPP, or None."""
     root = llama_cpp or os.environ.get("EMPEROR_LLAMA_CPP")
     if not root:
         return None
@@ -66,6 +67,7 @@ def ensure_llama_cpp(
 
 
 def gguf_dir_for(root: Path, name: str, configured: str = "") -> Path:
+    """The GGUF output directory: `configured`, else `weights/<name>-gguf`; relative to `root`."""
     path = Path(configured) if configured else Path("weights") / f"{name}-gguf"
     return path if path.is_absolute() else root / path
 
@@ -146,10 +148,12 @@ def quantize(
 
 @dataclass
 class ExportResult:
+    """The GGUF files an export wrote and the directory they are in."""
     directory: Path
     files: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
+        """The result as a JSON-ready dict."""
         return {"gguf_dir": str(self.directory), "files": self.files}
 
 

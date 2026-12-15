@@ -39,6 +39,7 @@ DETACHED = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | NEW_PROCES
 
 
 def build_parser(prog: str = "pipeline", description: str | None = None) -> argparse.ArgumentParser:
+    """The argument parser shared by the pipeline commands."""
     parser = argparse.ArgumentParser(
         prog=prog, description=description or __doc__.strip().splitlines()[0]
     )
@@ -136,6 +137,7 @@ def build_parser(prog: str = "pipeline", description: str | None = None) -> argp
 
 
 def settings_from(args, run_dir: Path) -> Settings:
+    """The pipeline Settings built from parsed arguments and the run directory."""
     root = args.root.resolve()
     return Settings(
         root=root,

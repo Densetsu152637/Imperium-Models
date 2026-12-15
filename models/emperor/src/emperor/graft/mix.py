@@ -18,6 +18,7 @@ ANCHOR = "hosted"
 
 
 def read_jsonl(paths: Sequence[Path]) -> list[dict]:
+    """All rows of the JSONL files that exist, in order; missing files are skipped."""
     rows = []
     for path in paths:
         if not Path(path).is_file():
@@ -85,6 +86,7 @@ MODELS = ("emperor", "consul")
 
 
 def user_text(row: dict) -> str:
+    """The text of a row's user messages joined by newlines."""
     return "\n".join(
         m.get("content") or ""
         for m in row.get("messages") or []

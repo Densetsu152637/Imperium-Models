@@ -21,6 +21,7 @@ IGNORE = -100
 
 
 def load_records(path: Path | str) -> list[dict]:
+    """Every record of a JSONL file, skipping blank lines."""
     records = []
     with Path(path).open(encoding="utf-8") as handle:
         for line in handle:
@@ -162,6 +163,7 @@ def last_query_index(messages: list[dict]) -> int:
 
 
 def has_reasoning(message: dict) -> bool:
+    """Whether an assistant message carries non-blank reasoning."""
     reasoning = message.get("reasoning_content")
     return isinstance(reasoning, str) and bool(reasoning.strip())
 

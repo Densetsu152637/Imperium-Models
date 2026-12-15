@@ -15,6 +15,7 @@ DEFAULT_ALLOC_CONF = "max_split_size_mb:128,garbage_collection_threshold:0.7"
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `train` command."""
     parser = argparse.ArgumentParser(prog="train", description="Emperor bf16 LoRA fine-tuning.")
     sub = parser.add_subparsers(dest="command", required=True)
     for name, text in (
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `train` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:

@@ -174,6 +174,7 @@ def _resolve(path: str, root: Path) -> Path:
 
 
 def last_checkpoint(output_dir: Path) -> Path | None:
+    """The newest `checkpoint-N` directory in `output_dir`, or None."""
     candidates = [p for p in output_dir.glob("checkpoint-*") if p.name.split("-")[-1].isdigit()]
     return max(candidates, key=lambda p: int(p.name.split("-")[-1]), default=None)
 
@@ -190,6 +191,7 @@ def base_thinks(tokenizer, template_kwargs: dict | None = None) -> bool:
 
 
 def prepare_datasets(config: SftConfig, tokenizer, root: Path):
+    """Encode the train and validation splits of the configured data for training."""
     paths = [_resolve(p, root) for p in (config.data.path, *config.data.extra_paths)]
     records = load_combined(paths)
     train, val = split_records(records, config.data.val_fraction, config.data.split_seed)

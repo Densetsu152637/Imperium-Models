@@ -24,23 +24,28 @@ def table_rows(text: str) -> int:
 
 
 def count_emojis(text: str) -> int:
+    """The number of emoji in `text`."""
     return len(_EMOJI.findall(text))
 
 
 @dataclass
 class Check:
+    """The outcome of validating a sample: the reasons it failed, empty when it passed."""
     reasons: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
+        """Whether no reason was recorded."""
         return not self.reasons
 
     def add(self, reason: str) -> None:
+        """Record `reason` once."""
         if reason not in self.reasons:
             self.reasons.append(reason)
 
 
 def secret_hits(text: str) -> list[str]:
+    """The kinds of secret patterns found in `text`."""
     return [kind for kind, pattern in LEAK_PATTERNS.items() if pattern.search(text)]
 
 

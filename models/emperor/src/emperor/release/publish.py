@@ -19,11 +19,13 @@ class PublishRefused(RuntimeError):
 
 @dataclass
 class Upload:
+    """One folder to upload to one Hugging Face repo."""
     repo_id: str
     folder: Path
 
 
 def check_ready(uploads: list[Upload]) -> None:
+    """Refuse to publish when there is nothing to upload or an upload target is invalid."""
     if not uploads:
         raise PublishRefused("nothing to publish: pass --repo-id and/or --gguf-repo-id")
     for upload in uploads:

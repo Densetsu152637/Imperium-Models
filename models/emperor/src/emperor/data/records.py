@@ -32,6 +32,7 @@ def exclusions(directory: Path) -> dict[str, str]:
 
 
 def exclude_pilot(directory: Path, pilot: int | str, reason: str) -> dict[str, str]:
+    """Record `pilot` as excluded for `reason`; returns all exclusions of the directory."""
     path = Path(directory) / EXCLUSIONS_FILE
     data = exclusions(directory) if path.exists() else {}
     data[str(pilot)] = reason
@@ -41,11 +42,13 @@ def exclude_pilot(directory: Path, pilot: int | str, reason: str) -> dict[str, s
 
 
 def pilot_of(record: dict) -> str | None:
+    """The pilot a record belongs to, as a string, or None."""
     pilot = record.get("meta", {}).get("pilot", record.get("pilot"))
     return None if pilot is None else str(pilot)
 
 
 def usable(record: dict, excluded: dict[str, str]) -> bool:
+    """Whether the record's pilot is not excluded."""
     return pilot_of(record) not in excluded
 
 
@@ -66,4 +69,5 @@ def fingerprint(value) -> str:
 
 
 def ids(records: Iterable[dict]) -> set[str]:
+    """The set of the records' ids."""
     return {r["id"] for r in records}
