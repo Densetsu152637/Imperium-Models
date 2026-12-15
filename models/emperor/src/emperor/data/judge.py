@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from emperor.data.generate import Chat
+from emperor.data.jsonobject import NoObject, UnterminatedObject, first_object
 from emperor.data.parallel import NO_CONTROL, RunControl, Streak, run_items
 from emperor.data.records import current, fingerprint
 from emperor.data.schema import MAX_TABLE_ROWS, count_emojis, table_rows
@@ -64,29 +65,12 @@ class JudgeResult:
 
 
 def _extract_object(text: str) -> str:
-    text = re.sub(r"```(?:json)?", "", text)
-    start = text.find("{")
-    if start < 0:
-        raise JudgeParseError("no JSON object in the judge's answer")
-    depth, in_string, escaped = 0, False, False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : i + 1]
-    raise JudgeParseError("unterminated JSON object in the judge's answer")
+    try:
+        return first_object(text)
+    except NoObject as error:
+        raise JudgeParseError("no JSON object in the judge's answer") from error
+    except UnterminatedObject as error:
+        raise JudgeParseError("unterminated JSON object in the judge's answer") from error
 
 
 def parse_judge_output(text: str) -> JudgeResult:
