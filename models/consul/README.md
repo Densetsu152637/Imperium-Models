@@ -25,7 +25,7 @@ as the `<think>` block), and the eval removes the thinking before it scores the 
 | Path | Holds |
 | ---- | ----- |
 | `src/consul/schema.py`, `prompts.py` | The critique result schema and Consul's system prompt |
-| `src/consul/tasks.py` | Seeded-defect plans, diffs and reports with recorded ground truth |
+| `src/consul/tasks/` | Seeded-defect plans, diffs and reports with recorded ground truth (one module per kind) |
 | `src/consul/data.py`, `data_cli.py` | Teacher critiques, schema, citation, ground-truth and judge checks, final set |
 | `src/consul/score.py`, `overlap.py` | Scoring a critique against ground truth; held-out vs training overlap |
 | `src/consul/eval/` | The held-out harness: C1 (recall, false findings), C3 (format), C2 (citations) |
