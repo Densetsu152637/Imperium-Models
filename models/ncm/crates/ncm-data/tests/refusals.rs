@@ -14,7 +14,7 @@ const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 #[test]
 fn refusing_records_are_dropped_counted_and_layered_per_source() {
     let dir = tempfile::tempdir().unwrap();
-    let mix = Mix::parse(&common::mix_text(0.5, 0.5)).unwrap();
+    let mix = Mix::parse(&common::mix_text(0.75, 0.25)).unwrap();
     let docs = common::corpus(50);
     let a_rows: Vec<_> = docs.iter().map(|d| json!({ "text": d })).collect();
     let a_path = dir.path().join("raw/a/part.jsonl");
