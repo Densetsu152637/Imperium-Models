@@ -185,18 +185,47 @@ def made_progress(result: dict) -> bool:
     return any(int(result.get(key) or 0) > 0 for key in PROGRESS_KEYS)
 
 
+@dataclass(frozen=True)
+class ServerSpec:
+    """A llama-server to run for a phase: its model, port, context and launch options."""
+
+    gguf: Path
+    port: int
+    context: int
+    parallel: int | None = None
+    extra_args: list[str] | None = None
+    vram_margin_mib: int = 1536
+
+
+@dataclass(frozen=True)
+class GatedResource:
+    """A resource that exists only while the machine is idle: how to start and stop it."""
+
+    start: Callable[[], object]
+    stop: Callable[[object], None]
+
+
+@dataclass(frozen=True)
+class Pacing:
+    """How a gated phase waits, watches and gives up."""
+
+    poll_seconds: float = 30.0
+    sleep: Callable[[float], None] = time.sleep
+    max_failures: int = 3
+    watch_interval: float = 10.0
+    monitor_seconds: float | None = None
+
+
+DEFAULT_PACING = Pacing()
+
+
 def run_gated(
     *,
     gate: IdleGate,
     quit_flag: Callable[[], bool],
-    start: Callable[[], object],
-    stop: Callable[[object], None],
+    resource: GatedResource,
     work: Callable[[object, Callable[[], bool]], dict],
-    poll_seconds: float = 30.0,
-    sleep: Callable[[float], None] = time.sleep,
-    max_failures: int = 3,
-    watch_interval: float = 10.0,
-    monitor_seconds: float | None = None,
+    pacing: Pacing = DEFAULT_PACING,
     name: str = "phase",
 ) -> dict:
     """Run `work` on a resource that exists only while the machine is idle.
@@ -206,6 +235,9 @@ def run_gated(
     turns true, the worker returns `stopped: True`, the resource is stopped and the loop waits
     for idle again. Repeated failures with the gate still open end the phase as failed.
     """
+    start, stop = resource.start, resource.stop
+    poll_seconds, sleep, max_failures = pacing.poll_seconds, pacing.sleep, pacing.max_failures
+    watch_interval, monitor_seconds = pacing.watch_interval, pacing.monitor_seconds
     pauses, failures, result = 0, 0, {}
     while True:
         if not wait_until_idle(
@@ -324,17 +356,13 @@ class Pipeline:
         log.info("phase %s: %s", name, result.get("status"))
         return result
 
-    def _server_phase(
-        self,
-        name: str,
-        gguf: Path,
-        port: int,
-        context: int,
-        work,
-        parallel: int | None = None,
-        extra_args: list[str] | None = None,
-        vram_margin_mib: int = 1536,
-    ) -> dict:
+    def _server_phase(self, name: str, server: ServerSpec, work) -> dict:
+        gguf, port, context = server.gguf, server.port, server.context
+        parallel, extra_args, vram_margin_mib = (
+            server.parallel,
+            server.extra_args,
+            server.vram_margin_mib,
+        )
         binary = find_llama_server(self.s.llama_server)
         if binary is None:
             return {"status": "failed", "error": "llama-server not found; set EMPEROR_LLAMA_SERVER"}
@@ -358,11 +386,9 @@ class Pipeline:
         return run_gated(
             gate=self.gate,
             quit_flag=self.quit_requested,
-            start=start,
-            stop=lambda server: server.stop(),
+            resource=GatedResource(start, lambda server: server.stop()),
             work=work,
-            poll_seconds=self.s.poll_seconds,
-            monitor_seconds=5.0,
+            pacing=Pacing(poll_seconds=self.s.poll_seconds, monitor_seconds=5.0),
             name=name,
         )
 
@@ -398,22 +424,22 @@ class Pipeline:
 
     def _teacher_phase(self, name: str, work) -> dict:
         """The teacher's server: one slot per role (generation runs one request at a time)."""
-        return self._server_phase(
-            name,
+        server = ServerSpec(
             self.s.teacher_gguf,
             self.s.teacher_port,
             self.s.teacher_context,
-            work,
             parallel=max(self.s.parallel, ENVIRONMENT_SLOT + 1),
             extra_args=TEACHER_SERVER_ARGS,
             vram_margin_mib=TEACHER_VRAM_MARGIN_MIB,
         )
+        return self._server_phase(name, server, work)
 
     def _judge_phase(self, name: str, work) -> dict:
         """The judge's own server, a different model; it never runs beside the teacher."""
-        return self._server_phase(
-            name, self.s.judge_gguf, self.s.teacher_port, self.s.judge_context, work, parallel=1
+        server = ServerSpec(
+            self.s.judge_gguf, self.s.teacher_port, self.s.judge_context, parallel=1
         )
+        return self._server_phase(name, server, work)
 
     def _generate_work(self, directory: Path, attempt: int = 0):
         def work(server, should_stop):
@@ -679,9 +705,8 @@ class Pipeline:
                     return {"stopped": True}
             return {"stopped": False, "exit_code": run.poll()}
 
-        result = self._server_phase(
-            "eval", gguf, self.s.eval_port, context, work, extra_args=self.eval_server_args()
-        )
+        server = ServerSpec(gguf, self.s.eval_port, context, extra_args=self.eval_server_args())
+        result = self._server_phase("eval", server, work)
         if result["status"] == "done" and report.exists():
             data = json.loads(report.read_text(encoding="utf-8"))
             result["metrics"] = {
