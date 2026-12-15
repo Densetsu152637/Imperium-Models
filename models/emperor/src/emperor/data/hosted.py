@@ -78,6 +78,7 @@ class Rates:
 
 @dataclass
 class Provider:
+    """A hosted API provider: endpoint, key lookup, budget, rates, peak pricing, request shape."""
     name: str
     base_url: str
     key_user: str
@@ -100,6 +101,7 @@ class Provider:
     max_retries: int = 8
 
     def is_peak(self, when: datetime) -> bool:
+        """Whether `when` falls in a peak-pricing window."""
         if not self.peak_hours_utc:
             return False
         when = when.astimezone(UTC)
@@ -108,6 +110,7 @@ class Provider:
         return any(start <= when.hour < end for start, end in self.peak_hours_utc)
 
     def price_factor(self, when: datetime) -> float:
+        """The price multiplier at `when`: 1.0 at peak, the off-peak factor otherwise."""
         return 1.0 if self.is_peak(when) else self.offpeak_factor
 
     def next_offpeak(self, when: datetime) -> datetime:
@@ -137,6 +140,7 @@ class Provider:
 
 @dataclass
 class Role:
+    """A named job (teacher, simulator, judge) mapped to a provider's model and its options."""
     name: str
     provider: str
     model: str
@@ -152,17 +156,20 @@ class Role:
 
 @dataclass
 class HostedConfig:
+    """The hosted setup: its providers and the roles that use them."""
     providers: dict[str, Provider]
     roles: dict[str, Role]
     source: Path | None = None
     env_file: Path | None = None  # KEY=VALUE lines, checked after the process environment
 
     def role(self, name: str) -> tuple[Role, Provider]:
+        """The role `name` and the provider it runs on."""
         role = self.roles[name]
         return role, self.providers[role.provider]
 
 
 def load_config(path: Path = DEFAULT_CONFIG) -> HostedConfig:
+    """Load the hosted providers and roles from the TOML file at `path`."""
     data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
     providers = {}
     for name, raw in data.get("providers", {}).items():
@@ -215,6 +222,7 @@ def usage_tokens(usage: dict) -> dict:
 
 
 def request_cost(provider: Provider, model: str, tokens: dict, when: datetime) -> float:
+    """The USD cost of one request: its tokens at the model's rates, by the time's price factor."""
     rates = provider.rates[model]
     write_rate = rates.cache_write if rates.cache_write is not None else rates.input_miss
     usd = (
@@ -231,6 +239,7 @@ class Ledger:
     per provider. Totals are rebuilt from the file on start, so budgets hold across resumes."""
 
     def __init__(self, path: Path | None, budgets: dict[str, float] | None = None):
+        """Keep the ledger in `path` (JSONL, or none) with per-provider `budgets`."""
         self.path = Path(path) if path else None
         self.budgets = dict(budgets or {})
         self._lock = threading.Lock()
@@ -254,10 +263,12 @@ class Ledger:
             total[key] += row["tokens"].get(key, 0)
 
     def spent(self, provider: str) -> float:
+        """The USD spent so far on `provider`."""
         with self._lock:
             return self.totals.get(provider, {}).get("usd", 0.0)
 
     def check(self, provider: str) -> None:
+        """Raise BudgetExceeded when `provider`'s spend has reached its budget."""
         budget = self.budgets.get(provider)
         if budget is not None and self.spent(provider) >= budget:
             raise BudgetExceeded(
@@ -266,6 +277,7 @@ class Ledger:
             )
 
     def record(self, provider: str, role: str, model: str, tokens: dict, usd: float) -> None:
+        """Append one request's usage and cost to the ledger and add it to the totals."""
         row = {
             "t": datetime.now(UTC).isoformat(timespec="seconds"),
             "provider": provider,
@@ -282,6 +294,7 @@ class Ledger:
                     handle.write(json.dumps(row) + "\n")
 
     def summary(self) -> dict:
+        """The per-provider totals with their budgets, as a JSON-ready dict."""
         with self._lock:
             return {
                 name: {**total, "usd": round(total["usd"], 4), "budget_usd": self.budgets.get(name)}
@@ -361,6 +374,7 @@ class HostedClient:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         should_stop: Callable[[], bool] = lambda: False,
     ):
+        """Set up a client for `role` on `provider`; `key`, `http` and `sleep` can be injected."""
         if urlparse(provider.base_url).scheme != "https":
             raise TeacherSetupError(f"{provider.name}: the API must be reached over https")
         self.role = role
@@ -387,9 +401,11 @@ class HostedClient:
         self._http = http
 
     def __repr__(self) -> str:  # never show the headers
+        """A representation that never shows the request headers."""
         return f"HostedClient({self.provider.name}, {self.model})"
 
     def close(self) -> None:
+        """Close the HTTP client."""
         self._http.close()
 
     def body(
@@ -401,6 +417,7 @@ class HostedClient:
         max_tokens: int,
         tool_choice: str | None,
     ) -> dict:
+        """The request body for a chat call, shaped for the role and provider."""
         role, provider = self.role, self.provider
         body: dict = {
             "model": role.model,
@@ -449,6 +466,7 @@ class HostedClient:
         max_tokens: int = 4096,
         tool_choice: str | None = None,
     ) -> dict:
+        """One chat completion; returns the response message with its reasoning and tool calls."""
         body = self.body(
             messages,
             tools=tools,
@@ -528,6 +546,7 @@ class HostedClient:
         return getattr(self._local, "model", None)
 
     def current_model(self) -> str:
+        """The model to call now: the primary, or a fallback while the primary is cooling down."""
         chain = [self.role.model, *self.role.fallback_models]
         if self._fallback_index and self._monotonic() >= self._fallback_until:
             self._fallback_index = 0  # the cool-down is over: try the primary again

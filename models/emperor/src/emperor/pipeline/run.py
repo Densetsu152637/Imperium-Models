@@ -91,6 +91,7 @@ TEACHER_VRAM_MARGIN_MIB = 512
 
 @dataclass
 class Settings:
+    """The settings of one pipeline run: paths, phase selection and limits."""
     root: Path
     run_dir: Path
     data_dir: Path
@@ -141,6 +142,7 @@ class GateWatcher:
         interval: float = 10.0,
         clock: Callable[[], float] = time.monotonic,
     ):
+        """Watch `gate`, polling it at most every `interval` seconds, and `quit_flag` for a stop."""
         self.gate = gate
         self.quit_flag = quit_flag
         self.interval = interval
@@ -150,6 +152,7 @@ class GateWatcher:
         self._stop = False
 
     def __call__(self) -> bool:
+        """Whether workers should stop: a stop was requested or the user is back at the machine."""
         if self.quit_flag():
             self.reason = "stop requested"
             return True
@@ -260,7 +263,9 @@ def run_gated(
 
 
 class Pipeline:
+    """The local pipeline: phases run in order, resumably, yielding the GPU to the user."""
     def __init__(self, settings: Settings, gate: IdleGate, own: OwnProcesses):
+        """Run `settings`, gated by `gate`; launched processes are tracked in `own`."""
         self.s = settings
         self.gate = gate
         self.own = own
@@ -292,13 +297,16 @@ class Pipeline:
 
     @property
     def sft(self) -> SftConfig:
+        """The training configuration the run uses."""
         return load_config(self.s.root / self.s.train_config)
 
     def teacher_info(self) -> dict:
+        """The teacher's model and licence from the training configuration's release section."""
         release = self.sft.release
         return {"model": release.teacher, "licence": release.teacher_licence}
 
     def quit_requested(self) -> bool:
+        """Whether a signal or the STOP file asked the run to stop."""
         return self.interrupted or self.stop_file.exists()
 
     def _save(self) -> None:
@@ -358,6 +366,7 @@ class Pipeline:
     # -- phases ----------------------------------------------------------------------------
 
     def phase_prompts(self) -> dict:
+        """The prompts phase: generate prompts that no earlier round used."""
         path = self.s.data_dir / "prompts.jsonl"
         own = [normalise(r["text"]) for r in read_jsonl(path)] if path.exists() else []
         used = list(own)
@@ -464,11 +473,13 @@ class Pipeline:
         return sum(1 for r in records if r["id"] not in finished)
 
     def phase_generate(self) -> dict:
+        """The generation phase: have the teacher generate traces for the prompts not yet done."""
         if self._pending("prompts.jsonl", "traces") == 0:
             return {"status": "done", "note": "nothing left to generate"}
         return self._teacher_phase("generate", self._generate_work(self.s.data_dir))
 
     def phase_judge(self) -> dict:
+        """The judging phase: judge the generated traces not yet judged."""
         if self._pending("traces", "judged") == 0:
             return {"status": "done", "note": "nothing left to judge"}
         return self._judge_phase("judge", self._judge_work(self.s.data_dir))
@@ -519,11 +530,13 @@ class Pipeline:
         return 0
 
     def phase_filter(self) -> dict:
+        """The filter phase: keep the samples the judge passed and write the data report."""
         result = filter_kept(self.s.data_dir)
         report = write_report(self.s.data_dir)
         return {"status": "done", **result, "pass_rate": report["pass_rate"]}
 
     def phase_train(self) -> dict:
+        """The training phase: fit the model, pausing and resuming around the user's GPU use."""
         config = load_config(self.s.root / self.s.train_config)
         output_dir = (self.s.root / config.train.output_dir).resolve()
         pause_file = self.s.run_dir / "PAUSE"
@@ -587,6 +600,7 @@ class Pipeline:
         return {"status": "done"}
 
     def phase_merge(self) -> dict:
+        """The merge phase: merge the trained adapter into the base weights."""
         config = load_config(self.s.root / self.s.train_config)
         result = self._run_module(
             "merge",
@@ -621,6 +635,7 @@ class Pipeline:
         return result
 
     def eval_gguf(self) -> Path | None:
+        """The GGUF to evaluate: the configured one or the release's export directory, or None."""
         if self.s.eval_gguf:
             return self.s.eval_gguf
         release = self.sft.release
@@ -645,6 +660,7 @@ class Pipeline:
         return ["--chat-template-kwargs", json.dumps(kwargs)] if kwargs else []
 
     def phase_eval(self) -> dict:
+        """The evaluation phase: score the GGUF as root agent, or skip it without one."""
         gguf = self.eval_gguf()
         if gguf is None:
             return {"status": "skipped", "reason": "no GGUF of the merged model (see export)"}
@@ -700,6 +716,7 @@ class Pipeline:
         ]
 
     def run(self) -> dict:
+        """Run the selected phases in order; returns the run summary."""
         status = "done"
         for name, function in self.phases():
             if self.s.only and name not in self.s.only:
@@ -741,6 +758,7 @@ class Pipeline:
         return total
 
     def write_summary(self, status: str) -> dict:
+        """Write the run's summary from the data report and the training result; returns it."""
         data_report = self.s.data_dir / "report.json"
         train_result = self.s.root / self.sft.train.output_dir / "train_result.json"
         summary = {
@@ -765,6 +783,7 @@ class Pipeline:
 
 
 def install_signal_handlers(pipeline: Pipeline) -> None:
+    """Make the stop signals (SIGINT, SIGTERM, SIGBREAK) ask `pipeline` to stop after this step."""
     def handler(signum, frame):
         pipeline.interrupted = True
         log.warning("signal %s: stopping after the current step", signum)
