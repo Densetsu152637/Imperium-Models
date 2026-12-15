@@ -73,18 +73,25 @@ def _order(sample_id: str, seed: int) -> str:
     return hashlib.sha256(f"{seed}:{sample_id}".encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class StageBand:
+    """One stage's length band and replay: long samples are above `low` and at most `cap`;
+    `replay` is the share of short samples (at most `base_cap`) replayed per long one."""
+
+    low: int
+    cap: int
+    base_cap: int
+    replay: float
+    seed: int
+
+
 def plan_stage(
-    train: list[dict],
-    lengths: dict[str, int],
-    low: int,
-    cap: int,
-    done: set[str],
-    base_cap: int,
-    replay: float,
-    seed: int,
+    train: list[dict], lengths: dict[str, int], done: set[str], band: StageBand
 ) -> tuple[list[dict], list[dict]]:
-    """(long samples for this stage, replay samples): long ones are above `low` and at most
-    `cap`, not yet trained; replay ones are at most `base_cap`, chosen deterministically."""
+    """(long samples for this stage, replay samples): long ones are above `band.low` and at most
+    `band.cap`, not yet trained; replay ones are at most `band.base_cap`, chosen
+    deterministically."""
+    low, cap, base_cap, replay, seed = band.low, band.cap, band.base_cap, band.replay, band.seed
     long = [r for r in train if low < lengths.get(r["id"], 0) <= cap and r["id"] not in done]
     short = [r for r in train if 0 < lengths.get(r["id"], 0) <= base_cap]
     short.sort(key=lambda r: _order(r["id"], seed + cap))
@@ -354,10 +361,8 @@ def _run_stage(run: _Run, stage: Stage, previous: int) -> str:
     """Plan and (unless `--plan-only`) train one stage; returns "next" to go on to the next cap
     or "stop" when the stage failed and the caps are not raised further."""
     state, cap = run.state, stage.cap
-    long, replay = plan_stage(
-        run.train, run.lengths, previous, cap, set(state.trained), run.base_cap,
-        run.args.replay, run.config.data.split_seed,
-    )  # fmt: skip
+    band = StageBand(previous, cap, run.base_cap, run.args.replay, run.config.data.split_seed)
+    long, replay = plan_stage(run.train, run.lengths, set(state.trained), band)
     stage.long, stage.replay = len(long), len(replay)
     if not long:
         stage.status, stage.note = "skipped", "no samples in this length band"
