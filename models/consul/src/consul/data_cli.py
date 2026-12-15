@@ -13,7 +13,10 @@ import json
 import sys
 from pathlib import Path
 
+from emperor.data.parallel import RunControl
+
 from consul import data
+from consul.data import JudgeOptions
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,49 +52,70 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _served_run(args, make_client, run):
+    """Run `run(client, served)` with a client that is closed afterwards; `served` is the model
+    name the running server reports (recorded in the results), or None."""
+    client = make_client(args)
+    try:
+        return run(client, data.served_model(client))
+    finally:
+        client.close()
+
+
+def _generate(args) -> dict:
+    from emperor.data.teacher import TEACHER_MODEL, ChatClient
+
+    def make(args):
+        return ChatClient(args.base_url, reasoning_effort=args.reasoning_effort)
+
+    def run(client, served):
+        return data.run_generation(
+            args.data_dir,
+            client,
+            teacher_model=served or TEACHER_MODEL,
+            control=RunControl(limit=args.limit, log=print),
+        )
+
+    return _served_run(args, make, run)
+
+
+def _judge(args) -> dict:
+    from emperor.data.teacher import JUDGE_MODEL, ChatClient
+
+    def make(args):  # the judge's own server, a different model from the teacher
+        return ChatClient(
+            args.base_url,
+            model=JUDGE_MODEL,
+            reasoning_effort=args.reasoning_effort,
+            template_kwargs={"enable_thinking": args.judge_thinking},
+        )
+
+    def run(client, served):
+        return data.run_judging(
+            args.data_dir,
+            client,
+            JudgeOptions(threshold=args.threshold, model=served or JUDGE_MODEL),
+            control=RunControl(limit=args.limit, log=print),
+        )
+
+    return _served_run(args, make, run)
+
+
+# One handler per subcommand, resolved by name once the arguments are parsed.
+COMMANDS = {
+    "tasks": lambda args: data.write_train_tasks(args.data_dir, args.count, args.seed),
+    "heldout": lambda args: data.write_heldout(args.data_dir, args.count, args.seed),
+    "generate": _generate,
+    "judge": _judge,
+    "filter": lambda args: data.filter_kept(args.data_dir),
+    "report": lambda args: data.write_report(args.data_dir),
+}
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the `data` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
-    d = args.data_dir
-    if args.command == "tasks":
-        result = data.write_train_tasks(d, args.count, args.seed)
-    elif args.command == "heldout":
-        result = data.write_heldout(d, args.count, args.seed)
-    elif args.command in ("generate", "judge"):
-        from emperor.data.teacher import JUDGE_MODEL, TEACHER_MODEL, ChatClient
-
-        if args.command == "generate":
-            client = ChatClient(args.base_url, reasoning_effort=args.reasoning_effort)
-        else:  # the judge's own server, a different model from the teacher
-            client = ChatClient(
-                args.base_url,
-                model=JUDGE_MODEL,
-                reasoning_effort=args.reasoning_effort,
-                template_kwargs={"enable_thinking": args.judge_thinking},
-            )
-        try:
-            # Recorded as whatever the running server reports.
-            served = data.served_model(client)
-            if args.command == "generate":
-                result = data.run_generation(
-                    d, client, limit=args.limit, log=print, teacher_model=served or TEACHER_MODEL
-                )
-            else:
-                result = data.run_judging(
-                    d,
-                    client,
-                    threshold=args.threshold,
-                    limit=args.limit,
-                    log=print,
-                    model=served or JUDGE_MODEL,
-                )
-        finally:
-            client.close()
-    elif args.command == "filter":
-        result = data.filter_kept(d)
-    else:
-        result = data.write_report(d)
-    print(json.dumps(result, indent=2))
+    print(json.dumps(COMMANDS[args.command](args), indent=2))
     return 0
 
 

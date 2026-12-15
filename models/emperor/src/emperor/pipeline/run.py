@@ -11,7 +11,6 @@ import json
 import logging
 import signal
 import sys
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,6 +20,7 @@ from pathlib import Path
 from emperor.data.build import filter_kept, write_report
 from emperor.data.generate import GenerationConfig, run_generation
 from emperor.data.judge import run_judging
+from emperor.data.parallel import RunControl
 from emperor.data.prompts import HeldoutIndex, generate_prompts, normalise
 from emperor.data.retry import prepare_round, round_dir
 from emperor.data.shards import done_ids, iter_records, read_jsonl
@@ -29,11 +29,17 @@ from emperor.data.teacher import (
     GENERATE_EFFORT,
     JUDGE_EFFORT,
     ChatClient,
-    TeacherSetupError,
     model_name,
 )
 from emperor.eval.cli import CONTEXT_TIERS
 from emperor.export.gguf import DEFAULT_CACHE, gguf_dir_for, gguf_name
+from emperor.pipeline.gated import (
+    GatedResource,
+    GateWatcher,
+    Pacing,
+    ServerSpec,
+    run_gated,
+)
 from emperor.pipeline.idle import IdleGate, wait_until_idle
 from emperor.pipeline.processes import (
     ManagedProcess,
@@ -130,139 +136,6 @@ class Settings:
     only: set[str] = field(default_factory=set)
 
 
-class GateWatcher:
-    """`should_stop` for workers: true when quitting or when the gate says the user is back.
-
-    The gate is polled at most every `interval` seconds, because it shells out to nvidia-smi.
-    """
-
-    def __init__(
-        self,
-        gate: IdleGate,
-        quit_flag: Callable[[], bool],
-        interval: float = 10.0,
-        clock: Callable[[], float] = time.monotonic,
-    ):
-        """Watch `gate`, polling it at most every `interval` seconds, and `quit_flag` for a stop."""
-        self.gate = gate
-        self.quit_flag = quit_flag
-        self.interval = interval
-        self.clock = clock
-        self.reason = ""
-        self._last = -1e9
-        self._stop = False
-
-    def __call__(self) -> bool:
-        """Whether workers should stop: a stop was requested or the user is back at the machine."""
-        if self.quit_flag():
-            self.reason = "stop requested"
-            return True
-        if self._stop:
-            return True
-        now = self.clock()
-        if now - self._last >= self.interval:
-            self._last = now
-            status = self.gate.can_continue()
-            if not status.ok:
-                self.reason = status.reason
-                self._stop = True
-        return self._stop
-
-
-def _monitor(watcher, resource, stop, finished: threading.Event, seconds: float) -> None:
-    while not finished.wait(seconds):
-        if watcher():
-            stop(resource)
-            return
-
-
-PROGRESS_KEYS = ("accepted", "rejected", "judged")  # what generation and judging count
-
-
-def made_progress(result: dict) -> bool:
-    """Whether a stopped worker finished any item before it stopped."""
-    return any(int(result.get(key) or 0) > 0 for key in PROGRESS_KEYS)
-
-
-def run_gated(
-    *,
-    gate: IdleGate,
-    quit_flag: Callable[[], bool],
-    start: Callable[[], object],
-    stop: Callable[[object], None],
-    work: Callable[[object, Callable[[], bool]], dict],
-    poll_seconds: float = 30.0,
-    sleep: Callable[[float], None] = time.sleep,
-    max_failures: int = 3,
-    watch_interval: float = 10.0,
-    monitor_seconds: float | None = None,
-    name: str = "phase",
-) -> dict:
-    """Run `work` on a resource that exists only while the machine is idle.
-
-    Waits for the start condition, starts the resource, and lets `work(resource, should_stop)`
-    run until it reports `stopped: False` (finished). When the user returns, `should_stop`
-    turns true, the worker returns `stopped: True`, the resource is stopped and the loop waits
-    for idle again. Repeated failures with the gate still open end the phase as failed.
-    """
-    pauses, failures, result = 0, 0, {}
-    while True:
-        if not wait_until_idle(
-            gate, poll_seconds=poll_seconds, should_quit=quit_flag, sleep=sleep, log=log.info
-        ):
-            return {"status": "quit", "pauses": pauses}
-        watcher = GateWatcher(gate, quit_flag, watch_interval)
-        resource = None
-        try:
-            resource = start()
-            finished = threading.Event()
-            if monitor_seconds:
-                # Stop the resource as soon as the user returns, so a long request in flight
-                # does not hold the GPU until it finishes.
-                threading.Thread(
-                    target=_monitor,
-                    args=(watcher, resource, stop, finished, monitor_seconds),
-                    daemon=True,
-                ).start()
-            result = work(resource, watcher)
-        except TeacherSetupError as error:  # retrying cannot help: stop the phase now
-            log.error("%s: %s", name, error)
-            return {"status": "failed", "error": str(error), "pauses": pauses}
-        except Exception as error:  # a crashed server or worker: retry while the gate allows
-            log.exception("%s: %s", name, error)
-            result = {"stopped": True, "error": str(error)}
-        finally:
-            if resource is not None:
-                finished.set()
-                stop(resource)
-        if not result.get("stopped"):
-            return {
-                "status": "done",
-                "pauses": pauses,
-                **{k: v for k, v in result.items() if k != "stopped"},
-            }
-        if quit_flag():
-            return {"status": "quit", "pauses": pauses}
-        if watcher.reason:
-            pauses += 1
-            log.info("%s paused: %s", name, watcher.reason)
-        else:
-            # A server that dies after hours of useful work is not a repeated failure: only
-            # consecutive starts that got nothing done count toward the limit.
-            if made_progress(result):
-                failures = 0
-            failures += 1
-            log.warning(
-                "%s failed (%s); attempt %d of %d",
-                name,
-                result.get("error"),
-                failures,
-                max_failures,
-            )
-            if failures >= max_failures:
-                return {"status": "failed", "error": result.get("error"), "pauses": pauses}
-
-
 class Pipeline:
     """The local pipeline: phases run in order, resumably, yielding the GPU to the user."""
 
@@ -323,17 +196,13 @@ class Pipeline:
         log.info("phase %s: %s", name, result.get("status"))
         return result
 
-    def _server_phase(
-        self,
-        name: str,
-        gguf: Path,
-        port: int,
-        context: int,
-        work,
-        parallel: int | None = None,
-        extra_args: list[str] | None = None,
-        vram_margin_mib: int = 1536,
-    ) -> dict:
+    def _server_phase(self, name: str, server: ServerSpec, work) -> dict:
+        gguf, port, context = server.gguf, server.port, server.context
+        parallel, extra_args, vram_margin_mib = (
+            server.parallel,
+            server.extra_args,
+            server.vram_margin_mib,
+        )
         binary = find_llama_server(self.s.llama_server)
         if binary is None:
             return {"status": "failed", "error": "llama-server not found; set EMPEROR_LLAMA_SERVER"}
@@ -357,11 +226,9 @@ class Pipeline:
         return run_gated(
             gate=self.gate,
             quit_flag=self.quit_requested,
-            start=start,
-            stop=lambda server: server.stop(),
+            resource=GatedResource(start, lambda server: server.stop()),
             work=work,
-            poll_seconds=self.s.poll_seconds,
-            monitor_seconds=5.0,
+            pacing=Pacing(poll_seconds=self.s.poll_seconds, monitor_seconds=5.0),
             name=name,
         )
 
@@ -397,22 +264,22 @@ class Pipeline:
 
     def _teacher_phase(self, name: str, work) -> dict:
         """The teacher's server: one slot per role (generation runs one request at a time)."""
-        return self._server_phase(
-            name,
+        server = ServerSpec(
             self.s.teacher_gguf,
             self.s.teacher_port,
             self.s.teacher_context,
-            work,
             parallel=max(self.s.parallel, ENVIRONMENT_SLOT + 1),
             extra_args=TEACHER_SERVER_ARGS,
             vram_margin_mib=TEACHER_VRAM_MARGIN_MIB,
         )
+        return self._server_phase(name, server, work)
 
     def _judge_phase(self, name: str, work) -> dict:
         """The judge's own server, a different model; it never runs beside the teacher."""
-        return self._server_phase(
-            name, self.s.judge_gguf, self.s.teacher_port, self.s.judge_context, work, parallel=1
+        server = ServerSpec(
+            self.s.judge_gguf, self.s.teacher_port, self.s.judge_context, parallel=1
         )
+        return self._server_phase(name, server, work)
 
     def _generate_work(self, directory: Path, attempt: int = 0):
         def work(server, should_stop):
@@ -428,8 +295,7 @@ class Pipeline:
                     client,
                     environment,
                     config=dataclasses.replace(self._generation_config(), attempt=attempt),
-                    should_stop=should_stop,
-                    log=log.debug,
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                 )
             finally:
                 client.close()
@@ -453,8 +319,7 @@ class Pipeline:
                     directory,
                     client,
                     threshold=self.s.threshold,
-                    should_stop=should_stop,
-                    log=log.debug,
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                     model=judge,
                 )
             finally:
@@ -680,9 +545,8 @@ class Pipeline:
                     return {"stopped": True}
             return {"stopped": False, "exit_code": run.poll()}
 
-        result = self._server_phase(
-            "eval", gguf, self.s.eval_port, context, work, extra_args=self.eval_server_args()
-        )
+        server = ServerSpec(gguf, self.s.eval_port, context, extra_args=self.eval_server_args())
+        result = self._server_phase("eval", server, work)
         if result["status"] == "done" and report.exists():
             data = json.loads(report.read_text(encoding="utf-8"))
             result["metrics"] = {

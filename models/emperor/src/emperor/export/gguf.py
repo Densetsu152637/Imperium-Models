@@ -158,19 +158,24 @@ class ExportResult:
         return {"gguf_dir": str(self.directory), "files": self.files}
 
 
+@dataclass(frozen=True)
+class ExportTools:
+    """What an export runs with: where llama.cpp is cached or checked out, the quantizer
+    binary, and the injectable process runner and log."""
+
+    cache: Path
+    llama_cpp: Path | str | None = None
+    quantize_binary: Path | str | None = None
+    run: Runner = subprocess.run
+    log: Callable[[str], None] = lambda message: None
+
+
 def export_gguf(
-    weights: Path,
-    directory: Path,
-    name: str,
-    types: list[str],
-    *,
-    cache: Path,
-    llama_cpp: Path | str | None = None,
-    quantize_binary: Path | str | None = None,
-    run: Runner = subprocess.run,
-    log: Callable[[str], None] = lambda message: None,
+    weights: Path, directory: Path, name: str, types: list[str], tools: ExportTools
 ) -> ExportResult:
     """bf16 GGUF, then each quantised type, into `directory`; writes `export.json`."""
+    cache, llama_cpp, quantize_binary = tools.cache, tools.llama_cpp, tools.quantize_binary
+    run, log = tools.run, tools.log
     if not (weights / "config.json").is_file():
         raise ExportError(f"no merged model at {weights}; run the merge first")
     binary = find_llama_tool("llama-quantize", quantize_binary, "EMPEROR_LLAMA_QUANTIZE")

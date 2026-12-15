@@ -510,6 +510,18 @@ def _paper_of(row: dict) -> str | None:
     return row.get("paper_id") or ((row.get("meta") or {}).get("paper") or {}).get("paper_id")
 
 
+@dataclass(frozen=True)
+class Holdout:
+    """What must not leak into grafted data: the held-out paper ids (required for paper kinds)
+    and an index of held-out eval tasks (a `HeldoutIndex`)."""
+
+    papers: set[str] | None = None
+    tasks: object | None = None
+
+
+NO_HOLDOUT = Holdout()
+
+
 def run(
     kind: str,
     rows: Iterable[dict],
@@ -517,13 +529,13 @@ def run(
     model: str,
     done: set[str] | None = None,
     *,
-    heldout_papers: set[str] | None = None,
-    heldout_tasks=None,
+    holdout: Holdout = NO_HOLDOUT,
 ) -> Iterable[tuple[dict | None, str | None]]:
     """For each input row: (record, None) per record made, or (None, error). `chat` is the
     teacher (`HostedClient.chat`, bound to its options); rows whose id is in `done` are skipped,
     so a run resumes. A bad teacher answer for one row is reported and the run goes on."""
     require_open_teacher(model)
+    heldout_papers, heldout_tasks = holdout.papers, holdout.tasks
     spec = KINDS[kind]
     done = done or set()
     if kind in PAPER_KINDS and heldout_papers is None:

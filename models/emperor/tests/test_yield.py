@@ -15,6 +15,7 @@ from emperor.data.generate import (
     run_generation,
 )
 from emperor.data.judge import JudgeResult, decide, judge_sample, run_judging
+from emperor.data.parallel import RunControl
 from emperor.data.prompts import normalise
 from emperor.data.retry import prepare_round, retry_dirs
 from emperor.data.schema import table_rows
@@ -416,9 +417,11 @@ def test_generation_and_judging_run_several_prompts_at_once(tmp_path):
             script = good_script()
             return {**script[min(done, 2)], "reasoning_content": "Think."}
 
-    counts = run_generation(prompts, tmp_path, Teacher(), FakeEnv(), workers=3)
+    counts = run_generation(prompts, tmp_path, Teacher(), FakeEnv(), control=RunControl(workers=3))
     assert counts["accepted"] == 6 and done_ids(tmp_path / "traces") == {f"p-{i}" for i in range(6)}
-    judged = run_judging(tmp_path, RecordingJudge([json.dumps(GOOD)] * 6), workers=3)
+    judged = run_judging(
+        tmp_path, RecordingJudge([json.dumps(GOOD)] * 6), control=RunControl(workers=3)
+    )
     assert judged["judged"] == 6 and len(done_ids(tmp_path / "judged")) == 6
 
 

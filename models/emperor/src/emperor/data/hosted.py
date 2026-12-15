@@ -360,6 +360,18 @@ def _retry_after(response) -> float | None:
         return None
 
 
+@dataclass(frozen=True)
+class ClientHooks:
+    """The time and stop hooks of a hosted client, injectable for tests and callers."""
+
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    should_stop: Callable[[], bool] = lambda: False
+
+
+DEFAULT_HOOKS = ClientHooks()
+
+
 class HostedClient:
     """`Chat` for one role on a hosted OpenAI-compatible API: shapes the request for the
     provider, retries rate limits and server errors with backoff, records usage and cost, and
@@ -373,11 +385,10 @@ class HostedClient:
         *,
         key: str | None = None,
         http=None,
-        sleep: Callable[[float], None] = time.sleep,
-        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-        should_stop: Callable[[], bool] = lambda: False,
+        hooks: ClientHooks = DEFAULT_HOOKS,
     ):
-        """Set up a client for `role` on `provider`; `key`, `http` and `sleep` can be injected."""
+        """Set up a client for `role` on `provider`; `key`, `http` and `hooks` can be injected."""
+        sleep, clock, should_stop = hooks.sleep, hooks.clock, hooks.should_stop
         if urlparse(provider.base_url).scheme != "https":
             raise TeacherSetupError(f"{provider.name}: the API must be reached over https")
         self.role = role
@@ -613,6 +624,10 @@ def make_clients(
         if provider.name not in keys:
             keys[provider.name] = read_key(provider, config.env_file)
         clients[name] = HostedClient(
-            role, provider, ledger, key=keys[provider.name], should_stop=should_stop
+            role,
+            provider,
+            ledger,
+            key=keys[provider.name],
+            hooks=ClientHooks(should_stop=should_stop),
         )
     return clients

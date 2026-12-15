@@ -11,6 +11,7 @@ from emperor.data.generate import (
     generate_trace,
     run_generation,
 )
+from emperor.data.parallel import RunControl
 from emperor.data.prompts import PromptRecord
 from emperor.data.shards import ShardWriter, done_ids, iter_records
 from emperor.data.teacher import TeacherError, require_local
@@ -157,7 +158,12 @@ def test_generation_is_resumable_and_keeps_rejections(tmp_path):
             handle.write(json.dumps(record(id=f"p-{i}").to_dict()) + "\n")
     teacher = ScriptedTeacher(good_script() + [{"content": ""}])
     counts = run_generation(
-        prompts, tmp_path, teacher, FakeEnv(), config=GenerationConfig(retries=0), limit=2
+        prompts,
+        tmp_path,
+        teacher,
+        FakeEnv(),
+        config=GenerationConfig(retries=0),
+        control=RunControl(limit=2),
     )
     assert counts["accepted"] == 1 and counts["rejected"] == 1
     assert done_ids(tmp_path / "traces") == {"p-0"}
@@ -172,7 +178,11 @@ def test_stop_and_server_loss_leave_ids_undone(tmp_path):
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text(json.dumps(record().to_dict()) + "\n", encoding="utf-8")
     counts = run_generation(
-        prompts, tmp_path, ScriptedTeacher([]), FakeEnv(), should_stop=lambda: True
+        prompts,
+        tmp_path,
+        ScriptedTeacher([]),
+        FakeEnv(),
+        control=RunControl(should_stop=lambda: True),
     )
     assert counts["stopped"] and not done_ids(tmp_path / "rejects")
     counts = run_generation(prompts, tmp_path, ScriptedTeacher([]), FakeEnv())

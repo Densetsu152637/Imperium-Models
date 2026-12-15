@@ -39,6 +39,7 @@ from emperor.data.hosted import (
     load_config,
     make_clients,
 )
+from emperor.data.parallel import RunControl
 from emperor.data.records import current, exclude_pilot, exclusions, fingerprint
 from emperor.data.teacher import TeacherError, TeacherSetupError
 
@@ -407,10 +408,12 @@ class HostedRun:
             teacher,
             simulator,
             config=self.generation_config(attempt),
-            should_stop=self.should_stop,
-            log=log.debug,
-            workers=self.workers("teacher"),
-            limit=self.args.limit,
+            control=RunControl(
+                limit=self.args.limit,
+                should_stop=self.should_stop,
+                log=log.debug,
+                workers=self.workers("teacher"),
+            ),
         )
 
     def _judge(self, directory: Path) -> dict:
@@ -422,10 +425,10 @@ class HostedRun:
             judge,
             threshold=self.args.threshold,
             model=self.names["judge"],
-            should_stop=self.should_stop,
-            log=log.debug,
-            workers=self.workers("judge"),
             settings=self.judge_settings(),
+            control=RunControl(
+                should_stop=self.should_stop, log=log.debug, workers=self.workers("judge")
+            ),
         )
 
     def phase_generate(self) -> dict:
@@ -469,16 +472,44 @@ class HostedRun:
 
     # -- the run -------------------------------------------------------------------------------
 
+    def _load_state(self, state_path: Path) -> None:
+        """Read the saved state, or start empty when it is missing or torn by a crash."""
+        if not state_path.exists():
+            return
+        try:
+            self.state = json.loads(state_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:  # torn by a crash: the phases rebuild it from the data
+            log.warning("state.json unreadable; rebuilding it from the data")
+            self.state = {"phases": {}}
+
+    def _run_one(self, name: str, state_path: Path) -> str | None:
+        """Run phase `name` and record it; returns how the run ends here, or None to go on."""
+        if self.should_stop():
+            return "stopped"
+        self.phase = name
+        log.info("phase %s", name)
+        try:
+            result = self.run_phase(name)
+        except TeacherSetupError as error:
+            log.error("%s: %s", name, error)
+            self.state["phases"][name] = {"status": "failed", "error": str(error)}
+            return "failed"
+        stopped = result.get("stopped")
+        self.state["phases"][name] = {"status": "stopped" if stopped else "done", **result}
+        write_atomic(state_path, json.dumps(self.state, indent=2))
+        log.info("phase %s: %s", name, result)
+        if not stopped:
+            return None
+        error = str(result.get("error", ""))
+        if "cap" in error or "402" in error:
+            return "budget"
+        return "error" if error else "stopped"  # a setup error: not done, and exit 1
+
     def run(self) -> str:
         """Run the phases in order, resumably; returns how the run ended."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         state_path = self.run_dir / "state.json"
-        if state_path.exists():
-            try:
-                self.state = json.loads(state_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:  # torn by a crash: the phases rebuild it from the data
-                log.warning("state.json unreadable; rebuilding it from the data")
-                self.state = {"phases": {}}
+        self._load_state(state_path)
         lock = take_lock(self.data_dir / ".hosted.lock")
         stop = threading.Event()
         threading.Thread(target=self._status_loop, args=(stop,), daemon=True).start()
@@ -487,31 +518,9 @@ class HostedRun:
             for name in self.phases:
                 if self.args.only and name not in self.args.only:
                     continue
-                if self.should_stop():
-                    outcome = "stopped"
-                    break
-                self.phase = name
-                log.info("phase %s", name)
-                try:
-                    result = self.run_phase(name)
-                except TeacherSetupError as error:
-                    log.error("%s: %s", name, error)
-                    outcome = "failed"
-                    self.state["phases"][name] = {"status": "failed", "error": str(error)}
-                    break
-                stopped = result.get("stopped")
-                status = "stopped" if stopped else "done"
-                self.state["phases"][name] = {"status": status, **result}
-                write_atomic(state_path, json.dumps(self.state, indent=2))
-                log.info("phase %s: %s", name, result)
-                if stopped:
-                    error = str(result.get("error", ""))
-                    if "cap" in error or "402" in error:
-                        outcome = "budget"
-                    elif error:  # a setup error: not done, and the run says so (exit 1)
-                        outcome = "error"
-                    else:
-                        outcome = "stopped"
+                ended = self._run_one(name, state_path)
+                if ended:
+                    outcome = ended
                     break
         finally:
             stop.set()
@@ -524,9 +533,8 @@ class HostedRun:
         return outcome
 
 
-def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
-    """The argument parser of the hosted run."""
-    parser = argparse.ArgumentParser(prog=prog, description=__doc__.strip().splitlines()[0])
+def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    """Where the run lives and what it generates."""
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--data-dir", type=Path, default=Path("data/hosted"))
@@ -545,6 +553,10 @@ def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
     )
     parser.add_argument("--workers", type=int, help="parallel tasks (default: the provider's)")
     parser.add_argument("--judge-workers", type=int, help="parallel judgements")
+
+
+def _add_pacing_options(parser: argparse.ArgumentParser) -> None:
+    """Peak hours, phases, budgets and outage waits."""
     hours = parser.add_mutually_exclusive_group()
     hours.add_argument(
         "--offpeak-only", action="store_true", help="send DeepSeek requests only off-peak"
@@ -572,6 +584,10 @@ def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
         help="times a phase waits 15 minutes for a provider that stopped answering "
         "(default -1: it never gives the phase up)",
     )
+
+
+def _add_pilot_options(parser: argparse.ArgumentParser) -> None:
+    """The pilot options."""
     pilots = parser.add_argument_group("pilots (they write into the full run's data dir)")
     pilots.add_argument("--pilot", type=int, help="pilot number, recorded with every sample")
     pilots.add_argument(
@@ -584,6 +600,14 @@ def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
         metavar="N=REASON",
         help="exclude a pilot's samples (its tasks are generated again); recorded in the data dir",
     )
+
+
+def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
+    """The argument parser of the hosted run."""
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__.strip().splitlines()[0])
+    _add_run_options(parser)
+    _add_pacing_options(parser)
+    _add_pilot_options(parser)
     return parser
 
 

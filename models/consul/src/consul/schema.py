@@ -9,6 +9,7 @@ on a source cites only URLs that appear in the context it was given.
 import json
 import re
 
+from emperor.data.jsonobject import NoObject, UnterminatedObject, first_object
 from emperor.eval.contract import validate
 
 SEVERITIES = ["acceptance_changing", "improvement", "out_of_scope"]
@@ -68,35 +69,19 @@ class CritiqueParseError(ValueError):
 
 def extract_json_object(text: str) -> dict:
     """The first balanced JSON object in `text` (fences and surrounding prose are ignored)."""
-    text = re.sub(r"```(?:json)?", "", text or "")
-    start = text.find("{")
-    if start < 0:
-        raise CritiqueParseError("no JSON object in the answer")
-    depth, in_string, escaped = 0, False, False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    value = json.loads(text[start : i + 1])
-                except json.JSONDecodeError as error:
-                    raise CritiqueParseError(f"invalid JSON: {error.msg}") from error
-                if not isinstance(value, dict):
-                    raise CritiqueParseError("the JSON value is not an object")
-                return value
-    raise CritiqueParseError("unterminated JSON object")
+    try:
+        raw = first_object(text or "")
+    except NoObject as error:
+        raise CritiqueParseError("no JSON object in the answer") from error
+    except UnterminatedObject as error:
+        raise CritiqueParseError("unterminated JSON object") from error
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise CritiqueParseError(f"invalid JSON: {error.msg}") from error
+    if not isinstance(value, dict):
+        raise CritiqueParseError("the JSON value is not an object")
+    return value
 
 
 _THINK_OPEN, _THINK_CLOSE = "<think>", "</think>"

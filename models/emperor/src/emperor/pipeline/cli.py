@@ -24,6 +24,7 @@ from emperor.pipeline.idle import (
     DEFAULT_MAX_GPU_UTIL,
     DEFAULT_MIN_IDLE_SECONDS,
     IdleGate,
+    IdleProbes,
 )
 from emperor.pipeline.processes import OwnProcesses
 from emperor.pipeline.run import (
@@ -38,25 +39,8 @@ from emperor.pipeline.run import (
 DETACHED = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
 
 
-def build_parser(prog: str = "pipeline", description: str | None = None) -> argparse.ArgumentParser:
-    """The argument parser shared by the pipeline commands."""
-    parser = argparse.ArgumentParser(
-        prog=prog, description=description or __doc__.strip().splitlines()[0]
-    )
-    parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
-    parser.add_argument(
-        "--resume", type=Path, help="continue an existing runs/<timestamp> directory"
-    )
-    parser.add_argument("--detach", action="store_true", help="run in the background and return")
-    parser.add_argument("--skip", action="append", choices=PHASES, default=[], help="skip a phase")
-    parser.add_argument(
-        "--only",
-        action="append",
-        choices=PHASES,
-        default=[],
-        help="run just this phase (repeatable); other phases keep their recorded state",
-    )
-
+def _add_idle_options(parser: argparse.ArgumentParser) -> None:
+    """The idle-gate options."""
     idle = parser.add_argument_group("idle gate")
     idle.add_argument("--asleep", action="store_true", help="the user is asleep: ignore the gate")
     idle.add_argument("--min-idle-minutes", type=float, default=DEFAULT_MIN_IDLE_SECONDS / 60)
@@ -64,6 +48,9 @@ def build_parser(prog: str = "pipeline", description: str | None = None) -> argp
     idle.add_argument("--max-gpu-util", type=float, default=DEFAULT_MAX_GPU_UTIL)
     idle.add_argument("--poll-seconds", type=float, default=30.0)
 
+
+def _add_data_options(parser: argparse.ArgumentParser) -> None:
+    """The data-phase options: prompts, teacher, judge and server."""
     data = parser.add_argument_group("data")
     data.add_argument(
         "--data-dir",
@@ -124,6 +111,9 @@ def build_parser(prog: str = "pipeline", description: str | None = None) -> argp
         "--llama-server", type=Path, help="default: EMPEROR_LLAMA_SERVER, PATH, Imperium"
     )
 
+
+def _add_train_options(parser: argparse.ArgumentParser) -> None:
+    """The train, export and eval options."""
     train = parser.add_argument_group("train, export, eval")
     train.add_argument("--train-config", type=Path, default=Path("configs/sft.toml"))
     train.add_argument("--llama-cpp", type=Path, help="llama.cpp checkout (default: clone b12180)")
@@ -133,6 +123,30 @@ def build_parser(prog: str = "pipeline", description: str | None = None) -> argp
     train.add_argument("--eval-type", default="bf16", help="exported GGUF type to evaluate")
     train.add_argument("--eval-port", type=int, default=8082)
     train.add_argument("--eval-tier", choices=list(CONTEXT_TIERS), default="64k")
+
+
+def build_parser(prog: str = "pipeline", description: str | None = None) -> argparse.ArgumentParser:
+    """The argument parser shared by the pipeline commands."""
+    parser = argparse.ArgumentParser(
+        prog=prog, description=description or __doc__.strip().splitlines()[0]
+    )
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
+    parser.add_argument(
+        "--resume", type=Path, help="continue an existing runs/<timestamp> directory"
+    )
+    parser.add_argument("--detach", action="store_true", help="run in the background and return")
+    parser.add_argument("--skip", action="append", choices=PHASES, default=[], help="skip a phase")
+    parser.add_argument(
+        "--only",
+        action="append",
+        choices=PHASES,
+        default=[],
+        help="run just this phase (repeatable); other phases keep their recorded state",
+    )
+
+    _add_idle_options(parser)
+    _add_data_options(parser)
+    _add_train_options(parser)
     return parser
 
 
@@ -232,7 +246,7 @@ def main(
         min_idle_seconds=args.min_idle_minutes * 60,
         active_seconds=args.active_seconds,
         max_gpu_util=args.max_gpu_util,
-        own_pids=own.pids,
+        probes=IdleProbes(own_pids=own.pids),
     )
     pipeline = pipeline_class(settings_from(args, run_dir), gate, own)
     install_signal_handlers(pipeline)

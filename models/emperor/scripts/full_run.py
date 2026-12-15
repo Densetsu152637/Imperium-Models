@@ -49,16 +49,19 @@ TRAIN_PHASES = ["filter", "train", "merge", "export", "eval", "card"]
 
 
 def repos(args) -> dict[str, Path]:
+    """The repositories of the two models, by name."""
     return {"emperor": EMPEROR, "consul": Path(args.consul).resolve()}
 
 
 def log(message: str) -> None:
+    """Append a timestamped line to the full run's log."""
     HOME.mkdir(parents=True, exist_ok=True)
     with LOG.open("a", encoding="utf-8") as handle:
         handle.write(f"{datetime.now().isoformat(timespec='seconds')} {message}\n")
 
 
 def read_json(path: Path) -> dict:
+    """The JSON file at `path`, or an empty dict if it is missing or unreadable."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -66,6 +69,7 @@ def read_json(path: Path) -> dict:
 
 
 def write_status(state: dict) -> None:
+    """Write the full run's status file: the state plus each repo's hosted progress."""
     HOME.mkdir(parents=True, exist_ok=True)
     state = {**state, "updated": datetime.now().isoformat(timespec="seconds")}
     for name in ("emperor", "consul"):
@@ -87,6 +91,7 @@ def write_status(state: dict) -> None:
 
 
 def venv_python(repo: Path) -> Path:
+    """The Python of a repository's virtual environment."""
     return repo / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
@@ -133,6 +138,7 @@ def budgets() -> dict[str, float]:
 
 
 def spent(repo: Path) -> dict[str, float]:
+    """The USD spent per provider, from a repository's spend ledger."""
     totals: dict[str, float] = {}
     ledger = repo / DATA / "spend.jsonl"
     if ledger.exists():
@@ -155,6 +161,7 @@ def stage_budgets(repo: Path, others: list[Path]) -> list[str]:
 
 
 def hosted_done(repo: Path) -> bool:
+    """Whether every hosted data phase of the repository has finished."""
     phases = read_json(repo / "runs" / "full-hosted" / "state.json").get("phases", {})
     wanted = ["prompts", "generate", "judge", "filter", "report"]
     if repo.name != "consul":
@@ -163,6 +170,7 @@ def hosted_done(repo: Path) -> bool:
 
 
 def data_stage(name: str, repo: Path, args, state: dict) -> bool:
+    """Run the hosted data phases of one model, restarting on failure; True when they finish."""
     seed_pilot_data(repo, args)
     others = [r for r in repos(args).values() if r != repo]
     restarts = 0
@@ -229,11 +237,13 @@ def _toml(data: dict) -> str:
 
 
 def build_done(repo: Path) -> bool:
+    """Whether every training phase of the repository has finished or been skipped."""
     phases = read_json(repo / "runs" / "full-train" / "state.json").get("phases", {})
     return all(phases.get(p, {}).get("status") in ("done", "skipped") for p in TRAIN_PHASES)
 
 
 def build_stage(name: str, repo: Path, args, state: dict) -> bool:
+    """Train, merge, export and evaluate one model; True when the phases finish."""
     if not args.skip_sync:
         subprocess.run(["uv", "sync", "--group", "data", "--group", "train", "--group", "hosted"],
                        cwd=repo, check=False)  # fmt: skip
@@ -263,6 +273,7 @@ def build_stage(name: str, repo: Path, args, state: dict) -> bool:
 
 
 def orchestrate(args) -> int:
+    """Run the whole sequence in this process, taking the single-run lock; returns the exit code."""
     HOME.mkdir(parents=True, exist_ok=True)
     try:  # one full run at a time
         handle = os.open(PID, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -313,6 +324,7 @@ def _alive(pid: int) -> bool:
 
 
 def start(argv: list[str]) -> int:
+    """Start the full run as a detached background process; returns the exit code."""
     if PID.exists():
         holder = PID.read_text(encoding="utf-8").strip()
         if holder.isdigit() and _alive(int(holder)):
@@ -334,6 +346,7 @@ def start(argv: list[str]) -> int:
 
 
 def stop() -> int:
+    """Ask the running full run to stop cleanly after its current stage."""
     HOME.mkdir(parents=True, exist_ok=True)
     STOP.write_text("stop\n", encoding="utf-8")
     print("STOP written: the running stage stops cleanly, then the full run exits")
@@ -341,6 +354,7 @@ def stop() -> int:
 
 
 def parser() -> argparse.ArgumentParser:
+    """The argument parser of the full-run script."""
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("command", choices=["start", "run", "stop", "status"])
     p.add_argument("--consul", default=str(EMPEROR.parent / "consul"))
@@ -351,6 +365,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the script's command (start, run, stop or status); returns the exit code."""
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     if args.command == "start":
