@@ -21,6 +21,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8081/v1"
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `data` command."""
     parser = argparse.ArgumentParser(prog="data", description=__doc__.splitlines()[0])
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -80,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_prompts(args) -> int:
+    """The `data prompts` command: generate unseen prompts; returns the exit code."""
     path = args.data_dir / "prompts.jsonl"
     existing = [normalise(r["text"]) for r in read_jsonl(path)] if path.exists() else []
     index = HeldoutIndex.bundled()
@@ -93,6 +95,7 @@ def cmd_prompts(args) -> int:
 
 
 def cmd_generate(args) -> int:
+    """The `data generate` command: generate traces with a local teacher; returns the exit code."""
     from emperor.data.generate import run_generation
     from emperor.data.teacher import ChatClient, TeacherSetupError
 
@@ -119,6 +122,7 @@ def cmd_generate(args) -> int:
 
 
 def generation_config(args, served: str | None = None):
+    """The GenerationConfig for the parsed arguments, naming the served model if given."""
     from emperor.data.generate import GenerationConfig
     from emperor.data.teacher import TEACHER_MODEL
 
@@ -130,6 +134,7 @@ def generation_config(args, served: str | None = None):
 
 
 def judge_chat_client(args):
+    """The ChatClient for the judge, built from the parsed arguments."""
     from emperor.data.teacher import ChatClient
 
     return ChatClient(
@@ -140,6 +145,7 @@ def judge_chat_client(args):
 
 
 def cmd_judge(args) -> int:
+    """The `data judge` command: judge generated traces; returns the exit code."""
     from emperor.data.judge import run_judging
     from emperor.data.teacher import JUDGE_MODEL
 
@@ -161,6 +167,7 @@ def cmd_judge(args) -> int:
 
 
 def cmd_validate(args) -> int:
+    """The `data validate` command: check samples against the schema; returns the exit code."""
     directory = args.directory or args.data_dir / "traces"
     total = bad = 0
     reasons: dict[str, int] = {}
@@ -176,6 +183,7 @@ def cmd_validate(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `data` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     if args.command == "prompts":
         return cmd_prompts(args)
