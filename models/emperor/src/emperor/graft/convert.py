@@ -180,6 +180,50 @@ def _meta(source: Source, generator: str, record: dict) -> dict:
     return meta
 
 
+def _nemotron_message(message: dict, turn: int, call_ids: list[str]) -> dict | None:
+    """One Nemotron message in the stored shape, or None for an empty system prompt.
+
+    `call_ids` are the ids of the calls not yet answered: a reply without an id answers the
+    first, and one with an id removes that call. Raises ValueError for a malformed message."""
+    role = message["role"]
+    if role in ("system", "user"):
+        content = (message.get("content") or "").strip()
+        return None if role == "system" and not content else {"role": role, "content": content}
+    if role == "assistant":
+        out = {"role": "assistant", "content": message.get("content") or ""}
+        reasoning = (message.get("reasoning_content") or "").strip()
+        if reasoning:
+            out["reasoning_content"] = reasoning
+        if message.get("tool_calls"):
+            out["tool_calls"] = _tool_calls(message["tool_calls"], turn)
+        return out
+    if role == "tool":
+        content = message.get("content")
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
+        tool_id = message.get("tool_call_id") or (call_ids.pop(0) if call_ids else None)
+        if tool_id is None:
+            raise ValueError("a tool reply with no call to answer")
+        if tool_id in call_ids:
+            call_ids.remove(tool_id)
+        return {"role": "tool", "tool_call_id": tool_id, "content": content}
+    raise ValueError(f"unknown role {role!r}")
+
+
+def _nemotron_messages(raw: list[dict]) -> list[dict]:
+    """All messages of a Nemotron record; raises ValueError (or KeyError, TypeError) if bad."""
+    call_ids: list[str] = []
+    messages = []
+    for turn, message in enumerate(raw):
+        out = _nemotron_message(message, turn, call_ids)
+        if out is None:
+            continue
+        if out.get("tool_calls"):
+            call_ids[:] = [c["id"] for c in out["tool_calls"]]
+        messages.append(out)
+    return messages
+
+
 def convert_nemotron(
     record: dict, source: Source, max_thinking: int
 ) -> tuple[dict | None, str | None]:
@@ -188,35 +232,7 @@ def convert_nemotron(
     if not allowed(generator):
         return None, BLOCKED
     try:
-        call_ids: list[str] = []
-        messages = []
-        for turn, message in enumerate(record["messages"]):
-            role = message["role"]
-            if role in ("system", "user"):
-                if role == "system" and not (message.get("content") or "").strip():
-                    continue  # an empty system prompt adds nothing
-                messages.append({"role": role, "content": (message.get("content") or "").strip()})
-            elif role == "assistant":
-                out = {"role": "assistant", "content": message.get("content") or ""}
-                reasoning = (message.get("reasoning_content") or "").strip()
-                if reasoning:
-                    out["reasoning_content"] = reasoning
-                if message.get("tool_calls"):
-                    out["tool_calls"] = _tool_calls(message["tool_calls"], turn)
-                    call_ids = [c["id"] for c in out["tool_calls"]]
-                messages.append(out)
-            elif role == "tool":
-                content = message.get("content")
-                if not isinstance(content, str):
-                    content = json.dumps(content, ensure_ascii=False)
-                tool_id = message.get("tool_call_id") or (call_ids.pop(0) if call_ids else None)
-                if tool_id is None:
-                    return None, MALFORMED
-                if tool_id in call_ids:
-                    call_ids.remove(tool_id)
-                messages.append({"role": "tool", "tool_call_id": tool_id, "content": content})
-            else:
-                return None, MALFORMED
+        messages = _nemotron_messages(record["messages"])
         tools = [_tool_schema(t) for t in record.get("tools") or []]
     except (KeyError, TypeError, ValueError):
         return None, MALFORMED
