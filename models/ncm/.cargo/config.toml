@@ -3,3 +3,7 @@
 # is ABI compatible, so a local CUDA 13.5 build binds the 13.4 symbols. Only the `cuda` feature
 # reads it; CI never builds that feature.
 CUDARC_CUDA_VERSION = "13040"
+
+# rust-lld links faster and with less memory than MSVC link.exe (benchmark 2026-12-15).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"

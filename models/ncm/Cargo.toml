@@ -16,3 +16,8 @@ toml = "0.9"
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
+
+# Line tables only: panics and backtraces keep file:line, while builds use about half the RAM, time and disk
+# of full debug info (benchmark 2026-12-15). Set `debug = "full"` locally for a debugger session.
+[profile.dev]
+debug = "line-tables-only"
