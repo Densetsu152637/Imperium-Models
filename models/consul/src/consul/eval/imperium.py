@@ -57,6 +57,8 @@ FORBIDDEN_EXTRA = ("--permission-mode", "--sandbox", "--dangerously-skip-permiss
 
 @dataclass
 class ImperiumSettings:
+    """How to run an Imperium headless session: the executable, root model, harness and limits."""
+
     exe: Path
     root_model: str  # an OpenAI-compatible endpoint, as `--root-model` takes it
     model_id: str | None = None
@@ -70,6 +72,7 @@ class ImperiumSettings:
     extra_args: Sequence[str] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
+        """Refuse a permission mode or extra argument that would widen what the run may do."""
         if self.permission_mode not in PERMISSION_MODES:
             raise ValueError(
                 f"permission mode {self.permission_mode!r} is refused: headless eval runs are "
@@ -81,10 +84,12 @@ class ImperiumSettings:
 
     @property
     def backend(self) -> str:
+        """The backend name: the harness profile, or the prompt-overlay stand-in."""
         return f"imperium-harness:{self.harness}" if self.harness else "imperium-overlay"
 
 
 def overlay_sha256() -> str:
+    """The hash of the overlay prompt the stand-in runs with."""
     return "sha256:" + hashlib.sha256((prompts.CONSUL_SYSTEM + "\n").encode("utf-8")).hexdigest()
 
 
@@ -121,6 +126,7 @@ class RunRecord:
 def build_command(
     s: ImperiumSettings, task_file: Path, workspace: Path, overlay: Path | None
 ) -> list[str]:
+    """The `imperium run` command line for one task in `workspace`, with the overlay if any."""
     cmd = [str(s.exe), "run", "--headless", "--json", "--root-model", s.root_model]
     if s.model_id:
         cmd += ["--model-id", s.model_id]
@@ -226,6 +232,7 @@ def imperium_answer(
 
 
 def runs_by_exit_reason(records: list[RunRecord]) -> dict[str, int]:
+    """Count the runs by their exit reason."""
     counts: dict[str, int] = {}
     for r in records:
         key = r.exit_reason or "unknown"

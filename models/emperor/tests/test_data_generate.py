@@ -403,3 +403,49 @@ def test_every_earlier_teacher_turn_carries_reasoning_content_even_when_empty():
     assert earlier[1][TEACHER_REASONING_FIELD] == ""
     stored = [m for m in sample["messages"] if m["role"] == "assistant"]
     assert "reasoning_content" not in stored[1]  # the training sample keeps none
+
+
+TABLE = "\n".join(["| a | b |", "|---|---|", *[f"| {i} | {i} |" for i in range(5)]])
+
+
+def test_a_final_reply_with_a_long_table_is_rewritten_once():
+    script = good_script()
+    script[-1] = {"content": TABLE, "reasoning_content": "table thinking"}
+    script.append({"content": "Pagination is added in prose.", "reasoning_content": "redo"})
+    teacher = ScriptedTeacher(script)
+    sample, reason = generate_trace(record(), teacher, FakeEnv(), GenerationConfig(max_turns=9))
+    assert reason is None
+    final = sample["messages"][-1]
+    assert final["content"] == "Pagination is added in prose."
+    assert final["reasoning_content"] == "redo"
+    assert teacher.seen[-1][0][-1]["role"] == "user"
+    assert teacher.kwargs[-1]["seed"] == 11 + 9
+
+
+def test_a_table_that_survives_the_rewrite_is_rejected_and_rewrites_can_be_off():
+    script = [*good_script()[:2], {"content": TABLE}, {"content": TABLE}]
+    sample, reason = generate_trace(record(), ScriptedTeacher(script), FakeEnv())
+    assert (sample, reason) == (None, "markdown_table")
+    script = [*good_script()[:2], {"content": TABLE}]
+    teacher = ScriptedTeacher(script)
+    sample, reason = generate_trace(
+        record(), teacher, FakeEnv(), GenerationConfig(rewrite_tables=False)
+    )
+    assert (sample, reason) == (None, "markdown_table") and not teacher.turns
+
+
+def test_a_trace_without_any_tool_call_is_rejected_for_a_tool_class():
+    teacher = ScriptedTeacher([{"content": "Done without doing anything."}])
+    config = GenerationConfig(force_first_tool=False, plan_only_resamples=0)
+    sample, reason = generate_trace(record(), teacher, FakeEnv(), config)
+    assert (sample, reason) == (None, "no_tool_use")
+
+
+def test_a_sample_is_identical_across_runs_for_one_seed_and_attempt():
+    first, _ = generate_trace(record(), ScriptedTeacher(good_script()), FakeEnv())
+    second, _ = generate_trace(record(), ScriptedTeacher(good_script()), FakeEnv(), attempt=0)
+    assert first == second
+    third, _ = generate_trace(record(), ScriptedTeacher(good_script()), FakeEnv(), attempt=1)
+    assert third["meta"]["seed"] != first["meta"]["seed"]
+    ids = [c["id"] for m in first["messages"] for c in m.get("tool_calls") or []]
+    assert ids == ["call_1", "call_2"]

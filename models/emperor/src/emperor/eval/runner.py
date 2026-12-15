@@ -24,11 +24,14 @@ class CallRecord:
 
     @property
     def valid(self) -> bool:
+        """Whether the call passed validation, with no errors."""
         return not self.errors
 
 
 @dataclass
 class Transcript:
+    """What one task run produced: the model's replies, tool calls and final answer."""
+
     task_id: str
     replies: list[Reply] = field(default_factory=list)
     calls: list[CallRecord] = field(default_factory=list)
@@ -39,6 +42,7 @@ class Transcript:
     completion_tokens: int = 0
 
     def valid_calls(self, name: str) -> list[CallRecord]:
+        """The valid calls to the tool `name`."""
         return [c for c in self.calls if c.name == name and c.valid]
 
     def output_text(self) -> str:
@@ -52,6 +56,7 @@ class ReplayEnvironment:
     """Answers tool calls from a task's recordings, for the replay backend."""
 
     def __init__(self, task: Task):
+        """Replay the recordings of `task`; none are used up yet."""
         self.task = task
         self.unused = list(range(len(task.replies)))
         self.reports: dict[str, str] = {}
@@ -82,6 +87,7 @@ class ReplayEnvironment:
         return "The subagent finished but left no report."
 
     def handle(self, name: str, arguments: dict) -> str:
+        """Answer the tool call `name` with `arguments`; returns the tool result as text."""
         if name == "spawn_agent":
             return json.dumps(
                 {"task_id": self._new_task(self._take_reply(name, arguments["brief"]))}
@@ -138,6 +144,7 @@ def _assistant_message(reply: Reply) -> dict:
 
 
 def run_task(task: Task, model: ChatModel, context_tokens: int) -> Transcript:
+    """Play `task` with `model` as the root agent against the replayed environment."""
     transcript = Transcript(task_id=task.id)
     environment = ReplayEnvironment(task)
     tools = openai_tools(task.tools)

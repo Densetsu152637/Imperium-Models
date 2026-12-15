@@ -21,10 +21,12 @@ class CostMeter:
     """Tracks hosted spend against the API ceiling (USD; 0 means nothing may be spent)."""
 
     def __init__(self, ceiling_usd: float):
+        """Start with nothing spent against a ceiling of `ceiling_usd`."""
         self.ceiling_usd = ceiling_usd
         self.spent_usd = 0.0
 
     def add(self, usd: float) -> None:
+        """Record `usd` of spend; raises CeilingExceeded once the total passes the ceiling."""
         self.spent_usd += usd
         if self.spent_usd > self.ceiling_usd:
             raise CeilingExceeded(

@@ -31,6 +31,8 @@ class BackendUnavailable(RuntimeError):
 
 @dataclass
 class HarnessConfig:
+    """How to launch the `imperium` harness against one model endpoint."""
+
     binary: list[str]  # the `imperium` command, e.g. ["imperium"]
     base_url: str
     model_id: str
@@ -154,10 +156,14 @@ class HarnessRun:
 
 
 class HarnessBackend:
+    """Runs eval tasks through `imperium run --headless` in a scratch workspace."""
+
     def __init__(self, config: HarnessConfig):
+        """Use `config` for every task run."""
         self.config = config
 
     def command(self, task_file: Path, replay: Path, workspace: Path) -> list[str]:
+        """The `imperium run` command line for one task."""
         c = self.config
         cmd = [
             *c.binary,
@@ -190,6 +196,7 @@ class HarnessBackend:
         return cmd
 
     def run_task(self, task: Task) -> HarnessRun:
+        """Run `task` in a temporary workspace and return the harness's result."""
         with tempfile.TemporaryDirectory(prefix=f"emperor-eval-{task.id}-") as scratch:
             root = Path(scratch)
             workspace = root / "workspace"

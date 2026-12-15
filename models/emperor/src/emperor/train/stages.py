@@ -20,6 +20,7 @@ adapter, for merge, export and eval through the pipeline (`--only merge --only e
 --only eval`), with its own weights and release names so the base run's are kept.
 """
 
+import argparse
 import hashlib
 import json
 import logging
@@ -42,6 +43,7 @@ CLEAR_FAILURE_CODES = (2, 3)
 
 
 def add_arguments(p) -> None:
+    """Add the `train stages` options to the argument parser `p`."""
     p.add_argument("--base-adapter", type=Path, required=True, help="the base run's adapter")
     p.add_argument("--run-dir", type=Path, required=True, help="stage data, configs and logs")
     p.add_argument("--step", type=int, default=1024, help="tokens added to the cap per stage")
@@ -90,6 +92,8 @@ def plan_stage(
 
 
 def to_toml(data: dict) -> str:
+    """Render a dict of sections (each a dict of scalars and lists) as TOML text."""
+
     def value(v):
         if isinstance(v, bool):
             return "true" if v else "false"
@@ -153,6 +157,8 @@ def final_config(raw: dict, adapter: str, suffix: str, run_dir: str = "") -> dic
 
 @dataclass
 class Stage:
+    """One length stage: its cap, sample counts, outcome and adapter."""
+
     cap: int
     long: int = 0
     replay: int = 0
@@ -166,16 +172,20 @@ class Stage:
 
 @dataclass
 class State:
+    """The progress of a stage run, kept in stages.json so it can be resumed."""
+
     base_cap: int
     base_adapter: str
     stages: list[Stage] = field(default_factory=list)
     trained: list[str] = field(default_factory=list)  # long sample ids trained so far
 
     def save(self, path: Path) -> None:
+        """Write the state to `path` as JSON."""
         path.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path, base_cap: int, base_adapter: str) -> "State":
+        """The state saved at `path`, or a fresh one when there is none."""
         if not path.is_file():
             return cls(base_cap, base_adapter)
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -187,11 +197,13 @@ class State:
         )
 
     def last_adapter(self) -> str:
+        """The adapter of the last finished stage, or the base adapter if there is none."""
         done = [s for s in self.stages if s.status == "done" and s.adapter]
         return done[-1].adapter if done else self.base_adapter
 
 
 def summary(state: State) -> str:
+    """The state as a Markdown report."""
     rows = [
         "# Long-sample stages",
         "",
@@ -269,7 +281,146 @@ def run_fit(
             return code
 
 
+@dataclass
+class _Run:
+    """What every stage of one `train stages` run shares."""
+
+    args: argparse.Namespace
+    config: SftConfig
+    root: Path
+    run_dir: Path
+    raw: dict
+    state: State
+    state_path: Path
+    base_cap: int
+    train: list[dict]
+    lengths: dict[str, int]
+    gate: object
+
+
+def _write_stage_files(run: _Run, stage_dir: Path, cap: int, samples: list[dict]) -> Path:
+    """Write the stage's training data and config; returns the config path."""
+    stage_dir.mkdir(exist_ok=True)
+    with (stage_dir / "data.jsonl").open("w", encoding="utf-8", newline="\n") as handle:
+        for record in samples:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    start = run.state.last_adapter()
+    config_path = stage_dir / "stage.toml"
+    config_path.write_text(
+        to_toml(stage_config(run.raw, run.root, stage_dir, cap, Path(start), run.args.lr_scale)),
+        encoding="utf-8",
+    )
+    return config_path
+
+
+def _train_stage(run: _Run, stage: Stage, stage_dir: Path, config_path: Path, long: list[dict]):
+    """Run the stage's child trainer until it succeeds or fails for good, updating `stage`."""
+    state, cap = run.state, stage.cap
+    # An attempt counts only once its result is known: success, an out-of-memory error or
+    # another failure of the child (a traceback). An attempt cut short by a kill or a reboot
+    # (no traceback) runs again without counting, up to MAX_INTERRUPTIONS times in a row.
+    interruptions = 0
+    while stage.attempts < 2:
+        log_path = stage_dir / f"train-{stage.attempts + 1}-{interruptions}.log"
+        code = run_fit(
+            config_path, log_path, run.gate, stage_dir / "PAUSE", run.args.poll_seconds, run.root
+        )
+        text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        failed_clearly = code in CLEAR_FAILURE_CODES or "Traceback" in text
+        if code != 0 and not failed_clearly and interruptions < MAX_INTERRUPTIONS:
+            interruptions += 1
+            log.warning("stage %d was interrupted (exit code %s); starting it again", cap, code)
+            continue
+        interruptions = 0
+        stage.attempts += 1
+        state.save(run.state_path)
+        if code == 0:
+            result = json.loads((stage_dir / "out" / "train_result.json").read_text("utf-8"))
+            stage.status = "done"
+            stage.peak_vram_gib = result.get("max_memory_gib")
+            stage.train_loss = (result.get("metrics") or {}).get("train_loss")
+            stage.adapter = (stage_dir / "out" / "adapter").resolve().as_posix()
+            state.trained += [r["id"] for r in long]
+            break
+        stage.note = "out of memory" if OOM_MARKER in text else f"exit code {code}"
+        log.warning("stage %d attempt %d failed: %s", cap, stage.attempts, stage.note)
+        if OOM_MARKER not in text:
+            break  # not a memory problem: a retry would fail the same way
+    if stage.status != "done":
+        stage.status = "failed"
+
+
+def _run_stage(run: _Run, stage: Stage, previous: int) -> str:
+    """Plan and (unless `--plan-only`) train one stage; returns "next" to go on to the next cap
+    or "stop" when the stage failed and the caps are not raised further."""
+    state, cap = run.state, stage.cap
+    long, replay = plan_stage(
+        run.train, run.lengths, previous, cap, set(state.trained), run.base_cap,
+        run.args.replay, run.config.data.split_seed,
+    )  # fmt: skip
+    stage.long, stage.replay = len(long), len(replay)
+    if not long:
+        stage.status, stage.note = "skipped", "no samples in this length band"
+        state.save(run.state_path)
+        return "next"
+    stage_dir = run.run_dir / f"cap-{cap}"
+    config_path = _write_stage_files(run, stage_dir, cap, long + replay)
+    state.save(run.state_path)
+    if run.args.plan_only:
+        return "next"
+    _train_stage(run, stage, stage_dir, config_path, long)
+    state.save(run.state_path)
+    (run.run_dir / "STAGES.md").write_text(summary(state), encoding="utf-8")
+    if stage.status == "failed":
+        log.warning("stopping: the last good adapter is %s", state.last_adapter())
+        return "stop"
+    return "next"
+
+
+def _run_stages(run: _Run, caps: list[int]) -> None:
+    """Take each cap in turn, skipping stages already done or skipped."""
+    previous = run.base_cap
+    for cap in caps:
+        stage = next((s for s in run.state.stages if s.cap == cap), None)
+        if stage is None:
+            stage = Stage(cap)
+            run.state.stages.append(stage)
+        if stage.status in ("done", "skipped"):
+            previous = cap
+            continue
+        if stage.status == "failed":
+            log.info("stage %d failed before; caps are not raised further", cap)
+            break
+        if _run_stage(run, stage, previous) == "stop":
+            break
+        previous = cap
+
+
+def _write_results(run: _Run) -> None:
+    """Save the state, the summary and the final config, and print the result as JSON."""
+    state, run_dir, root = run.state, run.run_dir, run.root
+    state.save(run.state_path)
+    (run_dir / "STAGES.md").write_text(summary(state), encoding="utf-8")
+    try:
+        rel_run = run_dir.resolve().relative_to(root).as_posix()
+    except ValueError:  # a run dir outside the root: name it absolutely
+        rel_run = run_dir.resolve().as_posix()
+    final = final_config(run.raw, state.last_adapter(), run.args.suffix, rel_run)
+    (run_dir / "final.toml").write_text(to_toml(final), encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "recovered": len(state.trained),
+                "final_adapter": state.last_adapter(),
+                "final_config": str(run_dir / "final.toml"),
+                "stages": [asdict(s) for s in state.stages],
+            }
+        )
+    )
+
+
 def main(args, config: SftConfig) -> int:
+    """Run `train stages`: plan the length stages, train them and write the final config."""
     from emperor.pipeline.idle import IdleGate
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -297,100 +448,10 @@ def main(args, config: SftConfig) -> int:
         longest,
         caps,
     )
-    gate = IdleGate(asleep=args.asleep)
-    previous = base_cap
-    for cap in caps:
-        stage = next((s for s in state.stages if s.cap == cap), None)
-        if stage is None:
-            stage = Stage(cap)
-            state.stages.append(stage)
-        if stage.status in ("done", "skipped"):
-            previous = cap
-            continue
-        if stage.status == "failed":
-            log.info("stage %d failed before; caps are not raised further", cap)
-            break
-        long, replay = plan_stage(
-            train, lengths, previous, cap, set(state.trained), base_cap, args.replay,
-            config.data.split_seed,
-        )  # fmt: skip
-        stage.long, stage.replay = len(long), len(replay)
-        if not long:
-            stage.status, stage.note = "skipped", "no samples in this length band"
-            state.save(state_path)
-            previous = cap
-            continue
-        stage_dir = run_dir / f"cap-{cap}"
-        stage_dir.mkdir(exist_ok=True)
-        with (stage_dir / "data.jsonl").open("w", encoding="utf-8", newline="\n") as handle:
-            for record in long + replay:
-                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-        start = state.last_adapter()
-        config_path = stage_dir / "stage.toml"
-        config_path.write_text(
-            to_toml(stage_config(raw, root, stage_dir, cap, Path(start), args.lr_scale)),
-            encoding="utf-8",
-        )
-        state.save(state_path)
-        if args.plan_only:
-            previous = cap
-            continue
-        # An attempt counts only once its result is known: success, an out-of-memory error or
-        # another failure of the child (a traceback). An attempt cut short by a kill or a reboot
-        # (no traceback) runs again without counting, up to MAX_INTERRUPTIONS times in a row.
-        interruptions = 0
-        while stage.attempts < 2:
-            log_path = stage_dir / f"train-{stage.attempts + 1}-{interruptions}.log"
-            code = run_fit(
-                config_path, log_path, gate, stage_dir / "PAUSE", args.poll_seconds, root
-            )
-            text = (
-                log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-            )
-            failed_clearly = code in CLEAR_FAILURE_CODES or "Traceback" in text
-            if code != 0 and not failed_clearly and interruptions < MAX_INTERRUPTIONS:
-                interruptions += 1
-                log.warning("stage %d was interrupted (exit code %s); starting it again", cap, code)
-                continue
-            interruptions = 0
-            stage.attempts += 1
-            state.save(state_path)
-            if code == 0:
-                result = json.loads((stage_dir / "out" / "train_result.json").read_text("utf-8"))
-                stage.status = "done"
-                stage.peak_vram_gib = result.get("max_memory_gib")
-                stage.train_loss = (result.get("metrics") or {}).get("train_loss")
-                stage.adapter = (stage_dir / "out" / "adapter").resolve().as_posix()
-                state.trained += [r["id"] for r in long]
-                break
-            stage.note = "out of memory" if OOM_MARKER in text else f"exit code {code}"
-            log.warning("stage %d attempt %d failed: %s", cap, stage.attempts, stage.note)
-            if OOM_MARKER not in text:
-                break  # not a memory problem: a retry would fail the same way
-        if stage.status != "done":
-            stage.status = "failed"
-        state.save(state_path)
-        (run_dir / "STAGES.md").write_text(summary(state), encoding="utf-8")
-        if stage.status == "failed":
-            log.warning("stopping: the last good adapter is %s", state.last_adapter())
-            break
-        previous = cap
-    state.save(state_path)
-    (run_dir / "STAGES.md").write_text(summary(state), encoding="utf-8")
-    try:
-        rel_run = run_dir.resolve().relative_to(root).as_posix()
-    except ValueError:  # a run dir outside the root: name it absolutely
-        rel_run = run_dir.resolve().as_posix()
-    final = final_config(raw, state.last_adapter(), args.suffix, rel_run)
-    (run_dir / "final.toml").write_text(to_toml(final), encoding="utf-8")
-    print(
-        json.dumps(
-            {
-                "recovered": len(state.trained),
-                "final_adapter": state.last_adapter(),
-                "final_config": str(run_dir / "final.toml"),
-                "stages": [asdict(s) for s in state.stages],
-            }
-        )
-    )
+    run = _Run(
+        args, config, root, run_dir, raw, state, state_path, base_cap, train, lengths,
+        IdleGate(asleep=args.asleep),
+    )  # fmt: skip
+    _run_stages(run, caps)
+    _write_results(run)
     return 0

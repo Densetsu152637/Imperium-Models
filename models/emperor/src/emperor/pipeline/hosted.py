@@ -99,6 +99,7 @@ def write_atomic(path: Path, text: str) -> None:
 
 
 def pid_alive(pid: int) -> bool:
+    """Whether a process with this id is running."""
     if pid <= 0:
         return False
     if os.name == "nt":
@@ -151,6 +152,7 @@ class HostedRun:
     licence = "DeepSeek Open Platform Terms of Service 4.2"
 
     def __init__(self, args, config: HostedConfig):
+        """Set up a hosted run from the parsed arguments and the hosted config."""
         self.args = args
         self.config = config
         self.root: Path = args.root.resolve()
@@ -171,9 +173,11 @@ class HostedRun:
     # -- plumbing ------------------------------------------------------------------------------
 
     def should_stop(self) -> bool:
+        """Whether the run directory holds a STOP file."""
         return (self.run_dir / "STOP").exists()
 
     def client(self, role: str) -> HostedClient:
+        """The hosted client for `role`, created and checked with a ping on first use."""
         if role not in self.clients:
             made = make_clients(self.config, self.ledger, (role,), should_stop=self.should_stop)
             self.names[role] = ping(made[role])  # kept only once the provider has answered
@@ -207,10 +211,12 @@ class HostedRun:
             self.phase = name
 
     def workers(self, role: str) -> int:
+        """How many workers to run for `role`: the command-line override or the provider's limit."""
         override = self.args.judge_workers if role == "judge" else self.args.workers
         return override or self.config.role(role)[1].max_concurrency
 
     def counts(self) -> dict:
+        """The sample counts of the main data directory and each retry round."""
         main = count_dir(self.data_dir)
         rounds = {
             p.name: count_dir(p)
@@ -220,6 +226,7 @@ class HostedRun:
         return {"main": main, "retry_rounds": rounds}
 
     def write_status(self, state: str) -> None:
+        """Write the run's state and sample counts to its status file."""
         counts = self.counts()
         everything = [counts["main"], *counts["retry_rounds"].values()]
         generated = sum(c["generated"] + sum(c["generation_rejects"].values()) for c in everything)
@@ -284,6 +291,7 @@ class HostedRun:
     # -- phases ---------------------------------------------------------------------------------
 
     def phase_prompts(self) -> dict:
+        """The prompts phase: generate prompts the run has not used yet."""
         from emperor.data.prompts import HeldoutIndex, generate_prompts, normalise
         from emperor.data.shards import read_jsonl
 
@@ -302,6 +310,7 @@ class HostedRun:
         return {"status": "done", "prompts": len(own) + len(records), **stats}
 
     def generation_config(self, attempt: int = 0):
+        """The GenerationConfig for this run's teacher role; `attempt` shifts its seeds."""
         from emperor.data.generate import GenerationConfig
 
         role = self.config.roles["teacher"]
@@ -333,6 +342,7 @@ class HostedRun:
         return fingerprint(judge_system() + json.dumps(CLASS_NOTES, sort_keys=True))
 
     def commit(self) -> str:
+        """The HEAD commit, marked when the tree is dirty, or 'unknown'; recorded as provenance."""
         try:
             head = subprocess.run(
                 ["git", "-C", str(self.root), "rev-parse", "HEAD"],
@@ -419,12 +429,15 @@ class HostedRun:
         )
 
     def phase_generate(self) -> dict:
+        """The generation phase for the main data directory."""
         return self._generate(self.data_dir)
 
     def phase_judge(self) -> dict:
+        """The judging phase for the main data directory."""
         return self._judge(self.data_dir)
 
     def phase_retry(self) -> dict:
+        """The retry phase: regenerate the samples that failed, in rounds."""
         from emperor.data.retry import prepare_round, round_dir
 
         rounds = {}
@@ -442,11 +455,13 @@ class HostedRun:
         return {"stopped": False, "rounds": rounds}
 
     def phase_filter(self) -> dict:
+        """The filter phase: keep the samples the judge passed."""
         from emperor.data.build import filter_kept
 
         return filter_kept(self.data_dir)
 
     def phase_report(self) -> dict:
+        """The report phase: write the data report; returns the number of samples kept."""
         from emperor.data.build import write_report
 
         report = write_report(self.data_dir)
@@ -455,6 +470,7 @@ class HostedRun:
     # -- the run -------------------------------------------------------------------------------
 
     def run(self) -> str:
+        """Run the phases in order, resumably; returns how the run ended."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         state_path = self.run_dir / "state.json"
         if state_path.exists():
@@ -509,6 +525,7 @@ class HostedRun:
 
 
 def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
+    """The argument parser of the hosted run."""
     parser = argparse.ArgumentParser(prog=prog, description=__doc__.strip().splitlines()[0])
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository root")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -571,6 +588,7 @@ def build_parser(prog: str = "hosted") -> argparse.ArgumentParser:
 
 
 def configure(args) -> HostedConfig:
+    """The hosted config for the arguments, with budget and off-peak overrides applied."""
     config = load_config(args.root / args.config if not args.config.is_absolute() else args.config)
     for item in getattr(args, "budget", []):
         name, _, usd = item.partition("=")
@@ -586,6 +604,7 @@ def configure(args) -> HostedConfig:
 
 
 def detach(argv: list[str], run_dir: Path, module: str) -> int:
+    """Start the run again as a detached background process; returns the exit code."""
     child = [a for a in argv if a != "--detach"]
     if "--run-dir" not in child:
         child += ["--run-dir", str(run_dir)]

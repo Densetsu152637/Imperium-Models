@@ -57,6 +57,7 @@ def require_open_teacher(model: str) -> str:
 
 
 def load_heldout_papers(path: Path | None) -> set[str]:
+    """The paper ids listed in the held-out file (blank lines and # comments skipped)."""
     if not path:
         return set()
     lines = Path(path).read_text(encoding="utf-8").splitlines()
@@ -108,6 +109,7 @@ Answer with the JSON object only."""
 
 
 def extract_messages(paper: dict) -> list[dict]:
+    """The chat messages that ask a teacher to extract problem and prior work from a paper."""
     for key in ("paper_id", "title", "licence", "url", "text"):
         if not paper.get(key):
             raise GeneratorError(f"paper row is missing {key}")
@@ -119,6 +121,7 @@ def extract_messages(paper: dict) -> list[dict]:
 
 
 def extract_records(paper: dict, answer: dict, model: str) -> list[dict]:
+    """The records built from a teacher's extraction of `paper`; raises GeneratorError if bad."""
     data = parse_json(answer.get("content") or "")
     path = data.get("actual_path")
     if not data.get("problem") or not data.get("prior_work") or not isinstance(path, list):
@@ -167,6 +170,7 @@ dependency, with the step ids and a fix.
 
 
 def research_messages(paper: dict, defect: str) -> list[dict]:
+    """The chat messages that ask a teacher for a research task with `defect` from a paper."""
     for key in ("paper_id", "title", "licence", "url", "problem", "prior_work", "actual_path"):
         if not paper.get(key):
             raise GeneratorError(f"paper row is missing {key}")
@@ -189,6 +193,7 @@ def research_messages(paper: dict, defect: str) -> list[dict]:
 
 
 def check_plan(steps: list[dict]) -> None:
+    """Raise GeneratorError unless steps have unique ids, actions, checks, stages and valid deps."""
     ids = [s.get("id") for s in steps]
     if not steps or len(set(ids)) != len(ids):
         raise GeneratorError("plan steps need unique ids")
@@ -205,6 +210,7 @@ def check_plan(steps: list[dict]) -> None:
 
 
 def research_records(paper: dict, defect: str, answer: dict, model: str) -> list[dict]:
+    """The records built from a teacher's research task for `paper`; GeneratorError if bad."""
     task = parse_json(answer.get("content") or "")
     emperor, consul = task.get("emperor") or {}, task.get("consul") or {}
     if not emperor.get("prompt") or not consul.get("plan"):
@@ -247,6 +253,7 @@ investigates the repository can recover exactly the original task. Answer with J
 
 
 def paraphrase_messages(task: dict, n: int = 10) -> list[dict]:
+    """The chat messages that ask for `n` paraphrases of an evaluation task's prompt."""
     if not task.get("id") or not task.get("prompt"):
         raise GeneratorError("task row needs id and prompt")
     return [
@@ -256,6 +263,7 @@ def paraphrase_messages(task: dict, n: int = 10) -> list[dict]:
 
 
 def paraphrase_records(task: dict, answer: dict, model: str, n: int = 10) -> list[dict]:
+    """The records built from a teacher's paraphrases of `task`; raises GeneratorError if bad."""
     data = parse_json(answer.get("content") or "")
     rewrites = [r for r in data.get("rewrites") or [] if (r.get("prompt") or "").strip()]
     if not data.get("intent") or not data.get("plan") or len(rewrites) < n // 2:
@@ -303,6 +311,7 @@ the user for it; and the chosen turn is itself correct and specific."""
 
 
 def ask_messages(task: dict) -> list[dict]:
+    """The chat messages that ask a teacher for ask-versus-guess answers to a task."""
     if not task.get("id") or not task.get("prompt"):
         raise GeneratorError("task row needs id and prompt")
     return [
@@ -338,6 +347,7 @@ def _words(text: str) -> set[str]:
 
 
 def ask_pairs(task: dict, answer: dict, model: str) -> list[dict]:
+    """The preference pairs (ask versus guess) built from a teacher's reply for `task`."""
     data = parse_json(answer.get("content") or "")
     for key in ("hidden_constraint", "discoverable_fact"):
         if not data.get(key):
@@ -400,6 +410,7 @@ reference means}]}."""
 
 
 def coref_messages(seed: dict) -> list[dict]:
+    """The chat messages that ask for a multi-turn coreference task from a seed scenario."""
     if not seed.get("id") or not seed.get("scenario"):
         raise GeneratorError("seed row needs id and scenario")
     return [
@@ -409,6 +420,7 @@ def coref_messages(seed: dict) -> list[dict]:
 
 
 def coref_records(seed: dict, answer: dict, model: str) -> list[dict]:
+    """The records built from a teacher's coreference task; raises GeneratorError if bad."""
     data = parse_json(answer.get("content") or "")
     turns = data.get("turns") or []
     if sum(1 for t in turns if t.get("role") == "user") < 3:
@@ -442,6 +454,7 @@ def coref_records(seed: dict, answer: dict, model: str) -> list[dict]:
 
 
 def solve_messages(record: dict) -> list[dict]:
+    """The chat messages that ask a teacher to solve a research record."""
     if not str(record.get("kind", "")).startswith("research/"):
         raise GeneratorError("solve takes research records only (others need tools)")
     messages = record.get("messages") or []
@@ -451,6 +464,7 @@ def solve_messages(record: dict) -> list[dict]:
 
 
 def solve_records(record: dict, answer: dict, model: str) -> list[dict]:
+    """The records for a solved research record; GeneratorError if the answer is incomplete."""
     reasoning = (answer.get("reasoning_content") or "").strip()
     content = (answer.get("content") or "").strip()
     if not reasoning or not content:
@@ -465,6 +479,8 @@ def solve_records(record: dict, answer: dict, model: str) -> list[dict]:
 
 @dataclass(frozen=True)
 class Kind:
+    """How to ask a teacher for one kind of graft and how to turn its answer into records."""
+
     messages: Callable[..., list[dict]]
     records: Callable[..., list[dict]]
 

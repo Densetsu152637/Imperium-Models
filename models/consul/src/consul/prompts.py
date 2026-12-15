@@ -52,6 +52,7 @@ Extra guidance for this review:
 
 
 def user_message(task: CritiqueTask) -> str:
+    """The user message that asks the model to critique `task`'s artifact, with its sources."""
     sources = "\n".join(f"- {s.url} ({s.title}): {s.text}" for s in task.sources)
     return (
         f"Artifact type: {task.kind}\n"
@@ -62,6 +63,7 @@ def user_message(task: CritiqueTask) -> str:
 
 
 def teacher_system() -> str:
+    """The teacher's system prompt: Consul's own plus the teacher guide."""
     return f"{CONSUL_SYSTEM}\n\n{TEACHER_GUIDE}"
 
 
@@ -85,4 +87,5 @@ JUDGE_SYSTEM = (
 
 
 def judge_user(task: CritiqueTask, critique_json: str) -> str:
+    """The judge's user message: the task and the critique to grade."""
     return f"{user_message(task)}\n\nCritique to grade:\n{critique_json}"

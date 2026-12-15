@@ -44,6 +44,7 @@ class TeacherError(RuntimeError):
 
 
 def require_local(base_url: str) -> str:
+    """Return `base_url` if it is a loopback address; raises TeacherError otherwise."""
     host = urlparse(base_url).hostname or ""
     if host not in _LOOPBACK:
         raise TeacherError(
@@ -93,6 +94,7 @@ class ChatClient:
         slot: int | None = None,
         template_kwargs: dict | None = None,
     ):
+        """Connect to a llama-server at the loopback address `base_url`."""
         import httpx  # the `data` dependency group; imported lazily to keep the core light
 
         self.base_url = require_local(base_url)
@@ -107,6 +109,7 @@ class ChatClient:
         self.tool_choice_supported = True  # cleared once the server rejects `tool_choice`
 
     def close(self) -> None:
+        """Close the HTTP client."""
         self._http.close()
 
     def chat(
@@ -119,6 +122,7 @@ class ChatClient:
         max_tokens: int = 4096,
         tool_choice: str | None = None,
     ) -> dict:
+        """One chat completion; returns the message with `content` and `reasoning_content`."""
         body: dict = {
             "model": self.model,
             "messages": messages,

@@ -62,6 +62,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """The argument parser of the `eval` command."""
     parser = argparse.ArgumentParser(
         prog="eval",
         description="Score a model as the root agent of Imperium sessions.",
@@ -142,6 +143,7 @@ def _fail(message: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the `eval` command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     metrics = args.metric or list(METRICS)
     context_tokens = CONTEXT_TIERS[args.context_tier]

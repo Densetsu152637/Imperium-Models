@@ -104,6 +104,8 @@ def other_gpu_utilisation(own_pids: Collection[int] = ()) -> float | None:
 
 @dataclass(frozen=True)
 class GateStatus:
+    """Whether the machine may start or continue work, and why not when it may not."""
+
     ok: bool
     reason: str
     idle_seconds: float | None = None
@@ -111,6 +113,8 @@ class GateStatus:
 
 
 class IdleGate:
+    """Decides from keyboard idleness and other processes' GPU use whether to run or pause."""
+
     def __init__(
         self,
         *,
@@ -122,6 +126,7 @@ class IdleGate:
         gpu_probe: Callable[[Collection[int]], float | None] = other_gpu_utilisation,
         own_pids: Callable[[], Collection[int]] = lambda: (),
     ):
+        """Configure the idle and GPU-use thresholds; `asleep` skips the idleness check."""
         self.asleep = asleep
         self.min_idle_seconds = min_idle_seconds
         self.active_seconds = active_seconds

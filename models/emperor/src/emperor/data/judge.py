@@ -33,6 +33,8 @@ class JudgeParseError(ValueError):
 
 @dataclass
 class JudgeResult:
+    """The judge's scores for one sample, its verdict and reason, and any flags."""
+
     scores: dict[str, int]
     passed: bool
     reason: str
@@ -41,14 +43,17 @@ class JudgeResult:
 
     @property
     def applicable(self) -> dict[str, int]:
+        """The scores that count: all but the ignored criteria (all, if none would remain)."""
         return {k: v for k, v in self.scores.items() if k not in self.ignored} or self.scores
 
     @property
     def mean(self) -> float:
+        """The mean of the applicable scores."""
         scores = self.applicable
         return sum(scores.values()) / len(scores)
 
     def to_dict(self) -> dict:
+        """The result as a JSON-ready dict."""
         return {
             "scores": self.scores,
             "mean": round(self.mean, 3),
@@ -140,6 +145,7 @@ def decide(result: JudgeResult, threshold: float = MEAN_THRESHOLD) -> tuple[bool
 
 
 def render_transcript(sample: dict) -> str:
+    """The sample's messages after the system prompt as text for the judge."""
     lines = []
     for message in sample["messages"][1:]:  # the system prompt is in the judge's own prompt
         role = message["role"]
