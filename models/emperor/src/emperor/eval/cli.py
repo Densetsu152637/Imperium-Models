@@ -23,7 +23,7 @@ from pathlib import Path
 from emperor.eval.harness import BackendUnavailable, HarnessBackend, HarnessConfig
 from emperor.eval.metrics import METRICS as METRIC_DEFS
 from emperor.eval.models import DEFAULT_MAX_TOKENS, OpenAICompatModel, ScriptedModel
-from emperor.eval.report import CeilingExceeded, CostMeter, run_suite
+from emperor.eval.report import CeilingExceeded, CostMeter, SuiteSpec, run_suite
 from emperor.eval.tasks import TaskError, load_suite, load_tasks
 
 # Metric name -> plan goal it verifies.
@@ -199,15 +199,17 @@ def main(argv: list[str] | None = None) -> int:
         report = run_suite(
             tasks,
             model_for,
-            model=args.model,
-            suite=args.suite,
-            tier=args.context_tier,
-            context_tokens=context_tokens,
-            metrics=metrics,
-            backend=backend,
-            dry_run=args.dry_run,
-            goals=SUITES[args.suite],
-            meter=CostMeter(args.api_ceiling),
+            SuiteSpec(
+                model=args.model,
+                suite=args.suite,
+                tier=args.context_tier,
+                context_tokens=context_tokens,
+                metrics=metrics,
+                backend=backend,
+                dry_run=args.dry_run,
+                goals=SUITES[args.suite],
+            ),
+            CostMeter(args.api_ceiling),
             harness=harness,
         )
     except (CeilingExceeded, BackendUnavailable) as error:

@@ -1,6 +1,7 @@
 """Run a suite and build the JSON report (schema: `report_schema()`, version `SCHEMA_VERSION`)."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from emperor.eval.contract import contract_source
@@ -52,23 +53,32 @@ def _task_entry(task: Task, transcript: Transcript, scores: dict[str, TaskScore 
     }
 
 
+@dataclass(frozen=True)
+class SuiteSpec:
+    """What an eval run is of: the model, suite, context tier, metrics and backend, as they
+    appear in the report."""
+
+    model: str | None
+    suite: str
+    tier: str
+    context_tokens: int
+    metrics: list[str]
+    backend: str
+    dry_run: bool
+    goals: str
+
+
 def run_suite(
     tasks: list[Task],
     model_for: Callable[[Task], ChatModel],
-    *,
-    model: str | None,
-    suite: str,
-    tier: str,
-    context_tokens: int,
-    metrics: list[str],
-    backend: str,
-    dry_run: bool,
-    goals: str,
+    spec: SuiteSpec,
     meter: CostMeter,
     harness: HarnessBackend | None = None,
 ) -> dict:
     """Run every task and score it. With `harness`, each task runs through Imperium's agent
     loop (`imperium run --headless`) and `model_for` is not used."""
+    model, suite, tier, context_tokens = spec.model, spec.suite, spec.tier, spec.context_tokens
+    metrics, backend, dry_run, goals = spec.metrics, spec.backend, spec.dry_run, spec.goals
     results: dict[str, list[tuple[Task, TaskScore]]] = {name: [] for name in metrics}
     entries = []
     runs = []
