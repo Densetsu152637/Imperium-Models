@@ -251,27 +251,10 @@ def prepare_datasets(config: SftConfig, tokenizer, root: Path):
     return encoded
 
 
-def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
-    """Run (or resume) training; returns 0 when finished, PAUSED_EXIT_CODE when paused."""
-    import torch
-    from datasets import Dataset
-    from peft import LoraConfig as PeftLoraConfig
-    from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
-    from transformers.trainer_utils import get_last_checkpoint
-    from trl import SFTConfig, SFTTrainer
-
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is not available; check the torch build (cu128 for RTX 50 series)")
-    offload = config.train.offload_activations
-    log.info("VRAM cap for training: %.1f GiB", prepare_vram(config))
-    log.info("CUDA allocator config: %s", allocator_config())
-    use_fused_attention()
-    shrink_logprob_tiles()
-    base = Path(config.model.base)
-    tokenizer = AutoTokenizer.from_pretrained(base)
-    data = prepare_datasets(config, tokenizer, root)
-
-    model = AutoModelForCausalLM.from_pretrained(
+def _load_base_model(config: SftConfig, base: Path, torch, auto_model):
+    """Load the base weights in bf16 onto GPU 0, restore its fp32 tensors, and prepare it for
+    gradient checkpointing when the config asks for it."""
+    model = auto_model.from_pretrained(
         base,
         dtype=torch.bfloat16,  # full-precision (bf16) weights; never quantised
         attn_implementation=config.model.attn_implementation,
@@ -283,18 +266,13 @@ def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
     if config.train.gradient_checkpointing:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         model.enable_input_require_grads()
+    return model
 
-    pad_id = (
-        tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-    )
 
-    def collate(batch):
-        padded = pad_batch(batch, pad_id)
-        return {k: torch.tensor(v, dtype=torch.long) for k, v in padded.items()}
-
-    output_dir = _resolve(config.train.output_dir, root)
-    has_val = bool(data["val"])
-    args = SFTConfig(
+def _trainer_args(config: SftConfig, output_dir: Path, has_val: bool, sft_config):
+    """The TRL `SFTConfig` for a run: one conversation per sequence, bf16, step-based saving
+    and (with validation data) evaluation that keeps the best checkpoint."""
+    return sft_config(
         output_dir=str(output_dir),
         num_train_epochs=config.train.epochs,
         learning_rate=config.train.learning_rate,
@@ -327,9 +305,11 @@ def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
         dataset_kwargs={"skip_prepare_dataset": True},
     )
 
-    paused = {"flag": False}
 
-    class PauseOnFile(TrainerCallback):
+def _callbacks(callback_base, pause_file: Path | None, paused: dict, torch) -> list:
+    """The pause-on-file and per-micro-step timing callbacks; `paused["flag"]` records a pause."""
+
+    class PauseOnFile(callback_base):
         """Save a checkpoint and stop at the next step boundary when the pause file appears."""
 
         def on_step_end(self, args, state, control, **kwargs):
@@ -340,7 +320,7 @@ def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
                 control.should_training_stop = True
             return control
 
-    class StepTimer(TrainerCallback):
+    class StepTimer(callback_base):
         """Log every micro-step with its duration, so a stall shows in the log within minutes."""
 
         def __init__(self):
@@ -367,25 +347,69 @@ def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
         def on_step_end(self, args, state, control, **kwargs):
             self._tick(state, "micro-step")
 
-    trainer_class = offloading_trainer(SFTTrainer, torch) if offload else SFTTrainer
-    if offload:
-        log.info("activations offloaded to pinned RAM during training steps")
-    peft_config = PeftLoraConfig(
+    return [PauseOnFile(), StepTimer()]
+
+
+def _adapter_setup(config: SftConfig, root: Path, model, peft_config_class):
+    """Return (model, peft_config): a fresh LoRA config, or, when `train.init_adapter` names an
+    adapter to continue, that adapter loaded as trainable and no new config."""
+    peft_config = peft_config_class(
         r=config.lora.r,
         lora_alpha=config.lora.alpha,
         lora_dropout=config.lora.dropout,
         target_modules=config.lora.target_modules,
         task_type="CAUSAL_LM",
     )
-    if config.train.init_adapter:
-        from peft import PeftModel
+    if not config.train.init_adapter:
+        return model, peft_config
+    from peft import PeftModel
 
-        start = _resolve(config.train.init_adapter, root)
-        if not (start / "adapter_config.json").is_file():
-            raise SystemExit(f"no adapter to continue at {start}")
-        model = PeftModel.from_pretrained(model, str(start), is_trainable=True)
-        peft_config = None
-        log.info("continuing the adapter at %s", start)
+    start = _resolve(config.train.init_adapter, root)
+    if not (start / "adapter_config.json").is_file():
+        raise SystemExit(f"no adapter to continue at {start}")
+    model = PeftModel.from_pretrained(model, str(start), is_trainable=True)
+    log.info("continuing the adapter at %s", start)
+    return model, None
+
+
+def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
+    """Run (or resume) training; returns 0 when finished, PAUSED_EXIT_CODE when paused."""
+    import torch
+    from datasets import Dataset
+    from peft import LoraConfig as PeftLoraConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
+    from transformers.trainer_utils import get_last_checkpoint
+    from trl import SFTConfig, SFTTrainer
+
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is not available; check the torch build (cu128 for RTX 50 series)")
+    offload = config.train.offload_activations
+    log.info("VRAM cap for training: %.1f GiB", prepare_vram(config))
+    log.info("CUDA allocator config: %s", allocator_config())
+    use_fused_attention()
+    shrink_logprob_tiles()
+    base = Path(config.model.base)
+    tokenizer = AutoTokenizer.from_pretrained(base)
+    data = prepare_datasets(config, tokenizer, root)
+    model = _load_base_model(config, base, torch, AutoModelForCausalLM)
+
+    pad_id = (
+        tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    )
+
+    def collate(batch):
+        padded = pad_batch(batch, pad_id)
+        return {k: torch.tensor(v, dtype=torch.long) for k, v in padded.items()}
+
+    output_dir = _resolve(config.train.output_dir, root)
+    has_val = bool(data["val"])
+    args = _trainer_args(config, output_dir, has_val, SFTConfig)
+    paused = {"flag": False}
+    callbacks = _callbacks(TrainerCallback, pause_file, paused, torch)
+    trainer_class = offloading_trainer(SFTTrainer, torch) if offload else SFTTrainer
+    if offload:
+        log.info("activations offloaded to pinned RAM during training steps")
+    model, peft_config = _adapter_setup(config, root, model, PeftLoraConfig)
     trainer = trainer_class(
         model=model,
         args=args,
@@ -394,7 +418,7 @@ def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
         data_collator=collate,
         processing_class=tokenizer,
         peft_config=peft_config,
-        callbacks=[PauseOnFile(), StepTimer()],
+        callbacks=callbacks,
     )
     resume = get_last_checkpoint(str(output_dir)) if output_dir.exists() else None
     log.info("resuming from %s", resume) if resume else log.info("starting a new run")
