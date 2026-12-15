@@ -472,16 +472,44 @@ class HostedRun:
 
     # -- the run -------------------------------------------------------------------------------
 
+    def _load_state(self, state_path: Path) -> None:
+        """Read the saved state, or start empty when it is missing or torn by a crash."""
+        if not state_path.exists():
+            return
+        try:
+            self.state = json.loads(state_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:  # torn by a crash: the phases rebuild it from the data
+            log.warning("state.json unreadable; rebuilding it from the data")
+            self.state = {"phases": {}}
+
+    def _run_one(self, name: str, state_path: Path) -> str | None:
+        """Run phase `name` and record it; returns how the run ends here, or None to go on."""
+        if self.should_stop():
+            return "stopped"
+        self.phase = name
+        log.info("phase %s", name)
+        try:
+            result = self.run_phase(name)
+        except TeacherSetupError as error:
+            log.error("%s: %s", name, error)
+            self.state["phases"][name] = {"status": "failed", "error": str(error)}
+            return "failed"
+        stopped = result.get("stopped")
+        self.state["phases"][name] = {"status": "stopped" if stopped else "done", **result}
+        write_atomic(state_path, json.dumps(self.state, indent=2))
+        log.info("phase %s: %s", name, result)
+        if not stopped:
+            return None
+        error = str(result.get("error", ""))
+        if "cap" in error or "402" in error:
+            return "budget"
+        return "error" if error else "stopped"  # a setup error: not done, and exit 1
+
     def run(self) -> str:
         """Run the phases in order, resumably; returns how the run ended."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         state_path = self.run_dir / "state.json"
-        if state_path.exists():
-            try:
-                self.state = json.loads(state_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:  # torn by a crash: the phases rebuild it from the data
-                log.warning("state.json unreadable; rebuilding it from the data")
-                self.state = {"phases": {}}
+        self._load_state(state_path)
         lock = take_lock(self.data_dir / ".hosted.lock")
         stop = threading.Event()
         threading.Thread(target=self._status_loop, args=(stop,), daemon=True).start()
@@ -490,31 +518,9 @@ class HostedRun:
             for name in self.phases:
                 if self.args.only and name not in self.args.only:
                     continue
-                if self.should_stop():
-                    outcome = "stopped"
-                    break
-                self.phase = name
-                log.info("phase %s", name)
-                try:
-                    result = self.run_phase(name)
-                except TeacherSetupError as error:
-                    log.error("%s: %s", name, error)
-                    outcome = "failed"
-                    self.state["phases"][name] = {"status": "failed", "error": str(error)}
-                    break
-                stopped = result.get("stopped")
-                status = "stopped" if stopped else "done"
-                self.state["phases"][name] = {"status": status, **result}
-                write_atomic(state_path, json.dumps(self.state, indent=2))
-                log.info("phase %s: %s", name, result)
-                if stopped:
-                    error = str(result.get("error", ""))
-                    if "cap" in error or "402" in error:
-                        outcome = "budget"
-                    elif error:  # a setup error: not done, and the run says so (exit 1)
-                        outcome = "error"
-                    else:
-                        outcome = "stopped"
+                ended = self._run_one(name, state_path)
+                if ended:
+                    outcome = ended
                     break
         finally:
             stop.set()
