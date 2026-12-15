@@ -9,7 +9,9 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, Protocol
 
 from emperor.train.config import SftConfig
 from emperor.train.data import (
@@ -23,6 +25,24 @@ from emperor.train.data import (
 )
 
 log = logging.getLogger("emperor.train")
+
+# The training stack is imported lazily, so its types are not available here: `torch` is a
+# module (only the parts used below are named), and the TRL, PEFT and transformers classes are
+# passed in as the callables or classes they are.
+type Factory = Callable[..., Any]  # a class or function from transformers, peft or trl
+
+
+class _Cuda(Protocol):
+    def max_memory_allocated(self) -> int: ...
+
+
+class TorchLike(Protocol):
+    """The part of the `torch` module these helpers use."""
+
+    bfloat16: Any
+    cuda: _Cuda
+
+
 PAUSED_EXIT_CODE = 75  # EX_TEMPFAIL: a checkpoint was saved and the run should be resumed
 
 
@@ -139,7 +159,7 @@ def fp32_tensors(base: Path) -> dict[str, tuple[Path, str]]:
     return found
 
 
-def restore_fp32(model, base: Path) -> int:
+def restore_fp32(model: Any, base: Path) -> int:
     """Put back, in fp32, the frozen tensors that loading in bf16 rounded; returns how many.
     The model's own forward casts them where it mixes them with bf16 activations."""
     from safetensors import safe_open
@@ -157,7 +177,7 @@ def restore_fp32(model, base: Path) -> int:
     return restored
 
 
-def log_placement(model) -> None:
+def log_placement(model: Any) -> None:
     """Say where the weights went."""
     devices: dict[str, int] = {}
     for param in model.parameters():
@@ -179,7 +199,7 @@ def last_checkpoint(output_dir: Path) -> Path | None:
     return max(candidates, key=lambda p: int(p.name.split("-")[-1]), default=None)
 
 
-def base_thinks(tokenizer, template_kwargs: dict | None = None) -> bool:
+def base_thinks(tokenizer: Any, template_kwargs: dict | None = None) -> bool:
     """Whether the base is a thinking model, judged by its chat template rendered with the
     config's template options (Qwen3.5-2B thinks only with `enable_thinking`)."""
     extra = dict(template_kwargs or {})
@@ -190,7 +210,7 @@ def base_thinks(tokenizer, template_kwargs: dict | None = None) -> bool:
     )
 
 
-def prepare_datasets(config: SftConfig, tokenizer, root: Path):
+def prepare_datasets(config: SftConfig, tokenizer: Any, root: Path) -> dict[str, list[dict]]:
     """Encode the train and validation splits of the configured data for training."""
     paths = [_resolve(p, root) for p in (config.data.path, *config.data.extra_paths)]
     records = load_combined(paths)
@@ -253,7 +273,7 @@ def prepare_datasets(config: SftConfig, tokenizer, root: Path):
     return encoded
 
 
-def _load_base_model(config: SftConfig, base: Path, torch, auto_model):
+def _load_base_model(config: SftConfig, base: Path, torch: TorchLike, auto_model: Any) -> Any:
     """Load the base weights in bf16 onto GPU 0, restore its fp32 tensors, and prepare it for
     gradient checkpointing when the config asks for it."""
     model = auto_model.from_pretrained(
@@ -271,7 +291,7 @@ def _load_base_model(config: SftConfig, base: Path, torch, auto_model):
     return model
 
 
-def _trainer_args(config: SftConfig, output_dir: Path, has_val: bool, sft_config):
+def _trainer_args(config: SftConfig, output_dir: Path, has_val: bool, sft_config: Factory) -> Any:
     """The TRL `SFTConfig` for a run: one conversation per sequence, bf16, step-based saving
     and (with validation data) evaluation that keeps the best checkpoint."""
     return sft_config(
@@ -308,7 +328,9 @@ def _trainer_args(config: SftConfig, output_dir: Path, has_val: bool, sft_config
     )
 
 
-def _callbacks(callback_base, pause_file: Path | None, paused: dict, torch) -> list:
+def _callbacks(
+    callback_base: type, pause_file: Path | None, paused: dict[str, bool], torch: TorchLike
+) -> list[Any]:
     """The pause-on-file and per-micro-step timing callbacks; `paused["flag"]` records a pause."""
 
     class PauseOnFile(callback_base):
@@ -352,7 +374,9 @@ def _callbacks(callback_base, pause_file: Path | None, paused: dict, torch) -> l
     return [PauseOnFile(), StepTimer()]
 
 
-def _adapter_setup(config: SftConfig, root: Path, model, peft_config_class):
+def _adapter_setup(
+    config: SftConfig, root: Path, model: Any, peft_config_class: Factory
+) -> tuple[Any, Any]:
     """Return (model, peft_config): a fresh LoRA config, or, when `train.init_adapter` names an
     adapter to continue, that adapter loaded as trainable and no new config."""
     peft_config = peft_config_class(
@@ -440,7 +464,7 @@ def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
 FRAGMENTED_GIB = 0.5
 
 
-def offloading_trainer(base, torch):
+def offloading_trainer(base: type, torch: Any) -> type:
     """A trainer whose training steps save activations to pinned CPU memory. Gradient
     checkpointing keeps only each layer's input; those move to RAM and come back for the
     backward pass, so VRAM holds the weights and one layer's working set.
@@ -460,7 +484,7 @@ def offloading_trainer(base, torch):
     return OffloadingTrainer
 
 
-def _peak_gib(torch) -> float:
+def _peak_gib(torch: TorchLike) -> float:
     return round(torch.cuda.max_memory_allocated() / 2**30, 2)
 
 

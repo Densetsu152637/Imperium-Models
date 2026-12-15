@@ -29,9 +29,13 @@ import time
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from emperor.train.config import SftConfig
 from emperor.train.data import load_combined, split_records
+
+if TYPE_CHECKING:  # imported at use: the idle gate pulls in the pipeline package
+    from emperor.pipeline.idle import IdleGate
 
 log = logging.getLogger("emperor.stages")
 PAUSED = 75
@@ -256,7 +260,7 @@ def fit_command(config_path: Path, pause_file: Path, root: Path) -> list[str]:
 
 
 def run_fit(
-    config_path: Path, log_path: Path, gate, pause_file: Path, poll: float, root: Path
+    config_path: Path, log_path: Path, gate: "IdleGate", pause_file: Path, poll: float, root: Path
 ) -> int:
     """`train fit` in a fresh process, paused (checkpoint, exit 75) when the gate says so and
     resumed when it allows again. A refusal because another process holds the VRAM is "not
@@ -302,7 +306,7 @@ class _Run:
     base_cap: int
     train: list[dict]
     lengths: dict[str, int]
-    gate: object
+    gate: "IdleGate"
 
 
 def _write_stage_files(run: _Run, stage_dir: Path, cap: int, samples: list[dict]) -> Path:
