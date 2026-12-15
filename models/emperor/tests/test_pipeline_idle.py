@@ -2,6 +2,7 @@ from pathlib import Path
 
 from emperor.pipeline.idle import (
     IdleGate,
+    IdleProbes,
     parse_pmon_other,
     parse_total_utilisation,
     wait_until_idle,
@@ -11,11 +12,8 @@ from emperor.pipeline.run import GatedResource, GateWatcher, Pacing, run_gated
 
 def gate(idle=None, gpu=None, **kwargs):
     state = {"idle": idle, "gpu": gpu}
-    g = IdleGate(
-        input_probe=lambda: state["idle"],
-        gpu_probe=lambda pids: state["gpu"],
-        **kwargs,
-    )
+    probes = IdleProbes(input_probe=lambda: state["idle"], gpu_probe=lambda pids: state["gpu"])
+    g = IdleGate(probes=probes, **kwargs)
     g.state = state
     return g
 
@@ -57,9 +55,11 @@ def test_running_phase_pauses_on_input_or_foreign_gpu_load():
 def test_gate_passes_the_pipelines_own_pids_to_the_gpu_probe():
     seen = []
     g = IdleGate(
-        input_probe=lambda: 9999,
-        gpu_probe=lambda pids: seen.append(pids) or 0.0,
-        own_pids=lambda: (123, 456),
+        probes=IdleProbes(
+            input_probe=lambda: 9999,
+            gpu_probe=lambda pids: seen.append(pids) or 0.0,
+            own_pids=lambda: (123, 456),
+        )
     )
     g.can_continue()
     assert seen == [(123, 456)]

@@ -24,6 +24,7 @@ from emperor.pipeline.idle import (
     DEFAULT_MAX_GPU_UTIL,
     DEFAULT_MIN_IDLE_SECONDS,
     IdleGate,
+    IdleProbes,
 )
 from emperor.pipeline.processes import OwnProcesses
 from emperor.pipeline.run import (
@@ -232,7 +233,7 @@ def main(
         min_idle_seconds=args.min_idle_minutes * 60,
         active_seconds=args.active_seconds,
         max_gpu_util=args.max_gpu_util,
-        own_pids=own.pids,
+        probes=IdleProbes(own_pids=own.pids),
     )
     pipeline = pipeline_class(settings_from(args, run_dir), gate, own)
     install_signal_handlers(pipeline)
