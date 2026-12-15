@@ -9,6 +9,7 @@ CLEAN_SHARE = 1 / 6
 @dataclass
 class Defect:
     """One injected defect with its ground truth: where, what kind, and a finding's keywords."""
+
     id: str
     kind: str
     where: str  # "Step 4", "Acceptance", "orders.py:L13", "Claim 2", "Summary"
@@ -20,6 +21,7 @@ class Defect:
 @dataclass
 class Source:
     """A source document the artifact may cite; its URL is the only one a critique may use."""
+
     url: str
     title: str
     text: str
@@ -28,6 +30,7 @@ class Source:
 @dataclass
 class CritiqueTask:
     """A seeded-defect task: an artifact to critique, its sources and the defects injected."""
+
     id: str
     seed: int
     kind: str  # plan | diff | report

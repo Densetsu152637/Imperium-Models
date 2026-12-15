@@ -57,6 +57,7 @@ def matches(finding: dict, defect: Defect) -> bool:
 @dataclass
 class CritiqueScore:
     """The score of one critique: format, defects found, false findings and clean-task flags."""
+
     parsed: bool = False
     format_ok: bool = False
     format_errors: list[str] = field(default_factory=list)

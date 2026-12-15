@@ -17,6 +17,7 @@ DEFAULT_THRESHOLD = 0.6
 
 class OverlapIndex:
     """An index of tasks by their distinctive 3-grams, to find a task that resembles another."""
+
     def __init__(self, tasks: Iterable[CritiqueTask] = ()):
         """Index `tasks`."""
         self.ids: list[str] = []

@@ -27,6 +27,7 @@ log = logging.getLogger("consul")
 
 class ConsulPipeline(Pipeline):
     """The local pipeline for Consul: critique tasks, a thinking judge and Consul's own eval."""
+
     def __init__(
         self,
         settings,

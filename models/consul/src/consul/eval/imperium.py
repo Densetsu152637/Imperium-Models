@@ -58,6 +58,7 @@ FORBIDDEN_EXTRA = ("--permission-mode", "--sandbox", "--dangerously-skip-permiss
 @dataclass
 class ImperiumSettings:
     """How to run an Imperium headless session: the executable, root model, harness and limits."""
+
     exe: Path
     root_model: str  # an OpenAI-compatible endpoint, as `--root-model` takes it
     model_id: str | None = None

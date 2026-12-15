@@ -18,6 +18,7 @@ MODULE = "consul.pipeline.hosted"
 
 class ConsulHostedRun(base.HostedRun):
     """The hosted data run for Consul: critique tasks instead of delegation prompts."""
+
     name = "consul"
     phases = ("prompts", "generate", "judge", "filter", "report")
 
