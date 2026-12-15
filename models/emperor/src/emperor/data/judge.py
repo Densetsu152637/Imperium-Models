@@ -34,6 +34,7 @@ class JudgeParseError(ValueError):
 @dataclass
 class JudgeResult:
     """The judge's scores for one sample, its verdict and reason, and any flags."""
+
     scores: dict[str, int]
     passed: bool
     reason: str

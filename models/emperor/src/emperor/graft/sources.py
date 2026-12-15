@@ -32,6 +32,7 @@ ALLOWED_GENERATORS = tuple(
 
 
 def normalise(generator: str) -> str:
+    """The model name of a generator id: the part after the last slash."""
     return generator.strip().rsplit("/", 1)[-1]
 
 
@@ -44,6 +45,7 @@ def allowed(generator: str | None) -> bool:
 
 
 def upstream_allowed(source: "Source", upstream: str | None) -> bool:
+    """Whether `upstream` is allowed for `source`; any is, when it lists none."""
     return not source.upstream_allow or upstream in source.upstream_allow
 
 
@@ -77,6 +79,8 @@ OPENTHOUGHTS_EXCLUDED_UPSTREAM = {
 
 @dataclass(frozen=True)
 class Source:
+    """One open dataset to graft from: where it lives, what was checked and how to read it."""
+
     key: str  # short name used in sample ids and reports
     dataset: str  # Hugging Face dataset id
     revision: str  # the dataset commit whose card and files were checked
@@ -92,10 +96,12 @@ class Source:
 
     @property
     def url(self) -> str:
+        """The dataset page at the checked revision."""
         return f"https://huggingface.co/datasets/{self.dataset}/tree/{self.revision}"
 
     @property
     def usable(self) -> bool:
+        """Whether the source is not excluded."""
         return not self.excluded_reason
 
     def _field(self, record: dict, path: str) -> str | None:
@@ -112,6 +118,7 @@ class Source:
         return "+".join(self.card_generators) or None
 
     def upstream_of(self, record: dict) -> str | None:
+        """The upstream generator named in `record`, or None when the source has no such field."""
         return self._field(record, self.upstream_field) if self.upstream_field else None
 
 

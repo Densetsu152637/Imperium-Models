@@ -31,6 +31,7 @@ def count_emojis(text: str) -> int:
 @dataclass
 class Check:
     """The outcome of validating a sample: the reasons it failed, empty when it passed."""
+
     reasons: list[str] = field(default_factory=list)
 
     @property

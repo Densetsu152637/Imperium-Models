@@ -20,6 +20,7 @@ class PublishRefused(RuntimeError):
 @dataclass
 class Upload:
     """One folder to upload to one Hugging Face repo."""
+
     repo_id: str
     folder: Path
 

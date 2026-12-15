@@ -149,6 +149,7 @@ def quantize(
 @dataclass
 class ExportResult:
     """The GGUF files an export wrote and the directory they are in."""
+
     directory: Path
     files: list[dict] = field(default_factory=list)
 

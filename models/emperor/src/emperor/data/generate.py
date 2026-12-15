@@ -40,6 +40,8 @@ log = logging.getLogger("emperor.data.generate")
 
 
 class Chat(Protocol):
+    """What generation needs of a teacher or environment client: chat completions."""
+
     def chat(
         self,
         messages: list[dict],
@@ -49,11 +51,14 @@ class Chat(Protocol):
         seed: int | None = ...,
         max_tokens: int = ...,
         tool_choice: str | None = ...,
-    ) -> dict: ...
+    ) -> dict:
+        """One chat completion; returns the response message."""
 
 
 @dataclass
 class GenerationConfig:
+    """Settings for generating traces: turn limits, sampling, retries, filters and provenance."""
+
     max_turns: int = 14
     temperature: float = 0.7
     max_tokens: int = 4096
@@ -167,6 +172,7 @@ class Environment:
     """Simulates tool results; ids and bookkeeping are deterministic, content comes from the LLM."""
 
     def __init__(self, client: Chat, task_text: str, seed: int, max_tokens: int = 1200):
+        """Simulate tool results for `task_text` with `client`, seeded by `seed`."""
         self.client = client
         self.task_text = task_text
         self.seed = seed
@@ -201,6 +207,7 @@ class Environment:
         return text
 
     def run(self, name: str, arguments: dict) -> str:
+        """Run tool `name` with `arguments`; returns the tool result as text."""
         if name == "update_plan":
             return json.dumps({"ok": True, "steps": len(arguments.get("steps", []))})
         if name in ("spawn_agent", "delegate_chunks"):
@@ -323,6 +330,7 @@ TEACHER_REQUIRED_STEP = ("owner", "acceptance")
 
 
 def teacher_tools(names: list[str]) -> list[dict]:
+    """The OpenAI-style schemas of `names` for the teacher, with required fields tightened."""
     tools = copy.deepcopy(openai_tools(names))
     for tool in tools:
         function = tool["function"]
@@ -344,6 +352,7 @@ def sample_tokens(messages: list[dict], tools: list[dict]) -> int:
 
 
 def reasoning_of(reply: dict) -> str:
+    """The teacher's reasoning from `reply`, stripped, or an empty string."""
     reasoning = reply.get("reasoning_content")
     return reasoning.strip() if isinstance(reasoning, str) else ""
 
@@ -639,6 +648,7 @@ LEGACY_SAMPLE_LIMIT = 8192  # the limit of rejects recorded before the limit was
 
 
 def too_long_under_lower_limit(reject: dict, limit: int | None) -> bool:
+    """Whether `reject` was a too_long rejection under a lower limit than `limit`."""
     if reject.get("reason") != "too_long":
         return False
     was = reject.get("max_sample_tokens") or LEGACY_SAMPLE_LIMIT

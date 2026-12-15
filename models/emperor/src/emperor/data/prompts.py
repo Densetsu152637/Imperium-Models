@@ -495,6 +495,8 @@ TEMPLATES: dict[str, list[tuple[str, str]]] = {
 
 @dataclass
 class PromptRecord:
+    """One generated user prompt with its seed, task class and tool set."""
+
     id: str
     seed: int
     task_class: str
@@ -504,6 +506,7 @@ class PromptRecord:
     context_budget_k: int
 
     def to_dict(self) -> dict:
+        """The record as a JSON-ready dict."""
         return asdict(self)
 
 
@@ -529,10 +532,12 @@ _TOKEN = re.compile(r"[a-z0-9]+")
 
 
 def normalise(text: str) -> str:
+    """The words of `text`, lower-cased and joined by single spaces."""
     return " ".join(_TOKEN.findall(text.lower()))
 
 
 def shingles(text: str, n: int = 3) -> set[tuple[str, ...]]:
+    """The sets of `n` consecutive words of `text` (fewer for a shorter text)."""
     words = _TOKEN.findall(text.lower())
     if not words:
         return set()
@@ -557,6 +562,7 @@ class HeldoutIndex:
     """The user-facing text of the held-out and e2e tasks, for the n-gram overlap check."""
 
     def __init__(self, texts: dict[str, str], threshold: float = 0.4):
+        """Index `texts` ({task id: text}); overlap of `threshold` or more counts as a leak."""
         self.texts = texts
         self.threshold = threshold
         # Each reference's shingles once, not once per candidate prompt.
@@ -564,6 +570,7 @@ class HeldoutIndex:
 
     @classmethod
     def from_task_dirs(cls, paths: Iterable[Path], threshold: float = 0.4) -> "HeldoutIndex":
+        """An index of the prompts in the JSON and JSONL task files of the directories `paths`."""
         texts: dict[str, str] = {}
         for path in paths:
             for file in sorted(Path(path).glob("*.json*")):
@@ -583,12 +590,14 @@ class HeldoutIndex:
 
     @classmethod
     def bundled(cls, threshold: float = 0.4) -> "HeldoutIndex":
+        """An index of the bundled held-out, e2e and long-context tasks."""
         from emperor.eval.tasks import BUNDLED
 
         base = Path(str(BUNDLED))
         return cls.from_task_dirs([base / "heldout", base / "e2e", base / "longctx"], threshold)
 
     def closest(self, text: str) -> tuple[float, str | None]:
+        """The highest overlap of `text` with any held-out task, and that task's id."""
         best, best_id = 0.0, None
         candidate = shingles(text)
         for task_id, reference in self._shingles.items():
@@ -598,6 +607,7 @@ class HeldoutIndex:
         return best, best_id
 
     def leaks(self, text: str) -> bool:
+        """Whether `text` overlaps a held-out task by at least the threshold."""
         return self.closest(text)[0] >= self.threshold
 
 

@@ -38,6 +38,7 @@ class TaskError(ValueError):
 @dataclass
 class Task:
     """One evaluation task: its prompt, tools, scripted replies and scoring expectations."""
+
     id: str
     suite: str
     prompt: str = ""

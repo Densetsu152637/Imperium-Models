@@ -43,6 +43,7 @@ CLEAR_FAILURE_CODES = (2, 3)
 
 
 def add_arguments(p) -> None:
+    """Add the `train stages` options to the argument parser `p`."""
     p.add_argument("--base-adapter", type=Path, required=True, help="the base run's adapter")
     p.add_argument("--run-dir", type=Path, required=True, help="stage data, configs and logs")
     p.add_argument("--step", type=int, default=1024, help="tokens added to the cap per stage")
@@ -91,6 +92,8 @@ def plan_stage(
 
 
 def to_toml(data: dict) -> str:
+    """Render a dict of sections (each a dict of scalars and lists) as TOML text."""
+
     def value(v):
         if isinstance(v, bool):
             return "true" if v else "false"
@@ -154,6 +157,8 @@ def final_config(raw: dict, adapter: str, suffix: str, run_dir: str = "") -> dic
 
 @dataclass
 class Stage:
+    """One length stage: its cap, sample counts, outcome and adapter."""
+
     cap: int
     long: int = 0
     replay: int = 0
@@ -167,16 +172,20 @@ class Stage:
 
 @dataclass
 class State:
+    """The progress of a stage run, kept in stages.json so it can be resumed."""
+
     base_cap: int
     base_adapter: str
     stages: list[Stage] = field(default_factory=list)
     trained: list[str] = field(default_factory=list)  # long sample ids trained so far
 
     def save(self, path: Path) -> None:
+        """Write the state to `path` as JSON."""
         path.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path, base_cap: int, base_adapter: str) -> "State":
+        """The state saved at `path`, or a fresh one when there is none."""
         if not path.is_file():
             return cls(base_cap, base_adapter)
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -188,11 +197,13 @@ class State:
         )
 
     def last_adapter(self) -> str:
+        """The adapter of the last finished stage, or the base adapter if there is none."""
         done = [s for s in self.stages if s.status == "done" and s.adapter]
         return done[-1].adapter if done else self.base_adapter
 
 
 def summary(state: State) -> str:
+    """The state as a Markdown report."""
     rows = [
         "# Long-sample stages",
         "",
@@ -409,6 +420,7 @@ def _write_results(run: _Run) -> None:
 
 
 def main(args, config: SftConfig) -> int:
+    """Run `train stages`: plan the length stages, train them and write the final config."""
     from emperor.pipeline.idle import IdleGate
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

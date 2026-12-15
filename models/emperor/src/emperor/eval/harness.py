@@ -32,6 +32,7 @@ class BackendUnavailable(RuntimeError):
 @dataclass
 class HarnessConfig:
     """How to launch the `imperium` harness against one model endpoint."""
+
     binary: list[str]  # the `imperium` command, e.g. ["imperium"]
     base_url: str
     model_id: str
@@ -156,6 +157,7 @@ class HarnessRun:
 
 class HarnessBackend:
     """Runs eval tasks through `imperium run --headless` in a scratch workspace."""
+
     def __init__(self, config: HarnessConfig):
         """Use `config` for every task run."""
         self.config = config

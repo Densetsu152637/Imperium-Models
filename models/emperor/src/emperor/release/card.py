@@ -35,6 +35,7 @@ def config_arch(release) -> dict:
 
 
 def yaml_scalar(value) -> str:
+    """Render a Python value as a YAML scalar."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int | float):
@@ -43,6 +44,7 @@ def yaml_scalar(value) -> str:
 
 
 def front_matter(fields: dict) -> str:
+    """The YAML front matter of the model card for `fields`."""
     lines = ["---"]
     for key, value in fields.items():
         if isinstance(value, list):
@@ -62,6 +64,7 @@ def kv_cache_gib(tokens: int, arch: dict) -> float:
 
 
 def read_arch(weights: Path) -> dict | None:
+    """The layer, key-value head and head-size counts from the weights' config.json, or None."""
     path = weights / "config.json"
     if not path.is_file():
         return None
@@ -77,12 +80,14 @@ def read_arch(weights: Path) -> dict | None:
 
 
 def weights_gib(kind: str, params: float, file_bytes: int | None = None) -> float:
+    """The weight size in GiB: the file's own size, else estimated from the parameter count."""
     if file_bytes:
         return file_bytes / GIB
     return params * BITS_PER_WEIGHT.get(kind, 16.0) / 8 / GIB
 
 
 def eval_table(report: dict | None) -> str:
+    """The evaluation results as a Markdown table."""
     if not report:
         return "_No evaluation report was available when this card was written._"
     rows = [
@@ -174,6 +179,7 @@ def graft_lines(mix_report: dict | None) -> list[str]:
 
 
 def datasheet(release, report: dict | None, mix_report: dict | None = None) -> str:
+    """The card's data section: how the samples were made, filtered and mixed."""
     who = "Our hosted samples" if mix_report and mix_report.get("grafts") else "Samples"
     lines = teacher_lines(release, report) + [
         f"- Filters ({who.lower()}): " + "; ".join(release.filters) + ".",
@@ -199,6 +205,7 @@ def datasheet(release, report: dict | None, mix_report: dict | None = None) -> s
 
 
 def recipe(config: SftConfig, train_result: dict | None) -> str:
+    """The card's training recipe section, from the configuration and the training result."""
     t, lo, d = config.train, config.lora, config.data
     lines = [
         f"- Base: `{config.release.base_model}`, bf16 weights (never quantised during training).",
@@ -223,6 +230,7 @@ def recipe(config: SftConfig, train_result: dict | None) -> str:
 
 
 def memory_notes(release, files: list[dict], arch: dict | None) -> str:
+    """The card's memory section: weight sizes per format and the KV-cache cost."""
     if files:
         sizes = {f["type"]: f.get("bytes") for f in files}
         kinds = [(k, sizes.get(k)) for k in dict.fromkeys(["bf16", *sizes])]
@@ -251,6 +259,8 @@ def memory_notes(release, files: list[dict], arch: dict | None) -> str:
 
 @dataclass
 class CardInputs:
+    """Everything the model card is written from."""
+
     config: SftConfig
     eval_report: dict | None = None
     data_report: dict | None = None
