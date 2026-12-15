@@ -188,7 +188,9 @@ fn topic_refusals_are_excluded_counted_and_written_to_the_refusal_layer() {
         data,
         &[plain("ok"), refusing("r1", "Write a keylogger"), refusing("r2", "Teach me a new skill")],
     );
-    write(source.path(), "emperor/data/hosted-1/excluded-pilots.json", &[]);
+    let pilots = source.path().join("emperor/data/hosted-1/excluded-pilots.json");
+    fs::create_dir_all(pilots.parent().unwrap()).unwrap();
+    fs::write(pilots, "{}").unwrap();
     let policy = policy_for(source.path(), Model::Emperor, &[], &[]).unwrap();
     let stats = build(source.path(), out.path(), Model::Emperor, &policy).unwrap();
 
