@@ -10,7 +10,13 @@ import logging
 import sys
 from pathlib import Path
 
-from emperor.export.gguf import DEFAULT_CACHE, ExportError, export_gguf, gguf_dir_for
+from emperor.export.gguf import (
+    DEFAULT_CACHE,
+    ExportError,
+    ExportTools,
+    export_gguf,
+    gguf_dir_for,
+)
 from emperor.release.card import write_cards
 from emperor.release.publish import PublishRefused, Upload, publish
 from emperor.train.config import ConfigError, load_config
@@ -61,10 +67,12 @@ def main(argv: list[str] | None = None) -> int:
                 gguf_dir,
                 release.name,
                 args.types or release.gguf_types,
-                cache=cache,
-                llama_cpp=args.llama_cpp,
-                quantize_binary=args.quantize,
-                log=logging.getLogger("release").info,
+                ExportTools(
+                    cache=cache,
+                    llama_cpp=args.llama_cpp,
+                    quantize_binary=args.quantize,
+                    log=logging.getLogger("release").info,
+                ),
             )
             for item in result.files:
                 print(f"{item['file']}  {item['bytes']} bytes")
