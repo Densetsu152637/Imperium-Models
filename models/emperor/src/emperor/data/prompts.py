@@ -542,7 +542,11 @@ def shingles(text: str, n: int = 3) -> set[tuple[str, ...]]:
 
 def overlap(candidate: str, reference: str) -> float:
     """Largest of the Jaccard similarity and the share of `reference` that `candidate` contains."""
-    a, b = shingles(candidate), shingles(reference)
+    return _overlap_of(shingles(candidate), shingles(reference))
+
+
+def _overlap_of(a: set[tuple[str, ...]], b: set[tuple[str, ...]]) -> float:
+    """`overlap` for shingle sets already computed (`b` is the reference)."""
     if not a or not b:
         return 0.0
     shared = len(a & b)
@@ -555,6 +559,8 @@ class HeldoutIndex:
     def __init__(self, texts: dict[str, str], threshold: float = 0.4):
         self.texts = texts
         self.threshold = threshold
+        # Each reference's shingles once, not once per candidate prompt.
+        self._shingles = {task_id: shingles(text) for task_id, text in texts.items()}
 
     @classmethod
     def from_task_dirs(cls, paths: Iterable[Path], threshold: float = 0.4) -> "HeldoutIndex":
@@ -584,8 +590,9 @@ class HeldoutIndex:
 
     def closest(self, text: str) -> tuple[float, str | None]:
         best, best_id = 0.0, None
-        for task_id, reference in self.texts.items():
-            score = overlap(text, reference)
+        candidate = shingles(text)
+        for task_id, reference in self._shingles.items():
+            score = _overlap_of(candidate, reference)
             if score > best:
                 best, best_id = score, task_id
         return best, best_id

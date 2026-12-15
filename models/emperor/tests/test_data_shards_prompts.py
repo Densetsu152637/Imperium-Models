@@ -84,3 +84,17 @@ def test_shards_roll_over_resume_and_skip_torn_lines(tmp_path):
     resumed.write({"id": "a6"})
     assert done_ids(tmp_path) == {f"a{i}" for i in range(7)}
     assert len(list(iter_records(tmp_path))) == 7
+
+
+def test_closest_matches_a_per_pair_overlap_scan():
+    """The index caches each reference's shingles; the answer is the one a plain scan gives."""
+    index = HeldoutIndex.bundled()
+    prompts, _ = generate_prompts(60, seed=5)
+    probes = [p.text for p in prompts] + [*index.texts.values(), "", "x", "one two"]
+    for text in probes:
+        best, best_id = 0.0, None
+        for task_id, reference in index.texts.items():
+            score = overlap(text, reference)
+            if score > best:
+                best, best_id = score, task_id
+        assert index.closest(text) == (best, best_id)
