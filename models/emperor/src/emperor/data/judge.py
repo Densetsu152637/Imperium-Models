@@ -3,12 +3,11 @@ rubric; heuristics add hard fails."""
 
 import json
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from emperor.data.generate import Chat
-from emperor.data.parallel import Streak, run_items
+from emperor.data.parallel import NO_CONTROL, RunControl, Streak, run_items
 from emperor.data.records import current, fingerprint
 from emperor.data.schema import MAX_TABLE_ROWS, count_emojis, table_rows
 from emperor.data.shards import ShardWriter
@@ -239,18 +238,21 @@ def run_judging(
     client: Chat,
     *,
     threshold: float = MEAN_THRESHOLD,
-    limit: int | None = None,
     model: str = JUDGE_MODEL,
-    should_stop: Callable[[], bool] = lambda: False,
-    log: Callable[[str], None] = lambda _: None,
-    workers: int = 1,
     settings: dict | None = None,
+    control: RunControl = NO_CONTROL,
 ) -> dict:
     """Judge every trace not yet judged. Resumable; failures to parse are recorded as rejects.
     `workers` traces are judged at once (hosted judges; a local server takes one at a time).
 
     With `settings` (judge model, effort, threshold, rubric), a trace judged under other
     settings is judged again (costing judge tokens only) and the new verdict counts."""
+    limit, should_stop, log, workers = (
+        control.limit,
+        control.should_stop,
+        control.log,
+        control.workers,
+    )
     writer = ShardWriter(data_dir / "judged", "judged")
     stamp = fingerprint(settings) if settings else None
     finished = {

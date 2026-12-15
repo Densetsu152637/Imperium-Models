@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from emperor.data.build import filter_kept, write_report
+from emperor.data.parallel import RunControl
 from emperor.data.prompts import HeldoutIndex, generate_prompts, normalise
 from emperor.data.retry import DEFAULT_RETRIES
 from emperor.data.schema import validate_sample
@@ -108,8 +109,7 @@ def cmd_generate(args) -> int:
             client,
             environment,
             config=generation_config(args, client.served_model()),
-            limit=args.limit,
-            log=lambda line: print(line, file=sys.stderr),
+            control=RunControl(limit=args.limit, log=lambda line: print(line, file=sys.stderr)),
         )
     except TeacherSetupError as error:
         print(f"generate: {error}", file=sys.stderr)
@@ -157,8 +157,7 @@ def cmd_judge(args) -> int:
             # Whatever the running server reports, so the verdict names the real judge.
             model=client.served_model() or JUDGE_MODEL,
             threshold=args.threshold,
-            limit=args.limit,
-            log=lambda line: print(line, file=sys.stderr),
+            control=RunControl(limit=args.limit, log=lambda line: print(line, file=sys.stderr)),
         )
     finally:
         client.close()

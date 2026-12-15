@@ -21,6 +21,7 @@ from pathlib import Path
 from emperor.data.build import filter_kept, write_report
 from emperor.data.generate import GenerationConfig, run_generation
 from emperor.data.judge import run_judging
+from emperor.data.parallel import RunControl
 from emperor.data.prompts import HeldoutIndex, generate_prompts, normalise
 from emperor.data.retry import prepare_round, round_dir
 from emperor.data.shards import done_ids, iter_records, read_jsonl
@@ -428,8 +429,7 @@ class Pipeline:
                     client,
                     environment,
                     config=dataclasses.replace(self._generation_config(), attempt=attempt),
-                    should_stop=should_stop,
-                    log=log.debug,
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                 )
             finally:
                 client.close()
@@ -453,8 +453,7 @@ class Pipeline:
                     directory,
                     client,
                     threshold=self.s.threshold,
-                    should_stop=should_stop,
-                    log=log.debug,
+                    control=RunControl(should_stop=should_stop, log=log.debug),
                     model=judge,
                 )
             finally:

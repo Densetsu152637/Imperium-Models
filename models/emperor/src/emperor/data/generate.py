@@ -10,12 +10,11 @@ import copy
 import json
 import logging
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from emperor.data.parallel import Streak, run_items
+from emperor.data.parallel import NO_CONTROL, RunControl, Streak, run_items
 from emperor.data.prompts import PromptRecord
 from emperor.data.records import current
 from emperor.data.schema import LICENCE, MAX_TABLE_ROWS, table_rows, validate_sample
@@ -662,10 +661,7 @@ def run_generation(
     environment_client: Chat | None = None,
     *,
     config: GenerationConfig | None = None,
-    limit: int | None = None,
-    should_stop: Callable[[], bool] = lambda: False,
-    log: Callable[[str], None] = lambda _: None,
-    workers: int = 1,
+    control: RunControl = NO_CONTROL,
 ) -> dict:
     """Generate traces for every prompt not yet done; resumable and safe to stop between samples.
     `workers` prompts run at once (hosted APIs; a local llama-server takes one at a time).
@@ -674,6 +670,12 @@ def run_generation(
     count as done. Returns counts and whether the run stopped early.
     """
     config = config or GenerationConfig()
+    limit, should_stop, log, workers = (
+        control.limit,
+        control.should_stop,
+        control.log,
+        control.workers,
+    )
     traces = ShardWriter(out_dir / "traces", "traces")
     rejects = ShardWriter(out_dir / "rejects", "rejects")
     # The latest record per id counts, and an excluded pilot's tasks are done again. A task

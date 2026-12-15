@@ -39,6 +39,7 @@ from emperor.data.hosted import (
     load_config,
     make_clients,
 )
+from emperor.data.parallel import RunControl
 from emperor.data.records import current, exclude_pilot, exclusions, fingerprint
 from emperor.data.teacher import TeacherError, TeacherSetupError
 
@@ -407,10 +408,12 @@ class HostedRun:
             teacher,
             simulator,
             config=self.generation_config(attempt),
-            should_stop=self.should_stop,
-            log=log.debug,
-            workers=self.workers("teacher"),
-            limit=self.args.limit,
+            control=RunControl(
+                limit=self.args.limit,
+                should_stop=self.should_stop,
+                log=log.debug,
+                workers=self.workers("teacher"),
+            ),
         )
 
     def _judge(self, directory: Path) -> dict:
@@ -422,10 +425,10 @@ class HostedRun:
             judge,
             threshold=self.args.threshold,
             model=self.names["judge"],
-            should_stop=self.should_stop,
-            log=log.debug,
-            workers=self.workers("judge"),
             settings=self.judge_settings(),
+            control=RunControl(
+                should_stop=self.should_stop, log=log.debug, workers=self.workers("judge")
+            ),
         )
 
     def phase_generate(self) -> dict:
