@@ -16,6 +16,7 @@ from pathlib import Path
 from emperor.data.parallel import RunControl
 
 from consul import data
+from consul.data import JudgeOptions
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -93,8 +94,7 @@ def _judge(args) -> dict:
         return data.run_judging(
             args.data_dir,
             client,
-            threshold=args.threshold,
-            model=served or JUDGE_MODEL,
+            JudgeOptions(threshold=args.threshold, model=served or JUDGE_MODEL),
             control=RunControl(limit=args.limit, log=print),
         )
 

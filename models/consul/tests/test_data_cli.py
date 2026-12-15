@@ -94,8 +94,8 @@ def test_judge_uses_its_own_model_thinking_and_threshold(clients, monkeypatch, c
 
     got = {}
 
-    def fake(d, client, **kwargs):
-        got.update(kwargs)
+    def fake(d, client, options, control):
+        got.update(threshold=options.threshold, model=options.model)
         return {"ran": "judge"}
 
     monkeypatch.setattr(data, "run_judging", fake)

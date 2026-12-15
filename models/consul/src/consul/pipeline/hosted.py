@@ -13,6 +13,7 @@ from emperor.data.records import fingerprint
 from emperor.pipeline import hosted as base
 
 from consul import data, prompts
+from consul.data import JudgeOptions
 
 MODULE = "consul.pipeline.hosted"
 
@@ -53,9 +54,11 @@ class ConsulHostedRun(base.HostedRun):
         return data.run_judging(
             self.data_dir,
             judge,
-            threshold=self.args.threshold,
-            model=self.names["judge"],
-            settings=self.judge_settings(),
+            JudgeOptions(
+                threshold=self.args.threshold,
+                model=self.names["judge"],
+                settings=self.judge_settings(),
+            ),
             control=RunControl(
                 should_stop=self.should_stop,
                 log=base.log.debug,

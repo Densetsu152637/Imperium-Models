@@ -22,6 +22,7 @@ from emperor.pipeline import cli as base
 from emperor.pipeline.run import TEACHER_SLOT, Pipeline
 
 from consul import data
+from consul.data import JudgeOptions
 
 MODULE = "consul.pipeline.cli"
 log = logging.getLogger("consul")
@@ -101,8 +102,7 @@ class ConsulPipeline(Pipeline):
                 counts = data.run_judging(
                     directory,
                     client,
-                    threshold=self.s.threshold,
-                    model=judge,
+                    JudgeOptions(threshold=self.s.threshold, model=judge),
                     control=RunControl(should_stop=should_stop, log=log.debug),
                 )
             finally:

@@ -353,14 +353,24 @@ def decide(
     return not reasons, reasons
 
 
+@dataclass(frozen=True)
+class JudgeOptions:
+    """How critiques are judged: the pass mean, the judge model's name, whether it thinks
+    (None: as the client's template says) and the settings that stamp each verdict."""
+
+    threshold: float = JUDGE_MEAN
+    model: str = JUDGE_MODEL
+    thinking: bool | None = None
+    settings: dict | None = None
+
+
+DEFAULT_JUDGING = JudgeOptions()
+
+
 def run_judging(
     data_dir: Path,
     client: Chat,
-    *,
-    threshold: float = JUDGE_MEAN,
-    model: str = JUDGE_MODEL,
-    thinking: bool | None = None,
-    settings: dict | None = None,
+    options: JudgeOptions = DEFAULT_JUDGING,
     control: RunControl = NO_CONTROL,
 ) -> dict:
     """`thinking` defaults to the client's `enable_thinking` template option; `workers`
@@ -370,6 +380,12 @@ def run_judging(
         control.should_stop,
         control.log,
         control.workers,
+    )
+    threshold, model, thinking, settings = (
+        options.threshold,
+        options.model,
+        options.thinking,
+        options.settings,
     )
     if thinking is None:
         thinking = bool(getattr(client, "template_kwargs", {}).get("enable_thinking", True))
