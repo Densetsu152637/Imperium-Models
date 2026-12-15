@@ -7,6 +7,7 @@ a hosted API. The teacher is Apache-2.0 licensed; every sample records that.
 import json
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 from urllib.parse import urlparse
 
@@ -77,6 +78,19 @@ def _error_text(response) -> str:
         return ""
 
 
+@dataclass(frozen=True)
+class Transport:
+    """How a client reaches its server: the request timeout and the retries of a failed one."""
+
+    # A cold 120B teacher pages its experts in from disk: its first request has taken from
+    # 25 minutes to over an hour; later ones take seconds.
+    timeout: float = 10800.0
+    retries: int = 3
+
+
+DEFAULT_TRANSPORT = Transport()
+
+
 class ChatClient:
     """Chat completions against a local llama-server. `chat` returns the response message,
     with the reasoning in `reasoning_content` and the answer in `content`."""
@@ -86,10 +100,7 @@ class ChatClient:
         base_url: str,
         model: str = TEACHER_MODEL,
         *,
-        # A cold 120B teacher pages its experts in from disk: its first request has taken from
-        # 25 minutes to over an hour; later ones take seconds.
-        timeout: float = 10800.0,
-        retries: int = 3,
+        transport: Transport = DEFAULT_TRANSPORT,
         reasoning_effort: str | None = GENERATE_EFFORT,
         slot: int | None = None,
         template_kwargs: dict | None = None,
@@ -99,13 +110,13 @@ class ChatClient:
 
         self.base_url = require_local(base_url)
         self.model = model
-        self.retries = retries
+        self.retries = transport.retries
         self.reasoning_effort = reasoning_effort
         # A fixed llama-server slot per role (teacher, tool simulator) keeps each role's
         # prompt cached, instead of reprocessing it whenever the other role ran.
         self.slot = slot
         self.template_kwargs = dict(template_kwargs or {})
-        self._http = httpx.Client(timeout=timeout)
+        self._http = httpx.Client(timeout=transport.timeout)
         self.tool_choice_supported = True  # cleared once the server rejects `tool_choice`
 
     def close(self) -> None:
