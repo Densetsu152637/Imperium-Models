@@ -18,17 +18,23 @@ Imperium (`imperium-local`) starts `llama-server --model <path> --host 127.0.0.1
 
 | Endpoint | Status |
 |---|---|
-| `GET /health` | 200 `{"status":"ok"}` once loaded; 503 while loading. The listener opens at once, the model loads in the background; a failed load prints the reason and exits non-zero. |
+| `GET /health` | 200 `{"status":"ok","models":[...]}` once every model is loaded; 503 while loading. The listener opens at once, the model loads in the background; a failed load prints the reason and exits non-zero. |
 | `POST /v1/chat/completions` | Non-streaming and SSE streaming, `tools`, `tool_choice: "none"`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `seed`, `stream_options.include_usage`. Other fields are accepted and ignored. Errors use llama-server's `{"error":{"code","message","type"}}`; a prompt over the context is a 400 `exceed_context_size_error` with `n_prompt_tokens` and `n_ctx`. |
 | `GET /v1/models` | The one model (id is `--alias`, default the weight file's name). |
-| `GET /props` | `default_generation_settings.n_ctx` (per request), `total_slots`, plus an `ncm` object: arch, parameters, dtype, device, `cache_bytes`, tokens per pass. |
+| `GET /props` | `default_generation_settings.n_ctx` (per request), `total_slots`, plus an `ncm` object: arch, parameters, dtype, device, `cache_bytes`, tokens per pass, and `models` (below). |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | As above. |
 
 Not implemented: `stop` strings, penalties, `response_format`, images (`--mmproj` is ignored with a note), `/slots`, `/metrics`, an API key, prompt-cache reuse across requests (`cached_tokens` is always 0), several requests at once (`--parallel N` only divides the context; requests queue and run one at a time), `tool_choice` other than `none`/auto.
 
+## Several models in one server
+
+`--add-model ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]` (repeatable) serves more models beside `--model`. `SOURCE` is a weight file (config in its header, `tokenizer.json` beside it) or `random:tok` / `random:ncm` (needs `config=` for a small model). `slots` and `ctx` default to `--parallel` and `--ctx-size`. `--vram-budget <MiB>` caps what all models together may reserve (each model's weights at the run dtype plus its key/value cache, estimated before anything loads): the first model that would overflow is named in the launch error and nothing is loaded. Device and dtype are shared by all models.
+
+A request names its model in the `model` field (also accepted by `/tokenize` and `/detokenize`): an added alias, or the main model's `--alias` / file name; none means the main model. With several models an unknown name is a 404; with one model any name is accepted, as before. `/health` stays 503 until every model has loaded; its `models` array, `/props` `models` and `/v1/models` report each model's `state` (`loading`, `ready`, `failed`), `slots`, `slots_processing`, `requests_served`, `n_ctx` and `reserved_bytes`; `/props` adds `vram_budget_bytes` and `vram_reserved_bytes`. A request's `id_slot` must be -1 or below the model's slot count (else 400); it does not pin yet, because slots here still run one request at a time (batching and prefix reuse are the speed backlog's, draft PR #42).
+
 ## Command line
 
-`--model/-m`, `--host`, `--port` (0 picks a free one), `--ctx-size/-c` (total, allocated at launch; each request gets `ctx / parallel`), `--parallel/-np`, `--n-gpu-layers/-ngl` (0 means CPU), `--alias/-a`, `--temp`, `--top-k`, `--top-p` (llama-server's defaults: 0.8, 40, 0.95) are llama-server's. `--cache-type-k/-v`, `--jinja`, `--threads`, `--batch-size`, `--flash-attn`, `--mlock`, `--no-mmap` and a few more are accepted and ignored so the launch line works unchanged (`-ngl`, `-np`, `-fa`, `-ctk`, `-ctv`, `-ub`, `-tb`, `-cb` are mapped to their long forms). NCM-specific: `--arch tok|ncm`, `--random-weights` (+ `--weights-seed`), `--tokenizer`, `--config`, `--device cpu|cuda`, `--dtype bf16|f32`, `--prefill-chunk`. Defaults: CUDA with bf16 when built with `--features cuda` and `-ngl` is not 0, else CPU with f32.
+`--model/-m`, `--host`, `--port` (0 picks a free one), `--ctx-size/-c` (total, allocated at launch; each request gets `ctx / parallel`), `--parallel/-np`, `--n-gpu-layers/-ngl` (0 means CPU), `--alias/-a`, `--temp`, `--top-k`, `--top-p` (llama-server's defaults: 0.8, 40, 0.95) are llama-server's. `--cache-type-k/-v`, `--jinja`, `--threads`, `--batch-size`, `--flash-attn`, `--mlock`, `--no-mmap` and a few more are accepted and ignored so the launch line works unchanged (`-ngl`, `-np`, `-fa`, `-ctk`, `-ctv`, `-ub`, `-tb`, `-cb` are mapped to their long forms). NCM-specific: `--arch tok|ncm`, `--random-weights` (+ `--weights-seed`), `--tokenizer`, `--config`, `--device cpu|cuda`, `--dtype bf16|f32`, `--prefill-chunk`, `--add-model`, `--vram-budget`. Defaults: CUDA with bf16 when built with `--features cuda` and `-ngl` is not 0, else CPU with f32.
 
 The architecture and config come from `--config`, else the weight file's header, else `config.toml` beside the weights, else the 250M config of `--arch`. The tokenizer is `--tokenizer`, else `tokenizer.json` beside the weights; with `--random-weights` and none, a built-in byte-level tokenizer (ids 0 to 10 are the special tokens, 11 to 15 reserved, 16 to 271 bytes) is used.
 

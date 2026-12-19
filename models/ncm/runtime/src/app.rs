@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::cli::{ArchArg, Cli, DeviceArg, DtypeArg};
 use crate::engine::{DeviceChoice, Engine, EngineOptions, make_device};
+use crate::registry::{ModelEntry, ModelSpec, SpecSource, admit, estimate_bytes};
 use crate::sampling::SamplingParams;
 use crate::server::{AppState, serve};
 use crate::testing::byte_tokenizer;
@@ -30,6 +31,8 @@ pub struct Plan {
     /// Context tokens per request.
     pub ctx: usize,
     pub alias: String,
+    /// Requests the model is configured for at once (`--parallel`).
+    pub slots: usize,
 }
 
 fn arch_of(config: &Config) -> ArchArg {
@@ -121,7 +124,16 @@ pub fn plan(cli: &Cli) -> Result<Plan, String> {
             .and_then(Path::file_stem)
             .map_or_else(|| "ncm-random".to_owned(), |s| s.to_string_lossy().into_owned())
     });
-    Ok(Plan { config, weights: weights_path, tokenizer, device, dtype, ctx, alias })
+    Ok(Plan {
+        config,
+        weights: weights_path,
+        tokenizer,
+        device,
+        dtype,
+        ctx,
+        alias,
+        slots: cli.parallel,
+    })
 }
 
 /// Loads the tokenizer, builds the model and allocates its caches. Slow for big models.
@@ -178,9 +190,84 @@ impl Running {
     }
 }
 
-/// Binds the listener at once and loads the model in the background.
+/// The plan of an added model: the command line with the spec's source, alias, slots and context.
+fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
+    let mut sub = cli.clone();
+    sub.config = spec.config.clone();
+    sub.tokenizer = None;
+    sub.alias = Some(spec.alias.clone());
+    sub.parallel = spec.slots.unwrap_or(cli.parallel);
+    sub.ctx_size = spec.ctx.unwrap_or(cli.ctx_size);
+    match &spec.source {
+        SpecSource::File(path) => {
+            sub.model = Some(path.clone());
+            sub.random_weights = false;
+        }
+        SpecSource::Random(arch) => {
+            sub.model = None;
+            sub.arch = Some(*arch);
+            sub.random_weights = true;
+        }
+    }
+    plan(&sub).map_err(|e| format!("--add-model {}: {e}", spec.alias))
+}
+
+/// Every model to serve, main first, each with its estimated device bytes, checked together
+/// against `--vram-budget`.
+fn plan_all(cli: &Cli) -> Result<Vec<(Plan, usize)>, String> {
+    let mut plans = vec![plan(cli)?];
+    for spec in &cli.add_models {
+        plans.push(plan_added(cli, spec)?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = plans.iter().find(|p| !seen.insert(p.alias.clone())) {
+        return Err(format!("two models are named `{}`", dup.alias));
+    }
+    let sized: Vec<(Plan, usize)> = plans
+        .into_iter()
+        .map(|p| {
+            let bytes = estimate_bytes(&p.config, p.ctx, p.dtype);
+            (p, bytes)
+        })
+        .collect();
+    let reservations: Vec<(String, usize)> =
+        sized.iter().map(|(p, bytes)| (p.alias.clone(), *bytes)).collect();
+    admit(&reservations, cli.vram_budget_mib.map(|mib| mib << 20)).map_err(|e| e.to_string())?;
+    Ok(sized)
+}
+
+/// Loads every model in order into its entry; the first failure stops the server.
+fn load_all(state: &AppState, plans: &[(Plan, usize)], cli: &Cli) -> Result<(), String> {
+    for ((plan, _), entry) in plans.iter().zip(state.models()) {
+        let started = std::time::Instant::now();
+        match load_engine(plan, cli) {
+            Ok(engine) => {
+                let info = crate::engine::Backend::info(&engine).clone();
+                eprintln!(
+                    "ncm-server: `{}` ready in {:.1}s: {} model, {:.1}M parameters, {} on {},                      context {} tokens, cache {:.1} MiB",
+                    plan.alias,
+                    started.elapsed().as_secs_f64(),
+                    info.arch,
+                    info.params as f64 / 1e6,
+                    info.dtype,
+                    info.device,
+                    info.ctx,
+                    info.cache_bytes as f64 / (1u64 << 20) as f64,
+                );
+                entry.set_backend(Arc::new(engine));
+            }
+            Err(message) => {
+                entry.set_failure(message.clone());
+                return Err(format!("cannot load `{}`: {message}", plan.alias));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Binds the listener at once and loads the models in the background.
 pub async fn start(cli: Cli) -> Result<Running, String> {
-    let plan = plan(&cli)?;
+    let plans = plan_all(&cli)?;
     for note in cli.warnings() {
         eprintln!("ncm-server: {note}");
     }
@@ -190,10 +277,17 @@ pub async fn start(cli: Cli) -> Result<Running, String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let defaults =
         SamplingParams { temperature: cli.temp, top_k: cli.top_k, top_p: cli.top_p, seed: None };
-    let model_path = plan.weights.as_ref().map_or_else(String::new, |p| p.display().to_string());
-    let state = Arc::new(AppState::loading(&plan.alias, &model_path, cli.parallel, defaults));
+    let entries = plans
+        .iter()
+        .map(|(p, bytes)| {
+            let path = p.weights.as_ref().map_or_else(String::new, |w| w.display().to_string());
+            ModelEntry::new(&p.alias, &path, p.slots, *bytes)
+        })
+        .collect();
+    let budget = cli.vram_budget_mib.map(|mib| mib << 20);
+    let state = Arc::new(AppState::loading_many(entries, budget, defaults));
     let stop = Arc::new(Notify::new());
-    eprintln!("ncm-server: listening on http://{addr}, loading the model");
+    eprintln!("ncm-server: listening on http://{addr}, loading {} model(s)", plans.len());
 
     let shutdown = {
         let stop = stop.clone();
@@ -204,35 +298,20 @@ pub async fn start(cli: Cli) -> Result<Running, String> {
     let loader = {
         let (state, stop) = (state.clone(), stop.clone());
         tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let loaded = tokio::task::spawn_blocking(move || load_engine(&plan, &cli)).await;
-            match loaded {
-                Ok(Ok(engine)) => {
-                    let info = crate::engine::Backend::info(&engine).clone();
-                    eprintln!(
-                        "ncm-server: ready in {:.1}s: {} model, {:.1}M parameters, {} on {}, \
-                         context {} tokens, cache {:.1} MiB",
-                        started.elapsed().as_secs_f64(),
-                        info.arch,
-                        info.params as f64 / 1e6,
-                        info.dtype,
-                        info.device,
-                        info.ctx,
-                        info.cache_bytes as f64 / (1u64 << 20) as f64,
-                    );
-                    state.set_backend(Arc::new(engine));
-                }
-                Ok(Err(message)) => {
-                    eprintln!("ncm-server: cannot load the model: {message}");
-                    state.set_failure(message);
-                    stop.notify_one();
-                }
-                Err(join) => {
-                    let message = format!("loading the model panicked: {join}");
-                    eprintln!("ncm-server: {message}");
-                    state.set_failure(message);
-                    stop.notify_one();
-                }
+            let loaded = tokio::task::spawn_blocking({
+                let state = state.clone();
+                move || load_all(&state, &plans, &cli)
+            })
+            .await;
+            let failed = match loaded {
+                Ok(Ok(())) => None,
+                Ok(Err(message)) => Some(message),
+                Err(join) => Some(format!("loading the models panicked: {join}")),
+            };
+            if let Some(message) = failed {
+                eprintln!("ncm-server: {message}");
+                state.set_failure_if_none(message);
+                stop.notify_one();
             }
         })
     };

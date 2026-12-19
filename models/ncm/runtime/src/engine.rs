@@ -179,7 +179,8 @@ impl ModuleMapper for Materialise {
     }
 }
 
-fn itemsize(dtype: FloatDType) -> usize {
+/// Bytes of one float of `dtype`.
+pub fn itemsize(dtype: FloatDType) -> usize {
     match dtype {
         FloatDType::F64 => 8,
         FloatDType::F32 | FloatDType::Flex32 => 4,
