@@ -112,8 +112,8 @@ async fn requests_route_to_the_model_they_name_and_status_lists_both() {
     let (status, error) = chat(&running, greedy(Some("nope"), "hello")).await;
     assert_eq!(status, 404, "{error}");
 
-    let health = get_json(&running, "/health").await;
-    let models = health["models"].as_array().unwrap();
+    let props = get_json(&running, "/props").await;
+    let models = props["models"].as_array().unwrap();
     assert!(models.iter().all(|m| m["state"] == "ready"));
     assert_eq!(
         (models[0]["requests_served"].as_u64(), models[0]["slots"].as_u64()),

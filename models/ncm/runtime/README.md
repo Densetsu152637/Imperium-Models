@@ -18,7 +18,7 @@ Imperium (`imperium-local`) starts `llama-server --model <path> --host 127.0.0.1
 
 | Endpoint | Status |
 |---|---|
-| `GET /health` | 200 `{"status":"ok","models":[...]}` once every model is loaded; 503 while loading. The listener opens at once, the model loads in the background; a failed load prints the reason and exits non-zero. |
+| `GET /health` | 200 `{"status":"ok"}` once every model is loaded; 503 while loading. The listener opens at once, the model loads in the background; a failed load prints the reason and exits non-zero. |
 | `POST /v1/chat/completions` | Non-streaming and SSE streaming, `tools`, `tool_choice: "none"`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `seed`, `stream_options.include_usage`. Other fields are accepted and ignored. Errors use llama-server's `{"error":{"code","message","type"}}`; a prompt over the context is a 400 `exceed_context_size_error` with `n_prompt_tokens` and `n_ctx`. |
 | `GET /v1/models` | The one model (id is `--alias`, default the weight file's name). |
 | `GET /props` | `default_generation_settings.n_ctx` (per request), `total_slots`, plus an `ncm` object: arch, parameters, dtype, device, `cache_bytes`, tokens per pass, and `models` (below). |
@@ -30,7 +30,7 @@ Not implemented: `stop` strings, penalties, `response_format`, images (`--mmproj
 
 `--add-model ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]` (repeatable) serves more models beside `--model`. `SOURCE` is a weight file (config in its header, `tokenizer.json` beside it) or `random:tok` / `random:ncm` (needs `config=` for a small model). `slots` and `ctx` default to `--parallel` and `--ctx-size`. `--vram-budget <MiB>` caps what all models together may reserve (each model's weights at the run dtype plus its key/value cache, estimated before anything loads): the first model that would overflow is named in the launch error and nothing is loaded. Device and dtype are shared by all models.
 
-A request names its model in the `model` field (also accepted by `/tokenize` and `/detokenize`): an added alias, or the main model's `--alias` / file name; none means the main model. With several models an unknown name is a 404; with one model any name is accepted, as before. `/health` stays 503 until every model has loaded; its `models` array, `/props` `models` and `/v1/models` report each model's `state` (`loading`, `ready`, `failed`), `slots`, `slots_processing`, `requests_served`, `n_ctx` and `reserved_bytes`; `/props` adds `vram_budget_bytes` and `vram_reserved_bytes`. A request's `id_slot` must be -1 or below the model's slot count (else 400); it does not pin yet, because slots here still run one request at a time (batching and prefix reuse are the speed backlog's, draft PR #42).
+A request names its model in the `model` field (also accepted by `/tokenize` and `/detokenize`): an added alias, or the main model's `--alias` / file name; none means the main model. With several models an unknown name is a 404; with one model any name is accepted, as before. `/health` stays 503 until every model has loaded; `/props` (`models`) and `/v1/models` report each model's `state` (`loading`, `ready`, `failed`), `slots`, `slots_processing`, `requests_served`, `n_ctx` and `reserved_bytes`; `/props` adds `vram_budget_bytes` and `vram_reserved_bytes`. A request's `id_slot` must be -1 or below the model's slot count (else 400); it does not pin yet, because slots here still run one request at a time (batching and prefix reuse are the speed backlog's, draft PR #42).
 
 ## Command line
 

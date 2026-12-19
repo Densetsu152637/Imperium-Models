@@ -191,7 +191,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     match state.backend() {
-        Ok(_) => Json(json!({"status": "ok", "models": state.status_json()})).into_response(),
+        Ok(_) => Json(json!({"status": "ok"})).into_response(),
         Err(error) => error.into_response(),
     }
 }
