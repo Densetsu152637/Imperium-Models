@@ -179,7 +179,22 @@ impl ModuleMapper for Materialise {
     }
 }
 
-fn itemsize(dtype: FloatDType) -> usize {
+/// Tokens one slot's caches hold for a requested context `ctx`: whole concepts only, as the NCM
+/// reads and writes `unit` tokens at a time.
+pub fn planned_capacity(config: &Config, ctx: usize) -> usize {
+    let unit = config.unit();
+    ctx - ctx % unit
+}
+
+/// Key/value cache bytes the engine allocates for `capacity` tokens. The one figure both
+/// [`Engine::new`] (reported as `cache_bytes`) and the device-memory budget reserve, so a change
+/// to how many caches the engine holds changes both.
+pub fn planned_cache_bytes(config: &Config, capacity: usize, dtype: FloatDType) -> usize {
+    cache_bytes(config, capacity, itemsize(dtype), 1)
+}
+
+/// Bytes of one float of `dtype`.
+pub fn itemsize(dtype: FloatDType) -> usize {
     match dtype {
         FloatDType::F64 => 8,
         FloatDType::F32 | FloatDType::Flex32 => 4,
@@ -205,7 +220,7 @@ impl Engine {
             return Err(EngineError::ContextTooSmall { ctx, min });
         }
         // Whole concepts only: the NCM reads and writes `k` tokens at a time.
-        let capacity = ctx - ctx % unit;
+        let capacity = planned_capacity(&config, ctx);
         device.seed(seed);
         let (state, params, arch) = match &config {
             Config::Tok(cfg) => {
@@ -233,7 +248,7 @@ impl Engine {
             arch,
             params,
             ctx: capacity,
-            cache_bytes: cache_bytes(&config, capacity, itemsize(dtype), 1),
+            cache_bytes: planned_cache_bytes(&config, capacity, dtype),
             dtype: format!("{dtype:?}").to_lowercase(),
             device: device_name,
             vocab_size: config.vocab_size(),
