@@ -126,7 +126,7 @@ impl AppState {
                 // Generic OpenAI clients send their own model name: serve it, but say so once.
                 if self.mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
                     eprintln!(
-                        "ncm-server: a request asked for model `{name}`; serving `{}` (a                          single-model server answers any name; further mismatches are not logged)",
+                        "ncm-server: a request asked for model `{name}`; serving `{}` (a single-model server answers any name; further mismatches are not logged)",
                         self.models[0].alias
                     );
                 }

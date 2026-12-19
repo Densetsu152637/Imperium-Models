@@ -161,6 +161,12 @@ async fn the_vram_budget_refuses_models_that_do_not_fit() {
     let first = props["models"][0]["reserved_bytes"].as_u64().unwrap();
     let total = props["vram_reserved_bytes"].as_u64().unwrap();
     assert!(first > 0 && total > first);
+    // The main model (`--parallel 2`) reserves its weights (f32 on the CPU) plus the cache the
+    // engine reports: a change in how many caches the engine holds must move both.
+    let ncm = &props["ncm"];
+    let weights = ncm["n_params"].as_u64().unwrap() * 4;
+    assert_eq!(ncm["dtype"], "f32");
+    assert_eq!(first, weights + ncm["cache_bytes"].as_u64().unwrap());
     probe.stop().await.unwrap();
 
     // The tiny models are far below a MiB, so the budget is set by the unit test of `admit`;
