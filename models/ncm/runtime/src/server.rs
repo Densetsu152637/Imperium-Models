@@ -114,30 +114,37 @@ impl AppState {
         self.models.iter().find_map(|m| m.failure().cloned())
     }
 
-    /// The model a request names: by alias, the main model when it names none, and (as before
-    /// with one model) the main model for an unknown name unless several are served.
-    pub fn model(&self, name: Option<&str>) -> Result<&Arc<ModelEntry>, ApiError> {
+    /// The model a request names, without side effects: by alias, the main model when it names
+    /// none, and (as before with one model) the main model for an unknown name unless several
+    /// are served. The bool says the name was unknown and the main model stands in.
+    fn resolve(&self, name: Option<&str>) -> Result<(&Arc<ModelEntry>, bool), ApiError> {
         let Some(name) = name.filter(|n| !n.is_empty()) else {
-            return Ok(&self.models[0]);
+            return Ok((&self.models[0], false));
         };
         match self.models.iter().find(|m| m.alias == name) {
-            Some(model) => Ok(model),
-            None if self.models.len() == 1 => {
-                // Generic OpenAI clients send their own model name: serve it, but say so once.
-                if self.mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
-                    eprintln!(
-                        "ncm-server: a request asked for model `{name}`; serving `{}` (a single-model server answers any name; further mismatches are not logged)",
-                        self.models[0].alias
-                    );
-                }
-                Ok(&self.models[0])
-            }
+            Some(model) => Ok((model, false)),
+            None if self.models.len() == 1 => Ok((&self.models[0], true)),
             None => Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
                 format!("the model `{name}` is not served here"),
             )),
         }
+    }
+
+    /// The model a chat request names (see [`Self::resolve`]); call once per request: every
+    /// stand-in is counted, and the first is logged.
+    pub fn model(&self, name: Option<&str>) -> Result<&Arc<ModelEntry>, ApiError> {
+        let (model, stood_in) = self.resolve(name)?;
+        // Generic OpenAI clients send their own model name: serve it, but say so once.
+        if stood_in && self.mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
+            eprintln!(
+                "ncm-server: model `{}` asked for, serving `{}` (one model is loaded: any name is served)",
+                name.unwrap_or_default(),
+                model.alias
+            );
+        }
+        Ok(model)
     }
 
     /// Requests so far that named a model this single-model server does not serve.
@@ -153,7 +160,7 @@ impl AppState {
         if let Some(loading) = self.models.iter().find(|m| !m.is_loaded()) {
             loading.backend()?;
         }
-        self.model(name)?.backend()
+        self.resolve(name)?.0.backend()
     }
 
     fn backend(&self) -> Result<&Arc<dyn Backend>, ApiError> {
