@@ -51,6 +51,8 @@ pub struct AppState {
     pub vram_budget: Option<usize>,
     pub defaults: SamplingParams,
     counter: AtomicU64,
+    /// Requests that named a model this single-model server does not serve.
+    mismatches: AtomicU64,
 }
 
 impl AppState {
@@ -75,6 +77,7 @@ impl AppState {
             vram_budget,
             defaults,
             counter: AtomicU64::new(0),
+            mismatches: AtomicU64::new(0),
         }
     }
 
@@ -119,13 +122,27 @@ impl AppState {
         };
         match self.models.iter().find(|m| m.alias == name) {
             Some(model) => Ok(model),
-            None if self.models.len() == 1 => Ok(&self.models[0]),
+            None if self.models.len() == 1 => {
+                // Generic OpenAI clients send their own model name: serve it, but say so once.
+                if self.mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
+                    eprintln!(
+                        "ncm-server: a request asked for model `{name}`; serving `{}` (a                          single-model server answers any name; further mismatches are not logged)",
+                        self.models[0].alias
+                    );
+                }
+                Ok(&self.models[0])
+            }
             None => Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
                 format!("the model `{name}` is not served here"),
             )),
         }
+    }
+
+    /// Requests so far that named a model this single-model server does not serve.
+    pub fn model_mismatches(&self) -> u64 {
+        self.mismatches.load(Ordering::Relaxed)
     }
 
     /// The backend of the model a request names; 503 until every model is loaded.
@@ -159,7 +176,7 @@ impl AppState {
                     "id": m.alias,
                     "state": m.state_name(),
                     "slots": m.slots,
-                    "slots_processing": m.processing(),
+                    "slots_processing": m.processing(), // requests admitted and not finished, queued ones included
                     "requests_served": m.served(),
                     "n_ctx": ctx,
                     "reserved_bytes": m.reserved_bytes,
@@ -374,7 +391,11 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
 /// llama-server). The request is not yet pinned to the slot: the sequential engine has no
 /// per-slot cache to reuse.
 fn check_slot(body: &Value, slots: usize) -> Result<(), ApiError> {
-    match body.get("id_slot").and_then(Value::as_i64) {
+    let raw = body.get("id_slot").filter(|v| !v.is_null());
+    if raw.is_some_and(|v| v.as_i64().is_none()) {
+        return Err(ApiError::invalid("`id_slot` must be an integer"));
+    }
+    match raw.and_then(Value::as_i64) {
         Some(id) if id >= slots as i64 || id < -1 => Err(ApiError::invalid(format!(
             "`id_slot` {id} is outside this model's {slots} slot(s)"
         ))),

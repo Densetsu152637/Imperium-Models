@@ -192,3 +192,34 @@ async fn id_slot_must_name_one_of_the_models_slots() {
     }
     running.stop().await.unwrap();
 }
+
+#[test]
+fn the_reservation_is_the_engines_own_allocation() {
+    use burn::tensor::FloatDType;
+    use ncm_server::engine::{Backend, itemsize};
+    use ncm_server::registry::estimate_bytes;
+    for config in [tiny_tok_config(), tiny_ncm_config()] {
+        for ctx in [30, 64, 250] {
+            let engine = common::engine(config.clone(), ctx);
+            let info = engine.info();
+            let reserved = estimate_bytes(&config, ctx, FloatDType::F32);
+            assert_eq!(reserved, info.params * itemsize(FloatDType::F32) + info.cache_bytes);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bad_id_slot_type_is_rejected() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = started(dir.path(), &[]).await;
+    for slot in [json!("0"), json!(0.5)] {
+        let mut body = greedy(Some("base"), "hi");
+        body["id_slot"] = slot;
+        assert_eq!(chat(&running, body).await.0, 400);
+    }
+    let mut body = greedy(Some("base"), "hi");
+    body["id_slot"] = Value::Null;
+    assert_eq!(chat(&running, body).await.0, 200);
+    running.stop().await.unwrap();
+}

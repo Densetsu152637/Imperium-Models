@@ -244,7 +244,7 @@ fn load_all(state: &AppState, plans: &[(Plan, usize)], cli: &Cli) -> Result<(), 
             Ok(engine) => {
                 let info = crate::engine::Backend::info(&engine).clone();
                 eprintln!(
-                    "ncm-server: `{}` ready in {:.1}s: {} model, {:.1}M parameters, {} on {},                      context {} tokens, cache {:.1} MiB",
+                    "ncm-server: `{}` ready in {:.1}s: {} model, {:.1}M parameters, {} on {}, context {} tokens, cache {:.1} MiB",
                     plan.alias,
                     started.elapsed().as_secs_f64(),
                     info.arch,

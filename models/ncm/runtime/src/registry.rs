@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use burn::tensor::{Device, FloatDType};
-use ncm_model::{Config, NcmLm, TokenLm, cache_bytes};
+use ncm_model::{Config, NcmLm, TokenLm};
 
 use crate::api::ApiError;
 use crate::cli::ArchArg;
-use crate::engine::{Backend, itemsize};
+use crate::engine::{Backend, itemsize, planned_cache_bytes, planned_capacity};
 
 /// Where an extra model's weights come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +94,7 @@ pub fn estimate_bytes(config: &Config, ctx: usize, dtype: FloatDType) -> usize {
         Config::Tok(c) => TokenLm::new(c, &device).parts().total(),
         Config::Ncm(c) => NcmLm::new(c, &device).parts().total(),
     };
-    params * itemsize(dtype) + cache_bytes(config, ctx, itemsize(dtype), 1)
+    params * itemsize(dtype) + planned_cache_bytes(config, planned_capacity(config, ctx), dtype)
 }
 
 /// A model that does not fit the budget.
@@ -110,7 +110,7 @@ impl std::fmt::Display for BudgetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "model `{}` needs {} MiB but only {} MiB of the {} MiB budget is left ({} MiB taken              by the models before it)",
+            "model `{}` needs {} MiB but only {} MiB of the {} MiB budget is left ({} MiB taken by the models before it)",
             self.model,
             mib(self.needs),
             mib(self.budget.saturating_sub(self.used)),
@@ -262,5 +262,6 @@ mod tests {
         assert_eq!(admit(&models, None), Ok(1100));
         let error = admit(&models, Some(1000)).unwrap_err();
         assert_eq!((error.model.as_str(), error.used, error.needs), ("c", 900, 200));
+        assert!(error.to_string().contains("MiB taken by the models before it"), "{error}");
     }
 }
