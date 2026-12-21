@@ -72,7 +72,15 @@ pub fn engine_with_slots(config: Config, ctx: usize, slots: usize) -> Engine {
 }
 
 pub fn request(prompt: Vec<u32>, max_tokens: usize, sampling: SamplingParams) -> GenRequest {
-    GenRequest { prompt, max_tokens, sampling, constraint: None, cancel: Default::default() }
+    GenRequest {
+        prompt,
+        stable_prefix: 0,
+        background: false,
+        max_tokens,
+        sampling,
+        constraint: None,
+        cancel: Default::default(),
+    }
 }
 
 /// Replays `tokens` for every request and records the prompts it was given.
