@@ -634,9 +634,9 @@ impl CopyHead {
             );
             ids.push(next.clone().reshape([b, 1, n]).expand([b, nq, n]));
         }
-        let p_vocab = softmax(logits, 2);
+        let log_vocab = log_softmax(logits, 2);
         if scores.is_empty() {
-            return p_vocab.clamp_min(1e-30).log();
+            return log_vocab;
         }
         scores.push(Tensor::zeros([b, nq, 1], &device));
         let a = softmax(Tensor::cat(scores, 2), 2);
@@ -649,7 +649,12 @@ impl CopyHead {
             burn::tensor::IndexingUpdateOp::Add,
         );
         let keep = gate.clone().neg() + 1.0 + gate.clone() * null;
-        (p_vocab * keep + copy * gate).clamp_min(1e-30).log()
+        // Forced tokens can have finite log-probability even when exp underflows.
+        // Only tokens with copy mass need the probability-space sum.
+        let base = log_vocab + keep.log();
+        let copied = copy * gate;
+        let uncopied = copied.clone().equal_elem(0.0);
+        (base.clone().exp() + copied).log().mask_where(uncopied, base)
     }
 
     /// Log-probabilities `[B, nb * q, V]` of decoder states `h` `[B, nb * q, d]` with vocabulary
