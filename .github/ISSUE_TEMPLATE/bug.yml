@@ -21,7 +21,7 @@ body:
     attributes:
       label: Build or commit
       description: Version, release branch, or commit SHA where you saw the problem.
-      placeholder: "0.16.0 or 40edb7e"
+      placeholder: "<version> or <commit SHA>"
     validations:
       required: true
   - type: textarea
@@ -62,7 +62,7 @@ body:
     id: security
     attributes:
       label: Security
-      description: This repository is public. A security problem must not carry exploit detail here.
+      description: This repository is public. Tick this only if the problem is a security problem. A security problem must not carry exploit detail here.
       options:
-        - label: "I have left exploit detail out of this issue. If this is a security problem, I will report it privately instead of in public."
-          required: true
+        - label: "This is a security problem. I have left out exploit details and steps that would let someone abuse it; a maintainer will follow up."
+          required: false
