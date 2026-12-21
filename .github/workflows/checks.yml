@@ -23,7 +23,8 @@ jobs:
     outputs:
       docs_only: ${{ steps.decide.outputs.docs_only }}
       base_green: ${{ steps.decide.outputs.base_green }}
-      models: ${{ steps.affected.outputs.models }}
+      # The workflow owns the full inventory, even when the base classifier predates a model.
+      models: ${{ steps.affected.outputs.scope == 'affected' && steps.affected.outputs.models || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,7 +64,7 @@ jobs:
           bash "$script"
       # Which models a pull request affects (.github/scripts/affected.sh). Pushes run every model.
       # Run from the base revision on a pull request, like the step above; a base without the
-      # script, or any error, leaves `models` empty, which the matrix reads as every model.
+      # script, or any error that prevents narrowing, uses the full workflow inventory.
       - name: Affected models
         id: affected
         env:
@@ -106,7 +107,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: ${{ fromJSON(needs.changes.outputs.models || '["emperor","consul","ncm"]') }}
+        model: ${{ fromJSON(needs.changes.outputs.models || '["emperor","consul","ncm","diffusion"]') }}
     name: checks (${{ matrix.model }})
     runs-on: ubuntu-latest
     # The ncm job also builds Burn and runs the Rust checks.
@@ -115,7 +116,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - if: matrix.model != 'diffusion'
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
       # Compiler cache for the Rust job (hosted runners only). A failure to install it must not
@@ -137,7 +139,12 @@ jobs:
             echo "RUSTC_WRAPPER=sccache"
             echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
           } >> "$GITHUB_ENV"
+      - name: Diffusion tests
+        if: matrix.model == 'diffusion'
+        working-directory: models/diffusion
+        run: python3 -S -m unittest discover -s tests -v
       - name: Project checks
+        if: matrix.model != 'diffusion'
         shell: bash
         run: bash models/${{ matrix.model }}/scripts/check.sh
       - name: Compiler cache statistics

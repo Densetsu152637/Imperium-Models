@@ -11,6 +11,7 @@
 #   models/emperor/**  emperor, and consul (which depends on the emperor package)
 #   models/consul/**   consul
 #   models/ncm/**      ncm
+#   models/diffusion/**  diffusion
 #   experiments/**, archive/**, README.md, LICENSE
 #                      nothing: no check reads them (the documentation fast path still decides
 #                      whether the checks are skipped on its own allow-list)
@@ -22,7 +23,7 @@
 # Environment: EVENT_NAME, PR_BASE, PR_HEAD. Needs the full history (fetch-depth: 0).
 set -uo pipefail
 
-ALL='["emperor","consul","ncm"]'
+ALL='["emperor","consul","ncm","diffusion"]'
 out="${GITHUB_OUTPUT:-/dev/stdout}"
 models="$ALL"
 scope=full
@@ -42,12 +43,13 @@ changes="$(git -c core.quotepath=true diff --no-renames --name-only "$base" "$PR
   || { echo "git diff failed"; exit 0; }
 [ -n "$changes" ] || { echo "no changed files: every model"; exit 0; }
 
-emperor=false consul=false ncm=false
+emperor=false consul=false ncm=false diffusion=false
 while IFS= read -r path; do
   case "$path" in
     models/emperor/*) emperor=true; consul=true ;;
     models/consul/*) consul=true ;;
     models/ncm/*) ncm=true ;;
+    models/diffusion/*) diffusion=true ;;
     experiments/*|archive/*|README.md|LICENSE) ;;
     *) echo "$path: not placed, every model"; exit 0 ;;
   esac
@@ -57,5 +59,6 @@ list=()
 [ "$emperor" = true ] && list+=('"emperor"')
 [ "$consul" = true ] && list+=('"consul"')
 [ "$ncm" = true ] && list+=('"ncm"')
+[ "$diffusion" = true ] && list+=('"diffusion"')
 models="[$(IFS=,; echo "${list[*]-}")]"
 scope=affected
