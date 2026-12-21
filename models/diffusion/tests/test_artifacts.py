@@ -117,7 +117,7 @@ class ArtifactTests(unittest.TestCase):
             _weights(folder / shard)
             _json(
                 folder / f"{stem}.safetensors.index.fp16.json",
-                {"weight_map": {"weight": shard}},
+                {"metadata": {}, "weight_map": {"weight": shard}},
             )
         validate_artifact(ModelSpec("local", self.model, "sd", variant="fp16"))
 
@@ -129,23 +129,47 @@ class ArtifactTests(unittest.TestCase):
         _weights(folder / shard)
         _json(
             folder / "model.safetensors.index.fp16.json",
-            {"weight_map": {"weight": shard}},
+            {"metadata": {}, "weight_map": {"weight": shard}},
         )
         self._reject(
             "artifact_unsafe_weights",
             ModelSpec("local", self.model, "sd", variant="fp16"),
         )
 
-    def test_legacy_diffusers_fp16_shards_are_validated(self) -> None:
+    def test_legacy_fp16_indexes_are_rejected_in_dotted_paths(self) -> None:
         self._fp16_weights()
+        dotted = self.root / "model.v1"
+        self.model.rename(dotted)
+        self.model = dotted
         folder = self.model / "unet"
         (folder / "diffusion_pytorch_model.fp16.safetensors").unlink()
         shard = "diffusion_pytorch_model-00001-of-00001.fp16.safetensors"
         _weights(folder / shard)
+        spec = ModelSpec("local", self.model, "sd", variant="fp16")
+        for filename in (
+            "diffusion_pytorch_model.safetensors.fp16.index.json",
+            "diffusion_pytorch_model.fp16.safetensors.index.json",
+        ):
+            with self.subTest(index=filename):
+                index = folder / filename
+                _json(index, {"metadata": {}, "weight_map": {"weight": shard}})
+                self._reject("artifact_incompatible", spec)
+                index.unlink()
+
+    def test_canonical_fp16_index_takes_precedence_in_dotted_path(self) -> None:
+        self._fp16_weights()
+        dotted = self.root / "model.v1"
+        self.model.rename(dotted)
+        self.model = dotted
+        folder = self.model / "unet"
+        (folder / "diffusion_pytorch_model.fp16.safetensors").unlink()
+        shard = "diffusion_pytorch_model.fp16-00001-of-00001.safetensors"
+        _weights(folder / shard)
         _json(
-            folder / "diffusion_pytorch_model.safetensors.fp16.index.json",
-            {"weight_map": {"weight": shard}},
+            folder / "diffusion_pytorch_model.safetensors.index.fp16.json",
+            {"metadata": {}, "weight_map": {"weight": shard}},
         )
+        _json(folder / "diffusion_pytorch_model.safetensors.fp16.index.json", {})
         validate_artifact(ModelSpec("local", self.model, "sd", variant="fp16"))
 
     def test_single_checkpoint_has_no_directory_variant(self) -> None:
@@ -214,7 +238,7 @@ class ArtifactTests(unittest.TestCase):
         second = "model-00002-of-00002.safetensors"
         _json(
             folder / "model.safetensors.index.json",
-            {"weight_map": {"first": first, "second": second}},
+            {"metadata": {}, "weight_map": {"first": first, "second": second}},
         )
         _weights(folder / first, "first")
         _weights(folder / second, "second")
@@ -222,12 +246,23 @@ class ArtifactTests(unittest.TestCase):
         _weights(folder / second, "wrong_name")
         self._reject("artifact_unsafe_weights")
 
+    def test_shard_index_requires_object_metadata(self) -> None:
+        folder = self.model / "unet"
+        (folder / "diffusion_pytorch_model.safetensors").unlink()
+        shard = "diffusion_pytorch_model-00001-of-00001.safetensors"
+        _weights(folder / shard)
+        index = folder / "diffusion_pytorch_model.safetensors.index.json"
+        for fields in ({}, {"metadata": None}, {"metadata": []}):
+            with self.subTest(fields=fields):
+                _json(index, {"weight_map": {"weight": shard}, **fields})
+                self._reject("artifact_incompatible")
+
     def test_missing_weight_shard_is_rejected(self) -> None:
         folder = self.model / "text_encoder"
         (folder / "model.safetensors").unlink()
         _json(
             folder / "model.safetensors.index.json",
-            {"weight_map": {"weight": "missing.safetensors"}},
+            {"metadata": {}, "weight_map": {"weight": "missing.safetensors"}},
         )
         self._reject("artifact_missing")
 
@@ -236,7 +271,7 @@ class ArtifactTests(unittest.TestCase):
         (folder / "model.safetensors").unlink()
         _json(
             folder / "model.safetensors.index.json",
-            {"weight_map": {"weight": "../other.safetensors"}},
+            {"metadata": {}, "weight_map": {"weight": "../other.safetensors"}},
         )
         self._reject("artifact_unsafe_weights")
 
