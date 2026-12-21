@@ -13,4 +13,5 @@ pub mod sampling;
 mod scoring;
 pub mod server;
 pub mod testing;
+pub mod vision;
 pub mod vocab;

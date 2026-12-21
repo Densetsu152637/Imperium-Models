@@ -40,7 +40,7 @@ Imperium (`imperium-local`) starts `llama-server --model <path> --host 127.0.0.1
 | `GET /props` | `default_generation_settings.n_ctx` (per request), `total_slots`, plus an `ncm` object: arch, parameters, dtype, device, `cache_bytes`, tokens per pass, and `models` (below). |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | As above. |
 
-The runtime does not implement stop strings, penalties, named tool selection, images, `/slots`, `/metrics` or API keys.
+The runtime does not implement stop strings, penalties, named tool selection, `/slots`, `/metrics` or API keys. Image observation is an explicit opt-in; see [Vision inputs and labels](../docs/vision.md).
 
 ### Scoring and structured outputs
 
