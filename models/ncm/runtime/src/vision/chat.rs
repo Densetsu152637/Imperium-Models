@@ -1,8 +1,11 @@
 //! Converts inline chat images into delimited observations in the original user turn.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use super::{MAX_IMAGES, Observation, VisionConfig, observe};
+use super::{MAX_IMAGES, Observation, VisionConfig, observe_batch};
+use crate::api::parse_chat_request;
+use crate::chat::Role;
+use crate::sampling::SamplingParams;
 
 const OBSERVATION_START: &str = "<untrusted_image_observation>";
 const OBSERVATION_END: &str = "</untrusted_image_observation>";
@@ -12,18 +15,70 @@ enum Part<'a> {
     Image(&'a str),
 }
 
+struct ImageMessage<'a> {
+    index: usize,
+    parts: Vec<Part<'a>>,
+}
+
+/// Provides the ordinary request parser with an image-free view for metadata validation.
+/// Leaves image-free requests to the ordinary path so their errors retain their normal ordering.
+pub(crate) fn validation_view(config: &VisionConfig, body: &Value) -> Result<Option<Value>, String> {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let planned = plan_messages(config, messages)?;
+    Ok(body
+        .as_object()
+        .filter(|_| !planned.is_empty())
+        .map(|fields| project_request(fields, messages, &planned)))
+}
+
 /// Replaces inline image parts with observation JSON while preserving message and part order.
 /// Requests without image parts are left for the ordinary chat parser.
 ///
 /// # Errors
 ///
-/// Rejects images outside user messages, unsupported mixed parts, and requests that exceed
-/// the image limit or fail observation. Leaves the request unchanged on error.
+/// Rejects invalid chat metadata, unsupported parts, and requests that exceed the image limit
+/// or fail observation. Leaves the request unchanged on error.
 pub async fn preprocess(config: &VisionConfig, body: &mut Value) -> Result<(), String> {
-    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+    let Some(fields) = body.as_object() else {
         return Ok(());
     };
+    let Some(messages) = fields.get("messages").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let planned = plan_messages(config, messages)?;
+    if planned.is_empty() {
+        return Ok(());
+    }
 
+    let view = project_request(fields, messages, &planned);
+    parse_chat_request(&view, &SamplingParams::default()).map_err(|error| error.message)?;
+    drop(view);
+
+    let urls = planned
+        .iter()
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match part {
+            Part::Image(url) => Some((*url).to_owned()),
+            Part::Text(_) => None,
+        })
+        .collect();
+    let mut observations = observe_batch(config, urls).await?.into_iter();
+    let replacements = planned
+        .into_iter()
+        .map(|message| Ok((message.index, render_parts(message.parts, &mut observations)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    for (index, text) in replacements {
+        body["messages"][index]["content"] = Value::String(text);
+    }
+    Ok(())
+}
+
+fn plan_messages<'a>(
+    config: &VisionConfig,
+    messages: &'a [Value],
+) -> Result<Vec<ImageMessage<'a>>, String> {
     let mut remaining = MAX_IMAGES;
     let mut planned = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -34,16 +89,29 @@ pub async fn preprocess(config: &VisionConfig, body: &mut Value) -> Result<(), S
             if !config.enabled() {
                 return Err("image input is disabled".to_owned());
             }
-            planned.push((index, parse_parts(parts, &mut remaining)?));
+            planned.push(ImageMessage { index, parts: parse_parts(parts, &mut remaining)? });
         }
     }
-
-    let mut replacements = Vec::with_capacity(planned.len());
-    for (index, parts) in planned {
-        replacements.push((index, render_parts(config, parts).await?));
+    if !planned.is_empty() {
+        for message in messages {
+            validate_message(message)?;
+        }
     }
-    for (index, text) in replacements {
-        messages[index]["content"] = Value::String(text);
+    Ok(planned)
+}
+
+fn validate_message(message: &Value) -> Result<(), String> {
+    if message.get("role").and_then(Value::as_str).and_then(Role::parse).is_none() {
+        return Err("image requests require a valid role on every message".to_owned());
+    }
+    if let Some(parts) = message.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if let Some(kind) = part.get("type").and_then(Value::as_str)
+                && !matches!(kind, "text" | "image_url")
+            {
+                return Err("image requests support only text and image_url parts".to_owned());
+            }
+        }
     }
     Ok(())
 }
@@ -63,17 +131,14 @@ fn is_image_part(part: &Value) -> bool {
 fn parse_parts<'a>(parts: &'a [Value], remaining: &mut usize) -> Result<Vec<Part<'a>>, String> {
     parts
         .iter()
-        .map(|part| match part.get("type").and_then(Value::as_str) {
-            Some("image_url") => {
+        .map(|part| match part.get("type") {
+            Some(Value::String(kind)) if kind == "image_url" => {
                 *remaining = remaining
                     .checked_sub(1)
                     .ok_or_else(|| format!("a chat request supports at most {MAX_IMAGES} images"))?;
-                part.pointer("/image_url/url")
-                    .and_then(Value::as_str)
-                    .map(Part::Image)
-                    .ok_or_else(|| "image_url parts require a string image_url.url".to_owned())
+                parse_image_part(part).map(Part::Image)
             }
-            Some("text") | None if !is_image_part(part) => part
+            kind if kind.is_none_or(|kind| kind == "text") && !is_image_part(part) => part
                 .get("text")
                 .and_then(Value::as_str)
                 .map(Part::Text)
@@ -83,7 +148,62 @@ fn parse_parts<'a>(parts: &'a [Value], remaining: &mut usize) -> Result<Vec<Part
         .collect()
 }
 
-async fn render_parts(config: &VisionConfig, parts: Vec<Part<'_>>) -> Result<String, String> {
+fn parse_image_part(part: &Value) -> Result<&str, String> {
+    let image = part.get("image_url").and_then(Value::as_object);
+    let url = image
+        .and_then(|image| image.get("url"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "image_url parts require a string image_url.url".to_owned())?;
+    if let Some(detail) = image.and_then(|image| image.get("detail"))
+        && !matches!(detail.as_str(), Some("auto" | "low" | "high"))
+    {
+        return Err("image_url.detail must be auto, low or high".to_owned());
+    }
+    Ok(url)
+}
+
+fn project_request(
+    fields: &Map<String, Value>,
+    messages: &[Value],
+    planned: &[ImageMessage<'_>],
+) -> Value {
+    let projected = messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            if planned.iter().any(|image| image.index == index)
+                && let Some(fields) = message.as_object()
+            {
+                return Value::Object(
+                    fields
+                        .iter()
+                        .map(|(key, value)| {
+                            let value = if key == "content" {
+                                Value::String(String::new())
+                            } else {
+                                value.clone()
+                            };
+                            (key.clone(), value)
+                        })
+                        .collect(),
+                );
+            }
+            message.clone()
+        })
+        .collect();
+    let mut view: Map<String, Value> = fields
+        .iter()
+        .filter(|(key, _)| *key != "messages")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    view.insert("messages".to_owned(), Value::Array(projected));
+    Value::Object(view)
+}
+
+fn render_parts(
+    parts: Vec<Part<'_>>,
+    observations: &mut impl Iterator<Item = Observation>,
+) -> Result<String, String> {
     let mut text = String::new();
     for (index, part) in parts.into_iter().enumerate() {
         if index != 0 {
@@ -91,8 +211,9 @@ async fn render_parts(config: &VisionConfig, parts: Vec<Part<'_>>) -> Result<Str
         }
         match part {
             Part::Text(part) => text.push_str(part),
-            Part::Image(url) => {
-                let observation = observe(config, url.to_owned()).await?;
+            Part::Image(_) => {
+                let observation =
+                    observations.next().ok_or_else(|| "missing image observation".to_owned())?;
                 text.push_str(&render_observation(&observation)?);
             }
         }
@@ -224,6 +345,50 @@ mod tests {
             assert!(!error.contains("private"));
             assert_eq!(body, original);
         }
+    }
+
+    #[test]
+    fn validation_view_keeps_metadata_and_omits_image_payloads() {
+        let mut body = json!({
+            "model": "requested-model",
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": [url_part("secret-image-payload")]},
+                {"role": "assistant", "content": null,
+                 "tool_calls": [{"id": "call_1", "function": {"name": "inspect"}}]}
+            ]
+        });
+        let view = validation_view(&components(), &body).unwrap().unwrap();
+        assert_eq!(view["model"], "requested-model");
+        assert_eq!(view["stream"], true);
+        assert_eq!(view["messages"][1], body["messages"][1]);
+        assert_eq!(view["messages"][0]["content"], "");
+        assert!(!view.to_string().contains("secret-image-payload"));
+        assert!(body.to_string().contains("secret-image-payload"));
+        body["messages"][0]["content"] = json!("text-only");
+        assert!(validation_view(&components(), &body).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_later_invalid_metadata_before_decoding() {
+        for (later, message) in [
+            (json!({"role": 17, "content": "text"}), "valid role on every message"),
+            (json!({"role": "user", "content": [{"type": "audio"}]}), "only text and image_url"),
+        ] {
+            let mut body = json!({"messages": [
+                {"role": "user", "content": [url_part("invalid image bytes")]},
+                later
+            ]});
+            let error = preprocess(&components(), &mut body).await.unwrap_err();
+            assert!(error.contains(message));
+        }
+
+        let mut body = json!({
+            "stream": "invalid",
+            "messages": [{"role": "user", "content": [url_part("invalid image bytes")]}]
+        });
+        let error = preprocess(&components(), &mut body).await.unwrap_err();
+        assert_eq!(error, "stream must be boolean");
     }
 
     #[tokio::test]
