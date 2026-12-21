@@ -2,6 +2,7 @@
 //! optional [`Constraint`] mask.
 
 use crate::constrain::Constraint;
+use crate::vocab::Specials;
 
 /// Most allowed candidates a constrained step looks at before the top-k and top-p cuts.
 const CONSTRAINED_CANDIDATES: usize = 256;
@@ -81,6 +82,27 @@ impl Sampler {
 
     pub fn is_greedy(&self) -> bool {
         self.params.is_greedy()
+    }
+
+    /// Observe the original draw before replacing a missing token with a synthetic stop.
+    /// Only concept decoders suppress an end-of-concept marker.
+    pub(crate) fn pick_next(
+        &mut self,
+        logits: &[f32],
+        constraint: Option<&dyn Constraint>,
+        ids: Specials,
+        concept_end: Option<u32>,
+    ) -> u32 {
+        let selected = self.pick(logits, constraint);
+        let token = selected.unwrap_or(ids.im_end);
+        if let Some(c) = constraint {
+            if ids.is_stop(token) || Some(token) == concept_end {
+                c.observe_boundary(selected, logits);
+            } else {
+                c.observe(token, logits);
+            }
+        }
+        token
     }
 
     /// The token to take, or `None` when the constraint allows no token at all.

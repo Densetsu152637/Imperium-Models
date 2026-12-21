@@ -723,16 +723,12 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Chooses a token from `logits`; with nothing allowed, ends the reply.
-    fn choose(&mut self, logits: &[f32]) -> u32 {
-        let token = self.sampler.pick(logits, self.constraint.as_deref());
-        token.unwrap_or(self.ids.im_end)
+    fn choose(&mut self, logits: &[f32], concept_end: Option<u32>) -> u32 {
+        self.sampler.pick_next(logits, self.constraint.as_deref(), self.ids, concept_end)
     }
 
-    fn advance(&mut self, token: u32, row: &[f32]) {
+    fn advance(&mut self, token: u32) {
         if let Some(constraint) = &mut self.constraint {
-            if !self.ids.is_stop(token) {
-                constraint.observe(token, row);
-            }
             constraint.advance(token);
         }
     }

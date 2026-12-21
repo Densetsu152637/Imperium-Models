@@ -227,12 +227,7 @@ impl Batcher {
                 Some(token) => token,
                 None => {
                     let logits = read_logits(a.out.as_ref().expect("logits after the prompt"));
-                    let c = a.constraint.as_deref();
-                    let token = a.sampler.pick(&logits, c).unwrap_or(ids.im_end);
-                    if let Some(c) = c.filter(|_| !ids.is_stop(token)) {
-                        c.observe(token, &logits);
-                    }
-                    token
+                    a.sampler.pick_next(&logits, a.constraint.as_deref(), ids, None)
                 }
             };
             if let Some(c) = &mut a.constraint {
@@ -365,12 +360,11 @@ impl Batcher {
                         if j - forced[r].len() >= a.max_tokens.saturating_sub(a.emitted) {
                             return ids.pad as i32;
                         }
-                        let token =
-                            a.sampler.pick(row, a.constraint.as_deref()).unwrap_or(ids.im_end);
+                        let mask = a.constraint.as_deref();
+                        let token = a.sampler.pick_next(row, mask, ids, Some(ids.eoc));
                         if token == ids.eoc || ids.is_stop(token) {
                             ended[r] = true;
                         } else if let Some(c) = &mut a.constraint {
-                            c.observe(token, row);
                             c.advance(token);
                         }
                         token as i32

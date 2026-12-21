@@ -21,13 +21,18 @@ struct Score {
     top_logprobs: Vec<Alternative>,
 }
 
-fn score(row: &[f32], token_id: u32, n: usize) -> Result<Score, String> {
+fn validate_row(row: &[f32], token_id: u32) -> Result<f32, String> {
     let Some(&selected) = row.get(token_id as usize) else {
         return Err("token outside model vocabulary".into());
     };
     if !selected.is_finite() || row.iter().any(|x| x.is_nan() || *x == f32::INFINITY) {
         return Err("invalid model logits".into());
     }
+    Ok(selected)
+}
+
+fn score(row: &[f32], token_id: u32, n: usize) -> Result<Score, String> {
+    let selected = validate_row(row, token_id)?;
     // Subtract before summing, keeping even very unlikely forced tokens in log space.
     let peak = f64::from(row.iter().copied().fold(selected, f32::max));
     let shifted = |x: f32| f64::from(x) - peak;
@@ -100,6 +105,18 @@ impl Constraint for Observer {
             && self.inner.as_ref().is_none_or(|c| c.allows(token))
     }
 
+    fn observe_boundary(&self, token: Option<u32>, logits: &[f32]) {
+        let result = token
+            .ok_or_else(|| "no token selected from model logits".to_owned())
+            .and_then(|id| validate_row(logits, id));
+        if let Err(error) = result
+            && let Ok(mut scores) = self.trace.scores.lock()
+            && scores.is_ok()
+        {
+            *scores = Err(error);
+        }
+    }
+
     fn observe(&self, token: u32, logits: &[f32]) {
         let result = score(logits, token, self.n);
         let Ok(mut scores) = self.trace.scores.lock() else { return };
@@ -164,6 +181,27 @@ mod tests {
         assert_eq!(top[1]["logprob"], result["sequence_logprob"]);
         let mass: f64 = top.iter().map(|a| a["logprob"].as_f64().unwrap().exp()).sum();
         assert!((mass - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn boundary_rows_are_validated_without_becoming_content() {
+        use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
+        use crate::vocab::Vocab;
+
+        let ids = Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap().ids;
+        let mut sampler = Sampler::new(SamplingParams::GREEDY);
+        for boundary in [ids.im_end, ids.eoc] {
+            let mut row = vec![0.0; BYTE_TOKENIZER_SIZE];
+            row[boundary as usize] = 1.0;
+            let (observer, trace) = track(None, 0, vec![]);
+            let mask = Some(observer.as_ref());
+            assert_eq!(sampler.pick_next(&row, mask, ids, Some(ids.eoc)), boundary);
+            assert_eq!(trace.finish().unwrap()["content"], json!([]));
+
+            row[65] = f32::NAN;
+            assert_eq!(sampler.pick_next(&row, mask, ids, Some(ids.eoc)), boundary);
+            assert!(trace.finish().is_err());
+        }
     }
 
     #[test]

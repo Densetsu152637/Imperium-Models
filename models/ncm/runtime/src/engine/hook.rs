@@ -30,11 +30,8 @@ pub(crate) fn with_hooks<T>(
     let mut pick = |row: &[f32]| {
         let mut s = shared.borrow_mut();
         let (c, sampler) = &mut *s;
-        let token = sampler.pick(row, c.as_deref()).unwrap_or(ids.im_end);
+        let token = sampler.pick_next(row, c.as_deref(), ids, None);
         if let Some(c) = c.as_mut() {
-            if !ids.is_stop(token) {
-                c.observe(token, row);
-            }
             c.advance(token);
         }
         token as i32
@@ -56,6 +53,20 @@ mod tests {
     use super::*;
     use crate::scoring::track;
     use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
+
+    #[test]
+    fn synthetic_stop_from_invalid_logits_fails_scoring() {
+        let ids = Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap().ids;
+        let (observer, trace) = track(None, 0, vec![]);
+        let mut constraint = Some(observer);
+        let mut sampler = Sampler::new(SamplingParams::default());
+        with_hooks(&mut constraint, &mut sampler, ids, |hooks| {
+            let pick = hooks.pick.as_mut().unwrap();
+            let row = vec![f32::NEG_INFINITY; BYTE_TOKENIZER_SIZE];
+            assert_eq!(pick(&row), ids.im_end as i32);
+        });
+        assert!(trace.finish().is_err());
+    }
 
     #[test]
     fn scoring_requires_ar_rows_and_excludes_the_stop() {

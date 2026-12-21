@@ -184,8 +184,8 @@ impl Core {
             if run.cancel.load(Ordering::Relaxed) {
                 break Finish::Stop;
             }
-            let token = run.choose(&row);
-            run.advance(token, &row);
+            let token = run.choose(&row, None);
+            run.advance(token);
             match run.emit(token) {
                 Emit::Stop => break Finish::Stop,
                 Emit::Limit => break Finish::Length,
@@ -430,12 +430,11 @@ impl Core {
                     let token = if ended || j - forced.len() >= limit {
                         ids.pad
                     } else {
-                        let row = read_logits(logits);
-                        let token = run.choose(&row);
+                        let token = run.choose(&read_logits(logits), Some(ids.eoc));
                         if token == ids.eoc || ids.is_stop(token) {
                             ended = true;
                         } else {
-                            run.advance(token, &row);
+                            run.advance(token);
                         }
                         token
                     };
