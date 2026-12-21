@@ -182,14 +182,14 @@ def _validate_component_weights(
     stem = "diffusion_pytorch_model" if diffusers_model else "model"
     tag = f".{variant}" if variant else ""
     weights = folder / f"{stem}{tag}.safetensors"
-    indexes = (folder / f"{stem}.safetensors.index{tag}.json",)
-    if variant and diffusers_model:
-        indexes += (folder / f"{stem}.safetensors{tag}.index.json",)
+    index = folder / f"{stem}.safetensors.index{tag}.json"
+    if variant and diffusers_model and not index.exists():
+        index = _legacy_variant_index(folder, stem, tag)
 
     # Diffusers resolves the index first. Transformers resolves the full file first.
-    candidates = (weights, *indexes)
+    candidates = (weights, index)
     if diffusers_model and not single_file:
-        candidates = (*indexes, weights)
+        candidates = (index, weights)
     for candidate in candidates:
         if not candidate.exists():
             continue
@@ -200,6 +200,19 @@ def _validate_component_weights(
             _validate_shards(folder, candidate, shard_pattern)
         return True
     return False
+
+
+def _legacy_variant_index(folder: Path, stem: str, tag: str) -> Path:
+    index = folder / f"{stem}.safetensors{tag}.index.json"
+    alternate = folder / f"{stem}{tag}.safetensors.index.json"
+    # Diffusers 0.32 places the tag differently when its full path contains ".cache".
+    if "." in folder.as_posix() and (index.exists() or alternate.exists()):
+        raise DiffusionError(
+            503,
+            "artifact_incompatible",
+            "Use a canonical .safetensors.index.fp16.json index for a dotted model path.",
+        )
+    return index
 
 
 def _shard_pattern(stem: str, variant: str | None, diffusers_model: bool) -> str:
@@ -242,7 +255,10 @@ def _require_class(config: dict[str, object], class_name: str) -> None:
 
 
 def _validate_shards(folder: Path, index: Path, shard_pattern: str) -> None:
-    weights = _read_config(index).get("weight_map")
+    config = _read_config(index)
+    weights = config.get("weight_map")
+    if not isinstance(config.get("metadata"), dict):
+        raise _incompatible()
     if not isinstance(weights, dict) or not weights:
         raise _unsafe_weights()
     grouped: dict[str, set[str]] = {}
