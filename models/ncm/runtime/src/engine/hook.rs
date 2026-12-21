@@ -55,6 +55,36 @@ mod tests {
     use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
 
     #[test]
+    fn nonzero_temperature_scores_use_fast_cpu_rows_and_the_host_sampler() {
+        use ncm_model::{NcmConfig, tiny_hybrid, tiny_v2};
+
+        let ids = Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap().ids;
+        let params = SamplingParams { temperature: 0.5, ..Default::default() };
+        let (observer, trace) = track(None, 0, vec![65]);
+        let mut constraint = Some(observer);
+        let opts = hybrid_options(params, constraint.as_deref(), ids);
+        let device = make_device(DeviceChoice::Cpu, FloatDType::F32).unwrap();
+        let cfg = NcmConfig { vocab_size: BYTE_TOKENIZER_SIZE, ..tiny_hybrid(tiny_v2(2, 2, 4)) };
+        let model = HybridLm::new(&cfg, &device);
+        let session = FastSession::new(&model, 256, &device);
+        assert!(opts.ar_only && session.serves(&opts));
+        assert_eq!(opts.temperature, 0.0);
+        assert_eq!(hybrid_options(params, None, ids).temperature, 0.5);
+
+        let mut sampler = Sampler::new(params);
+        assert!(!sampler.is_greedy());
+        with_hooks(&mut constraint, &mut sampler, ids, |hooks| {
+            let pick = hooks.pick.as_mut().unwrap();
+            let mut row = vec![f32::NEG_INFINITY; BYTE_TOKENIZER_SIZE];
+            row[64] = 0.0;
+            row[65] = -120.0;
+            assert_eq!(pick(&row), 65);
+        });
+        let score = trace.finish().unwrap()["sequence_logprob"].as_f64().unwrap();
+        assert!((score + 120.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn synthetic_stop_from_invalid_logits_fails_scoring() {
         let ids = Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap().ids;
         let (observer, trace) = track(None, 0, vec![]);

@@ -415,13 +415,17 @@ pub(crate) fn hybrid_options(
     constraint: Option<&dyn Constraint>,
     ids: Specials,
 ) -> ncm_model::hybrid::DecodeOptions {
+    // CPU device sampling would fall back to a probability floor in the reference decoder.
+    // Scored rows use the fast copy head and the host hook draws with the original params.
+    let ar_only = constraint.is_some_and(Constraint::needs_logits);
+    let device_draw = !ar_only && !params.is_greedy();
     ncm_model::hybrid::DecodeOptions {
-        temperature: if params.is_greedy() { 0.0 } else { f64::from(params.temperature) },
+        temperature: if device_draw { f64::from(params.temperature) } else { 0.0 },
         top_p: f64::from(params.top_p),
         top_k: params.top_k,
         seed: params.seed.unwrap_or_else(crate::sampling::entropy),
         verified: constraint.is_some(),
-        ar_only: constraint.is_some_and(Constraint::needs_logits),
+        ar_only,
         stop: [ids.im_end, ids.end_of_text, ids.im_start].iter().map(|&t| t as i32).collect(),
         switch_on: vec![ids.tool_call as i32],
         switch_off: vec![ids.tool_call_end as i32],
