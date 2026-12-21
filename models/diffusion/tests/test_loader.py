@@ -93,6 +93,30 @@ class LoaderTests(unittest.TestCase):
         self.sd.from_pretrained.return_value.to.assert_called_once_with("cuda")
         self.assertIs(result, self.sd.from_pretrained.return_value.to.return_value)
 
+    def test_forwards_selected_fp16_variant_for_local_directory(self) -> None:
+        spec = ModelSpec("xl", self.directory, "sdxl", variant="fp16")
+
+        loader.load_pipeline(spec, Settings((spec,)))
+
+        self.sdxl.from_pretrained.assert_called_once_with(
+            str(self.directory), variant="fp16", **self.options
+        )
+
+    def test_rejects_variants_for_single_files_and_unknown_directory_variants(self) -> None:
+        cases = ((self.checkpoint, "fp16"), (self.directory, "other"))
+        for path, variant in cases:
+            with self.subTest(variant=variant):
+                spec = ModelSpec("xl", path, "sdxl", self.config, variant=variant)
+
+                with self.assertRaises(DiffusionError) as raised:
+                    loader.load_pipeline(spec, Settings((spec,)))
+
+                self.assertEqual(raised.exception.code, "invalid_model")
+
+        self.choose_device.assert_not_called()
+        self.sdxl.from_pretrained.assert_not_called()
+        self.sdxl.from_single_file.assert_not_called()
+
     def test_loads_local_sdxl_checkpoint_with_local_config(self) -> None:
         spec = ModelSpec("xl", self.checkpoint, "sdxl", self.config)
 
