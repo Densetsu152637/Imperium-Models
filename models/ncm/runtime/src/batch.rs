@@ -227,6 +227,47 @@ enum Model {
     Hybrid(HybridLm),
 }
 
+impl Slot {
+    fn restore_prompt(
+        &mut self,
+        model: &Model,
+        stream: &[i32],
+        reuse: bool,
+    ) -> (usize, Option<Tensor<3>>) {
+        let hit = if reuse { kept_match(&self.kept, stream) } else { None };
+        match hit {
+            Some((k, _)) => {
+                let out = match (&self.kept[k], &mut self.caches) {
+                    (SlotKept::Tok(kept), Caches::Tok(c)) => {
+                        c.iter_mut().zip(&kept.snapshot).for_each(|(c, s)| c.restore(s));
+                        kept.out.clone()
+                    }
+                    (SlotKept::Ncm(kept), Caches::Ncm(c)) => {
+                        c.restore(&kept.snapshot);
+                        kept.out.clone()
+                    }
+                    (SlotKept::Hybrid(kept), Caches::Hybrid(c)) => {
+                        c.restore(kept);
+                        None
+                    }
+                    _ => unreachable!("a slot keeps states of its own caches"),
+                };
+                let n = self.kept[k].tokens().len();
+                (n, if n == stream.len() { out } else { None })
+            }
+            None => {
+                match (&mut self.caches, model) {
+                    (Caches::Tok(c), _) => c.iter_mut().for_each(LayerCache::reset),
+                    (Caches::Ncm(c), _) => c.reset(),
+                    (Caches::Hybrid(c), Model::Hybrid(m)) => c.reset(m),
+                    _ => unreachable!("slots hold caches of the model"),
+                }
+                (0, None)
+            }
+        }
+    }
+}
+
 impl Batcher {
     /// `count` slots over `core`'s model: the core's own caches become slot 0, the rest are
     /// allocated for the same context.
@@ -463,37 +504,7 @@ impl Batcher {
         let (stream, pending, pad) = self.stream_of(&request.prompt);
         let reuse = self.core.prefix_reuse;
         let slot = &mut self.slots[i];
-        let hit = if reuse { kept_match(&slot.kept, &stream) } else { None };
-        let (prefilled, out) = match hit {
-            Some((k, _)) => {
-                let out = match (&slot.kept[k], &mut slot.caches) {
-                    (SlotKept::Tok(kept), Caches::Tok(c)) => {
-                        c.iter_mut().zip(&kept.snapshot).for_each(|(c, s)| c.restore(s));
-                        kept.out.clone()
-                    }
-                    (SlotKept::Ncm(kept), Caches::Ncm(c)) => {
-                        c.restore(&kept.snapshot);
-                        kept.out.clone()
-                    }
-                    (SlotKept::Hybrid(kept), Caches::Hybrid(c)) => {
-                        c.restore(kept);
-                        None
-                    }
-                    _ => unreachable!("a slot keeps states of its own caches"),
-                };
-                let n = slot.kept[k].tokens().len();
-                (n, if n == stream.len() { out } else { None })
-            }
-            None => {
-                match (&mut slot.caches, &self.model) {
-                    (Caches::Tok(c), _) => c.iter_mut().for_each(LayerCache::reset),
-                    (Caches::Ncm(c), _) => c.reset(),
-                    (Caches::Hybrid(c), Model::Hybrid(m)) => c.reset(m),
-                    _ => unreachable!("slots hold caches of the model"),
-                }
-                (0, None)
-            }
-        };
+        let (prefilled, out) = slot.restore_prompt(&self.model, &stream, reuse);
         // The hybrid decodes from its session: a whole hit needs no stored output.
         let is_hybrid = matches!(self.model, Model::Hybrid(_));
         let whole = prefilled >= stream.len();

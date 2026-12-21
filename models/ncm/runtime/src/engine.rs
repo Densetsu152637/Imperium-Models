@@ -753,8 +753,10 @@ enum Emit {
     Limit,
 }
 
+mod hook;
 mod inference;
 mod worker;
 
+pub(crate) use hook::with_hooks;
 pub use worker::Engine;
 pub(crate) use worker::{Event, Job};
