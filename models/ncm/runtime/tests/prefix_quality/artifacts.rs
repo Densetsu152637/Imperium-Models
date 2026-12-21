@@ -160,7 +160,7 @@ impl Artifacts {
             slots: 1,
             quant: None,
         };
-        Engine::new(options, vocab).map_err(|_| "cannot load trained CPU engine")
+        Engine::new(options, vocab).map_err(|_| "cannot load trained CPU engine".into())
     }
 }
 
