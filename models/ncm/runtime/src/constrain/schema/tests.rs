@@ -104,6 +104,72 @@ fn required_call_binds_the_name_and_arguments() {
 }
 
 #[test]
+fn overlapping_numeric_items_merge_between_array_elements() {
+    let schema = json!({
+        "type": "array",
+        "items": {"anyOf": [{"type": "integer"}, {"type": "number"}]}
+    });
+    let guard = SchemaGuard::json(vocab(), &schema).unwrap();
+    let text = "[0,0,0,0,0,0,0,0,0,0,0,0]";
+    assert!(accepts(guard.clone(), text));
+    let mut grammar = guard.grammar.clone();
+    assert!(grammar.feed(text.as_bytes()));
+    assert!(grammar.complete());
+    guard.validate(&Reply { content: text.into(), ..Reply::default() }).unwrap();
+}
+
+#[test]
+fn surrogate_escapes_must_form_a_pair() {
+    let guard = SchemaGuard::json(vocab(), &json!({"type": "string"})).unwrap();
+    let valid = r#""\uD83d\uDE00""#;
+    assert!(accepts(guard.clone(), valid));
+    guard.validate(&Reply { content: valid.into(), ..Reply::default() }).unwrap();
+    for text in [r#""\ud800""#, r#""\uDC00""#, r#""\uD800\u0041""#, r#""\uD800\ud800""#] {
+        assert!(!accepts(guard.clone(), text), "{text}");
+        assert!(!guard.grammar.clone().feed(text.as_bytes()));
+        let reply = Reply { content: text.into(), ..Reply::default() };
+        assert!(guard.validate(&reply).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn negative_zero_is_a_number_but_not_an_integer_in_serde_json() {
+    let reply = Reply { content: "-0".into(), ..Reply::default() };
+    for (kind, allowed) in [("integer", false), ("number", true)] {
+        let guard = SchemaGuard::json(vocab(), &json!({"type": kind})).unwrap();
+        assert_eq!(accepts(guard.clone(), "-0"), allowed);
+        assert_eq!(guard.validate(&reply).is_ok(), allowed);
+        assert!(accepts(guard.clone(), "-10"));
+        assert!(accepts(guard, "0"));
+    }
+}
+
+#[test]
+fn arguments_before_name_still_bind_to_the_right_tool() {
+    let tools: Vec<_> = ["read", "write"]
+        .into_iter()
+        .map(|name| ToolDef {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "text": {"type": "string"}},
+                "required": if name == "read" { vec!["path"] } else { vec!["path", "text"] }
+            }),
+        })
+        .collect();
+    let guard = SchemaGuard::required(vocab(), &tools).unwrap();
+    let read = r#"<tool_call>{"arguments":{"path":"f"},"name":"read"}</tool_call>"#;
+    assert!(accepts(guard.clone(), read));
+    assert!(!accepts(guard.clone(), &read.replace("read", "write")));
+    let reply = Reply {
+        tool_calls: vec![("write".into(), r#"{"path":"f"}"#.into())],
+        ..Reply::default()
+    };
+    assert!(guard.validate(&reply).is_err());
+}
+
+#[test]
 fn reject_unsupported_or_incoherent_schemas_at_construction() {
     let vocab = vocab();
     for schema in [

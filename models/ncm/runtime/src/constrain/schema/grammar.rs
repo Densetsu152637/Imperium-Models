@@ -43,13 +43,13 @@ impl Utf8Prefix {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Branch {
     stack: Vec<Frame>,
     spaces: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Frame {
     Value(Arc<Rule>),
     Literal(Arc<[u8]>, usize),
@@ -60,6 +60,23 @@ enum Frame {
     ArrayTail(Arc<Rule>),
     String(JsonState),
     Number(JsonState, bool),
+}
+
+// Overlapping anyOf alternatives can converge at a delimiter. Count each distinct
+// continuation once so an array of ambiguous elements cannot multiply the states.
+#[derive(Default)]
+struct Continuations(Vec<Branch>);
+
+impl Continuations {
+    fn push(&mut self, branch: Branch) {
+        if !self.0.contains(&branch) {
+            self.0.push(branch);
+        }
+    }
+
+    fn overflowed(&self) -> bool {
+        self.0.len() > MAX_BRANCHES
+    }
 }
 
 impl Grammar {
@@ -86,21 +103,21 @@ impl Grammar {
         if bytes.is_empty() {
             return false;
         }
-        let mut next = Vec::new();
+        let mut next = Continuations::default();
         for &byte in bytes {
             if !self.utf8.step(byte) {
                 return false;
             }
             for branch in self.branches.drain(..) {
                 branch.step(byte, &mut next);
-                if next.len() > MAX_BRANCHES {
+                if next.overflowed() {
                     return false;
                 }
             }
-            if next.is_empty() {
+            if next.0.is_empty() {
                 return false;
             }
-            std::mem::swap(&mut self.branches, &mut next);
+            std::mem::swap(&mut self.branches, &mut next.0);
         }
         true
     }
@@ -115,7 +132,7 @@ fn can_close(fields: &[Field], seen: u64) -> bool {
 }
 
 impl Branch {
-    fn step(mut self, byte: u8, next: &mut Vec<Self>) {
+    fn step(mut self, byte: u8, next: &mut Continuations) {
         // Numbers have no explicit end marker. Reprocess their delimiter in the parent.
         if let Some(Frame::Number(state, _)) = self.stack.last()
             && number_done(state)
@@ -179,7 +196,12 @@ impl Branch {
                 }
             }
             Frame::Number(mut state, integer) => {
-                if (integer && !byte.is_ascii_digit()) || !state.step(byte) {
+                // serde_json represents -0 as a float, outside our integer subset.
+                let negative_zero = byte == b'0' && state.mode == Mode::NumSign;
+                if integer && (negative_zero || !byte.is_ascii_digit()) {
+                    return;
+                }
+                if !state.step(byte) {
                     return;
                 }
                 self.stack.push(Frame::Number(state, integer));
@@ -189,7 +211,7 @@ impl Branch {
         next.push(self);
     }
 
-    fn key(self, fields: &Arc<[Field]>, seen: u64, byte: u8, next: &mut Vec<Self>) {
+    fn key(self, fields: &Arc<[Field]>, seen: u64, byte: u8, next: &mut Continuations) {
         if byte == b'}' && seen == 0 && can_close(fields, seen) {
             next.push(self);
             return;
@@ -210,11 +232,11 @@ impl Branch {
         }
     }
 
-    fn start(mut self, rule: &Rule, byte: u8, next: &mut Vec<Self>) {
+    fn start(mut self, rule: &Rule, byte: u8, next: &mut Continuations) {
         match rule {
             Rule::Choice(options) => {
                 for option in options {
-                    if next.len() > MAX_BRANCHES {
+                    if next.overflowed() {
                         break;
                     }
                     self.clone().start(option, byte, next);

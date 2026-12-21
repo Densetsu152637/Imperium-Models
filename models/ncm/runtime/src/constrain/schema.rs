@@ -13,6 +13,7 @@ mod grammar;
 #[cfg(test)]
 mod tests;
 
+#[derive(PartialEq)]
 enum Rule {
     Literal(Value, Arc<[u8]>),
     Choice(Vec<Arc<Rule>>),
@@ -23,6 +24,7 @@ enum Rule {
     Number,
 }
 
+#[derive(PartialEq)]
 struct Field {
     name: String,
     quoted: Arc<[u8]>,

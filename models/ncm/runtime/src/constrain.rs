@@ -8,6 +8,8 @@
 //!
 //! [`ToolCallGuard`] checks JSON syntax inside optional calls. [`SchemaGuard`] enforces
 //! request schemas or a single required call to an offered tool.
+//! JsonState keeps the byte transitions together so callers can replay a token
+//! and inspect its final mode without routing through separate parsers.
 
 mod schema;
 
@@ -31,6 +33,9 @@ pub trait Constraint: Send {
 
     /// Record a sampled token and its original logits before advancing the grammar.
     fn observe(&self, _token: u32, _logits: &[f32]) {}
+
+    /// Record a suppressed boundary token, or None for a synthetic stop.
+    fn observe_boundary(&self, _token: Option<u32>, _logits: &[f32]) {}
 
     /// Whether `token` may come next.
     fn allows(&self, token: u32) -> bool;
@@ -69,10 +74,17 @@ enum Mode {
     Escape {
         key: bool,
     },
-    /// Inside `\uXXXX`, with this many hex digits still to come.
+    /// A Unicode escape, including its accumulated UTF-16 code unit.
     Unicode {
         key: bool,
-        left: u8,
+        escape: UnicodeEscape,
+    },
+    /// A high surrogate must be followed immediately by a low surrogate escape.
+    SurrogateSlash {
+        key: bool,
+    },
+    SurrogateU {
+        key: bool,
     },
     /// A number: `-`, then digits.
     NumSign,
@@ -91,8 +103,20 @@ enum Mode {
     Done,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnicodeEscape {
+    left: u8,
+    unit: u16,
+    low: bool,
+}
+
+impl UnicodeEscape {
+    const FIRST: Self = Self { left: 4, unit: 0, low: false };
+    const LOW: Self = Self { low: true, ..Self::FIRST };
+}
+
 /// A byte-level JSON parser that accepts exactly the prefixes of one JSON object.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JsonState {
     mode: Mode,
     /// `{` or `[` for each open container.
@@ -175,18 +199,13 @@ impl JsonState {
                 b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
                     self.go(Mode::Str { key })
                 }
-                b'u' => self.go(Mode::Unicode { key, left: 4 }),
+                b'u' => self.go(Mode::Unicode { key, escape: UnicodeEscape::FIRST }),
                 _ => false,
             },
-            Mode::Unicode { key, left } => {
-                if !byte.is_ascii_hexdigit() {
-                    return false;
-                }
-                self.go(if left == 1 {
-                    Mode::Str { key }
-                } else {
-                    Mode::Unicode { key, left: left - 1 }
-                })
+            Mode::Unicode { key, escape } => self.unicode_digit(byte, key, escape),
+            Mode::SurrogateSlash { key } => byte == b'\\' && self.go(Mode::SurrogateU { key }),
+            Mode::SurrogateU { key } => {
+                byte == b'u' && self.go(Mode::Unicode { key, escape: UnicodeEscape::LOW })
             }
             Mode::NumSign => match byte {
                 b'0' => self.number(Mode::NumZero),
@@ -228,6 +247,27 @@ impl JsonState {
                 }
             }
         }
+    }
+
+    /// Reject an impossible surrogate pair as soon as the first two digits identify it.
+    fn unicode_digit(&mut self, byte: u8, key: bool, escape: UnicodeEscape) -> bool {
+        let UnicodeEscape { left, unit, low } = escape;
+        let Some(digit) = char::from(byte).to_digit(16) else { return false };
+        let unit = (unit << 4) | digit as u16;
+        if left == 4 && low && unit != 0xd {
+            return false;
+        }
+        if left == 3 && low != (0xdc..=0xdf).contains(&unit) {
+            return false;
+        }
+        if left > 1 {
+            let escape = UnicodeEscape { left: left - 1, unit, low };
+            return self.go(Mode::Unicode { key, escape });
+        }
+        if (0xd800..=0xdbff).contains(&unit) {
+            return self.go(Mode::SurrogateSlash { key });
+        }
+        self.go(Mode::Str { key })
     }
 
     /// A number (or its exponent) starts with a first digit.
