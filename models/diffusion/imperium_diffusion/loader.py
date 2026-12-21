@@ -19,6 +19,16 @@ _OFFLINE_ENV = {
 }
 
 
+class PipelineLoadError(DiffusionError):
+    """Report a load failure and remember the device if cleanup must be retried."""
+
+    def __init__(self, pending_release_device: str | None) -> None:
+        super().__init__(
+            503, "model_load_failed", "The requested diffusion model could not be loaded."
+        )
+        self.pending_release_device = pending_release_device
+
+
 def load_pipeline(spec: ModelSpec, settings: Settings) -> object:
     """Set process-wide offline mode and load the validated local model.
 
@@ -82,14 +92,12 @@ def load_pipeline(spec: ModelSpec, settings: Settings) -> object:
         pass
 
     del pipeline
+    pending_release_device = None
     try:
         device.release_memory(torch, selected_device)
     except Exception:
-        # An unavailable accelerator may also fail its allocator cleanup.
-        pass
-    raise DiffusionError(
-        503, "model_load_failed", "The requested diffusion model could not be loaded."
-    )
+        pending_release_device = selected_device
+    raise PipelineLoadError(pending_release_device)
 
 
 def _load_single_file(
