@@ -17,3 +17,6 @@ family = "sd"
 id = "local-sdxl"
 path = "../models/stable-diffusion-xl"
 family = "sdxl"
+# Optional for this directory artifact only. Requires matching FP16 component weights;
+# it does not change the root runtime dtype setting above.
+variant = "fp16"

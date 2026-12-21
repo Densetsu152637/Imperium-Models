@@ -22,15 +22,23 @@ Start with [examples/local.toml](examples/local.toml). Paths are local filesyste
 relative model and config paths are resolved from the TOML file's directory. Each model
 entry has a unique request-facing `id`, an artifact `path`, and a `family` (`sd` or
 `sdxl`). A single-file checkpoint also needs `config` pointing to its local Diffusers
-configuration directory. The server binds only to IPv4 loopback (`127.0.0.1`). Choose a
-free port and use the same port in Imperium's endpoint configuration.
+configuration directory. Directory artifacts may set `variant = "fp16"` to select
+FP16 weights. This is separate from runtime `dtype` and does not apply to single-file
+checkpoints; all configured weight-bearing components must have matching FP16 files or
+supported sharded indexes. The server binds only to IPv4 loopback (`127.0.0.1`). Choose
+a free port and use the same port in Imperium's endpoint configuration.
+
+For a single-file Stable Diffusion model, if its local config declares a
+`safety_checker`, the config directory must also provide local safety checker weights
+and `feature_extractor` configuration. These components are loaded locally; do not
+remove them from the config to bypass safety filtering.
 
 Set `token_env` to the name of an environment variable to require a bearer token. Put
 the secret in that variable before starting the process; the value is never stored in
 the TOML file. If configured but unset or blank, startup fails. Leaving `token_env`
 unset disables bearer authentication, so keep the listener on loopback.
 
-Settings include device and dtype selection, idle unload duration, request timeout, and
+Settings include device and runtime dtype selection, idle unload duration, request timeout, and
 a maximum generated pixel count. Automatic device selection prefers CUDA, then MPS,
 then CPU. CPU uses float32. Configure limits to fit the machine; request bounds do not
 guarantee that a chosen model fits available memory.
@@ -90,7 +98,9 @@ and the OpenAI-compatible service under `[endpoints.<id>]`.
   browser or network-facing deployment.
 - Image dimensions must be multiples of eight, from 64 through 2048 per side, and
   within the configured pixel cap. Prompts are limited to 4096 characters; steps and
-  guidance are bounded. Unsupported fields and unknown model IDs are rejected.
+  guidance are bounded. The default request size is 1024x1024; if `max_pixels` is set
+  below 1048576, Imperium callers must provide explicit width and height whose product
+  fits the cap. Unsupported fields and unknown model IDs are rejected.
 - Requests are serialized. A concurrent generation receives a busy response. Switching
   model IDs unloads the prior pipeline before loading the selected one. Idle timeout
   can release a warm pipeline; set `idle_seconds = 0` to disable idle eviction.
