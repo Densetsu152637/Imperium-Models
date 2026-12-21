@@ -2,7 +2,7 @@
 
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub mod chat;
 mod colors;
@@ -22,8 +22,8 @@ pub(crate) const MAX_SIDE: u32 = 4096;
 pub(crate) const MAX_FEATURES: usize = 32;
 pub(crate) const MAX_LABEL_BYTES: usize = 96;
 
-const MAX_CONCURRENT_OBSERVATIONS: usize = 2;
-static OBSERVATION_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_OBSERVATIONS);
+const MAX_CONCURRENT_OBSERVATIONS: u32 = 2;
+static OBSERVATION_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_OBSERVATIONS as usize);
 
 /// Half-open bounds in orientation-normalized source pixels, measured from the top left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,33 +174,89 @@ pub fn decode_source(data_url: &str) -> Result<(RgbImage, String), String> {
 /// Returns an error for disabled vision, invalid images or observations,
 /// unavailable expert results, or a full process-wide observation budget.
 pub async fn observe(config: &VisionConfig, data_url: String) -> Result<Observation, String> {
+    observe_batch(config, vec![data_url])
+        .await?
+        .pop()
+        .ok_or_else(|| "image observation was missing".to_owned())
+}
+
+/// Observe a bounded group in input order after decoding every image before expert transport.
+pub(crate) async fn observe_batch(
+    config: &VisionConfig,
+    data_urls: Vec<String>,
+) -> Result<Vec<Observation>, String> {
     if !config.enabled() {
         return Err("image observation is disabled".into());
     }
     if config.components && config.expert.is_some() {
         return Err("conflicting image observation modes".into());
     }
-    let slot = OBSERVATION_SLOTS.try_acquire().map_err(|_| "image observation capacity is busy")?;
-    let use_components = config.components;
-    // Keep the slot with the blocking job so a dropped request cannot free it
-    // before that job finishes. The caller holds it during cancellable expert I/O.
-    let (_slot, image, component_features) = tokio::task::spawn_blocking(move || {
-        let image = decode::decode(&data_url)?;
-        let features = if use_components { component_labels(&image.rgb) } else { Vec::new() };
-        Ok::<_, String>((slot, image, features))
+    let permits = match data_urls.len() {
+        1 => 1,
+        // A batch can retain up to four decoded frames. Reserve all slots so it
+        // cannot overlap with another observation.
+        2..=MAX_IMAGES => MAX_CONCURRENT_OBSERVATIONS,
+        _ => return Err("invalid number of images in the observation batch".into()),
+    };
+    let slot = OBSERVATION_SLOTS
+        .try_acquire_many(permits)
+        .map_err(|_| "image observation capacity is busy")?;
+    let source = config.source();
+    if let Some(expert) = &config.expert {
+        return observe_expert_batch(expert, data_urls, &source, slot).await;
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        data_urls
+            .into_iter()
+            .map(|url| {
+                let Decoded { rgb, image_id } = decode::decode(&url)?;
+                let features = component_labels(&rgb);
+                observation(image_id, rgb.dimensions(), &source, features)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| "image processing worker failed")?
+}
+
+async fn observe_expert_batch(
+    expert: &ExpertConfig,
+    data_urls: Vec<String>,
+    source: &str,
+    slot: SemaphorePermit<'static>,
+) -> Result<Vec<Observation>, String> {
+    // The worker owns the slot: cancelled requests cannot free capacity while decoding.
+    let (mut slot, images) = tokio::task::spawn_blocking(move || {
+        let images =
+            data_urls.into_iter().map(|url| decode::decode(&url)).collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, String>((slot, images))
     })
     .await
     .map_err(|_| "image processing worker failed")??;
 
-    let features = match &config.expert {
-        Some(expert) => expert::label(expert, &image).await?,
-        None => component_features,
-    };
+    let mut observations = Vec::with_capacity(images.len());
+    for Decoded { rgb, image_id } in images {
+        let dimensions = rgb.dimensions();
+        let (next_slot, features) = expert::label(expert, rgb, slot).await?;
+        slot = next_slot;
+        observations.push(observation(image_id, dimensions, source, features)?);
+    }
+    Ok(observations)
+}
+
+fn observation(
+    image_id: String,
+    (width, height): (u32, u32),
+    source: &str,
+    features: Vec<Feature>,
+) -> Result<Observation, String> {
     let observation = Observation {
-        image_id: image.image_id,
-        width: image.rgb.width(),
-        height: image.rgb.height(),
-        source: config.source(),
+        image_id,
+        width,
+        height,
+        source: source.to_owned(),
         features,
     };
     observation.validate()?;

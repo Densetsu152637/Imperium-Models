@@ -6,33 +6,34 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ExtendedColorType, ImageEncoder, RgbImage, codecs::png::PngEncoder};
 use reqwest::{Client, Response, header, redirect};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 
-use super::{Decoded, Feature, config::ExpertConfig, expert_format};
+use super::{Feature, config::ExpertConfig, expert_format};
 
 const MAX_PNG_BYTES: usize = 36 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 49 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-static ENCODE_SLOTS: Semaphore = Semaphore::const_new(2);
 static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
 
 /// Sends sanitized pixels to the configured loopback expert and validates its labels.
-pub(crate) async fn label(config: &ExpertConfig, image: &Decoded) -> Result<Vec<Feature>, String> {
+pub(crate) async fn label(
+    config: &ExpertConfig,
+    rgb: RgbImage,
+    slot: SemaphorePermit<'static>,
+) -> Result<(SemaphorePermit<'static>, Vec<Feature>), String> {
     config.validate()?;
     let client = CLIENT
         .get_or_init(build_client)
         .as_ref()
         .map_err(|_| "could not initialize the vision expert HTTP client".to_owned())?;
-    let (width, height) = image.rgb.dimensions();
-    let slot = ENCODE_SLOTS.try_acquire().map_err(|_| "vision expert encoder is busy".to_owned())?;
+    let (width, height) = rgb.dimensions();
     let model = config.model.clone();
-    let rgb = image.rgb.clone();
-    let body = tokio::task::spawn_blocking(move || {
+    let (slot, body) = tokio::task::spawn_blocking(move || {
         // Dropping the HTTP request cannot cancel work already on the blocking pool.
-        let _slot = slot;
-        request_body(&model, &rgb)
+        let body = request_body(&model, &rgb)?;
+        Ok::<_, String>((slot, body))
     })
     .await
     .map_err(|_| "vision expert encoding worker failed".to_owned())??;
@@ -45,7 +46,8 @@ pub(crate) async fn label(config: &ExpertConfig, image: &Decoded) -> Result<Vec<
         .await
         .map_err(http_error)?;
     let response = response_json(response).await?;
-    expert_format::parse(&response, width, height)
+    let features = expert_format::parse(&response, width, height)?;
+    Ok((slot, features))
 }
 
 fn build_client() -> Result<Client, reqwest::Error> {
