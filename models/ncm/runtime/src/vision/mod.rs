@@ -21,6 +21,7 @@ pub(crate) const MAX_PIXELS: u64 = 8_388_608;
 pub(crate) const MAX_SIDE: u32 = 4096;
 pub(crate) const MAX_FEATURES: usize = 32;
 pub(crate) const MAX_LABEL_BYTES: usize = 96;
+pub(crate) const CAPACITY_BUSY: &str = "image observation capacity is busy";
 
 const MAX_CONCURRENT_OBSERVATIONS: u32 = 2;
 static OBSERVATION_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_OBSERVATIONS as usize);
@@ -200,7 +201,7 @@ pub(crate) async fn observe_batch(
     };
     let slot = OBSERVATION_SLOTS
         .try_acquire_many(permits)
-        .map_err(|_| "image observation capacity is busy")?;
+        .map_err(|_| CAPACITY_BUSY)?;
     let source = config.source();
     if let Some(expert) = &config.expert {
         return observe_expert_batch(expert, data_urls, &source, slot).await;
