@@ -114,9 +114,10 @@ fn background_color(rgb: &RgbImage) -> Option<[u8; 3]> {
 }
 
 fn contrasts(pixel: [u8; 3], background: [u8; 3]) -> bool {
-    pixel.into_iter().zip(background).any(|(channel, reference)| {
-        channel.abs_diff(reference) >= CONTRAST_THRESHOLD
-    })
+    pixel
+        .into_iter()
+        .zip(background)
+        .any(|(channel, reference)| channel.abs_diff(reference) >= CONTRAST_THRESHOLD)
 }
 
 struct Traversal {
@@ -326,9 +327,8 @@ mod tests {
 
     #[test]
     fn rejects_an_ambiguous_frame_background() {
-        let image = RgbImage::from_fn(32, 24, |x, _| {
-            if x < 16 { BACKGROUND } else { Rgb([32, 32, 32]) }
-        });
+        let image =
+            RgbImage::from_fn(32, 24, |x, _| if x < 16 { BACKGROUND } else { Rgb([32, 32, 32]) });
         assert!(regions(&image).is_empty());
     }
 

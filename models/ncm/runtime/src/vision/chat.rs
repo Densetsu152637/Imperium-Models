@@ -22,7 +22,10 @@ struct ImageMessage<'a> {
 
 /// Provides the ordinary request parser with an image-free view for metadata validation.
 /// Leaves image-free requests to the ordinary path so their errors retain their normal ordering.
-pub(crate) fn validation_view(config: &VisionConfig, body: &Value) -> Result<Option<Value>, String> {
+pub(crate) fn validation_view(
+    config: &VisionConfig,
+    body: &Value,
+) -> Result<Option<Value>, String> {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return Ok(None);
     };
@@ -133,9 +136,9 @@ fn parse_parts<'a>(parts: &'a [Value], remaining: &mut usize) -> Result<Vec<Part
         .iter()
         .map(|part| match part.get("type") {
             Some(Value::String(kind)) if kind == "image_url" => {
-                *remaining = remaining
-                    .checked_sub(1)
-                    .ok_or_else(|| format!("a chat request supports at most {MAX_IMAGES} images"))?;
+                *remaining = remaining.checked_sub(1).ok_or_else(|| {
+                    format!("a chat request supports at most {MAX_IMAGES} images")
+                })?;
                 parse_image_part(part).map(Part::Image)
             }
             kind if kind.is_none_or(|kind| kind == "text") && !is_image_part(part) => part

@@ -1,7 +1,7 @@
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::{validate_features, Feature, MAX_FEATURES, MAX_LABEL_BYTES};
+use super::{Feature, MAX_FEATURES, MAX_LABEL_BYTES, validate_features};
 
 const MAX_OUTPUT_TOKENS: u32 = 4096;
 

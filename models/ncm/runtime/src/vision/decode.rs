@@ -47,20 +47,14 @@ fn decode_bytes(encoded: &str) -> Result<Vec<u8>, String> {
     if encoded.is_empty() || !encoded.len().is_multiple_of(4) {
         return Err(DATA_ERROR.into());
     }
-    let padding = if encoded.ends_with("==") {
-        2
-    } else {
-        usize::from(encoded.ends_with('='))
-    };
+    let padding = if encoded.ends_with("==") { 2 } else { usize::from(encoded.ends_with('=')) };
     let decoded_len = encoded.len() / 4 * 3 - padding;
     if decoded_len > MAX_BYTES {
         return Err(SIZE_ERROR.into());
     }
 
     let mut bytes = vec![0; decoded_len];
-    let written = STANDARD
-        .decode_slice(encoded, &mut bytes)
-        .map_err(|_| DATA_ERROR.to_owned())?;
+    let written = STANDARD.decode_slice(encoded, &mut bytes).map_err(|_| DATA_ERROR.to_owned())?;
     bytes.truncate(written);
     Ok(bytes)
 }
@@ -68,8 +62,7 @@ fn decode_bytes(encoded: &str) -> Result<Vec<u8>, String> {
 fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
     // PNG declares the canvas in its first chunk. Apply the pixel limit before read_info
     // initializes the decoder's buffers, and let the decoder validate the full header.
-    let Some([width, height]) = bytes.get(16..24).map(|header| header.as_chunks::<4>().0)
-    else {
+    let Some([width, height]) = bytes.get(16..24).map(|header| header.as_chunks::<4>().0) else {
         return Err("image could not be decoded".into());
     };
     validate_dimensions(u32::from_be_bytes(*width), u32::from_be_bytes(*height))?;
@@ -128,9 +121,8 @@ fn visible_rgb(image: DynamicImage) -> RgbImage {
     RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
         let [red, green, blue, alpha] = rgba.get_pixel(x, y).0;
         let alpha = u16::from(alpha);
-        Rgb([red, green, blue].map(|channel| {
-            ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
-        }))
+        Rgb([red, green, blue]
+            .map(|channel| ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8))
     })
 }
 
@@ -151,9 +143,8 @@ mod tests {
     use image::{ExtendedColorType, ImageEncoder};
 
     // Little-endian TIFF with a single IFD0 Orientation tag, value 6 (90° clockwise).
-    const ROTATE_90: [u8; 26] = [
-        0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
-    ];
+    const ROTATE_90: [u8; 26] =
+        [0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
 
     fn data_url(prefix: &str, bytes: &[u8]) -> String {
         format!("{prefix}{}", STANDARD.encode(bytes))
@@ -165,9 +156,7 @@ mod tests {
 
     fn png(width: u32, height: u32, pixels: &[u8], color: ExtendedColorType) -> Vec<u8> {
         let mut bytes = Vec::new();
-        PngEncoder::new(&mut bytes)
-            .write_image(pixels, width, height, color)
-            .unwrap();
+        PngEncoder::new(&mut bytes).write_image(pixels, width, height, color).unwrap();
         bytes
     }
 
@@ -227,25 +216,18 @@ mod tests {
     fn applies_jpeg_exif_orientation_and_identifies_original_bytes() {
         let pixels = [20, 40, 80, 120, 160, 240];
         let mut plain = Vec::new();
-        JpegEncoder::new(&mut plain)
-            .write_image(&pixels, 3, 2, ExtendedColorType::L8)
-            .unwrap();
+        JpegEncoder::new(&mut plain).write_image(&pixels, 3, 2, ExtendedColorType::L8).unwrap();
 
         let mut tagged = Vec::new();
         let mut encoder = JpegEncoder::new(&mut tagged);
         encoder.set_exif_metadata(ROTATE_90.to_vec()).unwrap();
-        encoder
-            .write_image(&pixels, 3, 2, ExtendedColorType::L8)
-            .unwrap();
+        encoder.write_image(&pixels, 3, 2, ExtendedColorType::L8).unwrap();
 
         let source = decode(&data_url(JPEG_PREFIX, &plain)).unwrap();
         let actual = decode(&data_url(JPEG_PREFIX, &tagged)).unwrap();
         assert_eq!(actual.rgb, image::imageops::rotate90(&source.rgb));
         assert_eq!(actual.rgb.dimensions(), (2, 3));
-        assert_eq!(
-            actual.image_id,
-            format!("sha256:{:x}", Sha256::digest(&tagged))
-        );
+        assert_eq!(actual.image_id, format!("sha256:{:x}", Sha256::digest(&tagged)));
         assert_ne!(actual.image_id, source.image_id);
     }
 
@@ -254,9 +236,7 @@ mod tests {
         let mut bytes = Vec::new();
         let mut encoder = PngEncoder::new(&mut bytes);
         encoder.set_exif_metadata(ROTATE_90.to_vec()).unwrap();
-        encoder
-            .write_image(&[20, 0, 0, 255, 0, 5, 0, 0], 2, 1, ExtendedColorType::Rgba8)
-            .unwrap();
+        encoder.write_image(&[20, 0, 0, 255, 0, 5, 0, 0], 2, 1, ExtendedColorType::Rgba8).unwrap();
         let image = decode(&data_url(PNG_PREFIX, &bytes)).unwrap();
         assert_eq!(image.rgb.dimensions(), (1, 2));
         assert_eq!(image.rgb.get_pixel(0, 0).0, [20, 0, 0]);
@@ -274,10 +254,7 @@ mod tests {
         frame[11] = 1; // Height.
         controls.extend(png_chunk(b"fcTL", &frame));
         bytes.splice(33..33, controls); // After the signature and IHDR chunk.
-        assert_eq!(
-            rejection(&data_url(PNG_PREFIX, &bytes)),
-            "animated PNG images are unsupported"
-        );
+        assert_eq!(rejection(&data_url(PNG_PREFIX, &bytes)), "animated PNG images are unsupported");
     }
 
     #[test]

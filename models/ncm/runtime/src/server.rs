@@ -233,7 +233,8 @@ impl AppState {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    let chat_limit = if state.vision.enabled() { vision::MAX_REQUEST_BYTES } else { MAX_BODY_BYTES };
+    let chat_limit =
+        if state.vision.enabled() { vision::MAX_REQUEST_BYTES } else { MAX_BODY_BYTES };
     let chat_routes = Router::new()
         .route("/apply-template", post(vision::apply_template))
         .route("/v1/chat/completions", post(chat_completions))

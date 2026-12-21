@@ -68,8 +68,8 @@ fn client() -> Client {
 
 async fn scripted_reply(config: VisionConfig) -> (TestServer, Arc<Scripted>) {
     let backend = Arc::new(Scripted::new(&format!("{SCRIPTED_REPLY}<|im_end|>"), 4096));
-    let state = AppState::ready(backend.clone(), "scripted", SamplingParams::GREEDY)
-        .with_vision(config);
+    let state =
+        AppState::ready(backend.clone(), "scripted", SamplingParams::GREEDY).with_vision(config);
     (TestServer::start(Arc::new(state)).await, backend)
 }
 

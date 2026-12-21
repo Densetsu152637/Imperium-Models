@@ -67,8 +67,9 @@ fn request_body(model: &str, rgb: &RgbImage) -> Result<Vec<u8>, String> {
     let (width, height) = rgb.dimensions();
     let request = expert_format::request(model, &png_data_url(rgb)?, width, height);
     let mut body = BoundedBuffer::<MAX_REQUEST_BYTES>(Vec::new());
-    serde_json::to_writer(&mut body, &request)
-        .map_err(|_| "vision expert request could not be encoded within its byte limit".to_owned())?;
+    serde_json::to_writer(&mut body, &request).map_err(|_| {
+        "vision expert request could not be encoded within its byte limit".to_owned()
+    })?;
     Ok(body.0)
 }
 

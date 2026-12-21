@@ -285,8 +285,7 @@ async fn malformed_image_chat_is_rejected_before_any_expert_call() {
         }
     }
 
-    let (status, body) =
-        post_json(&server, LABELS_PATH, json!({"image_url": INVALID_IMAGE})).await;
+    let (status, body) = post_json(&server, LABELS_PATH, json!({"image_url": INVALID_IMAGE})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_error_response(status, &body);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -296,15 +295,13 @@ async fn malformed_image_chat_is_rejected_before_any_expert_call() {
 async fn unknown_model_is_rejected_before_any_expert_call() {
     let _observations = OBSERVATIONS.lock().await;
     let (expert, calls) = counting_expert().await;
-    let entries = vec![
-        ModelEntry::new("scripted", "", 1, 0),
-        ModelEntry::new("alternate", "", 1, 0),
-    ];
+    let entries =
+        vec![ModelEntry::new("scripted", "", 1, 0), ModelEntry::new("alternate", "", 1, 0)];
     for entry in &entries {
         entry.set_backend(Arc::new(Scripted::new("Okay.<|im_end|>", 4096)));
     }
-    let state = AppState::loading_many(entries, None, SamplingParams::GREEDY)
-        .with_vision(expert.config());
+    let state =
+        AppState::loading_many(entries, None, SamplingParams::GREEDY).with_vision(expert.config());
     let server = TestServer::start(Arc::new(state)).await;
     let (url, _) = fixture_jpeg(Rgb([225, 22, 35]), Rgb([28, 42, 219]));
     let mut input = image_chat(&url);

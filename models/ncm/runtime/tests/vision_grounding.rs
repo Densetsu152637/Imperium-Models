@@ -19,9 +19,8 @@ const EXACT_OVERLAP: f64 = 1.0;
 static OBSERVATION_LOCK: Mutex<()> = Mutex::const_new(());
 
 // Little-endian TIFF IFD0 containing only EXIF orientation 6 (90° clockwise).
-const ROTATE_90: [u8; 26] = [
-    0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
-];
+const ROTATE_90: [u8; 26] =
+    [0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
 
 #[tokio::test]
 async fn swapping_input_images_swaps_labels_and_boxes() {

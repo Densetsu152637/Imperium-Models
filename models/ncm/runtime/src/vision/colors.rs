@@ -69,11 +69,7 @@ mod tests {
 
     #[test]
     fn names_neutrals_by_brightness() {
-        let cases = [
-            ([0, 0, 0], "black"),
-            ([96, 96, 96], "gray"),
-            ([255, 255, 255], "white"),
-        ];
+        let cases = [([0, 0, 0], "black"), ([96, 96, 96], "gray"), ([255, 255, 255], "white")];
 
         for (rgb, expected) in cases {
             assert_eq!(color_name(rgb), expected, "RGB sample {rgb:?}");

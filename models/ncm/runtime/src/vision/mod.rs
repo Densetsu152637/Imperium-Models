@@ -199,9 +199,7 @@ pub(crate) async fn observe_batch(
         2..=MAX_IMAGES => MAX_CONCURRENT_OBSERVATIONS,
         _ => return Err("invalid number of images in the observation batch".into()),
     };
-    let slot = OBSERVATION_SLOTS
-        .try_acquire_many(permits)
-        .map_err(|_| CAPACITY_BUSY)?;
+    let slot = OBSERVATION_SLOTS.try_acquire_many(permits).map_err(|_| CAPACITY_BUSY)?;
     let source = config.source();
     if let Some(expert) = &config.expert {
         return observe_expert_batch(expert, data_urls, &source, slot).await;
@@ -253,13 +251,7 @@ fn observation(
     source: &str,
     features: Vec<Feature>,
 ) -> Result<Observation, String> {
-    let observation = Observation {
-        image_id,
-        width,
-        height,
-        source: source.to_owned(),
-        features,
-    };
+    let observation = Observation { image_id, width, height, source: source.to_owned(), features };
     observation.validate()?;
     Ok(observation)
 }

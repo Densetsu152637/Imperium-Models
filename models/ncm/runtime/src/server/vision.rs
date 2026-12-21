@@ -48,8 +48,7 @@ pub(super) async fn apply_template(
     request: Request,
 ) -> Result<Json<Value>, Response> {
     let limited = state.vision.enabled();
-    let permit =
-        limited.then(|| admit(&state)).transpose().map_err(IntoResponse::into_response)?;
+    let permit = limited.then(|| admit(&state)).transpose().map_err(IntoResponse::into_response)?;
     let Json(body) = Json::<Value>::from_request(request, &state).await.map_err(|error| {
         if limited {
             body_error(error, "expected a JSON chat request").into_response()

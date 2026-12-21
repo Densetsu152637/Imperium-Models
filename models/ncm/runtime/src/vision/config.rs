@@ -82,7 +82,7 @@ impl ExpertConfig {
         }
         if self.model.trim().is_empty() || self.model.chars().any(char::is_control) {
             return Err(
-                "vision expert model must be nonempty and contain no control characters".into(),
+                "vision expert model must be nonempty and contain no control characters".into()
             );
         }
         Ok(())

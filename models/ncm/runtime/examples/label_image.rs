@@ -52,11 +52,10 @@ fn labels_endpoint(origin: &str) -> Result<String, &'static str> {
     let authority = origin
         .strip_prefix("http://")
         .ok_or("Use an HTTP origin with a loopback IP and explicit port")?;
-    let address: SocketAddr = authority
-        .strip_suffix('/')
-        .unwrap_or(authority)
-        .parse()
-        .map_err(|_| "Use a loopback IP and explicit port without a path, query or credentials")?;
+    let address: SocketAddr =
+        authority.strip_suffix('/').unwrap_or(authority).parse().map_err(
+            |_| "Use a loopback IP and explicit port without a path, query or credentials",
+        )?;
 
     if !address.ip().is_loopback() || address.port() == 0 {
         return Err("Use a loopback IP and explicit nonzero port");
@@ -331,13 +330,11 @@ mod tests {
     #[test]
     fn oriented_source_retains_the_original_jpeg_digest() {
         let mut jpeg = Vec::new();
-        JpegEncoder::new(&mut jpeg)
-            .encode(&[255; 18], 2, 3, ExtendedColorType::Rgb8)
-            .unwrap();
+        JpegEncoder::new(&mut jpeg).encode(&[255; 18], 2, 3, ExtendedColorType::Rgb8).unwrap();
         // EXIF APP1 with a little-endian TIFF orientation short of six (90° clockwise).
         let orientation = [
-            0xff, 0xe1, 0, 34, b'E', b'x', b'i', b'f', 0, 0, b'I', b'I', 42, 0, 8, 0, 0, 0,
-            1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+            0xff, 0xe1, 0, 34, b'E', b'x', b'i', b'f', 0, 0, b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0,
+            0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
         ];
         drop(jpeg.splice(2..2, orientation));
         let (image, image_id) = decode_source(&image_data_url(&jpeg).unwrap()).unwrap();
