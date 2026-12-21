@@ -4388,13 +4388,16 @@ name = "ncm-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "burn",
  "clap",
  "futures-util",
+ "image",
  "ncm-model",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers",
