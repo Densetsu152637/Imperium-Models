@@ -61,7 +61,7 @@ fills `model_calls`, `prompt_tokens` and `completion_tokens` from the `llm.Meter
 arm, create `imperium_backend.py` exposing `run_imperium(task, bm25, meter)`; `run.py` registers it as `harness`
 when the module imports.
 
-Requires the Imperium daemon's local pipe (`daemon.socket = true`; Imperium-AI PR #273). Flags used: `--local --thinking off --context-tokens 16384 --timeout-s 300 --flag max_steps=20 --permission-mode default`. Run `python run.py --arm harness` and `--arm harness_note` after starting the same llama-server.
+Requires the Imperium daemon's local pipe (`daemon.socket = true`; Imperium-App PR #273). Flags used: `--local --thinking off --context-tokens 16384 --timeout-s 300 --flag max_steps=20 --permission-mode default`. Run `python run.py --arm harness` and `--arm harness_note` after starting the same llama-server.
 
 ## Dev and hard suites
 

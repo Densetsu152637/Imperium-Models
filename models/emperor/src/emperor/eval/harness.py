@@ -1,7 +1,7 @@
 """harness backend: run each task through Imperium's real agent loop with `imperium run --headless`.
 
 The model is the root agent of an ordinary Imperium session: the engine's own root prompt, tool
-schemas and loop (Imperium-AI docs/03 "Running evals through the harness"), not the vendored
+schemas and loop (Imperium-App docs/03 "Running evals through the harness"), not the vendored
 copy the replay backend uses. Subagents are answered from the task's recordings
 (`--subagent-replay`), so a run is deterministic and calls no hosted model. The harness output
 is turned back into a `Transcript`, so every metric scores it unchanged.
@@ -229,7 +229,7 @@ class HarnessBackend:
             if "unrecognized subcommand 'run'" in stderr:
                 raise BackendUnavailable(
                     f"{self.config.binary[0]} has no `run --headless` "
-                    "(needs Imperium-AI bdc237a or later)"
+                    "(needs Imperium-App bdc237a or later)"
                 )
             raise BackendUnavailable(f"the harness could not start: {stderr[-500:]}")
         output = json.loads(done.stdout)
