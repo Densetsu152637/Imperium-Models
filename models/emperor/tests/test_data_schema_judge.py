@@ -189,7 +189,8 @@ def test_the_judge_never_sees_the_teachers_reasoning(sample):
 def test_the_judge_prompt_and_rubric_match_main():
     """The judge's rubric is what the thresholds were set against: teacher-only guidance
     (TEACHER_NOTES) must not reach it. Hashes of the judge prompts with the root prompt
-    vendored from Imperium-AI [Imperium-App] bdc237a; a re-vendor changes them (older data used older ones)."""
+    vendored from Imperium-AI [Imperium-App] bdc237a; a re-vendor changes them
+    (older data used older ones)."""
     import hashlib
 
     from emperor.data.generate import teacher_system
