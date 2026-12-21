@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 from .contract import DiffusionError, ModelSpec, Request, Settings
 from .device import release_memory
-from .loader import load_pipeline
+from .loader import PipelineLoadError, load_pipeline
 from .png import encode_png
 
 if TYPE_CHECKING:
@@ -28,7 +28,11 @@ class Engine:
     def load(self, spec: ModelSpec) -> None:
         """Replace any loaded pipeline with the configured local model."""
         self.unload()
-        self._pipeline = cast("_Pipeline", load_pipeline(spec, self._settings))
+        try:
+            self._pipeline = cast("_Pipeline", load_pipeline(spec, self._settings))
+        except PipelineLoadError as error:
+            self._pending_release_device = error.pending_release_device
+            raise
 
     def unload(self) -> None:
         """Detach the pipeline and retry backend cleanup if needed."""

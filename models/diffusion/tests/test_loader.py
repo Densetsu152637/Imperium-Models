@@ -7,10 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+from weakref import ReferenceType, ref
 
-from imperium_diffusion import loader
-from imperium_diffusion.contract import DiffusionError, ModelSpec, Settings
+from imperium_diffusion import engine, loader
+from imperium_diffusion.contract import DiffusionError, ModelSpec, Request, Settings
+from imperium_diffusion.runtime import Runtime
 
 
 class LoaderTests(unittest.TestCase):
@@ -193,14 +195,59 @@ class LoaderTests(unittest.TestCase):
         self.assertNotIn("device diagnostic", raised.exception.message)
         self.sd.from_pretrained.assert_not_called()
 
-    def test_cleanup_failure_does_not_expose_a_backend_exception(self) -> None:
+    def test_cleanup_failure_reports_device_for_retry_and_hides_backend_error(self) -> None:
         spec = ModelSpec("sd", self.directory, "sd")
         self.sd.from_pretrained.side_effect = RuntimeError("load failure")
         self.release_memory.side_effect = RuntimeError("allocator failure")
 
-        with self.assertRaises(DiffusionError) as raised:
+        with self.assertRaises(loader.PipelineLoadError) as raised:
             loader.load_pipeline(spec, Settings((spec,)))
 
         self.assertEqual(raised.exception.code, "model_load_failed")
+        self.assertEqual(raised.exception.pending_release_device, "cpu")
         self.assertIsNone(raised.exception.__context__)
         self.release_memory.assert_called_once_with(self.torch, "cpu")
+
+    def test_runtime_retries_failed_partial_load_cleanup(self) -> None:
+        class FailingPipeline:
+            def to(self, _device: str) -> None:
+                raise RuntimeError("private transfer details")
+
+        pipeline_references: list[ReferenceType[FailingPipeline]] = []
+        detached_during_release: list[bool] = []
+
+        def make_pipeline(*_args: object, **_kwargs: object) -> FailingPipeline:
+            pipeline = FailingPipeline()
+            pipeline_references.append(ref(pipeline))
+            return pipeline
+
+        def release_after_two_failures(_torch: object, _device: str) -> None:
+            detached_during_release.append(pipeline_references[0]() is None)
+            if len(detached_during_release) <= 2:
+                raise RuntimeError("private allocator details")
+
+        self.sd.from_pretrained.side_effect = make_pipeline
+        self.choose_device.return_value = ("cuda", self.dtype)
+        self.release_memory.side_effect = release_after_two_failures
+        self.enterContext(patch.object(engine, "release_memory", self.release_memory))
+        spec = ModelSpec("sd", self.directory, "sd")
+        runtime = Runtime(Settings((spec,), idle_seconds=0))
+        self.addCleanup(runtime.close)
+        request = Request(model="sd", prompt="private prompt", width=64, height=64, seed=0)
+
+        with self.assertLogs("imperium_diffusion.runtime", level="WARNING") as warning:
+            with self.assertRaises(DiffusionError) as raised:
+                runtime.generate(request)
+
+        self.assertEqual(raised.exception.code, "model_load_failed")
+        self.assertNotIn("private", raised.exception.message)
+        self.assertNotIn("private", "\n".join(warning.output))
+        self.assertIsNone(raised.exception.__context__)
+        self.assertIsNone(runtime.health()["loaded_model"])
+        self.assertEqual(detached_during_release, [True, True])
+
+        runtime.unload()
+        runtime.unload()
+        self.assertEqual(detached_during_release, [True, True, True])
+        self.assertEqual(self.release_memory.call_args_list, [call(self.torch, "cuda")] * 3)
+        self.assertEqual(self.sd.from_pretrained.call_count, 1)
