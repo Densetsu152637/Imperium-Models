@@ -8,7 +8,6 @@ body:
     attributes:
       value: |
         Describe what you saw, not what you think caused it. Keep each section short.
-        Security problems: do not put exploit detail here. See the security checkbox below.
   - type: textarea
     id: observed
     attributes:
@@ -58,11 +57,7 @@ body:
         - [ ] Affected docs are updated, or the issue states why none need it
     validations:
       required: true
-  - type: checkboxes
-    id: security
+  - type: markdown
     attributes:
-      label: Security
-      description: This repository is public. Tick this only if the problem is a security problem. A security problem must not carry exploit detail here.
-      options:
-        - label: "This is a security problem. I have left out exploit details and steps that would let someone abuse it; a maintainer will follow up."
-          required: false
+      value: |
+        Do not post exploit details or steps that would let someone abuse a security problem. Describe only the symptom.
