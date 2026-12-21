@@ -27,19 +27,24 @@ class LoaderTests(unittest.TestCase):
         self.sd = Mock()
         self.sdxl = Mock()
         self.sd.load_config.return_value = {"safety_checker": [None, None]}
+        self.sdxl.load_config.return_value = {}
         self.checker = Mock()
+        self.image_encoder = Mock()
         self.torch = ModuleType("torch")
         diffusers = ModuleType("diffusers")
         diffusers.StableDiffusionPipeline = self.sd
         diffusers.StableDiffusionXLPipeline = self.sdxl
         checker_module = ModuleType("diffusers.pipelines.stable_diffusion.safety_checker")
         checker_module.StableDiffusionSafetyChecker = self.checker
+        transformers = ModuleType("transformers")
+        transformers.CLIPVisionModelWithProjection = self.image_encoder
         self.enterContext(
             patch.dict(
                 sys.modules,
                 {
                     "torch": self.torch,
                     "diffusers": diffusers,
+                    "transformers": transformers,
                     checker_module.__name__: checker_module,
                 },
             )
@@ -145,6 +150,27 @@ class LoaderTests(unittest.TestCase):
             str(self.checkpoint),
             config=str(self.config),
             safety_checker=self.checker.from_pretrained.return_value,
+            **self.options,
+        )
+
+    def test_preloads_configured_single_file_image_encoder(self) -> None:
+        spec = ModelSpec("xl", self.checkpoint, "sdxl", self.config)
+        self.sdxl.load_config.return_value = {
+            "image_encoder": ["transformers", "CLIPVisionModelWithProjection"]
+        }
+
+        loader.load_pipeline(spec, Settings((spec,)))
+
+        self.sdxl.load_config.assert_called_once_with(
+            str(self.config), local_files_only=True
+        )
+        self.image_encoder.from_pretrained.assert_called_once_with(
+            str(self.config / "image_encoder"), **self.options
+        )
+        self.sdxl.from_single_file.assert_called_once_with(
+            str(self.checkpoint),
+            config=str(self.config),
+            image_encoder=self.image_encoder.from_pretrained.return_value,
             **self.options,
         )
 
