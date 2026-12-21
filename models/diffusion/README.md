@@ -25,13 +25,20 @@ entry has a unique request-facing `id`, an artifact `path`, and a `family` (`sd`
 configuration directory. Directory artifacts may set `variant = "fp16"` to select
 FP16 weights. This is separate from runtime `dtype` and does not apply to single-file
 checkpoints; all configured weight-bearing components must have matching FP16 files or
-supported sharded indexes. The server binds only to IPv4 loopback (`127.0.0.1`). Choose
-a free port and use the same port in Imperium's endpoint configuration.
+supported sharded indexes. For sharded weights, use the canonical index names
+`diffusion_pytorch_model.safetensors.index.json` for Diffusers UNet/VAE components and
+`model.safetensors.index.json` for other components. Add `.fp16` before `.json` for an
+FP16 variant, for example `diffusion_pytorch_model.safetensors.index.fp16.json`.
+Canonical ordering also works when the model path contains dots. The server binds only
+to IPv4 loopback (`127.0.0.1`). Choose a free port and use the same port in Imperium's
+endpoint configuration.
 
 For a single-file Stable Diffusion model, if its local config declares a
 `safety_checker`, the config directory must also provide local safety checker weights
 and `feature_extractor` configuration. These components are loaded locally; do not
-remove them from the config to bypass safety filtering.
+remove them from the config to bypass safety filtering. If the model config declares an
+`image_encoder`, provide the local `image_encoder/config.json` and its safetensors
+weights, or the canonical `model.safetensors.index.json` with its listed shards.
 
 Set `token_env` to the name of an environment variable to require a bearer token. Put
 the secret in that variable before starting the process; the value is never stored in
@@ -115,4 +122,8 @@ Only configure artifacts you trust. Directory artifacts must use standard Diffus
 components for the declared family; single-file checkpoints require a local config.
 Custom executable model code and remote model identifiers are not supported. The service
 does not fetch, convert, or redistribute weights. Check each model's license and local
-hardware requirements before configuring it.
+hardware requirements before configuring it. The validator reads local JSON metadata,
+Safetensors headers, and shard indexes without loading tensor data. Sharded indexes must
+include a `metadata` object and a nonempty `weight_map` whose shard names match the
+component. Safetensors header metadata is optional; when present, its values must be
+strings. Index names must use the canonical forms listed above for FP16 variants.
