@@ -95,7 +95,7 @@ jobs:
           fi
           python3 -m venv "$RUNNER_TEMP/eot"
           python="$RUNNER_TEMP/eot/bin/python"
-          "$python" -m pip install --only-binary=:all: numpy==2.2.6
+          "$python" -m pip install --only-binary=:all: numpy==2.4.3
           "$python" -m unittest discover -s experiments/models-eot -p 'test_*.py' -v
 
   checks:
