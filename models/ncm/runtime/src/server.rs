@@ -4,14 +4,14 @@
 //! |---|---|
 //! | `GET /health` | 200 `{"status":"ok"}` when the model is loaded, 503 while it loads (Imperium polls this) |
 //! | `GET /v1/models` | the one loaded model |
-//! | `GET /props` | `default_generation_settings.n_ctx` (the context one request gets), slots, cache size |
+//! | `GET /props` | `default_generation_settings.n_ctx` (the context one request gets), slots and their state, the queue, cache size |
 //! | `POST /v1/chat/completions` | chat completion, optionally streamed as server-sent events |
 //! | `POST /tokenize`, `POST /detokenize` | the model's own tokenizer (Imperium counts context with it) |
 //! | `POST /apply-template` | the rendered prompt for `messages` and `tools` |
 
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -43,6 +43,8 @@ const MAX_BODY_BYTES: usize = 1 << 30;
 pub struct AppState {
     /// The served models; the first is the default for requests that name none.
     models: Vec<Arc<ModelEntry>>,
+    /// Why the server broke, if generation panicked on the caller's thread.
+    broken: Arc<OnceLock<String>>,
     /// The main model's name, path and slots (also `models[0]`).
     pub alias: String,
     pub model_path: String,
@@ -74,6 +76,7 @@ impl AppState {
             model_path: main.path.clone(),
             slots: main.slots,
             models,
+            broken: Arc::new(OnceLock::new()),
             vram_budget,
             defaults,
             counter: AtomicU64::new(0),
@@ -160,9 +163,25 @@ impl AppState {
         if let Some(loading) = self.models.iter().find(|m| !m.is_loaded()) {
             loading.backend()?;
         }
-        self.resolve(name)?.0.backend()
+        let backend = self.resolve(name)?.0.backend()?;
+        // A panic in any model breaks the whole server: every request, `/health` included,
+        // answers 503 so that Imperium's supervisor restarts it.
+        let broken = self
+            .broken
+            .get()
+            .cloned()
+            .or_else(|| self.models.iter().find_map(|m| m.backend().ok()?.broken()));
+        match broken {
+            Some(message) => Err(ApiError::unavailable(format!(
+                "the model stopped after an internal error: {message}"
+            ))),
+            None => Ok(backend),
+        }
     }
 
+    /// The loaded backend, or why there is none to serve with: still loading, failed to load,
+    /// or broken by a panic (then every request, `/health` included, answers 503, so that
+    /// Imperium's supervisor restarts the server).
     fn backend(&self) -> Result<&Arc<dyn Backend>, ApiError> {
         self.backend_of(None)
     }
@@ -250,7 +269,29 @@ async fn models(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiEr
 }
 
 async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let info = state.backend()?.info();
+    let backend = state.backend()?;
+    let info = backend.info();
+    let slots = backend.slots();
+    let batching = slots.as_ref().map(|r| {
+        let mean =
+            if r.decode_steps == 0 { 0.0 } else { r.decode_rows as f64 / r.decode_steps as f64 };
+        json!({
+            "slots": r.slots.iter().map(|s| json!({
+                "id": s.id,
+                "state": s.state,
+                "is_processing": s.state != "idle",
+                "n_tokens": s.tokens,
+                "n_prompt_tokens": s.prompt_tokens,
+                "n_decoded": s.generated,
+            })).collect::<Vec<_>>(),
+            "queued": r.queued,
+            "served": r.served,
+            "forks": r.forks,
+            "decode_steps": r.decode_steps,
+            "mean_batch": mean,
+        })
+    });
+    let processing = slots.as_ref().map(|r| r.slots.iter().filter(|s| s.state != "idle").count());
     Ok(Json(json!({
         "default_generation_settings": {
             "n_ctx": info.ctx,
@@ -262,6 +303,9 @@ async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiErr
             },
         },
         "total_slots": state.slots,
+        "is_processing": processing.map(|n| n > 0),
+        "n_processing": processing,
+        "batching": batching,
         "models": state.status_json(),
         "vram_budget_bytes": state.vram_budget,
         "vram_reserved_bytes": state.reserved_bytes(),
@@ -349,18 +393,35 @@ enum Message {
 }
 
 /// Starts generation on a blocking thread and returns the channel its tokens arrive on. The
-/// thread stops by itself when the receiver is dropped (the client left).
+/// thread stops by itself when the receiver is dropped (the client left). A panic in the backend
+/// fails the request and marks the server broken (`broken`); `running` counts the request as
+/// running until the thread ends.
 fn start_generation(
     backend: Arc<dyn Backend>,
+    broken: Arc<OnceLock<String>>,
     request: GenRequest,
     running: ActiveGuard,
 ) -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel(256);
+    // A client that leaves drops the receiver: abandon the request then, even mid-prefill,
+    // before any token would have noticed.
+    let (watch, cancel) = (tx.clone(), request.cancel.clone());
+    tokio::spawn(async move {
+        watch.closed().await;
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
     tokio::task::spawn_blocking(move || {
         let _running = running;
         let sender = tx.clone();
-        let result = backend
-            .generate(request, &mut |token| sender.blocking_send(Message::Token(token)).is_ok());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend
+                .generate(request, &mut |token| sender.blocking_send(Message::Token(token)).is_ok())
+        }));
+        let result = result.unwrap_or_else(|panic| {
+            let message = crate::engine::panic_message(panic.as_ref());
+            broken.set(message.clone()).ok();
+            Err(EngineError::Device(format!("generation panicked: {message}")))
+        });
         tx.blocking_send(Message::Done(result)).ok();
     });
     rx
@@ -390,6 +451,7 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
         max_tokens: request.max_tokens.unwrap_or(usize::MAX),
         sampling: request.sampling,
         constraint,
+        cancel: Default::default(),
     };
     Ok((backend, Prepared { entry, request, generation, parse_tools }))
 }
@@ -426,7 +488,7 @@ async fn chat_completions(
     let Prepared { entry, request, generation, parse_tools } = prepared;
     let model = entry.alias.clone();
     let cache_bytes = backend.info().cache_bytes;
-    let rx = start_generation(backend.clone(), generation, entry.begin());
+    let rx = start_generation(backend.clone(), state.broken.clone(), generation, entry.begin());
     if request.stream {
         Ok(stream_response(backend, rx, request, parse_tools, id, model, created, cache_bytes))
     } else {
@@ -450,8 +512,8 @@ async fn collect_response(
     while let Some(message) = rx.recv().await {
         match message {
             Message::Token(token) => parser.push(token).into_iter().for_each(|e| reply.apply(e)),
-            // `Done` is the last message: stop here rather than wait for the channel to close,
-            // as the streaming path does (a sender kept elsewhere would otherwise hang the reply).
+            // Stop here: the cancel watcher holds a sender until `rx` drops, so the channel
+            // never closes while we read it (`Done` is the last message).
             Message::Done(result) => {
                 stats = Some(result.map_err(engine_error)?);
                 break;
