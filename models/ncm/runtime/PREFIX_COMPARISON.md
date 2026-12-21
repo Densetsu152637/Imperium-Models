@@ -33,8 +33,8 @@ It does not establish latency or trained-model quality.
 ## Trained quality comparison
 
 Trained results are pending. The existing synthetic cache-hit comparison measures
-prefix reuse. This diagnostic compares the final answers from explicit left
-padding and concept-aligned prefix packing on the same trained checkpoint.
+prefix reuse. This diagnostic compares the final answers from the server's default
+packing and concept-aligned prefix packing on the same trained checkpoint.
 
 ### Inputs
 
@@ -86,14 +86,14 @@ its own engine in a separate process, one at a time. The runner stops and reaps
 an arm that exceeds 15 minutes and refuses incomplete results. Warmup, prefix
 reuse, speculation and output constraints are disabled.
 
-The left-padded arm encodes the entire rendered prompt and prepends enough pads
-to make its total length a multiple of the concept size, as in the cache-hit
-fixture. The current HTTP default preserves a trailing partial concept for
-multi-concept prompts, so the diagnostic covers these two explicit packing
-methods. The aligned arm calls `encode_aligned_prefix` and passes the returned
-boundary to the engine. The runner verifies that both arms preserve every prompt
-token other than their layout tokens. Both packed prompts must leave room for
-the full generation budget and the engine's possible empty concepts.
+The server-default arm encodes the entire rendered prompt with no added pads and
+no stable prefix, as the server does without `align_prefix`. A trailing partial
+concept stays pending. This differs from the left-padded baseline of the
+cache-hit fixture above. The aligned arm calls `encode_aligned_prefix` and
+passes the returned boundary to the engine. The runner verifies that both arms
+preserve every prompt token other than their layout tokens. Both packed prompts
+must leave room for the full generation budget and the engine's possible empty
+concepts.
 
 A correct answer matches the expected final text exactly after trimming
 surrounding whitespace and parsing reasoning and tool-call channels. A
@@ -111,14 +111,14 @@ tables report outcomes for every case and the prompt, stable boundary and
 emission lengths in tokens. Keep local paths and model text out of the record.
 
 Each arm's denominator is all six cases. A gain is a completed wrong answer on
-the left-padded arm and a correct answer on the aligned arm. A loss is the
+the server-default arm and a correct answer on the aligned arm. A loss is the
 reverse. The paired summary also counts both correct, both wrong and identical
 normalized visible answers. Pairs with an incomplete arm contribute to the arm
 denominators and incomplete counts. They are excluded from paired agreement and
 gain/loss counts.
 
 A complete run meets this fixed-set criterion when the aligned score equals or
-exceeds the left-padded score and at least one arm has a correct answer. Two
+exceeds the server-default score and at least one arm has a correct answer. Two
 zero scores are inconclusive. Keep the table for lower scores and incomplete
 runs too. The result applies only to this checkpoint, CPU setup and six
 prompts. It provides no estimate of deployment-wide quality or cache speed.

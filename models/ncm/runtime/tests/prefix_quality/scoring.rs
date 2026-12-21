@@ -102,46 +102,46 @@ pub(super) enum Comparison {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Summary {
-    pub left_correct: usize,
+    pub default_correct: usize,
     pub aligned_correct: usize,
     pub gains: usize,
     pub losses: usize,
     pub both_correct: usize,
     pub both_wrong: usize,
     pub answer_agreements: usize,
-    pub left_incomplete: usize,
+    pub default_incomplete: usize,
     pub aligned_incomplete: usize,
 }
 
 impl Summary {
-    pub(super) fn add(&mut self, left: &Score, aligned: &Score) {
-        let (left_ok, aligned_ok) =
-            (left.outcome == Outcome::Correct, aligned.outcome == Outcome::Correct);
-        self.left_correct += usize::from(left_ok);
+    pub(super) fn add(&mut self, default: &Score, aligned: &Score) {
+        let (default_ok, aligned_ok) =
+            (default.outcome == Outcome::Correct, aligned.outcome == Outcome::Correct);
+        self.default_correct += usize::from(default_ok);
         self.aligned_correct += usize::from(aligned_ok);
-        let left_finished = left.outcome.complete();
+        let default_finished = default.outcome.complete();
         let aligned_finished = aligned.outcome.complete();
-        self.left_incomplete += usize::from(!left_finished);
+        self.default_incomplete += usize::from(!default_finished);
         self.aligned_incomplete += usize::from(!aligned_finished);
-        if left_finished && aligned_finished {
-            self.both_correct += usize::from(left_ok && aligned_ok);
-            self.both_wrong += usize::from(!left_ok && !aligned_ok);
-            self.gains += usize::from(!left_ok && aligned_ok);
-            self.losses += usize::from(left_ok && !aligned_ok);
+        if default_finished && aligned_finished {
+            self.both_correct += usize::from(default_ok && aligned_ok);
+            self.both_wrong += usize::from(!default_ok && !aligned_ok);
+            self.gains += usize::from(!default_ok && aligned_ok);
+            self.losses += usize::from(default_ok && !aligned_ok);
             self.answer_agreements += usize::from(
-                left.answer_sha256.is_some() && left.answer_sha256 == aligned.answer_sha256,
+                default.answer_sha256.is_some() && default.answer_sha256 == aligned.answer_sha256,
             );
         }
     }
 
     pub(super) fn comparison(&self) -> Comparison {
-        if self.left_incomplete != 0 || self.aligned_incomplete != 0 {
+        if self.default_incomplete != 0 || self.aligned_incomplete != 0 {
             return Comparison::Incomplete;
         }
-        match (self.left_correct, self.aligned_correct) {
+        match (self.default_correct, self.aligned_correct) {
             (0, 0) => Comparison::ZeroScore,
-            (left, aligned) if aligned > left => Comparison::Higher,
-            (left, aligned) if aligned == left => Comparison::Tied,
+            (default, aligned) if aligned > default => Comparison::Higher,
+            (default, aligned) if aligned == default => Comparison::Tied,
             _ => Comparison::Lower,
         }
     }
@@ -199,14 +199,14 @@ mod tests {
         assert_eq!(
             summary,
             Summary {
-                left_correct: 2,
+                default_correct: 2,
                 aligned_correct: 2,
                 gains: 1,
                 losses: 1,
                 both_correct: 1,
                 both_wrong: 2,
                 answer_agreements: 2,
-                left_incomplete: 0,
+                default_incomplete: 0,
                 aligned_incomplete: 0,
             }
         );

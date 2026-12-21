@@ -1,4 +1,4 @@
-//! Offline comparison of explicit left padding and concept-aligned prefix packing.
+//! Offline comparison of the server's default packing and concept-aligned prefix packing.
 //! Only synthetic regressions run in the normal test suite.
 
 #[path = "prefix_quality/artifacts.rs"]
@@ -101,16 +101,16 @@ fn run_arm(arm: Arm, artifacts: Artifacts) -> Result<ArmResult, String> {
     let prompts: Vec<_> = fixtures()
         .into_iter()
         .map(|case| {
-            let [left, aligned] =
+            let [default, aligned] =
                 pack(&vocab, &case, unit).map_err(|error| format!("{}: {error}", case.id))?;
-            if [&left, &aligned]
+            if [&default, &aligned]
                 .iter()
                 .any(|prompt| prompt.tokens.len().next_multiple_of(unit) > capacity - reserve)
             {
                 return Err(format!("{} exceeds the paired context reservation", case.id));
             }
             let prompt = match arm {
-                Arm::LeftPadded => left,
+                Arm::ServerDefault => default,
                 Arm::Aligned => aligned,
             };
             Ok((case, prompt))
@@ -157,13 +157,13 @@ fn checked_arm(arm: Arm, expected: &Manifest) -> Result<ArmResult, String> {
     Ok(result)
 }
 
-fn report(manifest: &Manifest, left: &[Row], aligned: &[Row]) -> Result<Comparison, String> {
+fn report(manifest: &Manifest, default: &[Row], aligned: &[Row]) -> Result<Comparison, String> {
     let cases = fixtures();
     let total = cases.len();
     let matched = |rows: &[Row]| {
         rows.len() == total && rows.iter().zip(&cases).all(|(row, case)| row.id == case.id)
     };
-    if !matched(left) || !matched(aligned) {
+    if !matched(default) || !matched(aligned) {
         return Err("incomplete or mismatched case results".into());
     }
     println!("Git revision {}", manifest.revision);
@@ -175,29 +175,31 @@ fn report(manifest: &Manifest, left: &[Row], aligned: &[Row]) -> Result<Comparis
         "CPU/F32 | one slot | cold cache | greedy seed 0 | context {CONTEXT} | budget {MAX_TOKENS}"
     );
     println!(
-        "| Case | Left prompt/boundary/emitted | Left result | \
+        "| Case | Default prompt/boundary/emitted | Default result | \
          Aligned prompt/boundary/emitted | Aligned result |"
     );
     println!("| --- | ---: | --- | ---: | --- |");
     let mut summary = Summary::default();
-    for (l, a) in left.iter().zip(aligned) {
+    for (d, a) in default.iter().zip(aligned) {
         println!(
             "| {} | {}/{}/{} | {:?} | {}/{}/{} | {:?} |",
-            l.id,
-            l.prompt_tokens,
-            l.boundary,
-            l.emitted,
-            l.score.outcome,
+            d.id,
+            d.prompt_tokens,
+            d.boundary,
+            d.emitted,
+            d.score.outcome,
             a.prompt_tokens,
             a.boundary,
             a.emitted,
             a.score.outcome,
         );
-        summary.add(&l.score, &a.score);
+        summary.add(&d.score, &a.score);
     }
     println!("| Packing | Correct | Cases | Incomplete |");
     println!("| --- | ---: | ---: | ---: |");
-    println!("| Left-padded | {} | {total} | {} |", summary.left_correct, summary.left_incomplete);
+    let default_correct = summary.default_correct;
+    let default_incomplete = summary.default_incomplete;
+    println!("| Server default | {default_correct} | {total} | {default_incomplete} |");
     let aligned_correct = summary.aligned_correct;
     let aligned_incomplete = summary.aligned_incomplete;
     println!("| Aligned | {aligned_correct} | {total} | {aligned_incomplete} |");
@@ -219,9 +221,9 @@ fn report(manifest: &Manifest, left: &[Row], aligned: &[Row]) -> Result<Comparis
 #[ignore = "requires an approved local trained checkpoint, tokenizer, config and manifest"]
 fn trained_prefix_quality() {
     let expected = Artifacts::from_env().expect("approved local trained artifact inputs").manifest;
-    let left = checked_arm(Arm::LeftPadded, &expected).expect("left-padded arm");
+    let default = checked_arm(Arm::ServerDefault, &expected).expect("server-default arm");
     let aligned = checked_arm(Arm::Aligned, &expected).expect("aligned arm");
-    let comparison = report(&expected, &left.rows, &aligned.rows).expect("complete paired rows");
+    let comparison = report(&expected, &default.rows, &aligned.rows).expect("complete paired rows");
     assert!(
         matches!(comparison, Comparison::Tied | Comparison::Higher),
         "trained packing comparison did not meet its quality criterion: {comparison:?}"
@@ -233,7 +235,7 @@ fn trained_prefix_quality() {
 fn trained_prefix_quality_worker() {
     let path = env::var_os(RESULT_ENV).expect("private comparison result path");
     let result = match env::var(ARM_ENV).as_deref() {
-        Ok("left-padded") => evaluate_worker(Arm::LeftPadded),
+        Ok("server-default") => evaluate_worker(Arm::ServerDefault),
         Ok("aligned") => evaluate_worker(Arm::Aligned),
         _ => Err(WorkerError::Invocation),
     };
@@ -254,7 +256,7 @@ fn evaluate_worker(arm: Arm) -> WorkerResult {
 
 #[test]
 fn worker_refuses_missing_artifacts_before_model_loading() {
-    let result = run_isolated(Arm::LeftPadded, Duration::from_secs(10), false)
+    let result = run_isolated(Arm::ServerDefault, Duration::from_secs(10), false)
         .expect("worker launched and returned a structured result");
     assert!(matches!(
         result,

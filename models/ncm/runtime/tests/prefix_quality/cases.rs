@@ -4,14 +4,15 @@ use serde_json::json;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Arm {
-    LeftPadded,
+    /// What the server sends without `align_prefix`: the rendered prompt, no stable prefix.
+    ServerDefault,
     Aligned,
 }
 
 impl Arm {
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::LeftPadded => "left-padded",
+            Self::ServerDefault => "server-default",
             Self::Aligned => "aligned",
         }
     }
@@ -124,12 +125,8 @@ pub(super) fn pack(vocab: &Vocab, case: &Case, unit: usize) -> Result<[Prompt; 2
         return Err("aligned packing changed fixture tokens beyond the layout tokens".into());
     }
 
-    // The explicit left padding and last complete stable concept match the cache-hit experiment.
-    let pad = plain.len().next_multiple_of(unit) - plain.len();
-    let mut baseline = vec![vocab.ids.pad; pad];
-    baseline.extend(plain);
-    let baseline_boundary = (pad + leading.len()) / unit * unit;
-    Ok([Prompt { tokens: baseline, boundary: baseline_boundary }, Prompt { tokens, boundary }])
+    // The server default keeps a trailing partial concept pending, so nothing is padded.
+    Ok([Prompt { tokens: plain, boundary: 0 }, Prompt { tokens, boundary }])
 }
 
 #[cfg(test)]
@@ -144,17 +141,14 @@ mod tests {
     fn paired_packing_preserves_turns_and_varies_suffix_lengths() {
         let vocab = Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap();
         let mut suffix_lengths = HashSet::new();
-        let mut baseline_pads = HashSet::new();
+        let mut partial_concepts = HashSet::new();
         let mut shared_prefix = None;
         for case in fixtures() {
-            let [left, aligned] = pack(&vocab, &case, 4).unwrap();
+            let [default, aligned] = pack(&vocab, &case, 4).unwrap();
             let text = render(&case.turns, &case.tools, true);
             let expected = vocab.encode(&text).unwrap();
-            let pad = left.tokens.len() - expected.len();
-            assert_eq!(&left.tokens[..pad], vec![vocab.ids.pad; pad]);
-            assert_eq!(&left.tokens[pad..], expected.as_slice());
-            assert_eq!(left.tokens.len() % 4, 0);
-            assert_eq!(left.boundary % 4, 0);
+            assert_eq!(default.tokens, expected, "{}", case.id);
+            assert_eq!(default.boundary, 0);
             assert_eq!(aligned.boundary % 4, 0);
             let restored: Vec<_> = aligned
                 .tokens
@@ -175,9 +169,10 @@ mod tests {
                 assert_eq!(aligned.tokens[tool_offset], vocab.ids.eoc);
             }
             suffix_lengths.insert(aligned.tokens.len() - aligned.boundary);
-            baseline_pads.insert(pad);
+            partial_concepts.insert(default.tokens.len() % 4);
         }
         assert!(suffix_lengths.len() >= 4);
-        assert!(baseline_pads.len() > 1);
+        // Some prompts end inside a concept, where padding the baseline would change it.
+        assert!(partial_concepts.iter().any(|&tokens| tokens != 0));
     }
 }
