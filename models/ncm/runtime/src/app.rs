@@ -18,6 +18,7 @@ use crate::registry::{ModelEntry, ModelSpec, SpecSource, admit, estimate_bytes};
 use crate::sampling::SamplingParams;
 use crate::server::{AppState, serve};
 use crate::testing::byte_tokenizer;
+use crate::vision::VisionConfig;
 use crate::vocab::Vocab;
 
 /// Everything `load_engine` needs, resolved from the command line.
@@ -283,6 +284,12 @@ fn load_all(state: &AppState, plans: &[(Plan, usize)], cli: &Cli) -> Result<(), 
 
 /// Binds the listener at once and loads the models in the background.
 pub async fn start(cli: Cli) -> Result<Running, String> {
+    let vision = VisionConfig::new(
+        cli.vision_components,
+        cli.vision_expert_url.clone(),
+        cli.vision_expert_model.clone(),
+    )
+    .map_err(|message| format!("invalid vision configuration: {message}"))?;
     let plans = plan_all(&cli)?;
     for note in cli.warnings() {
         eprintln!("ncm-server: {note}");
@@ -301,7 +308,7 @@ pub async fn start(cli: Cli) -> Result<Running, String> {
         })
         .collect();
     let budget = cli.vram_budget_mib.map(|mib| mib << 20);
-    let state = Arc::new(AppState::loading_many(entries, budget, defaults));
+    let state = Arc::new(AppState::loading_many(entries, budget, defaults).with_vision(vision));
     let stop = Arc::new(Notify::new());
     eprintln!("ncm-server: listening on http://{addr}, loading {} model(s)", plans.len());
 
@@ -332,4 +339,33 @@ pub async fn start(cli: Cli) -> Result<Running, String> {
         })
     };
     Ok(Running { addr, state, stop, server, loader })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn start_rejects_invalid_vision_options_before_model_planning() {
+        const LOCAL_EXPERT: &str = "http://127.0.0.1:9090/v1/chat/completions";
+        let cases: &[&[&str]] = &[
+            &["--vision-expert-url", LOCAL_EXPERT],
+            &["--vision-expert-model", "vision-model"],
+            &[
+                "--vision-components",
+                "--vision-expert-url",
+                LOCAL_EXPERT,
+                "--vision-expert-model",
+                "vision-model",
+            ],
+        ];
+        for flags in cases {
+            let cli = Cli::try_parse_from(["ncm-server"].into_iter().chain(flags.iter().copied()))
+                .expect("vision arguments parse");
+            let error = start(cli).await.err().expect("invalid vision configuration");
+            assert!(error.starts_with("invalid vision configuration:"), "{error}");
+        }
+    }
 }

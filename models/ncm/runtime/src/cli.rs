@@ -150,6 +150,17 @@ pub struct Cli {
     #[arg(long)]
     pub dense_head: bool,
 
+    /// Label visible colours and shapes from image pixels. Off by default.
+    #[arg(long)]
+    pub vision_components: bool,
+    /// Loopback HTTP /v1/chat/completions endpoint of an image-capable local model.
+    /// Requires --vision-expert-model and cannot be combined with --vision-components.
+    #[arg(long, value_name = "URL")]
+    pub vision_expert_url: Option<String>,
+    /// Model to request from --vision-expert-url.
+    #[arg(long, value_name = "MODEL")]
+    pub vision_expert_model: Option<String>,
+
     // llama-server flags: accepted so Imperium's launch line works unchanged.
     /// Layers on the GPU; 0 means CPU. Anything else uses the GPU when the build has one.
     #[arg(long = "n-gpu-layers", alias = "gpu-layers", value_name = "N")]
@@ -162,6 +173,7 @@ pub struct Cli {
     /// Ignored: the chat format is fixed.
     #[arg(long)]
     pub jinja: bool,
+    /// Ignored: native multimodal projectors are unsupported.
     #[arg(long, value_name = "PATH")]
     pub mmproj: Option<PathBuf>,
     #[arg(short = 't', long)]
@@ -235,7 +247,7 @@ impl Cli {
             }
         }
         if self.mmproj.is_some() {
-            notes.push("--mmproj ignored: this runtime reads text only".into());
+            notes.push("--mmproj ignored: native multimodal projectors are unsupported".into());
         }
         notes
     }
