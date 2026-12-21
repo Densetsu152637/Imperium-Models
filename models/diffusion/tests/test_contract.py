@@ -12,6 +12,11 @@ class RequestContractTests(unittest.TestCase):
         self.settings = Settings((self.spec,))
         self.body = {"model": "local", "prompt": "glowing forest"}
 
+    def test_model_variant_defaults_to_unqualified_weights(self) -> None:
+        self.assertIsNone(self.spec.variant)
+        spec = ModelSpec("local", Path("private-model"), "sd", variant="fp16")
+        self.assertEqual(spec.variant, "fp16")
+
     def test_imperium_request_defaults(self) -> None:
         request = parse_request(self.body, self.settings)
         self.assertEqual(
@@ -45,6 +50,7 @@ class RequestContractTests(unittest.TestCase):
     def test_invalid_fields_and_values(self) -> None:
         cases = {
             "extra": [1],
+            "variant": ["fp16"],
             "model": [1, "", "\ud800"],
             "n": [True, 1.0, 2, None],
             "response_format": ["url", ["b64_json"], None],

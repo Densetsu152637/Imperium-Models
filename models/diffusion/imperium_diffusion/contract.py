@@ -16,12 +16,13 @@ _SEED_LIMIT = 2**63
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """An operator-configured local model and optional local configuration."""
+    """An operator-configured local model with optional configuration and weight variant."""
 
     id: str
     path: Path = field(repr=False)
     family: str
     config: Path | None = field(default=None, repr=False)
+    variant: str | None = None
 
 
 @dataclass(frozen=True)
