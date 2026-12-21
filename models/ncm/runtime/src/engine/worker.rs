@@ -227,36 +227,6 @@ fn next_job(
     waiting.remove(next)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn queued_interactive_work_runs_before_background_work() {
-        let (sender, incoming) = mpsc::channel();
-        for (id, background) in [(1, true), (2, false), (3, false), (4, true)] {
-            let (events, _) = mpsc::sync_channel(1);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let request = GenRequest {
-                prompt: vec![id],
-                stable_prefix: 0,
-                background,
-                max_tokens: 1,
-                sampling: SamplingParams::GREEDY,
-                constraint: None,
-                cancel: Arc::clone(&cancel),
-            };
-            sender.send(Job { request, events, cancel }).unwrap();
-        }
-        drop(sender);
-        let mut waiting = std::collections::VecDeque::new();
-        for expected in [2, 3, 1, 4] {
-            assert_eq!(next_job(&incoming, &mut waiting).unwrap().request.prompt, [expected]);
-        }
-        assert!(next_job(&incoming, &mut waiting).is_none());
-    }
-}
-
 impl Core {
     pub(super) fn generate(
         &self,
@@ -290,5 +260,35 @@ impl Core {
             }
             State::Empty => unreachable!("the sequential loop keeps its model"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_interactive_work_runs_before_background_work() {
+        let (sender, incoming) = mpsc::channel();
+        for (id, background) in [(1, true), (2, false), (3, false), (4, true)] {
+            let (events, _) = mpsc::sync_channel(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let request = GenRequest {
+                prompt: vec![id],
+                stable_prefix: 0,
+                background,
+                max_tokens: 1,
+                sampling: SamplingParams::GREEDY,
+                constraint: None,
+                cancel: Arc::clone(&cancel),
+            };
+            sender.send(Job { request, events, cancel }).unwrap();
+        }
+        drop(sender);
+        let mut waiting = std::collections::VecDeque::new();
+        for expected in [2, 3, 1, 4] {
+            assert_eq!(next_job(&incoming, &mut waiting).unwrap().request.prompt, [expected]);
+        }
+        assert!(next_job(&incoming, &mut waiting).is_none());
     }
 }
