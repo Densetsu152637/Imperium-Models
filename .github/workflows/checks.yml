@@ -82,6 +82,21 @@ jobs:
             fi
           fi
           bash "$script"
+      # Experiment-only PRs have an empty model matrix. The gate always requires this job.
+      - name: Run synthetic models-eot tests
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+             git diff --quiet --no-renames "$PR_BASE...$PR_HEAD" -- experiments/models-eot/ .github/workflows/; then
+            echo "No models-eot or workflow changes"
+            exit 0
+          fi
+          python3 -m venv "$RUNNER_TEMP/eot"
+          python="$RUNNER_TEMP/eot/bin/python"
+          "$python" -m pip install --only-binary=:all: numpy==2.4.3
+          "$python" -m unittest discover -s experiments/models-eot -p 'test_*.py' -v
 
   checks:
     needs: changes
