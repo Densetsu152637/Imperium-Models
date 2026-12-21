@@ -96,7 +96,8 @@ pub fn estimate_bytes(config: &Config, ctx: usize, slots: usize, dtype: FloatDTy
         Config::Ncm(c) if c.hybrid.is_some() => HybridLm::new(c, &device).parts().inference(),
         Config::Ncm(c) => NcmLm::new(c, &device).parts().total(),
     };
-    params * itemsize(dtype) + planned_cache_bytes(config, planned_capacity(config, ctx), slots, dtype)
+    params * itemsize(dtype)
+        + planned_cache_bytes(config, planned_capacity(config, ctx), slots, dtype)
 }
 
 /// A model that does not fit the budget.
