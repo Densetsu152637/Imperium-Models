@@ -141,7 +141,9 @@ The hook is `constrain::Constraint`: `allows(token)` is asked for the candidates
 
 For required tools and JSON responses, `SchemaGuard` constrains each token and validates the final reply. The supported subset includes objects with up to 64 declared properties and a `required` list, arrays with `items`, primitive JSON types, `const`, `enum` and `anyOf`. Only declared fields are generated, even when `additionalProperties` permits more. The server accepts `description` and `title` annotations. Unsupported keywords such as `pattern` are rejected.
 
-Integer schemas exclude `-0` because the JSON parser interprets it as floating point. String escapes must encode valid Unicode, so a lone surrogate is invalid. The grammar supports up to 1,024 simultaneous branches after merging identical continuations.
+Integer schemas accept decimal integers from `-9223372036854775808` through `18446744073709551615` inclusive. They exclude `-0` because the JSON parser interprets it as floating point. A `number` alternative can still accept larger values as floating point, which can lose precision.
+
+String escapes must encode valid Unicode, so a lone surrogate is invalid. The grammar supports up to 1,024 simultaneous branches after merging identical continuations.
 
 ## Out of scope for now
 

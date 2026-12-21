@@ -59,7 +59,39 @@ enum Frame {
     ArrayFirst(Arc<Rule>),
     ArrayTail(Arc<Rule>),
     String(JsonState),
-    Number(JsonState, bool),
+    Number(JsonState, Option<IntegerPrefix>),
+}
+
+// Only integer branches need a magnitude. A number alternative can still use
+// serde_json's floating-point representation when a value exceeds these bounds.
+#[derive(Clone, PartialEq)]
+struct IntegerPrefix {
+    negative: bool,
+    magnitude: u64,
+}
+
+impl IntegerPrefix {
+    fn start(first: u8) -> Self {
+        match first {
+            b'-' => Self { negative: true, magnitude: 0 },
+            digit => Self { negative: false, magnitude: u64::from(digit - b'0') },
+        }
+    }
+
+    fn append(&mut self, byte: u8) -> bool {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        let digit = u64::from(byte - b'0');
+        let next = self.magnitude.checked_mul(10).and_then(|n| n.checked_add(digit));
+        let Some(magnitude) = next else { return false };
+        // serde_json parses -0 as a float and permits negative integers down to i64::MIN.
+        if self.negative && (magnitude == 0 || magnitude > i64::MIN.unsigned_abs()) {
+            return false;
+        }
+        self.magnitude = magnitude;
+        true
+    }
 }
 
 // Overlapping anyOf alternatives can converge at a delimiter. Count each distinct
@@ -195,10 +227,10 @@ impl Branch {
                     self.stack.push(Frame::String(state));
                 }
             }
-            Frame::Number(mut state, integer) => {
-                // serde_json represents -0 as a float, outside our integer subset.
-                let negative_zero = byte == b'0' && state.mode == Mode::NumSign;
-                if integer && (negative_zero || !byte.is_ascii_digit()) {
+            Frame::Number(mut state, mut integer) => {
+                if let Some(prefix) = &mut integer
+                    && !prefix.append(byte)
+                {
                     return;
                 }
                 if !state.step(byte) {
@@ -258,7 +290,8 @@ impl Branch {
             Rule::Number | Rule::Integer if byte == b'-' || byte.is_ascii_digit() => {
                 let mut state = JsonState::new();
                 state.value(byte);
-                self.stack.push(Frame::Number(state, matches!(rule, Rule::Integer)));
+                let integer = matches!(rule, Rule::Integer).then(|| IntegerPrefix::start(byte));
+                self.stack.push(Frame::Number(state, integer));
             }
             _ => return,
         }

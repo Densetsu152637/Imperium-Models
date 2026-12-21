@@ -145,6 +145,30 @@ fn negative_zero_is_a_number_but_not_an_integer_in_serde_json() {
 }
 
 #[test]
+fn integer_mask_matches_signed_and_unsigned_json_bounds() {
+    let vocab = vocab();
+    let integer = SchemaGuard::json(vocab.clone(), &json!({"type": "integer"})).unwrap();
+    let either = json!({"anyOf": [{"type": "integer"}, {"type": "number"}]});
+    let numeric = SchemaGuard::json(vocab, &either).unwrap();
+    for (text, in_range) in [
+        ("-9223372036854775809", false),
+        ("-9223372036854775808", true),
+        ("9223372036854775807", true),
+        ("9223372036854775808", true),
+        ("18446744073709551615", true),
+        ("18446744073709551616", false),
+        ("20000000000000000000", false),
+    ] {
+        let reply = Reply { content: text.into(), ..Reply::default() };
+        assert_eq!(accepts(integer.clone(), text), in_range, "{text}");
+        assert_eq!(integer.grammar.clone().feed(text.as_bytes()), in_range, "{text}");
+        assert_eq!(integer.validate(&reply).is_ok(), in_range, "{text}");
+        assert!(accepts(numeric.clone(), text), "{text}");
+        numeric.validate(&reply).unwrap();
+    }
+}
+
+#[test]
 fn arguments_before_name_still_bind_to_the_right_tool() {
     let tools: Vec<_> = ["read", "write"]
         .into_iter()
