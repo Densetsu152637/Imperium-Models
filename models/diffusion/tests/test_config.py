@@ -43,6 +43,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.models[0].path, self.pipeline)
         self.assertEqual(settings.models[0].family, "sd")
         self.assertIsNone(settings.models[0].config)
+        self.assertIsNone(settings.models[0].variant)
 
     def test_explicit_options_and_multiple_model_formats(self) -> None:
         checkpoint = self.root / "model.safetensors"
@@ -68,6 +69,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([model.id for model in settings.models], ["sketch", "detail"])
         self.assertEqual(settings.models[1].path, checkpoint)
         self.assertEqual(settings.models[1].config, config)
+        self.assertIsNone(settings.models[1].variant)
 
     def test_invalid_root_fields(self) -> None:
         for field in (
@@ -98,6 +100,15 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(text=text[:50]):
                 self.assert_invalid(text)
 
+    def test_accepts_fp16_variant_for_diffusers_directory(self) -> None:
+        settings = self.load(_MODEL + 'variant = "fp16"\n')
+        self.assertEqual(settings.models[0].variant, "fp16")
+
+    def test_rejects_variant_for_single_file(self) -> None:
+        (self.root / "model.safetensors").touch()
+        single_file = _MODEL.replace('"pipeline"', '"model.safetensors"')
+        self.assert_invalid(single_file + 'config = "pipeline"\nvariant = "fp16"\n')
+
     def test_invalid_model_fields(self) -> None:
         for text in (
             _MODEL.replace('"sketch"', '""'),
@@ -108,6 +119,9 @@ class ConfigTests(unittest.TestCase):
             _MODEL.replace('"pipeline"', '"https://example.test/pipeline"'),
             _MODEL.replace('"pipeline"', '"//example.test/share/pipeline"'),
             _MODEL + 'revision = "latest"\n',
+            _MODEL + 'variant = "bf16"\n',
+            _MODEL + 'variant = ""\n',
+            _MODEL + 'variant = true\n',
         ):
             with self.subTest(text=text):
                 self.assert_invalid(text)
