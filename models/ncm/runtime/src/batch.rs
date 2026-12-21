@@ -354,7 +354,7 @@ impl Batcher {
         self.start_queued();
         self.prefill_step();
         self.decode_step();
-        self.publish();
+        self.publish(0);
     }
 
     fn ids(&self) -> Specials {
@@ -621,12 +621,13 @@ impl Batcher {
             mean_batch: if a.steps == 0 { 0.0 } else { a.rows as f64 / a.steps as f64 },
             forked: a.forked,
         };
+        // A caller can read the slot report as soon as it receives Done.
+        self.publish(1);
         a.events.send(Event::Done(Ok(stats))).ok();
-        self.report.lock().unwrap_or_else(|p| p.into_inner()).served += 1;
     }
 
     /// Copies the slots' state into the shared report.
-    fn publish(&self) {
+    fn publish(&self, finished: u64) {
         let views = self
             .slots
             .iter()
@@ -650,6 +651,7 @@ impl Batcher {
             })
             .collect();
         let mut report = self.report.lock().unwrap_or_else(|p| p.into_inner());
+        report.served += finished;
         report.slots = views;
         report.queued = self.queue.len();
     }
@@ -716,7 +718,7 @@ mod tests {
         };
         let core = Core::build(options, vocab).unwrap();
         let mut batch = Batcher::new(core, 2, Arc::new(Mutex::new(SlotsReport::default())));
-        let (lead, _lead_events) = waiting(leader.clone(), false);
+        let (lead, lead_events) = waiting(leader.clone(), false);
         let (background, _background_events) = waiting(leader, true);
         let (interactive, _interactive_events) = waiting(foreground.clone(), false);
         batch.start(0, lead);
@@ -731,5 +733,14 @@ mod tests {
         assert_eq!(active.stream, foreground.into_iter().map(|id| id as i32).collect::<Vec<_>>());
         assert_eq!(batch.queue.len(), 1);
         assert!(batch.queue[0].job.request.background);
+
+        // The leader can finish while the interactive slot and background queue remain busy.
+        batch.finish(0, Finish::Stop);
+        assert!(matches!(lead_events.try_recv(), Ok(Event::Done(Ok(_)))));
+        let report = batch.report.lock().unwrap();
+        assert_eq!(report.served, 1);
+        assert_eq!(report.slots[0].state, "idle");
+        assert_eq!(report.slots[1].state, "prefill");
+        assert_eq!(report.queued, 1);
     }
 }
