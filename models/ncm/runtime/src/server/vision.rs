@@ -46,17 +46,20 @@ async fn labels(
 pub(super) async fn apply_template(
     State(state): State<Arc<AppState>>,
     request: Request,
-) -> Result<Json<Value>, Response> {
+) -> Response {
     let limited = state.vision.enabled();
-    let permit = limited.then(|| admit(&state)).transpose().map_err(IntoResponse::into_response)?;
-    let Json(body) = Json::<Value>::from_request(request, &state).await.map_err(|error| {
-        if limited {
-            body_error(error, "expected a JSON chat request").into_response()
-        } else {
-            error.into_response()
+    let permit = match limited.then(|| admit(&state)).transpose() {
+        Ok(permit) => permit,
+        Err(error) => return error.into_response(),
+    };
+    let Json(body) = match Json::<Value>::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(error) if limited => {
+            return body_error(error, "expected a JSON chat request").into_response();
         }
-    })?;
-    template_prompt(&state, body, permit).await.map(Json).map_err(IntoResponse::into_response)
+        Err(error) => return error.into_response(),
+    };
+    template_prompt(&state, body, permit).await.map(Json).into_response()
 }
 
 async fn template_prompt(
