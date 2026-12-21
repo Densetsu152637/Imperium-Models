@@ -1,0 +1,182 @@
+"""Exercise loader decisions without importing the inference dependencies."""
+
+import builtins
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock, patch
+
+from imperium_diffusion import loader
+from imperium_diffusion.contract import DiffusionError, ModelSpec, Settings
+
+
+class LoaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.directory = Path(root)
+        self.checkpoint = self.directory / "checkpoint.safetensors"
+        self.checkpoint.touch()
+        self.config = self.directory / "config"
+        self.config.mkdir()
+
+        self.sd = Mock()
+        self.sdxl = Mock()
+        self.sd.load_config.return_value = {"safety_checker": [None, None]}
+        self.checker = Mock()
+        self.torch = ModuleType("torch")
+        diffusers = ModuleType("diffusers")
+        diffusers.StableDiffusionPipeline = self.sd
+        diffusers.StableDiffusionXLPipeline = self.sdxl
+        checker_module = ModuleType("diffusers.pipelines.stable_diffusion.safety_checker")
+        checker_module.StableDiffusionSafetyChecker = self.checker
+        self.enterContext(
+            patch.dict(
+                sys.modules,
+                {
+                    "torch": self.torch,
+                    "diffusers": diffusers,
+                    checker_module.__name__: checker_module,
+                },
+            )
+        )
+        self.enterContext(patch.dict(os.environ))
+        self.validate = self.enterContext(
+            patch.object(loader.artifacts, "validate_artifact")
+        )
+        self.dtype = object()
+        self.choose_device = self.enterContext(
+            patch.object(loader.device, "choose_device", return_value=("cpu", self.dtype))
+        )
+        self.release_memory = self.enterContext(
+            patch.object(loader.device, "release_memory")
+        )
+        self.options = {
+            "local_files_only": True,
+            "use_safetensors": True,
+            "torch_dtype": self.dtype,
+        }
+
+    def test_validates_and_sets_offline_flags_before_imports(self) -> None:
+        spec = ModelSpec("sd", self.directory, "sd")
+        actual_import = builtins.__import__
+        imported = set()
+        for flag in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"):
+            os.environ[flag] = "0"
+
+        def check_import(name, *args, **kwargs):
+            if name in {"diffusers", "torch"}:
+                self.validate.assert_called_once_with(spec)
+                self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+                self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "1")
+                self.assertEqual(os.environ["HF_HUB_DISABLE_TELEMETRY"], "1")
+                imported.add(name)
+            return actual_import(name, *args, **kwargs)
+
+        with patch.object(builtins, "__import__", side_effect=check_import):
+            loader.load_pipeline(spec, Settings((spec,)))
+        self.assertEqual(imported, {"diffusers", "torch"})
+
+    def test_loads_local_sd_directory_and_moves_to_selected_device(self) -> None:
+        spec = ModelSpec("sd", self.directory, "sd")
+        self.choose_device.return_value = ("cuda", self.dtype)
+        settings = Settings((spec,), device="cuda", dtype="float16")
+
+        result = loader.load_pipeline(spec, settings)
+
+        self.choose_device.assert_called_once_with(self.torch, "cuda", "float16")
+        self.sd.from_pretrained.assert_called_once_with(str(self.directory), **self.options)
+        self.sd.from_single_file.assert_not_called()
+        self.sdxl.from_pretrained.assert_not_called()
+        self.sd.from_pretrained.return_value.to.assert_called_once_with("cuda")
+        self.assertIs(result, self.sd.from_pretrained.return_value.to.return_value)
+
+    def test_loads_local_sdxl_checkpoint_with_local_config(self) -> None:
+        spec = ModelSpec("xl", self.checkpoint, "sdxl", self.config)
+
+        loader.load_pipeline(spec, Settings((spec,)))
+
+        self.sdxl.from_single_file.assert_called_once_with(
+            str(self.checkpoint), config=str(self.config), **self.options
+        )
+        self.sdxl.from_pretrained.assert_not_called()
+        self.sd.from_single_file.assert_not_called()
+
+    def test_preserves_configured_single_file_sd_safety_checker(self) -> None:
+        spec = ModelSpec("sd", self.checkpoint, "sd", self.config)
+        self.sd.load_config.return_value = {
+            "safety_checker": ["stable_diffusion", "StableDiffusionSafetyChecker"]
+        }
+
+        loader.load_pipeline(spec, Settings((spec,)))
+
+        self.checker.from_pretrained.assert_called_once_with(
+            str(self.config / "safety_checker"), **self.options
+        )
+        self.sd.from_single_file.assert_called_once_with(
+            str(self.checkpoint),
+            config=str(self.config),
+            safety_checker=self.checker.from_pretrained.return_value,
+            **self.options,
+        )
+
+    def test_invalid_artifact_does_not_initialize_backend(self) -> None:
+        spec = ModelSpec("sd", self.directory, "sd")
+        failure = DiffusionError(503, "invalid_model", "The model artifact is invalid.")
+        self.validate.side_effect = failure
+
+        with self.assertRaises(DiffusionError) as raised:
+            loader.load_pipeline(spec, Settings((spec,)))
+
+        self.assertIs(raised.exception, failure)
+        self.choose_device.assert_not_called()
+        self.sd.from_pretrained.assert_not_called()
+
+    def test_missing_backend_has_a_public_error(self) -> None:
+        spec = ModelSpec("sd", self.directory, "sd")
+        with patch.dict(sys.modules, {"torch": None}):
+            with self.assertRaises(DiffusionError) as raised:
+                loader.load_pipeline(spec, Settings((spec,)))
+
+        self.assertEqual(raised.exception.code, "backend_unavailable")
+        self.sd.from_pretrained.assert_not_called()
+
+    def test_failed_device_transfer_releases_memory_and_hides_detail(self) -> None:
+        spec = ModelSpec("sd", self.directory, "sd")
+        self.choose_device.return_value = ("cuda", self.dtype)
+        self.sd.from_pretrained.return_value.to.side_effect = RuntimeError(
+            "internal backend failure at " + str(self.directory)
+        )
+
+        with self.assertRaises(DiffusionError) as raised:
+            loader.load_pipeline(spec, Settings((spec,)))
+
+        self.assertEqual(raised.exception.code, "model_load_failed")
+        self.assertNotIn(str(self.directory), raised.exception.message)
+        self.assertIsNone(raised.exception.__context__)
+        self.release_memory.assert_called_once_with(self.torch, "cuda")
+
+    def test_unavailable_device_has_a_public_error(self) -> None:
+        spec = ModelSpec("sd", self.directory, "sd")
+        self.choose_device.side_effect = ValueError("device diagnostic")
+
+        with self.assertRaises(DiffusionError) as raised:
+            loader.load_pipeline(spec, Settings((spec,), device="mps"))
+
+        self.assertEqual(raised.exception.code, "device_unavailable")
+        self.assertNotIn("device diagnostic", raised.exception.message)
+        self.sd.from_pretrained.assert_not_called()
+
+    def test_cleanup_failure_does_not_expose_a_backend_exception(self) -> None:
+        spec = ModelSpec("sd", self.directory, "sd")
+        self.sd.from_pretrained.side_effect = RuntimeError("load failure")
+        self.release_memory.side_effect = RuntimeError("allocator failure")
+
+        with self.assertRaises(DiffusionError) as raised:
+            loader.load_pipeline(spec, Settings((spec,)))
+
+        self.assertEqual(raised.exception.code, "model_load_failed")
+        self.assertIsNone(raised.exception.__context__)
+        self.release_memory.assert_called_once_with(self.torch, "cpu")

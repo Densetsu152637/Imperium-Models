@@ -1,0 +1,107 @@
+"""Load operator-configured diffusion pipelines with no remote fetches."""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING
+
+from . import artifacts, device
+from .contract import DiffusionError, ModelSpec, Settings
+
+if TYPE_CHECKING:
+    from diffusers import StableDiffusionPipeline, StableDiffusionXLPipeline
+
+
+_OFFLINE_ENV = {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+}
+
+
+def load_pipeline(spec: ModelSpec, settings: Settings) -> object:
+    """Set process-wide offline mode and load the validated local model.
+
+    Public DiffusionError messages cover unusable models or inference backends.
+    """
+    artifacts.validate_artifact(spec)
+    if spec.family not in {"sd", "sdxl"}:
+        raise DiffusionError(503, "invalid_model", "The model family is unsupported.")
+
+    # Hugging Face libraries read these flags at import time. Keep them set for
+    # the lifetime of the process, including imports deferred by the pipeline.
+    os.environ.update(_OFFLINE_ENV)
+    try:
+        import torch
+        import diffusers
+
+        pipeline_class = (
+            diffusers.StableDiffusionPipeline
+            if spec.family == "sd"
+            else diffusers.StableDiffusionXLPipeline
+        )
+    except Exception:
+        raise DiffusionError(
+            503, "backend_unavailable", "The diffusion backend could not be initialized."
+        ) from None
+
+    try:
+        selected_device, torch_dtype = device.choose_device(
+            torch, settings.device, settings.dtype
+        )
+    except Exception:
+        raise DiffusionError(
+            503,
+            "device_unavailable",
+            "The requested diffusion device or dtype is unavailable.",
+        ) from None
+    options: dict[str, object] = {
+        "local_files_only": True,
+        "use_safetensors": True,
+        "torch_dtype": torch_dtype,
+    }
+
+    pipeline = None
+    try:
+        if spec.path.is_dir():
+            pipeline = pipeline_class.from_pretrained(str(spec.path), **options)
+        else:
+            pipeline = _load_single_file(pipeline_class, spec, options)
+        return pipeline.to(selected_device)
+    except Exception:
+        # Leave the handler so third-party traceback frames can release weights.
+        pass
+
+    del pipeline
+    try:
+        device.release_memory(torch, selected_device)
+    except Exception:
+        # An unavailable accelerator may also fail its allocator cleanup.
+        pass
+    raise DiffusionError(
+        503, "model_load_failed", "The requested diffusion model could not be loaded."
+    )
+
+
+def _load_single_file(
+    pipeline_class: type[StableDiffusionPipeline] | type[StableDiffusionXLPipeline],
+    spec: ModelSpec,
+    options: dict[str, object],
+) -> StableDiffusionPipeline | StableDiffusionXLPipeline:
+    if spec.config is None:
+        raise ValueError("Missing local checkpoint config.")
+    config = str(spec.config)
+
+    if spec.family == "sd":
+        checker = pipeline_class.load_config(config).get("safety_checker")
+        if checker and checker[0] is not None:
+            # Diffusers skips this component during single-file loading.
+            from diffusers.pipelines.stable_diffusion.safety_checker import (
+                StableDiffusionSafetyChecker,
+            )
+
+            safety_checker = StableDiffusionSafetyChecker.from_pretrained(
+                str(spec.config / "safety_checker"), **options
+            )
+            options = {**options, "safety_checker": safety_checker}
+    return pipeline_class.from_single_file(str(spec.path), config=config, **options)
