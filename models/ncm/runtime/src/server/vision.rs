@@ -15,7 +15,7 @@ use crate::api::{ApiError, parse_chat_request};
 use crate::chat;
 use crate::engine::Backend;
 use crate::vision::chat::{preprocess, validation_view};
-use crate::vision::{Observation, observe};
+use crate::vision::{CAPACITY_BUSY, Observation, observe};
 
 pub(super) const MAX_REQUEST_BYTES: usize = 24 * 1024 * 1024;
 pub(super) const MAX_CONCURRENT_REQUESTS: usize = 2;
@@ -40,7 +40,7 @@ async fn labels(
     let Json(body) = Json::<LabelRequest>::from_request(request, &state)
         .await
         .map_err(|error| body_error(error, "expected a JSON object with an image_url string"))?;
-    observe(&state.vision, body.image_url).await.map(Json).map_err(ApiError::invalid)
+    observe(&state.vision, body.image_url).await.map(Json).map_err(observation_error)
 }
 
 pub(super) async fn apply_template(
@@ -48,25 +48,58 @@ pub(super) async fn apply_template(
     request: Request,
 ) -> Result<Json<Value>, Response> {
     let limited = state.vision.enabled();
-    let _permit =
+    let permit =
         limited.then(|| admit(&state)).transpose().map_err(IntoResponse::into_response)?;
-    let Json(mut body) = Json::<Value>::from_request(request, &state).await.map_err(|error| {
+    let Json(body) = Json::<Value>::from_request(request, &state).await.map_err(|error| {
         if limited {
             body_error(error, "expected a JSON chat request").into_response()
         } else {
             error.into_response()
         }
     })?;
-    state.backend().map_err(IntoResponse::into_response)?;
-    if let Some(view) = validation_view(&state.vision, &body).map_err(invalid_response)? {
-        let name = image_model(&view).map_err(IntoResponse::into_response)?;
-        state.backend_of(name).map_err(IntoResponse::into_response)?;
-        parse_chat_request(&view, &state.defaults).map_err(IntoResponse::into_response)?;
-        preprocess(&state.vision, &mut body).await.map_err(invalid_response)?;
+    template_prompt(&state, body, permit).await.map(Json).map_err(IntoResponse::into_response)
+}
+
+async fn template_prompt(
+    state: &Arc<AppState>,
+    body: Value,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<Value, ApiError> {
+    let validation_state = state.clone();
+    let (prompt, mut body, permit) = task::spawn_blocking(move || -> Result<_, ApiError> {
+        validation_state.backend()?;
+        let view = validation_view(&validation_state.vision, &body).map_err(ApiError::invalid)?;
+        let prompt = match view {
+            Some(view) => {
+                validation_state.backend_of(image_model(&view)?)?;
+                parse_chat_request(&view, &validation_state.defaults)?;
+                None
+            }
+            None => Some(render_prompt(&validation_state, &body)?),
+        };
+        Ok((prompt, body, permit))
+    })
+    .await
+    .map_err(join_error)??;
+    if let Some(prompt) = prompt {
+        return Ok(prompt);
     }
-    let request = parse_chat_request(&body, &state.defaults).map_err(IntoResponse::into_response)?;
+    preprocess(&state.vision, &mut body).await.map_err(observation_error)?;
+    let state = state.clone();
+    task::spawn_blocking(move || {
+        let prompt = render_prompt(&state, &body);
+        drop(body);
+        drop(permit);
+        prompt
+    })
+    .await
+    .map_err(join_error)?
+}
+
+fn render_prompt(state: &AppState, body: &Value) -> Result<Value, ApiError> {
+    let request = parse_chat_request(body, &state.defaults)?;
     let prompt = chat::render(&request.messages, &request.tools, true);
-    Ok(Json(json!({ "prompt": prompt })))
+    Ok(json!({ "prompt": prompt }))
 }
 
 pub(super) async fn prepare_chat(
@@ -95,7 +128,7 @@ pub(super) async fn prepare_chat(
         })
         .await
         .map_err(join_error)??;
-        preprocess(&state.vision, &mut body).await.map_err(ApiError::invalid)?;
+        preprocess(&state.vision, &mut body).await.map_err(observation_error)?;
     }
     // Keep admission until the blocking task drops the body, including on client cancellation.
     let state = state.clone();
@@ -135,8 +168,12 @@ fn body_error(error: JsonRejection, message: &'static str) -> ApiError {
     ApiError::new(status, "invalid_request_error", message)
 }
 
-fn invalid_response(message: String) -> Response {
-    ApiError::invalid(message).into_response()
+fn observation_error(message: String) -> ApiError {
+    if message == CAPACITY_BUSY {
+        ApiError::unavailable(message)
+    } else {
+        ApiError::invalid(message)
+    }
 }
 
 fn join_error(error: JoinError) -> ApiError {
