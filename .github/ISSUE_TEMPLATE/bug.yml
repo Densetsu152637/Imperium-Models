@@ -1,0 +1,68 @@
+name: Bug report
+description: Report observed incorrect behavior. Bugs are tracked as issues, not roadmap nodes.
+title: "bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe what you saw, not what you think caused it. Keep each section short.
+        Security problems: do not put exploit detail here. See the security checkbox below.
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed
+      description: What happened. Quote the exact output, error or screen text where you can.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build or commit
+      description: Version, release branch, or commit SHA where you saw the problem.
+      placeholder: "0.16.0 or 40edb7e"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps from a clean start. Name the platform and any setting that matters.
+      placeholder: |
+        1. Run ...
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Logs, screenshots or a minimal input file. Remove private data and secrets first.
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What should have happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance checklist
+      description: Conditions that show the bug is fixed. Replace the examples with the real ones.
+      value: |
+        - [ ] The steps above no longer produce the observed result
+        - [ ] A test fails before the fix and passes after it
+        - [ ] Affected docs are updated, or the issue states why none need it
+    validations:
+      required: true
+  - type: checkboxes
+    id: security
+    attributes:
+      label: Security
+      description: This repository is public. A security problem must not carry exploit detail here.
+      options:
+        - label: "I have left exploit detail out of this issue. If this is a security problem, I will report it privately instead of in public."
+          required: true
