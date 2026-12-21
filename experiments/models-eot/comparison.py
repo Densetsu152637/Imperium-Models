@@ -12,7 +12,7 @@ from result import Err, Ok, Result
 from traces import generate_trace, measure
 
 
-PROTOCOL = "models-eot-2.1"
+PROTOCOL = "models-eot-2.2"
 SEED = 11
 MAX_TOKENS = 4096
 ACCURACY_MARGIN = 0.02

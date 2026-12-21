@@ -191,6 +191,18 @@ class IdentityTest(SnapshotCase):
             combined_sha256(file_digests(self.snapshot)), snapshot_sha256(self.snapshot)
         )
 
+    def test_digests_ignore_the_platform_path_order(self):
+        for name in ("LICENSE", "README.md"):
+            (self.snapshot / name).write_bytes(name.encode())
+
+        def caseless(path, other):  # How Windows compares Path objects.
+            return str(path).lower() < str(other).lower()
+
+        with patch.object(type(self.snapshot), "__lt__", caseless):
+            self.assertEqual(
+                combined_sha256(file_digests(self.snapshot)), snapshot_sha256(self.snapshot)
+            )
+
 
 class AdapterTest(SnapshotCase):
     def test_edit_is_installed_rolled_back_and_files_are_untouched(self):

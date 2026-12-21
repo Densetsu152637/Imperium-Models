@@ -156,7 +156,8 @@ def snapshot_sha256(directory):
     """Fingerprint names and contents of all files in a local snapshot."""
     root = Path(directory)
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
+    # Sort by str parts: Path objects compare case-insensitively on Windows.
+    for path in sorted(root.rglob("*"), key=lambda path: path.relative_to(root).parts):
         if path.is_file():
             digest.update(path.relative_to(root).as_posix().encode())
             digest.update(b"\0")

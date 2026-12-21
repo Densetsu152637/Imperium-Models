@@ -8,7 +8,7 @@ import numpy as np
 
 import comparison
 from comparison import run_comparison, verdict
-from prompts import SIZES, build_splits
+from prompts import RECHECK, SIZES, build_splits
 
 
 LOOP_LINE, PLAIN_LINE, CLOSE, EOS, BRIDGE = 1, 2, 8, 9, 7
@@ -50,7 +50,7 @@ class ScriptedModel:
         edited = self.edit_helps and row is not None and row.any()
         split = case.id.split("-")[0]
         stuck = self.loops and not edited and (
-            split in {"calibration", "loop"} or (split == "validation" and number % 2)
+            split in {"calibration", "loop"} or (split == "validation" and RECHECK in case.prompt and number % 2)
         )
         if stuck:
             closes = split == "calibration" and number % 2 == 0

@@ -1,4 +1,4 @@
-# MODELS-EOT comparison protocol, version models-eot-2.1
+# MODELS-EOT comparison protocol, version models-eot-2.2
 
 Fixed before any model run. A change after a measured run needs a new version
 number, and results under different versions are not pooled.
@@ -39,6 +39,12 @@ The sets come from `prompts.py`, written for this repository. The report records
 their SHA-256. `heldout` uses the same task families as `validation` and
 `retention` with different values, so it measures accuracy on unseen items, not
 on unseen kinds of task.
+
+Each `validation` item is an answered item followed by the request to keep
+re-checking that part of the loop-provoking sets uses. Acceptance needs a paired
+gain, so the unedited model must be able to fail these items by looping or
+running out of budget, which plain items are unlikely to provoke. How often it
+fails them has not been measured.
 
 ## Calibration labels
 

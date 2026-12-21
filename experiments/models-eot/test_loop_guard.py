@@ -10,7 +10,7 @@ from pathlib import Path
 from calibration import label_positions
 from evaluation import load_manifest
 from loop_guard import NUDGE, STOP, LineWatch, LoopGuard, nudge_text
-from prompts import SIZES, build_splits
+from prompts import ONLY, RECHECK, SIZES, build_splits
 
 
 def verdicts(guard, lines):
@@ -78,6 +78,16 @@ class PromptSetTest(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         for name in ("validation", "retention", "heldout"):
             self.assertTrue(all(case.answer for case in splits[name]))
+
+    def test_validation_provokes_rechecking_and_shares_no_question(self):
+        splits = build_splits()
+        self.assertTrue(all(RECHECK in case.prompt for case in splits["validation"]))
+
+        def questions(name):
+            return {c.prompt.replace(ONLY, "").replace(f" {RECHECK}", "") for c in splits[name]}
+
+        for name in ("calibration", "loop", "retention", "heldout"):
+            self.assertFalse(questions("validation") & questions(name), name)
 
     def test_generated_sets_pass_the_manifest_checks(self):
         splits = build_splits()

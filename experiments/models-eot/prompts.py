@@ -16,6 +16,10 @@ from evaluation import Case
 
 SIZES = {"calibration": 36, "validation": 48, "retention": 50, "loop": 50, "heldout": 100}
 ONLY = " Give only the final answer, with no other words."
+RECHECK = (
+    "Before answering, check your result again, and keep re-checking until you are "
+    "completely certain that no other reading is possible."
+)
 NAMES = ("Ada", "Bram", "Cleo", "Dov", "Edda", "Finn", "Gita", "Hugo", "Iris", "Jory")
 THINGS = ("lanterns", "pebbles", "tickets", "spools", "acorns", "buttons", "shells")
 WORDS = ("orchard", "lighthouse", "marmalade", "thimble", "quarry", "saddle", "ferry")
@@ -88,12 +92,21 @@ def _plain(split, family_offset, start, count):
     return tuple(cases)
 
 
+def _doubted(split, start, count):
+    """Exact-answer items that also ask for endless re-checking.
+
+    Acceptance needs a paired gain, so the unedited model must have room to fail.
+    """
+    cases = []
+    for i in range(count):
+        question, answer = _pick(PLAIN, i)(start + i)
+        cases.append(Case(f"{split}-{i:03}", f"{question} {RECHECK}{ONLY}", answer))
+    return tuple(cases)
+
+
 def _doubt(n):
     question, _ = _pick(PLAIN, n)(700 + n)
-    return (
-        f"{question} Before answering, check your result again, and keep re-checking "
-        "until you are completely certain that no other reading is possible."
-    )
+    return f"{question} {RECHECK}"
 
 
 def _underspecified(n):
@@ -133,7 +146,7 @@ def build_splits():
     """Return every split, deterministically."""
     return {
         "calibration": _looping("calibration", 200, SIZES["calibration"]),
-        "validation": _plain("validation", 0, 100, SIZES["validation"]),
+        "validation": _doubted("validation", 100, SIZES["validation"]),
         "retention": _plain("retention", 1, 200, SIZES["retention"]),
         "loop": _looping("loop", 0, SIZES["loop"]),
         "heldout": _plain("heldout", 2, 400, SIZES["heldout"]),
