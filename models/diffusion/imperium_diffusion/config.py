@@ -16,7 +16,7 @@ _SETTINGS_FIELDS = {
     "token_env",
     "max_pixels",
 }
-_MODEL_FIELDS = {"id", "path", "family", "config"}
+_MODEL_FIELDS = {"id", "path", "family", "config", "variant"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DRIVE = re.compile(r"[A-Za-z]:")
 
@@ -73,7 +73,7 @@ def _local_path(value: object, base: Path, field: str) -> Path:
 
 def _model_spec(entry: object, base: Path) -> ModelSpec:
     if not isinstance(entry, dict) or entry.keys() - _MODEL_FIELDS:
-        raise _invalid("Model entries allow only id, path, family and config.")
+        raise _invalid("Model entries allow only id, path, family, config and variant.")
 
     model_id = entry.get("id")
     if not isinstance(model_id, str) or not model_id.strip():
@@ -84,14 +84,21 @@ def _model_spec(entry: object, base: Path) -> ModelSpec:
     config = (
         _local_path(entry["config"], base, "Model config") if "config" in entry else None
     )
+    variant = (
+        _choice(entry["variant"], "Model variant", ("fp16",))
+        if "variant" in entry
+        else None
+    )
     try:
-        _check_model_layout(path, config)
+        _check_model_layout(path, config, variant)
     except OSError:
         raise _invalid("Model path or config is inaccessible.") from None
-    return ModelSpec(id=model_id, path=path, family=family, config=config)
+    return ModelSpec(
+        id=model_id, path=path, family=family, config=config, variant=variant
+    )
 
 
-def _check_model_layout(path: Path, config: Path | None) -> None:
+def _check_model_layout(path: Path, config: Path | None, variant: str | None) -> None:
     if config is not None and not config.is_dir():
         raise _invalid("Model config must be a local directory.")
     if path.is_dir():
@@ -100,6 +107,8 @@ def _check_model_layout(path: Path, config: Path | None) -> None:
         return
     if path.suffix != ".safetensors" or not path.is_file():
         raise _invalid("Model path must be a Diffusers directory or a .safetensors file.")
+    if variant is not None:
+        raise _invalid("Model variant is supported only for Diffusers directories.")
     if config is None:
         raise _invalid("A .safetensors file requires a local model config directory.")
 
