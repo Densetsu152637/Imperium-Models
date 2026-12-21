@@ -205,8 +205,15 @@ def _validate_component_weights(
 def _legacy_variant_index(folder: Path, stem: str, tag: str) -> Path:
     index = folder / f"{stem}.safetensors{tag}.index.json"
     alternate = folder / f"{stem}{tag}.safetensors.index.json"
-    # Diffusers 0.32 places the tag differently when its full path contains ".cache".
-    if "." in folder.as_posix() and (index.exists() or alternate.exists()):
+    # Diffusers 0.32 inserts the variant into the full path, including dotted parents.
+    untagged = (folder / f"{stem}.safetensors.index.json").as_posix()
+    segments = untagged.split(".")
+    offset = 3 if ".cache" in untagged else 2
+    segments.insert(offset, tag.removeprefix("."))
+    candidate = Path(".".join(segments))
+    if candidate.parent != folder or (
+        "." in folder.as_posix() and (index.exists() or alternate.exists())
+    ):
         raise DiffusionError(
             503,
             "artifact_incompatible",

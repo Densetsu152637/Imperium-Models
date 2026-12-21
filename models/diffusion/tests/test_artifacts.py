@@ -156,11 +156,23 @@ class ArtifactTests(unittest.TestCase):
                 self._reject("artifact_incompatible", spec)
                 index.unlink()
 
-    def test_canonical_fp16_index_takes_precedence_in_dotted_path(self) -> None:
+    def test_escaped_legacy_lookup_rejects_standalone_fp16_weights(self) -> None:
         self._fp16_weights()
-        dotted = self.root / "model.v1"
-        self.model.rename(dotted)
-        self.model = dotted
+        nested = self.root / "outer.v1" / "inner.v2" / "model.v3"
+        nested.parent.mkdir(parents=True)
+        self.model.rename(nested)
+        self.model = nested
+        self._reject(
+            "artifact_incompatible",
+            ModelSpec("local", self.model, "sd", variant="fp16"),
+        )
+
+    def test_canonical_fp16_indexes_work_in_dotted_ancestor_paths(self) -> None:
+        self._fp16_weights()
+        nested = self.root / "outer.v1" / "inner.v2" / "model.v3"
+        nested.parent.mkdir(parents=True)
+        self.model.rename(nested)
+        self.model = nested
         folder = self.model / "unet"
         (folder / "diffusion_pytorch_model.fp16.safetensors").unlink()
         shard = "diffusion_pytorch_model.fp16-00001-of-00001.safetensors"
@@ -170,6 +182,13 @@ class ArtifactTests(unittest.TestCase):
             {"metadata": {}, "weight_map": {"weight": shard}},
         )
         _json(folder / "diffusion_pytorch_model.safetensors.fp16.index.json", {})
+        vae = self.model / "vae"
+        vae_shard = "diffusion_pytorch_model.fp16-00001-of-00001.safetensors"
+        _weights(vae / vae_shard)
+        _json(
+            vae / "diffusion_pytorch_model.safetensors.index.fp16.json",
+            {"metadata": {}, "weight_map": {"weight": vae_shard}},
+        )
         validate_artifact(ModelSpec("local", self.model, "sd", variant="fp16"))
 
     def test_single_checkpoint_has_no_directory_variant(self) -> None:
