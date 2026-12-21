@@ -159,6 +159,16 @@ fn is_invisible_label_character(character: char) -> bool {
         )
 }
 
+/// Decode a bounded inline PNG or JPEG for display in the observation's coordinate space.
+///
+/// Returns orientation-normalized RGB pixels with transparency composited over white, and
+/// the SHA-256 ID of the original file bytes. Invalid or unsupported inputs return an error.
+/// Async callers should use a blocking worker.
+pub fn decode_source(data_url: &str) -> Result<(RgbImage, String), String> {
+    let Decoded { rgb, image_id } = decode::decode(data_url)?;
+    Ok((rgb, image_id))
+}
+
 /// Decode an inline image data URL and label it in the enabled mode.
 ///
 /// Returns an error for disabled vision, invalid images or observations,
