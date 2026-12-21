@@ -26,4 +26,48 @@ Use an existing unquantized Qwen3 Transformers snapshot with safetensors and a l
 4. Pass a one-row float64 matrix from adapter.row() to verify_edit with row index zero. Use its scorer callback to generate validation and retention outcomes via adapter.generate(..., row=head[0]). The model adapter restores its own original readout after every generation. Report a rejected candidate as rejected.
 5. Pass three runner callbacks to paired_report for baseline, accepted edit, and production LOOP-GUARD. Each callback takes a Case plus seed and max_tokens and returns an Outcome. Use the same answer scorer and loop detector across arms. Count generated reasoning tokens before the first closing token, or all generation tokens if it never arrives, excluding terminal EOS. The LOOP-GUARD arm needs the production intervention as well as detector output. The report returns per-case outcomes and per-arm aggregates.
 
-The published Qwen3 sampling settings come from the [Qwen3 model card](https://huggingface.co/Qwen/Qwen3-32B/blob/c36b7534bc7164e32375e869644e3f5fee30218f/README.md). The recorded prompt corpus, calibration labels, answer scoring rules, and production LOOP-GUARD runner still need to be supplied. Evaluation callbacks support local synthetic fixtures without importing Transformers.
+The published Qwen3 sampling settings come from the [Qwen3 model card](https://huggingface.co/Qwen/Qwen3-32B/blob/c36b7534bc7164e32375e869644e3f5fee30218f/README.md). The recorded prompt corpus, calibration labels, production detector and intervention are still required. Synthetic fixtures exercise the callback contracts without importing Transformers.
+
+## Pairing token generators
+
+For short exact-answer tasks, construct `TokenScorer` from `token_scoring.py` with
+`adapter.close`, a frozen set of all terminal EOS IDs from the generation settings,
+`adapter.tokenizer.decode` and a detector accepting a tuple of completion IDs and
+returning a boolean. The detector receives the full completion excluding terminal
+EOS, including any final answer. Wrap a stateful detector to reset it per call.
+Each generator receives the prompt string and keyword arguments `seed` and
+`max_tokens`. Return only generated IDs, including any terminal EOS within budget.
+
+Use this wiring with a pinned manifest, a one-row head and a supplied
+`guard_generate` that runs the actual intervention on the unedited model.
+The example has not been run against a model.
+
+```python
+from functools import partial
+from evaluation import paired_report, score_vectors
+from fisher_gate import verify_edit
+from token_scoring import TokenScorer
+
+scorer = TokenScorer(adapter.close, eos_ids, adapter.tokenizer.decode, detect)
+
+def edited_runner(head):
+    return scorer.runner(partial(adapter.generate, row=head[0]))
+
+def score(head):
+    return score_vectors(splits, edited_runner(head), seed=seed, max_tokens=budget)
+
+accepted, gain, paired_z, retention_change = verify_edit(head, 0, delta, score)
+if accepted:
+    report = paired_report(
+        splits, scorer.runner(adapter.generate), edited_runner(head),
+        scorer.runner(guard_generate), seed=seed, max_tokens=budget,
+    )
+```
+
+The scorer decodes everything after the first closing token and compares it
+case-sensitively with the reference after trimming surrounding whitespace.
+Missing closure or an empty answer counts as incorrect. Unlabeled loop cases
+have `correct=None`. Code execution, numeric equivalence and free-form grading
+need separate scoring rules. Retention scores influence edit acceptance, so
+the same retention cases cannot establish independent post-selection accuracy.
+Record detector and intervention versions alongside the seeds and token budget.
