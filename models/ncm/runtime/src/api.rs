@@ -246,6 +246,22 @@ fn limit(body: &Value, key: &str) -> Result<Option<Option<usize>>, ApiError> {
     }
 }
 
+fn completion_limit(body: &Value, output: &Output) -> Result<Option<usize>, ApiError> {
+    let mut selected = None;
+    for key in ["max_completion_tokens", "max_tokens", "n_predict"] {
+        let value = limit(body, key)?;
+        if matches!(output, Output::Ordinary) && value.is_some() {
+            return Ok(value.flatten());
+        }
+        // Validate every alias in extended modes, including lower-priority ones.
+        if value == Some(Some(0)) {
+            return Err(ApiError::invalid(format!("{key} cannot be zero in this mode")));
+        }
+        selected = selected.or(value);
+    }
+    Ok(selected.flatten())
+}
+
 fn float(body: &Value, key: &str) -> Result<Option<f32>, ApiError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -279,6 +295,11 @@ pub fn parse_chat_request(
     };
     let tools = match body.get("tools") {
         Some(Value::Array(tools)) if !none => {
+            if body["tool_choice"] == "required"
+                && tools.iter().any(|tool| tool.get("type").is_some_and(|kind| kind != "function"))
+            {
+                return Err(ApiError::invalid("required tools must have type function"));
+            }
             tools.iter().map(parse_tool).collect::<Result<Vec<_>, _>>()?
         }
         None | Some(Value::Null | Value::Array(_)) => Vec::new(),
@@ -287,11 +308,6 @@ pub fn parse_chat_request(
     if !body["n"].is_null() && body["n"].as_u64() != Some(1) {
         return Err(ApiError::invalid("only n = 1 is supported"));
     }
-    let max_tokens = ["max_completion_tokens", "max_tokens", "n_predict"]
-        .iter()
-        .find_map(|key| limit(body, key).transpose())
-        .transpose()?
-        .flatten();
     let mut sampling = *defaults;
     if let Some(t) = float(body, "temperature")? {
         sampling.temperature = t.max(0.0);
@@ -311,6 +327,7 @@ pub fn parse_chat_request(
         _ => return Err(ApiError::invalid("stream must be boolean")),
     };
     let output = output_mode(body, &tools, stream)?;
+    let max_tokens = completion_limit(body, &output)?;
     let include_usage =
         body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
     Ok(ChatRequest { messages, tools, stream, include_usage, max_tokens, sampling, output })
