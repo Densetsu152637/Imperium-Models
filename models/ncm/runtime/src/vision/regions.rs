@@ -22,6 +22,8 @@ pub(crate) struct Region {
     pub(crate) touches_border: bool,
     /// Number of bounding-box corners occupied by the component.
     pub(crate) corners_filled: u8,
+    /// The unclipped pixels match a centered disk on the source grid.
+    pub(crate) disk_outline: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,7 @@ pub(crate) fn regions(rgb: &RgbImage) -> Vec<Region> {
     let Some(background) = background_color(rgb) else {
         return Vec::new();
     };
-    let mut states: Vec<_> = rgb
+    let states = rgb
         .pixels()
         .map(|pixel| {
             if contrasts(pixel.0, background) {
@@ -58,11 +60,15 @@ pub(crate) fn regions(rgb: &RgbImage) -> Vec<Region> {
         })
         .collect();
 
-    let mut queue = VecDeque::new();
+    let mut traversal = Traversal {
+        states,
+        queue: VecDeque::new(),
+        row_spans: vec![RowSpan::EMPTY; height as usize],
+    };
     let mut candidates = Vec::with_capacity(MAX_FEATURES);
     for index in 0..width * height {
-        if states[index as usize] == PixelState::Foreground {
-            let region = measure_component(rgb, &mut states, &mut queue, index);
+        if traversal.states[index as usize] == PixelState::Foreground {
+            let region = traversal.measure_component(rgb, index);
             if region.area >= MIN_REGION_PIXELS {
                 retain_candidate(&mut candidates, region);
             }
@@ -113,71 +119,76 @@ fn contrasts(pixel: [u8; 3], background: [u8; 3]) -> bool {
     })
 }
 
-fn measure_component(
-    rgb: &RgbImage,
-    states: &mut [PixelState],
-    queue: &mut VecDeque<u32>,
-    start: u32,
-) -> Region {
-    let (width, height) = rgb.dimensions();
-    let mut measurement = Measurement::new(start % width, start / width);
-    enqueue(start, states, queue);
-    while let Some(index) = queue.pop_front() {
-        let x = index % width;
-        let y = index / width;
-        measurement.include(x, y, rgb.get_pixel(x, y).0);
-
-        let left = x == 0;
-        let right = x + 1 == width;
-        let top = y == 0;
-        let bottom = y + 1 == height;
-        measurement.touches_border |= left || right || top || bottom;
-        measurement.perimeter += u32::from(left || enqueue(index - 1, states, queue))
-            + u32::from(right || enqueue(index + 1, states, queue))
-            + u32::from(top || enqueue(index - width, states, queue))
-            + u32::from(bottom || enqueue(index + width, states, queue));
-    }
-    measurement.finish()
+struct Traversal {
+    states: Vec<PixelState>,
+    queue: VecDeque<u32>,
+    row_spans: Vec<RowSpan>,
 }
 
-/// Mark a neighbor before queuing it so the queue can never hold more entries than pixels.
-/// Return whether the neighbor exposes a perimeter edge.
-fn enqueue(index: u32, states: &mut [PixelState], queue: &mut VecDeque<u32>) -> bool {
-    let state = &mut states[index as usize];
-    match *state {
-        PixelState::Background => true,
-        PixelState::Foreground => {
-            *state = PixelState::Queued;
-            queue.push_back(index);
-            false
+impl Traversal {
+    fn measure_component(&mut self, rgb: &RgbImage, start: u32) -> Region {
+        let (width, height) = rgb.dimensions();
+        let mut measurement = Measurement::new(start % width, start / width);
+        self.enqueue(start);
+        while let Some(index) = self.queue.pop_front() {
+            let x = index % width;
+            let y = index / width;
+            self.row_spans[y as usize].include(x);
+            measurement.include(x, y, rgb.get_pixel(x, y).0);
+
+            let left = x == 0;
+            let right = x + 1 == width;
+            let top = y == 0;
+            let bottom = y + 1 == height;
+            measurement.touches_border |= left || right || top || bottom;
+            measurement.perimeter += u32::from(left || self.enqueue(index - 1))
+                + u32::from(right || self.enqueue(index + 1))
+                + u32::from(top || self.enqueue(index - width))
+                + u32::from(bottom || self.enqueue(index + width));
         }
-        PixelState::Queued => false,
+        measurement.finish(&mut self.row_spans)
+    }
+
+    /// Mark a neighbor before queuing to cap queue storage at one entry per pixel.
+    /// Return whether the neighbor exposes a perimeter edge.
+    fn enqueue(&mut self, index: u32) -> bool {
+        let state = &mut self.states[index as usize];
+        match *state {
+            PixelState::Background => true,
+            PixelState::Foreground => {
+                *state = PixelState::Queued;
+                self.queue.push_back(index);
+                false
+            }
+            PixelState::Queued => false,
+        }
     }
 }
 
 #[derive(Clone, Copy)]
-struct EdgeRow {
-    y: u32,
+struct RowSpan {
     left: u32,
     right: u32,
 }
 
-impl EdgeRow {
-    fn new(x: u32, y: u32) -> Self {
-        Self { y, left: x, right: x }
-    }
+impl RowSpan {
+    const EMPTY: Self = Self { left: u32::MAX, right: 0 };
 
-    fn extend(&mut self, x: u32) {
+    fn include(&mut self, x: u32) {
         self.left = self.left.min(x);
         self.right = self.right.max(x);
+    }
+
+    fn width(self) -> u32 {
+        self.right - self.left + 1
     }
 }
 
 struct Measurement {
     left: u32,
     right: u32,
-    top: EdgeRow,
-    bottom: EdgeRow,
+    top: u32,
+    bottom: u32,
     channel_sums: [u32; 3],
     area: u32,
     perimeter: u32,
@@ -189,8 +200,8 @@ impl Measurement {
         Self {
             left: x,
             right: x,
-            top: EdgeRow::new(x, y),
-            bottom: EdgeRow::new(x, y),
+            top: y,
+            bottom: y,
             channel_sums: [0; 3],
             area: 0,
             perimeter: 0,
@@ -201,16 +212,8 @@ impl Measurement {
     fn include(&mut self, x: u32, y: u32, color: [u8; 3]) {
         self.left = self.left.min(x);
         self.right = self.right.max(x);
-        if y < self.top.y {
-            self.top = EdgeRow::new(x, y);
-        } else if y == self.top.y {
-            self.top.extend(x);
-        }
-        if y > self.bottom.y {
-            self.bottom = EdgeRow::new(x, y);
-        } else if y == self.bottom.y {
-            self.bottom.extend(x);
-        }
+        self.top = self.top.min(y);
+        self.bottom = self.bottom.max(y);
 
         // The image pixel cap keeps every channel sum and edge count within u32.
         for (sum, channel) in self.channel_sums.iter_mut().zip(color) {
@@ -219,25 +222,57 @@ impl Measurement {
         self.area += 1;
     }
 
-    fn finish(self) -> Region {
-        let corners_filled = u8::from(self.top.left == self.left)
-            + u8::from(self.top.right == self.right)
-            + u8::from(self.bottom.left == self.left)
-            + u8::from(self.bottom.right == self.right);
+    fn finish(self, row_spans: &mut [RowSpan]) -> Region {
+        let bounds = PixelBox {
+            x: self.left,
+            y: self.top,
+            width: self.right - self.left + 1,
+            height: self.bottom - self.top + 1,
+        };
+        // Connectivity guarantees every row between the component's extremes is occupied.
+        let spans = &mut row_spans[self.top as usize..=self.bottom as usize];
+        let top = spans[0];
+        let bottom = spans[spans.len() - 1];
+        let corners_filled = u8::from(top.left == self.left)
+            + u8::from(top.right == self.right)
+            + u8::from(bottom.left == self.left)
+            + u8::from(bottom.right == self.right);
+        let disk_outline = !self.touches_border && matches_disk(bounds, spans, self.area);
+        spans.fill(RowSpan::EMPTY);
         Region {
-            bounds: PixelBox {
-                x: self.left,
-                y: self.top.y,
-                width: self.right - self.left + 1,
-                height: self.bottom.y - self.top.y + 1,
-            },
+            bounds,
             color: self.channel_sums.map(|sum| (sum / self.area) as u8),
             area: self.area,
             perimeter: self.perimeter,
             touches_border: self.touches_border,
             corners_filled,
+            disk_outline,
         }
     }
+}
+
+fn matches_disk(bounds: PixelBox, spans: &[RowSpan], area: u32) -> bool {
+    // A disk cannot have gaps within a row. Inspect only its row extrema, so even
+    // nested or elongated components cost at most one extra scan of each occupied row.
+    if area < MIN_REGION_PIXELS || spans.iter().map(|span| span.width()).sum::<u32>() != area {
+        return false;
+    }
+
+    // Double coordinates to represent half-pixel centers exactly. A centered disk
+    // has some radius separating all occupied centers from all unoccupied centers.
+    let center_x = bounds.width as i32 - 1;
+    let center_y = bounds.height as i32 - 1;
+    let mut nearest_outside = (center_y + 2).pow(2) + (center_x % 2).pow(2);
+    let mut farthest_inside = 0;
+    for (row, span) in spans.iter().enumerate() {
+        let y_squared = (2 * row as i32 - center_y).pow(2);
+        let left = 2 * (span.left - bounds.x) as i32 - center_x;
+        let right = 2 * (span.right - bounds.x) as i32 - center_x;
+        farthest_inside = farthest_inside.max(y_squared + left.pow(2).max(right.pow(2)));
+        nearest_outside =
+            nearest_outside.min(y_squared + (left - 2).pow(2).min((right + 2).pow(2)));
+    }
+    farthest_inside < nearest_outside
 }
 
 fn rank(region: &Region) -> (Reverse<u32>, u32, u32) {
@@ -315,6 +350,7 @@ mod tests {
                     perimeter: 20,
                     touches_border: false,
                     corners_filled: 4,
+                    disk_outline: false,
                 },
                 Region {
                     bounds: clipped,
@@ -323,6 +359,7 @@ mod tests {
                     perimeter: 14,
                     touches_border: true,
                     corners_filled: 4,
+                    disk_outline: false,
                 },
             ]
         );
@@ -344,10 +381,33 @@ mod tests {
         assert_eq!(detected[0].bounds, ring);
         assert_eq!(detected[0].area, 16);
         assert_eq!(detected[0].perimeter, 32);
+        assert!(!detected[0].disk_outline);
         assert_eq!(detected[1].bounds, PixelBox { x: 7, y: 7, width: 5, height: 5 });
         assert_eq!(detected[1].area, 9);
         assert_eq!(detected[1].perimeter, 20);
         assert_eq!(detected[1].corners_filled, 2);
+    }
+
+    #[test]
+    fn separates_centered_disk_from_octagon_with_the_same_bounds() {
+        let mut image = RgbImage::from_pixel(64, 28, BACKGROUND);
+        for y in 0_i32..21 {
+            for x in 0_i32..21 {
+                if (x - 10).pow(2) + (y - 10).pow(2) <= 100 {
+                    image.put_pixel((x + 3) as u32, (y + 3) as u32, RED);
+                }
+                if x.min(20 - x) + y.min(20 - y) >= 7 {
+                    image.put_pixel((x + 34) as u32, (y + 3) as u32, BLUE);
+                }
+            }
+        }
+
+        let detected = regions(&image);
+        assert_eq!(detected.len(), 2);
+        assert_eq!(detected[0].bounds, PixelBox { x: 34, y: 3, width: 21, height: 21 });
+        assert_eq!(detected[1].bounds, PixelBox { x: 3, y: 3, width: 21, height: 21 });
+        assert!(!detected[0].disk_outline);
+        assert!(detected[1].disk_outline);
     }
 
     #[test]
