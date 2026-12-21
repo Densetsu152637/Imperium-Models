@@ -97,7 +97,8 @@ pub(super) fn verify_source(declared: &str) -> Result<(), String> {
             "--ignore-submodules=none",
         ])
         .stdout(stdout);
-    run(&mut git, Duration::from_secs(30)).map_err(|error| format!("Git status failed: {error}"))?;
+    run(&mut git, Duration::from_secs(30))
+        .map_err(|error| format!("Git status failed: {error}"))?;
     output.seek(SeekFrom::Start(0)).map_err(|_| "cannot rewind Git status")?;
     check_source_status(declared, &read_bounded(output)?)
 }

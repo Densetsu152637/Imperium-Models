@@ -123,7 +123,8 @@ impl Artifacts {
         if !matches!(&config, Config::Ncm(ncm) if ncm.hybrid.is_none() && ncm.k > 1) {
             return Err("quality comparison requires the ordinary concept-based NCM".into());
         }
-        let metadata = weights::read_metadata(&self.weights).map_err(|_| "invalid weights header")?;
+        let metadata =
+            weights::read_metadata(&self.weights).map_err(|_| "invalid weights header")?;
         let embedded = metadata.get(weights::CONFIG_KEY).and_then(|text| Config::parse(text).ok());
         let quant = quant::read_spec(&self.weights).map_err(|_| "invalid quantization metadata")?;
         if metadata.get(weights::FORMAT_KEY).map(String::as_str) != Some(weights::FORMAT)
