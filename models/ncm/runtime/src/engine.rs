@@ -409,18 +409,23 @@ pub(crate) struct Core {
 
 /// The hybrid's decode options for a request: its sampling settings (seeded), verified mode
 /// for constrained requests, the stop tokens, and `<tool_call>` / `</tool_call>` as the
-/// mixed-block switch.
+/// mixed-block switch. Scoring needs the autoregressive row for every token.
 pub(crate) fn hybrid_options(
     params: SamplingParams,
-    constrained: bool,
+    constraint: Option<&dyn Constraint>,
     ids: Specials,
 ) -> ncm_model::hybrid::DecodeOptions {
+    // CPU device sampling would fall back to a probability floor in the reference decoder.
+    // Scored rows use the fast copy head and the host hook draws with the original params.
+    let ar_only = constraint.is_some_and(Constraint::needs_logits);
+    let device_draw = !ar_only && !params.is_greedy();
     ncm_model::hybrid::DecodeOptions {
-        temperature: if params.is_greedy() { 0.0 } else { f64::from(params.temperature) },
+        temperature: if device_draw { f64::from(params.temperature) } else { 0.0 },
         top_p: f64::from(params.top_p),
         top_k: params.top_k,
         seed: params.seed.unwrap_or_else(crate::sampling::entropy),
-        verified: constrained,
+        verified: constraint.is_some(),
+        ar_only,
         stop: [ids.im_end, ids.end_of_text, ids.im_start].iter().map(|&t| t as i32).collect(),
         switch_on: vec![ids.tool_call as i32],
         switch_off: vec![ids.tool_call_end as i32],
@@ -722,9 +727,8 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Chooses a token from `logits`; with nothing allowed, ends the reply.
-    fn choose(&mut self, logits: &[f32]) -> u32 {
-        let token = self.sampler.pick(logits, self.constraint.as_deref());
-        token.unwrap_or(self.ids.im_end)
+    fn choose(&mut self, logits: &[f32], concept_end: Option<u32>) -> u32 {
+        self.sampler.pick_next(logits, self.constraint.as_deref(), self.ids, concept_end)
     }
 
     fn advance(&mut self, token: u32) {
@@ -753,8 +757,10 @@ enum Emit {
     Limit,
 }
 
+mod hook;
 mod inference;
 mod worker;
 
+pub(crate) use hook::with_hooks;
 pub use worker::Engine;
 pub(crate) use worker::{Event, Job};

@@ -102,6 +102,26 @@ fn assert_close(got: &[f32], want: &[f32], atol: f32, rtol: f32) {
     }
 }
 
+#[test]
+fn fast_copy_preserves_uncopied_log_probability_below_exp_range() {
+    let _guard = serial();
+    let device = device();
+    let head = ncm_model::hybrid::memory::CopyHead::new(2, 2, &device);
+    let h = Tensor::zeros([1, 1, 2], &device);
+    let logits = Tensor::from_data([[[0.0f32, -1000.0, -1000.0]]], &device);
+    let plain = head.mix_biased(h.clone(), logits.clone(), None, None);
+    assert_close(&values(plain), &[0.0, -1000.0, -1000.0], 1e-4, 0.0);
+
+    // Zero state gives a half-open gate. The single key ties with the null entry,
+    // so token 1 gets a quarter of the mass and the vocabulary keeps three quarters.
+    let keys = Tensor::zeros([1, 1, 2], &device);
+    let next = Tensor::from_data([[1i32]], &device);
+    let bias = Tensor::zeros([1, 1], &device);
+    let mixed = head.mix_biased(h, logits, Some((&keys, &next, &bias)), None);
+    let keep = 0.75f32.ln();
+    assert_close(&values(mixed), &[keep, 0.25f32.ln(), -1000.0 + keep], 1e-4, 0.0);
+}
+
 fn tiny_cfg() -> (ncm_model::NcmConfig, HybridConfig) {
     let cfg = tiny_hybrid(tiny_v2(2, 2, 4));
     let hybrid = cfg.hybrid.clone().expect("hybrid");

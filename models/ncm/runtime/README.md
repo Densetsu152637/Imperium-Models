@@ -35,12 +35,24 @@ Imperium (`imperium-local`) starts `llama-server --model <path> --host 127.0.0.1
 | Endpoint | Status |
 |---|---|
 | `GET /health` | 200 `{"status":"ok"}` once every model is loaded; 503 while loading. The listener opens at once, the model loads in the background; a failed load prints the reason and exits non-zero. |
-| `POST /v1/chat/completions` | Non-streaming and SSE streaming, `tools`, `tool_choice: "none"`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `seed`, `stream_options.include_usage`. Other fields are accepted and ignored. Errors use llama-server's `{"error":{"code","message","type"}}`; a prompt over the context is a 400 `exceed_context_size_error` with `n_prompt_tokens` and `n_ctx`. |
+| `POST /v1/chat/completions` | Non-streaming and SSE streaming, `tools`, `tool_choice` (`auto`, `none`, `required`), `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `seed`, `stream_options.include_usage`. See below for scoring and structured outputs. Errors use llama-server's `{"error":{"code","message","type"}}`; a prompt over the context is a 400 `exceed_context_size_error` with `n_prompt_tokens` and `n_ctx`. |
 | `GET /v1/models` | The one model (id is `--alias`, default the weight file's name). |
 | `GET /props` | `default_generation_settings.n_ctx` (per request), `total_slots`, plus an `ncm` object: arch, parameters, dtype, device, `cache_bytes`, tokens per pass, and `models` (below). |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | As above. |
 
-Not implemented: `stop` strings, penalties, `response_format`, images (`--mmproj` is ignored with a note), `/slots`, `/metrics`, an API key, `tool_choice` other than `none`/auto.
+The runtime does not implement stop strings, penalties, named tool selection, images, `/slots`, `/metrics` or API keys.
+
+### Scoring and structured outputs
+
+`GET /props` reports boolean flags under `capabilities` for `logprobs`, `n_probs`, `forced_continuation`, `json_schema` and `tool_choice_required`. On `POST /v1/chat/completions`, choose one of these three modes per request. All require a single non-streaming choice and omit `stop`. Zero is invalid for any supplied token limit, including a lower-priority alias. Required calls accept only function tools. Conflicting options, unsupported schemas and invalid parameters return HTTP 400. Incomplete forced text, missing or invalid token scores and failed schema checks return HTTP 422 without choices. An immediate valid stop produces an empty trace.
+
+1. **Token scores.** Set `logprobs` to true and optionally set `top_logprobs` to an integer from 0 through 20. Alternatively set `n_probs` from 1 through 20 to enable scoring and request that many alternatives. Omit tools. Each entry in `choices[0].logprobs.content` gives the selected `token_id`, its `logprob` and the highest-probability alternatives as `top_logprobs` entries with the same two fields. Scores use natural logs of full-vocabulary probabilities before temperature or sampling filters. The selected token can fall outside the top list. `choices[0].logprobs.sequence_logprob` sums the selected scores. The trace follows emitted token IDs before chat parsing, including whitespace and reasoning markers. Prompt tokens, internal concept boundaries and the terminal stop are excluded. Usage can include a stop.
+2. **JSON response.** Set `response_format.type` to `json_schema` and supply `response_format.json_schema.name` and `response_format.json_schema.schema`. Omit tools. The schema is enforced even when the optional boolean `strict` is omitted. Ordinary text also accepts `response_format.type` set to `text`.
+3. **Required tool.** Set `tool_choice` to `required` and offer functions in `tools` with object parameter schemas. The reply must contain one call to an offered function with matching arguments. Both structured modes check the complete output and reject a length cutoff even if the prefix parses.
+
+To score a fixed continuation, set `forced_continuation` to nonempty text. This enables token scores. The server tokenizes the continuation separately from the rendered chat prompt and requires exact byte round-trip with ordinary text tokens. Leading and trailing whitespace are preserved. The server sets the generation limit to the encoded length, rejecting text that exceeds the request limit or remaining context. A complete forced reply can therefore finish with `length`.
+
+The scoring regression fixture forces IDs 299 then 0 against 300 logits with token 299 at −1000 and all others at zero. With three alternatives the first token falls outside the list. Its finite log probability is approximately −1000 − ln(299), and the sequence score is approximately −1000 − 2 ln(299).
 
 ## Decode paths
 
@@ -125,7 +137,13 @@ Every response has llama-server's `timings` object: `prompt_n`, `prompt_ms`, `pr
 
 ## Grammar-constrained tool calls
 
-The hook is `constrain::Constraint`: `allows(token)` is asked for the candidates the sampler tries, best logit first, and `advance(token)` follows each choice; no vocabulary-sized mask is built. `ToolCallGuard` is on whenever a request has tools: free text is unconstrained, and after `<tool_call>` every token must keep the text a prefix of one JSON object (a byte-level parser, `JsonState`), `</tool_call>` is allowed only once the object is closed, and special tokens and long runs of whitespace outside the object are refused, so a tool call is always syntactically valid JSON. With constraints active sampling looks at the top 256 allowed candidates. TODO: schema enforcement (a `JsonState` that also tracks the tool name, required keys and value types from the request's `tools`), `tool_choice: "required"` and a named tool (force `<tool_call>` first), and `response_format`.
+The hook is `constrain::Constraint`: `allows(token)` is asked for the candidates the sampler tries, best logit first, and `advance(token)` follows each choice; no vocabulary-sized mask is built. `ToolCallGuard` is on for automatic tool selection: free text is unconstrained, and after `<tool_call>` every token must keep the text a prefix of one JSON object (a byte-level parser, `JsonState`), `</tool_call>` is allowed only once the object is closed, and special tokens and long runs of whitespace outside the object are refused, so a tool call is always syntactically valid JSON. With constraints active sampling looks at the top 256 allowed candidates.
+
+For required tools and JSON responses, `SchemaGuard` constrains each token and validates the final reply. The supported subset includes objects with up to 64 declared properties and a `required` list, arrays with `items`, primitive JSON types, `const`, `enum` and `anyOf`. Only declared fields are generated, even when `additionalProperties` permits more. The server accepts `description` and `title` annotations. Unsupported keywords such as `pattern` are rejected.
+
+Integer schemas accept decimal integers from `-9223372036854775808` through `18446744073709551615` inclusive. They exclude `-0` because the JSON parser interprets it as floating point. A `number` alternative can still accept larger values as floating point, which can lose precision.
+
+String escapes must encode valid Unicode, so a lone surrogate is invalid. The grammar supports up to 1,024 simultaneous branches after merging identical continuations.
 
 ## Out of scope for now
 

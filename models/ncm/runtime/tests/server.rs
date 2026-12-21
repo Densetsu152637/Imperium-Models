@@ -84,6 +84,210 @@ async fn models_and_props_describe_the_model() {
     assert_eq!(props["default_generation_settings"]["n_ctx"], 2048);
     assert_eq!(props["total_slots"], 1);
     assert_eq!(props["ncm"]["cache_bytes"], 4096);
+    let capabilities = &props["capabilities"];
+    assert_eq!(capabilities["logprobs"], true);
+    assert_eq!(capabilities["n_probs"], true);
+    assert_eq!(capabilities["forced_continuation"], true);
+    assert_eq!(capabilities["json_schema"], true);
+    assert_eq!(capabilities["tool_choice_required"], true);
+}
+
+/// Two scripted steps with a 3:1 distribution over A and B. The sampler can be forced
+/// to emit the less likely token, but its reported probability must still be 1/4.
+struct Weighted(Scripted);
+
+impl ncm_server::engine::Backend for Weighted {
+    fn info(&self) -> &ncm_server::engine::ModelInfo {
+        self.0.info()
+    }
+
+    fn vocab(&self) -> &Arc<ncm_server::vocab::Vocab> {
+        self.0.vocab()
+    }
+
+    fn check_prompt(&self, tokens: usize) -> Result<(), ncm_server::engine::EngineError> {
+        self.0.check_prompt(tokens)
+    }
+
+    fn generate(
+        &self,
+        mut request: ncm_server::engine::GenRequest,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<ncm_server::engine::GenStats, ncm_server::engine::EngineError> {
+        let ids = self.vocab().encode("AB{}").unwrap();
+        let mut row = vec![-100.0; self.info().vocab_size];
+        row[ids[0] as usize] = 3.0_f32.ln();
+        row[ids[1] as usize] = 0.0;
+        // A distant fallback if a JSON constraint masks both letters.
+        row[ids[2] as usize] = -50.0;
+        row[ids[3] as usize] = -50.0;
+        let mut sampler = ncm_server::sampling::Sampler::new(request.sampling);
+        let mut constraint = request.constraint.take();
+        self.0.generate(request, &mut |_| {
+            let token = sampler.pick(&row, constraint.as_deref()).unwrap();
+            if let Some(mask) = &mut constraint {
+                mask.observe(token, &row);
+                mask.advance(token);
+            }
+            on_token(token)
+        })
+    }
+}
+
+fn assert_logprob(value: &Value, probability: f64) {
+    assert!((value.as_f64().unwrap() - probability.ln()).abs() < 1e-6, "{value}");
+}
+
+async fn weighted_server() -> TestServer {
+    let backend = Arc::new(Weighted(Scripted::new("AA", 4096)));
+    let state = Arc::new(AppState::ready(backend, "m", SamplingParams::GREEDY));
+    TestServer::start(state).await
+}
+
+#[tokio::test]
+async fn generated_and_forced_tokens_report_original_probabilities() {
+    let server = weighted_server().await;
+    let ids = common::vocab().encode("AB").unwrap();
+    for (options, text, probability) in [
+        (json!({"n_probs": 2, "max_tokens": 2}), "AA", 0.75),
+        (json!({"forced_continuation": "BA", "top_logprobs": 2, "logprobs": true}), "BA", 0.25),
+    ] {
+        let response = post(&server, "/v1/chat/completions", &chat_body(options)).await;
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        let choice = &body["choices"][0];
+        assert_eq!(choice["message"]["content"], text);
+        let scores = &choice["logprobs"];
+        let rows = scores["content"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_logprob(&scores["sequence_logprob"], probability * 0.75);
+        assert_logprob(&rows[0]["logprob"], probability);
+        assert_logprob(&rows[1]["logprob"], 0.75);
+        for (row, id) in rows.iter().zip(common::vocab().encode(text).unwrap()) {
+            assert_eq!(row["token_id"], id);
+            let top = row["top_logprobs"].as_array().unwrap();
+            assert_eq!(top.len(), 2);
+            assert_eq!(top[0]["token_id"], ids[0]);
+            assert_eq!(top[1]["token_id"], ids[1]);
+            assert_logprob(&top[0]["logprob"], 0.75);
+            assert_logprob(&top[1]["logprob"], 0.25);
+        }
+    }
+}
+
+fn strict_json(schema: Value) -> Value {
+    json!({"response_format": {
+        "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}
+    }})
+}
+
+#[tokio::test]
+async fn json_schema_masks_higher_scoring_invalid_tokens_during_generation() {
+    let server = weighted_server().await;
+    let body = chat_body(strict_json(json!({"const": {}})));
+    let response = post(&server, "/v1/chat/completions", &body).await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "{}");
+}
+
+#[tokio::test]
+async fn invalid_generation_options_fail_before_inference() {
+    let (server, backend) = TestServer::scripted("unused", 4096).await;
+    let mut custom = tools();
+    custom[0]["type"] = json!("custom");
+    for options in [
+        json!({"logprobs": true, "max_completion_tokens": 0}),
+        json!({"logprobs": true, "max_tokens": 0}),
+        json!({"logprobs": true, "n_predict": 0}),
+        json!({"n_probs": 2, "max_completion_tokens": 4, "n_predict": 0}),
+        json!({"n_probs": 21}),
+        json!({"n_probs": 0}),
+        json!({"forced_continuation": ""}),
+        json!({"forced_continuation": "A", "logprobs": false}),
+        json!({"top_logprobs": -1, "logprobs": true}),
+        json!({"n_probs": 2, "stream": true}),
+        json!({"tool_choice": "required"}),
+        json!({"tool_choice": "required", "tools": custom}),
+        strict_json(json!({"type": "string", "pattern": "^x$"})),
+    ] {
+        let body = chat_body(options);
+        let response = post(&server, "/v1/chat/completions", &body).await;
+        assert_eq!(response.status(), 400, "{body}");
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], 400);
+    }
+    assert!(backend.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn missing_scores_and_incomplete_forced_continuations_return_no_choices() {
+    // Scripted emits text without scores. Weighted scores only two of three forced tokens.
+    let (scripted, _) = TestServer::scripted("AB", 4096).await;
+    let weighted = weighted_server().await;
+    for (server, options) in
+        [(&scripted, json!({"logprobs": true})), (&weighted, json!({"forced_continuation": "ABA"}))]
+    {
+        let response = post(server, "/v1/chat/completions", &chat_body(options)).await;
+        assert_eq!(response.status(), 422);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], 422);
+        assert_eq!(body["error"]["type"], "invalid_output_error");
+        assert!(body.get("choices").is_none());
+    }
+}
+
+// Scripted intentionally ignores token masks. The HTTP layer must still validate the reply.
+async fn strict_reply(reply: &str, options: &Value, status: u16) -> Value {
+    let (server, _) = TestServer::scripted(reply, 4096).await;
+    let response = post(&server, "/v1/chat/completions", &chat_body(options.clone())).await;
+    assert_eq!(response.status(), status, "{reply}");
+    let body: Value = response.json().await.unwrap();
+    if status == 422 {
+        assert_eq!(body["error"]["code"], 422);
+        assert!(body.get("choices").is_none());
+    }
+    body
+}
+
+#[tokio::test]
+async fn required_tools_reject_text_invalid_arguments_and_truncated_calls() {
+    let mut options = json!({"tools": tools(), "tool_choice": "required"});
+    options["tools"][0]["function"]["parameters"]["required"] = json!(["tz"]);
+    let valid = r#"<tool_call>{"name":"get_time","arguments":{"tz":"UTC"}}</tool_call>"#;
+    let body = strict_reply(valid, &options, 200).await;
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let function = &choice["message"]["tool_calls"][0]["function"];
+    assert_eq!(function["name"], "get_time");
+    assert_eq!(function["arguments"], r#"{"tz":"UTC"}"#);
+    strict_reply("Just text.", &options, 422).await;
+    strict_reply(&valid.replace("get_time", "unknown"), &options, 422).await;
+    strict_reply(&valid.replace(r#""tz":"UTC""#, ""), &options, 422).await;
+    options["max_tokens"] = json!(4);
+    strict_reply(valid, &options, 422).await;
+}
+
+#[tokio::test]
+async fn json_schema_enforces_required_arrays_and_any_of_constants() {
+    let mut options = strict_json(json!({
+        "type": "object",
+        "properties": {"items": {
+            "type": "array", "items": {"anyOf": [{"const": "yes"}, {"const": "no"}]}
+        }},
+        "required": ["items"],
+        "additionalProperties": false
+    }));
+    let valid = r#"{"items":["no","yes"]}"#;
+    let body = strict_reply(valid, &options, 200).await;
+    assert_eq!(body["choices"][0]["message"]["content"], valid);
+    for invalid in ["{}", r#"{"items":"no"}"#, r#"{"items":["maybe"]}"#] {
+        strict_reply(invalid, &options, 422).await;
+    }
+    options["max_tokens"] = json!(3);
+    strict_reply(valid, &options, 422).await;
+    // Each byte is one token. A length cutoff can leave a complete JSON value.
+    options["max_tokens"] = json!(valid.len());
+    strict_reply(valid, &options, 422).await;
 }
 
 #[tokio::test]

@@ -63,6 +63,97 @@ pub struct ChatRequest {
     /// `None` is unlimited (until a stop token or the end of the context).
     pub max_tokens: Option<usize>,
     pub sampling: SamplingParams,
+    /// Generation contract checked before a non-streaming reply can leave the server.
+    pub(crate) output: Output,
+}
+
+/// Mutually exclusive generation extensions for chat completions.
+#[derive(Debug, Clone)]
+pub(crate) enum Output {
+    Ordinary,
+    Json(Value),
+    Required,
+    Scores { count: usize, forced: Option<String> },
+}
+
+fn probability_count(body: &Value, key: &str, min: u64) -> Result<Option<usize>, ApiError> {
+    const MAX: u64 = 20;
+    body.get(key)
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|n| (min..=MAX).contains(n))
+                .map(|n| n as usize)
+                .ok_or_else(|| ApiError::invalid(format!("{key} must be in {min}..={MAX}")))
+        })
+        .transpose()
+}
+
+fn scores(body: &Value) -> Result<Option<Output>, ApiError> {
+    let enabled = match body.get("logprobs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        _ => return Err(ApiError::invalid("logprobs must be boolean")),
+    };
+    let top = probability_count(body, "top_logprobs", 0)?;
+    let alias = probability_count(body, "n_probs", 1)?;
+    let forced = match body.get("forced_continuation") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        _ => return Err(ApiError::invalid("forced_continuation must be nonempty text")),
+    };
+    if top.is_some() && (enabled != Some(true) || alias.is_some()) {
+        return Err(ApiError::invalid("top_logprobs requires logprobs=true and excludes n_probs"));
+    }
+    if enabled == Some(false) && (alias.is_some() || forced.is_some()) {
+        return Err(ApiError::invalid("logprobs=false conflicts with scoring"));
+    }
+    Ok((enabled == Some(true) || alias.is_some() || forced.is_some())
+        .then_some(Output::Scores { count: top.or(alias).unwrap_or_default(), forced }))
+}
+
+fn response_schema(body: &Value) -> Result<Option<&Value>, ApiError> {
+    let Some(format) = body.get("response_format").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    match format["type"].as_str() {
+        Some("text") if format.get("json_schema").is_none() => Ok(None),
+        Some("json_schema") => {
+            let spec = &format["json_schema"];
+            if spec["name"].as_str().is_none_or(str::is_empty)
+                || spec.get("strict").is_some_and(|v| !v.is_boolean())
+            {
+                return Err(ApiError::invalid("invalid json_schema name or strict flag"));
+            }
+            spec.get("schema")
+                .map(Some)
+                .ok_or_else(|| ApiError::invalid("missing json_schema.schema"))
+        }
+        _ => Err(ApiError::invalid("response_format must specify text or json_schema")),
+    }
+}
+
+fn output_mode(body: &Value, tools: &[ToolDef], stream: bool) -> Result<Output, ApiError> {
+    let required = body["tool_choice"] == "required";
+    let schema = response_schema(body)?;
+    let scoring = scores(body)?;
+    if !required && schema.is_none() && scoring.is_none() {
+        return Ok(Output::Ordinary);
+    }
+    if stream || !body["stop"].is_null() {
+        return Err(ApiError::invalid("scoring and strict output exclude streaming and stop"));
+    }
+    if required {
+        if tools.is_empty() || schema.is_some() || scoring.is_some() {
+            return Err(ApiError::invalid("required needs tools alone"));
+        }
+        return Ok(Output::Required);
+    }
+    if !tools.is_empty() || (schema.is_some() && scoring.is_some()) {
+        return Err(ApiError::invalid("choose only one of tools, json_schema and scoring"));
+    }
+    Ok(schema.cloned().map(Output::Json).or(scoring).unwrap_or(Output::Ordinary))
 }
 
 fn text_of(value: &Value) -> Result<String, ApiError> {
@@ -155,6 +246,22 @@ fn limit(body: &Value, key: &str) -> Result<Option<Option<usize>>, ApiError> {
     }
 }
 
+fn completion_limit(body: &Value, output: &Output) -> Result<Option<usize>, ApiError> {
+    let mut selected = None;
+    for key in ["max_completion_tokens", "max_tokens", "n_predict"] {
+        let value = limit(body, key)?;
+        if matches!(output, Output::Ordinary) && value.is_some() {
+            return Ok(value.flatten());
+        }
+        // Validate every alias in extended modes, including lower-priority ones.
+        if value == Some(Some(0)) {
+            return Err(ApiError::invalid(format!("{key} cannot be zero in this mode")));
+        }
+        selected = selected.or(value);
+    }
+    Ok(selected.flatten())
+}
+
 fn float(body: &Value, key: &str) -> Result<Option<f32>, ApiError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -180,25 +287,27 @@ pub fn parse_chat_request(
     }
     let messages = messages.iter().map(parse_message).collect::<Result<Vec<_>, _>>()?;
     let none = match body.get("tool_choice") {
-        Some(Value::String(choice)) => choice == "none",
-        _ => false,
+        None | Some(Value::Null) => false,
+        Some(Value::String(choice)) if matches!(choice.as_str(), "none" | "auto" | "required") => {
+            choice == "none"
+        }
+        _ => return Err(ApiError::invalid("tool_choice must be none, auto or required")),
     };
     let tools = match body.get("tools") {
         Some(Value::Array(tools)) if !none => {
+            if body["tool_choice"] == "required"
+                && tools.iter().any(|tool| tool.get("type").is_some_and(|kind| kind != "function"))
+            {
+                return Err(ApiError::invalid("required tools must have type function"));
+            }
             tools.iter().map(parse_tool).collect::<Result<Vec<_>, _>>()?
         }
-        _ => Vec::new(),
+        None | Some(Value::Null | Value::Array(_)) => Vec::new(),
+        _ => return Err(ApiError::invalid("tools must be a list")),
     };
-    if let Some(n) = body.get("n").and_then(Value::as_u64)
-        && n != 1
-    {
+    if !body["n"].is_null() && body["n"].as_u64() != Some(1) {
         return Err(ApiError::invalid("only n = 1 is supported"));
     }
-    let max_tokens = ["max_completion_tokens", "max_tokens", "n_predict"]
-        .iter()
-        .find_map(|key| limit(body, key).transpose())
-        .transpose()?
-        .flatten();
     let mut sampling = *defaults;
     if let Some(t) = float(body, "temperature")? {
         sampling.temperature = t.max(0.0);
@@ -212,10 +321,16 @@ pub fn parse_chat_request(
     if let Some(seed) = body.get("seed").and_then(Value::as_u64) {
         sampling.seed = Some(seed);
     }
-    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let stream = match body.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(ApiError::invalid("stream must be boolean")),
+    };
+    let output = output_mode(body, &tools, stream)?;
+    let max_tokens = completion_limit(body, &output)?;
     let include_usage =
         body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
-    Ok(ChatRequest { messages, tools, stream, include_usage, max_tokens, sampling })
+    Ok(ChatRequest { messages, tools, stream, include_usage, max_tokens, sampling, output })
 }
 
 /// The `finish_reason` of a reply.

@@ -32,10 +32,18 @@ impl Batcher {
     /// re-decode or a recheck), and one batched fill pass over the slots on their
     /// autoregressive fill; slots whose block is done emit its tokens.
     fn hybrid_step(&mut self, rows: &[usize]) {
+        let mut done = self.open_blocks(rows);
+        self.check_blocks(rows);
+        self.fill_blocks(rows);
+        self.close_blocks(rows, &mut done);
+        for (i, f) in done {
+            self.finish(i, f);
+        }
+    }
+
+    fn open_blocks(&mut self, rows: &[usize]) -> Vec<(usize, Finish)> {
         let capacity = self.core.capacity;
-        let ids = self.ids();
         let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
-        // Open the blocks.
         let mut done = Vec::new();
         for &i in rows {
             let Slot { caches: Caches::Hybrid(session), active: Some(a), .. } = &mut self.slots[i]
@@ -53,7 +61,13 @@ impl Batcher {
                 h.run = Some(session.begin_block(model, limit, &h.opts));
             }
         }
-        // Block passes, one batch per mode.
+        done
+    }
+
+    // Block passes, one batch per mode.
+    fn check_blocks(&mut self, rows: &[usize]) {
+        let ids = self.ids();
+        let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
         let mut due: Vec<(usize, PassMode, DrawSettings)> = Vec::new();
         for &i in rows {
             let Slot { caches: Caches::Hybrid(session), active: Some(a), .. } = &mut self.slots[i]
@@ -89,12 +103,17 @@ impl Batcher {
                 let Active { constraint, sampler, hybrid, .. } = a;
                 let h = hybrid.as_mut().expect("a hybrid request");
                 let run = h.run.as_mut().expect("an open block");
-                with_hooks(constraint, sampler, ids, |hooks| {
+                crate::engine::with_hooks(constraint, sampler, ids, |hooks| {
                     session.apply_pass(model, run, result, &h.opts, hooks)
                 });
             }
         }
-        // Fill passes, one batch per draw kind.
+    }
+
+    // Fill passes, one batch per draw kind.
+    fn fill_blocks(&mut self, rows: &[usize]) {
+        let ids = self.ids();
+        let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
         for sampled in [false, true] {
             let mut key = Vec::new();
             let mut settings = Vec::new();
@@ -136,12 +155,17 @@ impl Batcher {
                         .try_to_vec::<f32>()
                         .expect("f32")
                 };
-                with_hooks(constraint, sampler, ids, |hooks| {
+                crate::engine::with_hooks(constraint, sampler, ids, |hooks| {
                     session.apply_fill(run, row_tokens[p], &mut row, &h.opts, hooks)
                 });
             }
         }
-        // Blocks done: close them together (one batched backbone step) and emit their tokens.
+    }
+
+    // One batched backbone step closes all completed blocks before emission.
+    fn close_blocks(&mut self, rows: &[usize], done: &mut Vec<(usize, Finish)>) {
+        let ids = self.ids();
+        let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
         let closing: Vec<usize> =
             rows.iter()
                 .copied()
@@ -189,9 +213,6 @@ impl Batcher {
                 }
             }
         }
-        for (i, f) in done {
-            self.finish(i, f);
-        }
     }
 
     /// Token baseline: each slot takes its next token from its logits (host sampler), emits it,
@@ -206,7 +227,7 @@ impl Batcher {
                 Some(token) => token,
                 None => {
                     let logits = read_logits(a.out.as_ref().expect("logits after the prompt"));
-                    a.sampler.pick(&logits, a.constraint.as_deref()).unwrap_or(ids.im_end)
+                    a.sampler.pick_next(&logits, a.constraint.as_deref(), ids, None)
                 }
             };
             if let Some(c) = &mut a.constraint {
@@ -336,8 +357,11 @@ impl Batcher {
                             return ids.pad as i32;
                         }
                         let a = &mut *actives[r];
-                        let token =
-                            a.sampler.pick(row, a.constraint.as_deref()).unwrap_or(ids.im_end);
+                        if j - forced[r].len() >= a.max_tokens.saturating_sub(a.emitted) {
+                            return ids.pad as i32;
+                        }
+                        let mask = a.constraint.as_deref();
+                        let token = a.sampler.pick_next(row, mask, ids, Some(ids.eoc));
                         if token == ids.eoc || ids.is_stop(token) {
                             ended[r] = true;
                         } else if let Some(c) = &mut a.constraint {
@@ -578,52 +602,4 @@ fn hybrid_sessions<'a>(slots: &'a [Slot], key: &[usize]) -> Vec<&'a FastSession>
             _ => unreachable!("slots hold caches of the hybrid"),
         })
         .collect()
-}
-
-/// Runs `f` with hooks over a request's grammar constraint (the scan over each check pass's
-/// tokens, the pick of every autoregressive token, both advancing the constraint) when it has
-/// one; plain hooks otherwise.
-fn with_hooks<T>(
-    constraint: &mut Option<Box<dyn Constraint>>,
-    sampler: &mut Sampler,
-    ids: Specials,
-    f: impl FnOnce(&mut ncm_model::hybrid::Hooks) -> T,
-) -> T {
-    use std::cell::RefCell;
-    if constraint.is_none() {
-        return f(&mut ncm_model::hybrid::Hooks::default());
-    }
-    let shared = RefCell::new((constraint.take(), sampler));
-    let mut scan = |proposed: &[i32]| {
-        let mut s = shared.borrow_mut();
-        let Some(c) = s.0.as_mut() else { return proposed.len() };
-        let mut n = 0;
-        for &t in proposed {
-            if !c.allows(t as u32) {
-                break;
-            }
-            c.advance(t as u32);
-            n += 1;
-        }
-        n
-    };
-    let mut pick = |row: &[f32]| {
-        let mut s = shared.borrow_mut();
-        let (c, sampler) = &mut *s;
-        let token = sampler.pick(row, c.as_deref()).unwrap_or(ids.im_end);
-        if let Some(c) = c.as_mut() {
-            c.advance(token);
-        }
-        token as i32
-    };
-    let out = {
-        let mut hooks = ncm_model::hybrid::Hooks {
-            scan: Some(&mut scan),
-            pick: Some(&mut pick),
-            ..Default::default()
-        };
-        f(&mut hooks)
-    };
-    *constraint = shared.into_inner().0;
-    out
 }

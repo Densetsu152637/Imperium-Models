@@ -31,10 +31,12 @@ use crate::api::{
     tool_call_json, usage_chunk_json,
 };
 use crate::chat::{self, Event, OutputParser, Reply};
-use crate::constrain::{Constraint, ToolCallGuard};
-use crate::engine::{Backend, EngineError, GenRequest, GenStats};
+use crate::constrain::{Constraint, SchemaGuard, ToolCallGuard};
+use crate::engine::{Backend, EngineError, Finish, GenRequest, GenStats};
 use crate::registry::{ActiveGuard, ModelEntry};
 use crate::sampling::SamplingParams;
+use crate::scoring::{self, Trace};
+use crate::vocab::Vocab;
 
 /// Largest request body: long contexts are sent whole.
 const MAX_BODY_BYTES: usize = 1 << 30;
@@ -293,6 +295,13 @@ async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiErr
     });
     let processing = slots.as_ref().map(|r| r.slots.iter().filter(|s| s.state != "idle").count());
     Ok(Json(json!({
+        "capabilities": {
+            "logprobs": true,
+            "n_probs": true,
+            "forced_continuation": true,
+            "json_schema": true,
+            "tool_choice_required": true,
+        },
         "default_generation_settings": {
             "n_ctx": info.ctx,
             "params": {
@@ -431,7 +440,109 @@ struct Prepared {
     entry: Arc<ModelEntry>,
     request: ChatRequest,
     generation: GenRequest,
-    parse_tools: bool,
+    check: ReplyCheck,
+}
+
+enum ReplyCheck {
+    Ordinary,
+    Strict(SchemaGuard),
+    Scores { trace: Trace, emitted: Vec<u32>, forced: Vec<u32> },
+}
+
+fn output_check(
+    request: &ChatRequest,
+    vocab: &Arc<Vocab>,
+    generation: &mut GenRequest,
+    remaining: usize,
+) -> Result<ReplyCheck, ApiError> {
+    let guard = match &request.output {
+        api::Output::Ordinary => {
+            if !request.tools.is_empty() {
+                generation.constraint = Some(Box::new(ToolCallGuard::new(vocab.clone())));
+            }
+            return Ok(ReplyCheck::Ordinary);
+        }
+        api::Output::Json(schema) => SchemaGuard::json(vocab.clone(), schema),
+        api::Output::Required => SchemaGuard::required(vocab.clone(), &request.tools),
+        api::Output::Scores { count, forced } => {
+            let forced = match forced {
+                None => Vec::new(),
+                Some(text) => {
+                    let tokens = chat::continuation(vocab, text).map_err(ApiError::invalid)?;
+                    if tokens.len() > remaining.min(generation.max_tokens) {
+                        return Err(ApiError::invalid("forced_continuation exceeds token budget"));
+                    }
+                    generation.max_tokens = tokens.len();
+                    tokens
+                }
+            };
+            let (constraint, trace) = scoring::track(None, *count, forced.clone());
+            generation.constraint = Some(constraint);
+            return Ok(ReplyCheck::Scores { trace, emitted: Vec::new(), forced });
+        }
+    }
+    .map_err(ApiError::invalid)?;
+    generation.constraint = Some(Box::new(guard.clone()));
+    Ok(ReplyCheck::Strict(guard))
+}
+
+fn invalid_reply(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_output_error", message)
+}
+
+impl ReplyCheck {
+    fn observe(&mut self, token: u32, vocab: &Vocab) -> Result<(), ApiError> {
+        match self {
+            Self::Strict(guard) => {
+                // Replay before the parser can normalise a missing arguments field into {}.
+                if !guard.allows(token) {
+                    return Err(invalid_reply("token violates the requested schema"));
+                }
+                guard.advance(token);
+            }
+            Self::Scores { emitted, .. } if !vocab.ids.is_stop(token) => emitted.push(token),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        reply: &mut Reply,
+        finish: Finish,
+        vocab: &Vocab,
+    ) -> Result<Option<Value>, ApiError> {
+        match self {
+            Self::Ordinary => Ok(None),
+            Self::Strict(guard) => {
+                if finish == Finish::Length || !guard.allows(vocab.ids.im_end) {
+                    return Err(invalid_reply("incomplete constrained response"));
+                }
+                guard.validate(reply).map_err(invalid_reply)?;
+                Ok(None)
+            }
+            Self::Scores { trace, emitted, forced } => {
+                if !forced.is_empty() {
+                    if emitted != forced {
+                        return Err(invalid_reply("incomplete forced continuation"));
+                    }
+                    // The ordinary chat parser trims leading and trailing whitespace.
+                    reply.content = vocab.decode(&forced);
+                }
+                let scores = trace.finish().map_err(invalid_reply)?;
+                let rows =
+                    scores["content"].as_array().ok_or_else(|| invalid_reply("no scores"))?;
+                if !rows
+                    .iter()
+                    .map(|row| row["token_id"].as_u64())
+                    .eq(emitted.iter().map(|&id| Some(u64::from(id))))
+                {
+                    return Err(invalid_reply("scores do not match emitted tokens"));
+                }
+                Ok(Some(scores))
+            }
+        }
+    }
 }
 
 fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared), ApiError> {
@@ -454,10 +565,8 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
     }
     .map_err(|e| ApiError::invalid(e.to_string()))?;
     backend.check_prompt(prompt.len()).map_err(engine_error)?;
-    let parse_tools = !request.tools.is_empty();
-    let constraint: Option<Box<dyn Constraint>> = parse_tools
-        .then(|| Box::new(ToolCallGuard::new(backend.vocab().clone())) as Box<dyn Constraint>);
-    let generation = GenRequest {
+    let remaining = info.ctx.saturating_sub(prompt.len());
+    let mut generation = GenRequest {
         prompt,
         stable_prefix,
         background: match body.get("priority") {
@@ -468,10 +577,11 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
         },
         max_tokens: request.max_tokens.unwrap_or(usize::MAX),
         sampling: request.sampling,
-        constraint,
+        constraint: None,
         cancel: Default::default(),
     };
-    Ok((backend, Prepared { entry, request, generation, parse_tools }))
+    let check = output_check(&request, backend.vocab(), &mut generation, remaining)?;
+    Ok((backend, Prepared { entry, request, generation, check }))
 }
 
 /// Rejects an `id_slot` outside the model's slots (`-1` and `null` mean any slot, as in
@@ -503,25 +613,32 @@ async fn chat_completions(
         )??;
     let id = format!("chatcmpl-{}", state.next_id());
     let created = unix_time();
-    let Prepared { entry, request, generation, parse_tools } = prepared;
+    let Prepared { entry, request, generation, check } = prepared;
+    let parse_tools = !request.tools.is_empty();
     let model = entry.alias.clone();
     let cache_bytes = backend.info().cache_bytes;
     let rx = start_generation(backend.clone(), state.broken.clone(), generation, entry.begin());
     if request.stream {
         Ok(stream_response(backend, rx, request, parse_tools, id, model, created, cache_bytes))
     } else {
-        collect_response(backend, rx, parse_tools, id, model, created, cache_bytes).await
+        let meta = Completion { id, model, created, cache_bytes };
+        collect_response(backend, rx, parse_tools, check, meta).await
     }
+}
+
+struct Completion {
+    id: String,
+    model: String,
+    created: u64,
+    cache_bytes: usize,
 }
 
 async fn collect_response(
     backend: Arc<dyn Backend>,
     mut rx: mpsc::Receiver<Message>,
     parse_tools: bool,
-    id: String,
-    model: String,
-    created: u64,
-    cache_bytes: usize,
+    mut check: ReplyCheck,
+    meta: Completion,
 ) -> Result<Response, ApiError> {
     let vocab = backend.vocab().clone();
     let mut parser = OutputParser::new(&vocab, parse_tools);
@@ -529,7 +646,10 @@ async fn collect_response(
     let mut stats = None;
     while let Some(message) = rx.recv().await {
         match message {
-            Message::Token(token) => parser.push(token).into_iter().for_each(|e| reply.apply(e)),
+            Message::Token(token) => {
+                check.observe(token, &vocab)?;
+                parser.push(token).into_iter().for_each(|e| reply.apply(e));
+            }
             // Stop here: the cancel watcher holds a sender until `rx` drops, so the channel
             // never closes while we read it (`Done` is the last message).
             Message::Done(result) => {
@@ -542,7 +662,12 @@ async fn collect_response(
     let stats = stats.ok_or_else(|| {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "generation stopped early")
     })?;
-    let body = completion_json(&id, created, &model, &reply, &stats, cache_bytes);
+    let scores = check.finish(&mut reply, stats.finish, &vocab)?;
+    let Completion { id, model, created, cache_bytes } = meta;
+    let mut body = completion_json(&id, created, &model, &reply, &stats, cache_bytes);
+    if let Some(scores) = scores {
+        body["choices"][0]["logprobs"] = scores;
+    }
     Ok(Json(body).into_response())
 }
 

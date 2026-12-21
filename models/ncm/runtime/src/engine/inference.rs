@@ -13,7 +13,6 @@ impl Core {
         prompt: &[u32],
         run: &mut Run<'_>,
     ) -> Result<GenStats, EngineError> {
-        use std::cell::RefCell;
         let HybridState { model, session, kept } = hybrid;
         let ids = run.ids;
         self.sync();
@@ -52,10 +51,8 @@ impl Core {
         self.sync();
         let prompt_s = started.elapsed().as_secs_f64();
         let params = run.params;
-        let opts = hybrid_options(params, run.constraint.is_some(), ids);
-        let constraint = RefCell::new(run.constraint.take());
-        let sampler = RefCell::new(Sampler::new(params));
-        let constrained = constraint.borrow().is_some();
+        let opts = hybrid_options(params, run.constraint.as_deref(), ids);
+        let mut sampler = Sampler::new(params);
         let mut acceptance = HybridAcceptance::default();
         let decode_started = Instant::now();
         let finish = 'reply: loop {
@@ -67,33 +64,9 @@ impl Core {
             if remaining == 0 {
                 break Finish::Length;
             }
-            let mut scan = |proposed: &[i32]| {
-                let mut c = constraint.borrow_mut();
-                let Some(c) = c.as_mut() else { return proposed.len() };
-                let mut n = 0;
-                for &t in proposed {
-                    if !c.allows(t as u32) {
-                        break;
-                    }
-                    c.advance(t as u32);
-                    n += 1;
-                }
-                n
-            };
-            let mut pick = |row: &[f32]| {
-                let mut c = constraint.borrow_mut();
-                let token = sampler.borrow_mut().pick(row, c.as_deref()).unwrap_or(ids.im_end);
-                if let Some(c) = c.as_mut() {
-                    c.advance(token);
-                }
-                token as i32
-            };
-            let mut hooks = ncm_model::hybrid::Hooks::default();
-            if constrained {
-                hooks.scan = Some(&mut scan);
-                hooks.pick = Some(&mut pick);
-            }
-            let block = session.decode_block(model, remaining, &opts, &mut hooks);
+            let block = with_hooks(&mut run.constraint, &mut sampler, ids, |hooks| {
+                session.decode_block(model, remaining, &opts, hooks)
+            });
             acceptance.add(&block.stats);
             for &t in &block.tokens {
                 match run.emit(t as u32) {
@@ -211,7 +184,7 @@ impl Core {
             if run.cancel.load(Ordering::Relaxed) {
                 break Finish::Stop;
             }
-            let token = run.choose(&row);
+            let token = run.choose(&row, None);
             run.advance(token);
             match run.emit(token) {
                 Emit::Stop => break Finish::Stop,
@@ -304,29 +277,16 @@ impl Core {
         *kept = next;
     }
 
-    /// The NCM. Concepts are fixed k-token chunks from the start of the token stream, as in
-    /// pretraining: the prompt's whole concepts are prefilled, and its trailing partial concept
-    /// (fewer than k tokens) stays pending: it is forced as the first tokens of the first
-    /// decoded concept, which the decoder then completes. A prompt shorter than one concept is
-    /// left-padded to one.
-    pub(super) fn generate_ncm(
+    fn condition_prompt(
         &self,
         model: &NcmLm,
         cache: &mut NcmCache,
         kept: &mut Vec<NcmKept>,
-        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] graphs: &mut NcmGraphs,
-        prompt: &[u32],
-        run: &mut Run<'_>,
-    ) -> Result<GenStats, EngineError> {
+        head: &[i32],
+        run: &Run<'_>,
+    ) -> (Option<Tensor<3>>, usize, Option<usize>) {
+        let whole = head.len();
         let k = model.concept_size();
-        let ids = run.ids;
-        let pad = k.saturating_sub(prompt.len());
-        let mut stream: Vec<i32> = vec![ids.pad as i32; pad];
-        stream.extend(prompt.iter().map(|&t| t as i32));
-        let whole = stream.len() - stream.len() % k;
-        let (head, pending) = stream.split_at(whole);
-        self.sync();
-        let started = Instant::now();
         let boundary = crate::chat::stable_boundary(run.stable_prefix, whole, k);
         let mut stable = kept.iter().position(|entry| entry.tokens == head[..boundary]);
         let (mut cond, cached) = match self.pick_kept(head, kept) {
@@ -355,6 +315,34 @@ impl Core {
         if start < whole {
             cond = self.prefill_ncm(model, &head[start..], cache, run.cancel);
         }
+        let stable = stable.filter(|_| boundary > 0 && boundary < whole);
+        (cond, cached, stable)
+    }
+
+    /// The NCM. Concepts are fixed k-token chunks from the start of the token stream, as in
+    /// pretraining: the prompt's whole concepts are prefilled, and its trailing partial concept
+    /// (fewer than k tokens) stays pending: it is forced as the first tokens of the first
+    /// decoded concept, which the decoder then completes. A prompt shorter than one concept is
+    /// left-padded to one.
+    pub(super) fn generate_ncm(
+        &self,
+        model: &NcmLm,
+        cache: &mut NcmCache,
+        kept: &mut Vec<NcmKept>,
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] graphs: &mut NcmGraphs,
+        prompt: &[u32],
+        run: &mut Run<'_>,
+    ) -> Result<GenStats, EngineError> {
+        let k = model.concept_size();
+        let ids = run.ids;
+        let pad = k.saturating_sub(prompt.len());
+        let mut stream: Vec<i32> = vec![ids.pad as i32; pad];
+        stream.extend(prompt.iter().map(|&t| t as i32));
+        let whole = stream.len() - stream.len() % k;
+        let (head, pending) = stream.split_at(whole);
+        self.sync();
+        let started = Instant::now();
+        let (cond, cached, stable) = self.condition_prompt(model, cache, kept, head, run);
         let Some(mut cond) = cond else {
             kept.clear();
             return Ok(aborted(prompt.len()));
@@ -365,7 +353,7 @@ impl Core {
         if self.prefix_reuse {
             let snapshot = cache.snapshot();
             next.push(Kept { tokens: head.to_vec(), snapshot, out: Some(cond.clone()) });
-            if let Some(index) = stable.filter(|_| boundary > 0 && boundary < whole) {
+            if let Some(index) = stable {
                 next.push(kept.swap_remove(index));
             }
         }
@@ -384,11 +372,44 @@ impl Core {
             });
         }
         let decode_started = Instant::now();
+        let finish = self.decode_eager(model, cache, &mut cond, &mut history, pending, run);
+        let decode_s = decode_started.elapsed().as_secs_f64();
+        if self.prefix_reuse && history.len() > whole {
+            next.push(Kept { tokens: history, snapshot: cache.snapshot(), out: Some(cond) });
+        }
+        *kept = next;
+        Ok(GenStats {
+            prompt_tokens: prompt.len(),
+            completion_tokens: run.emitted,
+            finish,
+            prompt_s,
+            decode_s,
+            decode_tokens: run.emitted,
+            cached_tokens: cached,
+            capture_s: 0.0,
+            path: DecodePath::Eager,
+            queue_s: 0.0,
+            mean_batch: 1.0,
+            forked: false,
+        })
+    }
+
+    fn decode_eager(
+        &self,
+        model: &NcmLm,
+        cache: &mut NcmCache,
+        cond: &mut Tensor<3>,
+        history: &mut Vec<i32>,
+        pending: &[i32],
+        run: &mut Run<'_>,
+    ) -> Finish {
+        let ids = run.ids;
+        let k = model.concept_size();
         let device = self.device.clone();
         let host_sampling = !run.sampler.is_greedy() || run.constraint.is_some();
         let mut empty_concepts = 0;
         let mut forced: &[i32] = pending;
-        let finish = 'generate: loop {
+        'generate: loop {
             if run.cancel.load(Ordering::Relaxed) {
                 break Finish::Stop;
             }
@@ -405,10 +426,11 @@ impl Core {
                     if !host {
                         return logits.clone().argmax(2).reshape([1, 1]);
                     }
-                    let token = if ended {
+                    let limit = run.max_tokens.saturating_sub(run.emitted);
+                    let token = if ended || j - forced.len() >= limit {
                         ids.pad
                     } else {
-                        let token = run.choose(&read_logits(logits));
+                        let token = run.choose(&read_logits(logits), Some(ids.eoc));
                         if token == ids.eoc || ids.is_stop(token) {
                             ended = true;
                         } else {
@@ -433,28 +455,9 @@ impl Core {
             if history.len() + k > self.capacity {
                 break Finish::Length;
             }
-            cond = model.append_tokens(self.int_tensor(&concept), cache);
+            *cond = model.append_tokens(self.int_tensor(&concept), cache);
             history.extend_from_slice(&concept);
-        };
-        let decode_s = decode_started.elapsed().as_secs_f64();
-        if self.prefix_reuse && history.len() > whole {
-            next.push(Kept { tokens: history, snapshot: cache.snapshot(), out: Some(cond) });
         }
-        *kept = next;
-        Ok(GenStats {
-            prompt_tokens: prompt.len(),
-            completion_tokens: run.emitted,
-            finish,
-            prompt_s,
-            decode_s,
-            decode_tokens: run.emitted,
-            cached_tokens: cached,
-            capture_s: 0.0,
-            path: DecodePath::Eager,
-            queue_s: 0.0,
-            mean_batch: 1.0,
-            forked: false,
-        })
     }
 
     /// Emits a decoded concept's tokens after its first `skip` (forced prompt tokens), up to an
