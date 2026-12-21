@@ -10,10 +10,10 @@ Fixes #
 
 ## Kind
 
-<!-- Tick one box and delete the other. -->
+<!-- Tick one box and delete the other. Release-train policy: node PRs merge into the current train, train PRs merge into the integration branch. -->
 
-- [ ] Node PR. Base is the current `release/<version>` train branch. Cheap CI only.
-- [ ] Train PR. Base is `main`, the integration branch. Runs the expensive suites.
+- [ ] Node PR into the current `release/<version>` train: before merge into the train, the fast checks must be green (`Test the decision script`, `Test the affected-models script` and `Affected models` in the Checks workflow). CI may run more.
+- [ ] Train PR into `main`, the integration branch: the full suite must be green on the train head (each `checks (<model>)` job for emperor, consul and ncm, and the `CI gate` job).
 
 ## Changes
 
@@ -21,9 +21,11 @@ Fixes #
 
 ## Validation
 
-<!-- Node PR: list the Checks workflow jobs that ran (for example "Test the decision script", "Test the affected-models script", "Affected models" and each "checks (<model>)" job) and their result. -->
+<!-- Node PR: the fast checks must be green before merge into the train: the Checks workflow jobs "Test the decision script", "Test the affected-models script" and "Affected models". CI may run more. -->
 
-<!-- Train PR: list the expensive suites that ran (the per-model checks matrix and the "CI gate" job) and their result. -->
+<!-- Train PR: the full suite must be green on the train head: each "checks (<model>)" job and the "CI gate" job. Today this full run happens on pushes to train/**, which checks.yml treats as the merge evidence. -->
+
+<!-- List the checks that ran and their result. -->
 
 <!-- Checks not run, and why: name each one and the reason. -->
 
