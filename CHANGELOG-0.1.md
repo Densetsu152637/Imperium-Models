@@ -1,5 +1,11 @@
 # Imperium Models Changelog
 
+### 0.1.1 (unreleased)
+
+#### Added
+
+- MODELS-EOT/2-harness: add a CUDA half-precision option to the end-of-thought experiment's adapter, a three-arm comparison runner with a fixed protocol, repository-authored prompt sets and a port of Imperium's loop rule. No model run has been made.
+
 ### 0.1.0 (unreleased)
 
 #### Added
