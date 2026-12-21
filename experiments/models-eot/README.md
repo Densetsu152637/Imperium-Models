@@ -1,4 +1,4 @@
-# Protected FisherGate CPU experiment
+# Protected FisherGate experiment
 
 MODELS-EOT implements the single-row edit in §3.2, Eq. (3), of [Lin Yao, arXiv:2611.34612v1](https://arxiv.org/html/2611.34612v1#S3.SS2). Supply cached, pre-readout activations labeled early derivation, repetitive tail, post-closure, and optionally normal mid-derivation. Supply the gap between the strongest competing logit and the closing token logit for each tail state. The solver uses pooled within-class covariance and an SVD basis spanning the protected means. The gain matches 105% of the third-percentile gap at the mean tail state.
 
@@ -16,9 +16,15 @@ The synthetic checks exercise a retained edit, a candidate that improves the tar
 
 Partial implementation. Model reproduction is pending. The paper reports 84.2% HumanEval pass@1 on DeepSeek-R1-0528-8B at 1K tokens, with 75.4 ± 9.4% across three of five calibration subsets that passed Stage 4. These figures are author-reported. Our Qwen pass@1, loop rate, mean thinking tokens, and held-out accuracy are pending.
 
+## Three-arm comparison
+
+[PROTOCOL.md](PROTOCOL.md) fixes the arms, prompt sets, sample sizes, metrics,
+loop rule and verdict, and gives the command. `run.py` automates the steps below.
+No model run has been made.
+
 ## Optional Qwen3 model run
 
-Use an existing unquantized Qwen3 Transformers snapshot with safetensors and a local tokenizer, plus an installed PyTorch and Transformers environment that supports Qwen3 and min-p sampling. Record the exact dependency versions used. The adapter runs on CPU in float32, which can require substantial RAM. It does not load GGUF or Qwen variants with another Transformers architecture.
+Use an existing unquantized Qwen3 Transformers snapshot with safetensors and a local tokenizer, plus an installed PyTorch and Transformers environment that supports Qwen3 and min-p sampling. Record the exact dependency versions used. The adapter runs on CPU in float32 by default, which can require substantial RAM, or on CUDA with `device="cuda"` and an explicit `dtype` of `float16` or `bfloat16`. A requested device or type that is not available is an error; there is no fallback. It does not load GGUF or Qwen variants with another Transformers architecture.
 
 1. Pin the full snapshot revision and content digest from a trusted local copy. Pass both and the snapshot directory to Qwen3. The adapter checks the revision directory name and recomputes the digest before loading. The snapshot digest identifies local content and does not independently verify its upstream provenance.
 2. Pin a local JSON manifest by SHA-256 and load it with load_manifest. Its four keys are calibration, validation, retention, and loop. Each value is a list of objects with id, prompt, and optional answer. Validation needs at least two examples. Validation and retention require reference answers. Duplicate IDs and normalized prompt text across or within splits are rejected.
