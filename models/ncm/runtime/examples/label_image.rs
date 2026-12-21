@@ -68,6 +68,10 @@ fn labels_endpoint(origin: &str) -> Result<String, &'static str> {
 }
 
 fn read_input(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+    // Opening a named pipe can block before the handle's metadata is available.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err("Image input must be a regular file".into());
+    }
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
