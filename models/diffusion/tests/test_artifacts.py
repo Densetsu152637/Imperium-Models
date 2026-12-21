@@ -68,6 +68,94 @@ class ArtifactTests(unittest.TestCase):
     def test_stock_sd_directory(self) -> None:
         validate_artifact(ModelSpec("local", self.model, "sd"))
 
+    def _fp16_weights(self) -> None:
+        for component, stem in {
+            "unet": "diffusion_pytorch_model",
+            "vae": "diffusion_pytorch_model",
+            "text_encoder": "model",
+        }.items():
+            weights = self.model / component / f"{stem}.safetensors"
+            weights.rename(weights.with_name(f"{stem}.fp16.safetensors"))
+
+    def test_explicit_fp16_validates_a_variant_only_directory(self) -> None:
+        self._fp16_weights()
+        validate_artifact(ModelSpec("local", self.model, "sd", variant="fp16"))
+
+    def test_explicit_fp16_requires_variant_for_each_weighted_component(self) -> None:
+        self._fp16_weights()
+        encoder = self.model / "text_encoder" / "model.fp16.safetensors"
+        encoder.rename(encoder.with_name("model.safetensors"))
+        self._reject(
+            "artifact_variant_missing",
+            ModelSpec("local", self.model, "sd", variant="fp16"),
+        )
+
+    def test_explicit_fp16_checks_configured_safety_component(self) -> None:
+        self._fp16_weights()
+        self.index["safety_checker"] = [
+            "stable_diffusion",
+            "StableDiffusionSafetyChecker",
+        ]
+        self.index["feature_extractor"] = ["transformers", "CLIPImageProcessor"]
+        self._write_index()
+        _json(self.model / "feature_extractor" / "preprocessor_config.json", {})
+        self._component("safety_checker", "model.safetensors")
+        spec = ModelSpec("local", self.model, "sd", variant="fp16")
+        self._reject("artifact_variant_missing", spec)
+        _weights(self.model / "safety_checker" / "model.fp16.safetensors")
+        validate_artifact(spec)
+
+    def test_explicit_fp16_validates_diffusers_and_transformers_shards(self) -> None:
+        self._fp16_weights()
+        for component, stem in (
+            ("unet", "diffusion_pytorch_model"),
+            ("text_encoder", "model"),
+        ):
+            folder = self.model / component
+            (folder / f"{stem}.fp16.safetensors").unlink()
+            shard = f"{stem}.fp16-00001-of-00001.safetensors"
+            _weights(folder / shard)
+            _json(
+                folder / f"{stem}.safetensors.index.fp16.json",
+                {"weight_map": {"weight": shard}},
+            )
+        validate_artifact(ModelSpec("local", self.model, "sd", variant="fp16"))
+
+    def test_explicit_fp16_index_cannot_reference_canonical_shard(self) -> None:
+        self._fp16_weights()
+        folder = self.model / "text_encoder"
+        (folder / "model.fp16.safetensors").unlink()
+        shard = "model-00001-of-00001.safetensors"
+        _weights(folder / shard)
+        _json(
+            folder / "model.safetensors.index.fp16.json",
+            {"weight_map": {"weight": shard}},
+        )
+        self._reject(
+            "artifact_unsafe_weights",
+            ModelSpec("local", self.model, "sd", variant="fp16"),
+        )
+
+    def test_legacy_diffusers_fp16_shards_are_validated(self) -> None:
+        self._fp16_weights()
+        folder = self.model / "unet"
+        (folder / "diffusion_pytorch_model.fp16.safetensors").unlink()
+        shard = "diffusion_pytorch_model-00001-of-00001.fp16.safetensors"
+        _weights(folder / shard)
+        _json(
+            folder / "diffusion_pytorch_model.safetensors.fp16.index.json",
+            {"weight_map": {"weight": shard}},
+        )
+        validate_artifact(ModelSpec("local", self.model, "sd", variant="fp16"))
+
+    def test_single_checkpoint_has_no_directory_variant(self) -> None:
+        checkpoint = self.root / "checkpoint.safetensors"
+        _weights(checkpoint)
+        self._reject(
+            "artifact_incompatible",
+            ModelSpec("local", checkpoint, "sd", self.model, variant="fp16"),
+        )
+
     def test_stock_sdxl_directory(self) -> None:
         self.index.pop("safety_checker")
         self.index.update(

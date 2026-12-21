@@ -92,24 +92,28 @@ def validate_artifact(spec: ModelSpec) -> None:
     Inspect metadata and safetensors headers without reading tensor data or importing
     inference libraries. The operator controls the configured files and their symlinks.
     """
-    if spec.family not in _PIPELINES:
+    if spec.family not in _PIPELINES or spec.variant not in (None, "fp16"):
         raise _incompatible()
     try:
         if spec.path.is_dir():
-            _validate_directory(spec.path, spec.family, single_file=False)
+            _validate_directory(spec.path, spec.family, spec.variant, single_file=False)
             return
 
+        if spec.variant is not None:
+            raise _incompatible()
         if spec.path.suffix != ".safetensors":
             raise _unsafe_weights()
         if spec.config is None:
             raise _missing()
-        _validate_directory(spec.config, spec.family, single_file=True)
+        _validate_directory(spec.config, spec.family, None, single_file=True)
         _read_safetensors(spec.path)
     except OSError:
         raise _missing() from None
 
 
-def _validate_directory(root: Path, family: str, single_file: bool) -> None:
+def _validate_directory(
+    root: Path, family: str, variant: str | None, *, single_file: bool
+) -> None:
     required = dict(_COMMON_COMPONENTS)
     optional = dict(_OPTIONAL_COMPONENTS)
     if family == "sdxl":
@@ -135,7 +139,7 @@ def _validate_directory(root: Path, family: str, single_file: bool) -> None:
             and entry[1] in allowed_classes
         ):
             raise _incompatible()
-        _validate_component(root / name, name, entry[1], single_file)
+        _validate_component(root / name, name, entry[1], variant, single_file)
 
     if index.get("safety_checker", [None, None]) != [None, None]:
         if index.get("feature_extractor", [None, None]) == [None, None]:
@@ -143,7 +147,7 @@ def _validate_directory(root: Path, family: str, single_file: bool) -> None:
 
 
 def _validate_component(
-    folder: Path, name: str, class_name: str, single_file: bool
+    folder: Path, name: str, class_name: str, variant: str | None, single_file: bool
 ) -> None:
     if name == "scheduler":
         _require_class(_read_config(folder / "scheduler_config.json"), class_name)
@@ -159,15 +163,54 @@ def _validate_component(
     if any(path.suffix.lower() in _UNSAFE_WEIGHT_SUFFIXES for path in folder.iterdir()):
         raise _unsafe_weights()
 
-    stem = "diffusion_pytorch_model" if name in {"unet", "vae"} else "model"
-    weights = folder / f"{stem}.safetensors"
-    index = folder / f"{stem}.safetensors.index.json"
-    if weights.exists():
-        _read_safetensors(weights)
-    elif index.exists():
-        _validate_shards(folder, index)
-    elif not single_file or name in {"safety_checker", "image_encoder"}:
+    if _validate_component_weights(folder, name, variant, single_file):
+        return
+    if variant is not None:
+        raise DiffusionError(
+            503,
+            "artifact_variant_missing",
+            "The FP16 variant requires local FP16 safetensors for every model component.",
+        )
+    if not single_file or name in {"safety_checker", "image_encoder"}:
         raise _missing()
+
+
+def _validate_component_weights(
+    folder: Path, name: str, variant: str | None, single_file: bool
+) -> bool:
+    diffusers_model = name in {"unet", "vae"}
+    stem = "diffusion_pytorch_model" if diffusers_model else "model"
+    tag = f".{variant}" if variant else ""
+    weights = folder / f"{stem}{tag}.safetensors"
+    indexes = (folder / f"{stem}.safetensors.index{tag}.json",)
+    if variant and diffusers_model:
+        indexes += (folder / f"{stem}.safetensors{tag}.index.json",)
+
+    # Diffusers resolves the index first. Transformers resolves the full file first.
+    candidates = (weights, *indexes)
+    if diffusers_model and not single_file:
+        candidates = (*indexes, weights)
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        if candidate == weights:
+            _read_safetensors(weights)
+        else:
+            shard_pattern = _shard_pattern(stem, variant, diffusers_model)
+            _validate_shards(folder, candidate, shard_pattern)
+        return True
+    return False
+
+
+def _shard_pattern(stem: str, variant: str | None, diffusers_model: bool) -> str:
+    if variant is None:
+        return r"[A-Za-z0-9_-]+\.safetensors"
+    sequence = r"-[0-9]{5}-of-[0-9]{5}"
+    tag = re.escape(f".{variant}")
+    variant_sequence = f"{tag}{sequence}"
+    if diffusers_model:
+        variant_sequence = f"(?:{variant_sequence}|{sequence}{tag})"
+    return rf"{re.escape(stem)}{variant_sequence}\.safetensors"
 
 
 def _validate_tokenizer(folder: Path, class_name: str) -> None:
@@ -198,15 +241,13 @@ def _require_class(config: dict[str, object], class_name: str) -> None:
         raise _incompatible()
 
 
-def _validate_shards(folder: Path, index: Path) -> None:
+def _validate_shards(folder: Path, index: Path, shard_pattern: str) -> None:
     weights = _read_config(index).get("weight_map")
     if not isinstance(weights, dict) or not weights:
         raise _unsafe_weights()
     grouped: dict[str, set[str]] = {}
     for tensor, shard in weights.items():
-        if not isinstance(shard, str) or not re.fullmatch(
-            r"[A-Za-z0-9_-]+\.safetensors", shard
-        ):
+        if not isinstance(shard, str) or not re.fullmatch(shard_pattern, shard):
             raise _unsafe_weights()
         grouped.setdefault(shard, set()).add(tensor)
     for shard, tensors in grouped.items():
