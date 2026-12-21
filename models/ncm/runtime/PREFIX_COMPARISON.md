@@ -65,7 +65,11 @@ Set these environment variables to local filenames.
 | `tokenizer_sha256` | Lowercase SHA-256 of the approved tokenizer |
 | `config_sha256` | Lowercase SHA-256 of the approved config |
 
-With Cargo dependencies already cached, run from the NCM workspace.
+Use Git and already cached Cargo dependencies. The runner checks that the
+manifest revision equals the observed clean checkout HEAD immediately before
+and after each arm. The source revision identifies the comparison code. The
+positive training step and artifact pins come from the checkpoint's independent
+training record. Run from the NCM workspace.
 
 ```sh
 cargo test --offline --locked --release -p ncm-server --test prefix_quality trained_prefix_quality -- --ignored --exact --nocapture
@@ -78,8 +82,9 @@ correction across turns, and retrieval of a value from a supplied tool result.
 Each arm receives the same ordered cases, message turns and tool definitions.
 The tool result is fixed input. Generation uses CPU F32, a 16,384-token context,
 one slot, seed 0, greedy sampling and a 96-token budget per case. Each arm loads
-its own engine in a separate process, one at a time. Warmup, prefix reuse,
-speculation and output constraints are disabled.
+its own engine in a separate process, one at a time. The runner stops and reaps
+an arm that exceeds 15 minutes and refuses incomplete results. Warmup, prefix
+reuse, speculation and output constraints are disabled.
 
 The left-padded arm encodes the entire rendered prompt and prepends enough pads
 to make its total length a multiple of the concept size, as in the cache-hit

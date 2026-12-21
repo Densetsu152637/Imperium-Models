@@ -15,6 +15,13 @@ use tokenizers::Tokenizer;
 
 pub(super) const CONTEXT: usize = 16_384;
 
+const MANIFEST_ENV: &str = "NCM_PREFIX_MANIFEST";
+const WEIGHTS_ENV: &str = "NCM_PREFIX_WEIGHTS";
+const TOKENIZER_ENV: &str = "NCM_PREFIX_TOKENIZER";
+const CONFIG_ENV: &str = "NCM_PREFIX_CONFIG";
+
+pub(super) const ARTIFACT_ENV: [&str; 4] = [MANIFEST_ENV, WEIGHTS_ENV, TOKENIZER_ENV, CONFIG_ENV];
+
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
@@ -90,7 +97,7 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
 
 impl Artifacts {
     pub(super) fn from_env() -> Result<Self, String> {
-        let path = input_path("NCM_PREFIX_MANIFEST")?;
+        let path = input_path(MANIFEST_ENV)?;
         let file = open_artifact(&path, "manifest")?;
         let mut bytes = Vec::new();
         file.take(4097).read_to_end(&mut bytes).map_err(|_| "cannot read manifest")?;
@@ -98,9 +105,9 @@ impl Artifacts {
 
         Ok(Self {
             manifest,
-            weights: input_path("NCM_PREFIX_WEIGHTS")?,
-            tokenizer: input_path("NCM_PREFIX_TOKENIZER")?,
-            config: input_path("NCM_PREFIX_CONFIG")?,
+            weights: input_path(WEIGHTS_ENV)?,
+            tokenizer: input_path(TOKENIZER_ENV)?,
+            config: input_path(CONFIG_ENV)?,
         })
     }
 

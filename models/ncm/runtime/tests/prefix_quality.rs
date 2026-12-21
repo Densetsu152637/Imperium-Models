@@ -1,27 +1,42 @@
 //! Offline comparison of explicit left padding and concept-aligned prefix packing.
-//! Only the synthetic packing and scoring regressions run in the normal test suite.
+//! Only synthetic regressions run in the normal test suite.
 
 #[path = "prefix_quality/artifacts.rs"]
 mod artifacts;
 #[path = "prefix_quality/cases.rs"]
 mod cases;
+#[path = "prefix_quality/process.rs"]
+mod process;
 #[path = "prefix_quality/scoring.rs"]
 mod scoring;
 
 use std::env;
+use std::fs::File;
+use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use ncm_server::engine::{Backend, Engine, GenRequest, planned_capacity};
 use ncm_server::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 
-use artifacts::{Artifacts, CONTEXT, Manifest};
+use artifacts::{ARTIFACT_ENV, Artifacts, CONTEXT, Manifest};
 use cases::{Arm, Case, Prompt, fixtures, pack};
+use process::{MAX_RESULT_BYTES, read_bounded, run, verify_source};
 use scoring::{Comparison, MAX_TOKENS, Outcome, Score, Summary, score};
 
 const ARM_ENV: &str = "NCM_PREFIX_WORKER_ARM";
 const WORKER_TEST: &str = "trained_prefix_quality_worker";
-const RESULT_MARKER: &str = "NCM_PREFIX_QUALITY_RESULT ";
+const RESULT_ENV: &str = "NCM_PREFIX_WORKER_RESULT";
+
+#[derive(Debug, Deserialize, Serialize)]
+enum WorkerError {
+    Inputs(String),
+    Evaluation(String),
+    Invocation,
+}
+
+type WorkerResult = Result<ArmResult, WorkerError>;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Row {
@@ -73,8 +88,7 @@ fn generate(engine: &Engine, case: &Case, prompt: Prompt) -> Row {
     }
 }
 
-fn run_arm(arm: Arm) -> Result<ArmResult, String> {
-    let artifacts = Artifacts::from_env()?;
+fn run_arm(arm: Arm, artifacts: Artifacts) -> Result<ArmResult, String> {
     let (config, vocab) = artifacts.load_inputs()?;
     let unit = config.unit();
     let capacity = planned_capacity(&config, CONTEXT);
@@ -109,27 +123,38 @@ fn run_arm(arm: Arm) -> Result<ArmResult, String> {
     Ok(ArmResult { manifest: artifacts.manifest, rows })
 }
 
-fn run_isolated(arm: Arm) -> Result<ArmResult, String> {
-    // Engine Drop closes the queue, and the serving worker exits asynchronously. Completing the
-    // child process ensures its engine and CPU allocations are gone before loading the next arm.
+fn run_isolated(arm: Arm, timeout: Duration, with_artifacts: bool) -> Result<WorkerResult, String> {
+    // Waiting for the process releases the engine and its asynchronous serving thread before the
+    // next arm. A private bounded result file leaves stdin, stdout and stderr disconnected.
     let exe = env::current_exe().map_err(|_| "cannot locate the comparison test binary")?;
-    let output = Command::new(exe)
-        .args(["--ignored", "--exact", WORKER_TEST, "--nocapture"])
+    let dir = tempfile::tempdir().map_err(|_| "cannot create a private result directory")?;
+    let path = dir.path().join("result.json");
+    let mut command = Command::new(exe);
+    command
+        .args(["--ignored", "--exact", WORKER_TEST])
         .env(ARM_ENV, arm.name())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| format!("cannot start the {} worker", arm.name()))?;
-    if !output.status.success() {
-        return Err(format!("{} worker exited with {}", arm.name(), output.status));
+        .env(RESULT_ENV, &path)
+        .stdout(Stdio::null());
+    if !with_artifacts {
+        for name in ARTIFACT_ENV {
+            command.env_remove(name);
+        }
     }
-    let stdout = String::from_utf8(output.stdout).map_err(|_| "invalid worker output")?;
-    let payload = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix(RESULT_MARKER))
-        .ok_or("worker did not return a comparison result")?;
-    serde_json::from_str::<Result<ArmResult, String>>(payload)
-        .map_err(|_| "invalid worker result".to_string())?
+    run(&mut command, timeout).map_err(|error| format!("{} worker: {error}", arm.name()))?;
+    let file = File::open(path).map_err(|_| "worker did not return a result")?;
+    let payload = read_bounded(file)?;
+    serde_json::from_slice(&payload).map_err(|_| "invalid worker result".into())
+}
+
+fn checked_arm(arm: Arm, expected: &Manifest) -> Result<ArmResult, String> {
+    verify_source(&expected.revision)?;
+    let result = run_isolated(arm, Duration::from_secs(900), true);
+    verify_source(&expected.revision)?;
+    let result = result?.map_err(|error| format!("{} worker: {error:?}", arm.name()))?;
+    if &result.manifest != expected {
+        return Err("the artifact manifest changed during comparison".into());
+    }
+    Ok(result)
 }
 
 fn report(manifest: &Manifest, left: &[Row], aligned: &[Row]) -> Result<Comparison, String> {
@@ -194,12 +219,8 @@ fn report(manifest: &Manifest, left: &[Row], aligned: &[Row]) -> Result<Comparis
 #[ignore = "requires an approved local trained checkpoint, tokenizer, config and manifest"]
 fn trained_prefix_quality() {
     let expected = Artifacts::from_env().expect("approved local trained artifact inputs").manifest;
-    let left = run_isolated(Arm::LeftPadded).expect("left-padded arm");
-    let aligned = run_isolated(Arm::Aligned).expect("aligned arm");
-    assert!(
-        left.manifest == expected && aligned.manifest == expected,
-        "the artifact manifest changed during comparison"
-    );
+    let left = checked_arm(Arm::LeftPadded, &expected).expect("left-padded arm");
+    let aligned = checked_arm(Arm::Aligned, &expected).expect("aligned arm");
     let comparison = report(&expected, &left.rows, &aligned.rows).expect("complete paired rows");
     assert!(
         matches!(comparison, Comparison::Tied | Comparison::Higher),
@@ -210,11 +231,32 @@ fn trained_prefix_quality() {
 #[test]
 #[ignore = "internal worker launched by the offline comparison"]
 fn trained_prefix_quality_worker() {
+    let path = env::var_os(RESULT_ENV).expect("private comparison result path");
     let result = match env::var(ARM_ENV).as_deref() {
-        Ok("left-padded") => run_arm(Arm::LeftPadded),
-        Ok("aligned") => run_arm(Arm::Aligned),
-        _ => Err("launch the trained_prefix_quality comparison".into()),
+        Ok("left-padded") => evaluate_worker(Arm::LeftPadded),
+        Ok("aligned") => evaluate_worker(Arm::Aligned),
+        _ => Err(WorkerError::Invocation),
     };
-    let payload = serde_json::to_string(&result).expect("serializable worker result");
-    println!("\n{RESULT_MARKER}{payload}");
+    let payload = serde_json::to_vec(&result).expect("serializable worker result");
+    assert!(payload.len() as u64 <= MAX_RESULT_BYTES, "worker result exceeded the output limit");
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .expect("new private comparison result file");
+    file.write_all(&payload).expect("write worker result");
+}
+
+fn evaluate_worker(arm: Arm) -> WorkerResult {
+    let artifacts = Artifacts::from_env().map_err(WorkerError::Inputs)?;
+    run_arm(arm, artifacts).map_err(WorkerError::Evaluation)
+}
+
+#[test]
+fn worker_refuses_missing_artifacts_before_model_loading() {
+    let result = run_isolated(Arm::LeftPadded, Duration::from_secs(10), false)
+        .expect("worker launched and returned a structured result");
+    assert!(
+        matches!(result, Err(WorkerError::Inputs(reason)) if reason == "missing NCM_PREFIX_MANIFEST")
+    );
 }
