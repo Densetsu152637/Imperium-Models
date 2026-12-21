@@ -440,14 +440,32 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
     let entry = state.model(name)?.clone();
     check_slot(body, entry.slots)?;
     let request = parse_chat_request(body, &state.defaults)?;
-    let text = chat::render(&request.messages, &request.tools, true);
-    let prompt = backend.vocab().encode(&text).map_err(|e| ApiError::invalid(e.to_string()))?;
+    let align = match body.get("align_prefix") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(ApiError::invalid("align_prefix must be a boolean")),
+    };
+    let info = backend.info();
+    let (prompt, stable_prefix) = if align && info.arch == "ncm" {
+        chat::encode_aligned_prefix(backend.vocab(), &request.messages, &request.tools, info.unit)
+    } else {
+        let text = chat::render(&request.messages, &request.tools, true);
+        backend.vocab().encode(&text).map(|tokens| (tokens, 0))
+    }
+    .map_err(|e| ApiError::invalid(e.to_string()))?;
     backend.check_prompt(prompt.len()).map_err(engine_error)?;
     let parse_tools = !request.tools.is_empty();
     let constraint: Option<Box<dyn Constraint>> = parse_tools
         .then(|| Box::new(ToolCallGuard::new(backend.vocab().clone())) as Box<dyn Constraint>);
     let generation = GenRequest {
         prompt,
+        stable_prefix,
+        background: match body.get("priority") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(value)) if value == "interactive" => false,
+            Some(Value::String(value)) if value == "background" => true,
+            Some(_) => return Err(ApiError::invalid("priority must be interactive or background")),
+        },
         max_tokens: request.max_tokens.unwrap_or(usize::MAX),
         sampling: request.sampling,
         constraint,

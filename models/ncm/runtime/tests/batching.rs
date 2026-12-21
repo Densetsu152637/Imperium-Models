@@ -112,6 +112,90 @@ fn a_slot_reuses_its_kept_prefix() {
 }
 
 #[test]
+fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
+    use ncm_server::chat::{Message, Role, ToolDef, encode_aligned_prefix};
+
+    let aligned = engine_with_slots(tiny_ncm_config(), 512, 2);
+    let standard = engine_with_slots(tiny_ncm_config(), 512, 2);
+    let vocab = aligned.vocab();
+    let unit = aligned.info().unit;
+    let system = Message::new(Role::System, "Answer using the configured tools.");
+    let tools = [ToolDef {
+        name: "lookup".into(),
+        description: "Search".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    }];
+    let prefix = ncm_server::chat::render(std::slice::from_ref(&system), &tools, false);
+    let eoc_at = vocab.encode(&prefix).unwrap().len();
+    let prefix_end = (eoc_at + 1).div_ceil(unit) * unit;
+    let mut expected = None;
+    let mut aligned_hits = 0;
+    let mut standard_hits = 0;
+    for length in 1..=50 {
+        let messages = [system.clone(), Message::new(Role::User, "x".repeat(length))];
+        let (prompt, stable_prefix) =
+            encode_aligned_prefix(vocab, &messages, &tools, unit).unwrap();
+        assert_eq!(stable_prefix, prefix_end);
+        assert_eq!(prompt[eoc_at], vocab.ids.eoc);
+        assert!(prompt[eoc_at + 1..prefix_end].iter().all(|&id| id == vocab.ids.pad));
+        let prefix = &prompt[..prefix_end];
+        assert_eq!(prefix, expected.get_or_insert_with(|| prefix.to_vec()).as_slice());
+
+        let mut job = request(prompt, 1, SamplingParams::GREEDY);
+        job.stable_prefix = stable_prefix;
+        let stats = aligned.generate(job, &mut |_| true).unwrap();
+        aligned_hits += usize::from(stats.cached_tokens > 0);
+        let plain = ncm_server::chat::render(&messages, &tools, true);
+        let (_, plain_stats) = run(&standard, &plain, 1, SamplingParams::GREEDY);
+        standard_hits += usize::from(plain_stats.cached_tokens > 0);
+        if length > 1 {
+            assert!(stats.cached_tokens >= prefix_end);
+        }
+    }
+    eprintln!(
+        "packing | cache hits / 50\nstandard | {standard_hits} / 50\naligned | {aligned_hits} / 50"
+    );
+}
+
+#[test]
+fn cancelling_a_running_request_releases_the_slot() {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let engine = Arc::new(sequential(tiny_tok_config(), 512));
+    let job = request(prompt("begin a long response"), 256, SamplingParams::GREEDY);
+    let cancel = job.cancel.clone();
+    let (started, running) = mpsc::sync_channel(1);
+    let (resume, paused) = mpsc::sync_channel(1);
+    let (finished, released) = mpsc::sync_channel(1);
+    let worker = Arc::clone(&engine);
+    thread::spawn(move || {
+        let mut first = true;
+        let stats = worker.generate(job, &mut |_| {
+            if first {
+                first = false;
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+            }
+            true
+        });
+        finished.send(stats).unwrap();
+    });
+    let deadline = Duration::from_secs(10);
+    running.recv_timeout(deadline).expect("generation started");
+    cancel.store(true, Ordering::Relaxed);
+    resume.send(()).unwrap();
+    let cancelled = released.recv_timeout(deadline).expect("slot released").unwrap();
+    assert_eq!(cancelled.finish, ncm_server::engine::Finish::Stop);
+    let (completed, next) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        completed.send(run(&engine, "a new request", 1, SamplingParams::GREEDY).1).unwrap();
+    });
+    assert_eq!(next.recv_timeout(deadline).unwrap().completion_tokens, 1);
+}
+
+#[test]
 fn timings_report_the_batch() {
     let batched = engine_with_slots(tiny_tok_config(), 256, 2);
     let (_, stats) = run(&batched, "timings", 4, SamplingParams::GREEDY);

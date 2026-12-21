@@ -12,5 +12,7 @@ fi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+# Show the cache hit table on success without printing other tests' output.
+cargo test --locked -p ncm-server --test prefix_comparison -- --show-output
 cargo run --locked --quiet -p ncm-bench -- --tiny --device cpu --context 64 --new-tokens 8 \
     --repeats 1 > /dev/null

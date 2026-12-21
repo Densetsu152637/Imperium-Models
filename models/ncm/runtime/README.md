@@ -1,5 +1,18 @@
 # ncm-server
 
+Set `align_prefix: true` on an NCM chat completion to close its leading system
+turn and tools with `<|eoc|>` and pad the rest of that concept. Requests without
+a system turn or tools keep the standard prompt. The added tokens count against
+the context and appear in prompt usage. The standard packing is the default
+while the aligned packing is evaluated. `/apply-template` reports the rendered
+chat text.
+
+Chat completions default to `priority: "interactive"`. Use
+`priority: "background"` for requests that should wait while interactive work
+is queued. A running request keeps its slot until it finishes or is cancelled.
+Closing the HTTP response cancels generation at the next prefill chunk or
+decode step.
+
 An OpenAI-compatible HTTP server over the NCM and the token baseline (`ncm-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It works today with random weights and loads trained weights once they exist.
 
 ```bash
