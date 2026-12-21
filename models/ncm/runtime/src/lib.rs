@@ -10,6 +10,7 @@ pub mod constrain;
 pub mod engine;
 pub mod registry;
 pub mod sampling;
+mod scoring;
 pub mod server;
 pub mod testing;
 pub mod vocab;

@@ -382,6 +382,19 @@ pub struct Reply {
     pub tool_calls: Vec<(String, String)>,
 }
 
+/// Encode a continuation separately from the rendered prompt. Refuse layout tokens or
+/// normalisation that would make the scored bytes differ from the caller's text.
+pub(crate) fn continuation(vocab: &Vocab, text: &str) -> Result<Vec<u32>, String> {
+    let tokens = vocab.encode(text).map_err(|e| e.to_string())?;
+    if tokens.is_empty()
+        || tokens.iter().any(|&id| !vocab.is_text(id))
+        || !tokens.iter().flat_map(|&id| vocab.bytes(id).iter().copied()).eq(text.bytes())
+    {
+        return Err("forced_continuation must round-trip as ordinary text tokens".into());
+    }
+    Ok(tokens)
+}
+
 impl Reply {
     pub fn apply(&mut self, event: Event) {
         match event {
