@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "imperium-diffusion"
+version = "0.0.0"
+description = "Local diffusion image generation runtime for Imperium"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+inference = [
+    "torch>=2.4",
+    "diffusers>=0.32",
+    "transformers>=4.46,<5",
+    "accelerate>=1.1",
+    "safetensors>=0.4.5",
+    "Pillow>=10.4",
+    "tokenizers>=0.20",
+    "sentencepiece>=0.2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["imperium_diffusion"]
