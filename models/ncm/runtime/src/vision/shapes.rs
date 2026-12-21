@@ -30,7 +30,9 @@ pub(crate) fn shape(region: &Region) -> &'static str {
         return if width == height { "square" } else { "rectangle" };
     }
 
-    if region.corners_filled == 0 && disk_like(shorter, longer, region.area) {
+    // The summary can fit a disk even when the actual contour is polygonal.
+    let has_disk_contour = region.disk_outline && region.corners_filled == 0;
+    if has_disk_contour && disk_like(shorter, longer, region.area) {
         return "circle";
     }
 
@@ -53,7 +55,10 @@ fn disk_like(shorter: u32, longer: u32, area: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use image::{Rgb, RgbImage};
+
     use super::super::PixelBox;
+    use super::super::regions::regions;
     use super::*;
 
     fn component(size: (u32, u32), area: u32, perimeter: u32, corners_filled: u8) -> Region {
@@ -64,7 +69,18 @@ mod tests {
             perimeter,
             touches_border: false,
             corners_filled,
+            disk_outline: false,
         }
+    }
+
+    fn centered_silhouette(filled: impl Fn(u32, u32) -> bool) -> Region {
+        let rgb = RgbImage::from_fn(41, 41, |x, y| {
+            if filled(x.abs_diff(20), y.abs_diff(20)) { Rgb([255, 0, 0]) } else { Rgb([255; 3]) }
+        });
+        let mut components = regions(&rgb).into_iter();
+        let component = components.next().expect("fixture must contain a foreground region");
+        assert!(components.next().is_none(), "fixture must contain exactly one component");
+        component
     }
 
     #[test]
@@ -75,8 +91,18 @@ mod tests {
 
     #[test]
     fn recognizes_a_rasterized_disk() {
-        // Integral lattice points at distance at most 10 from the center.
-        assert_eq!(shape(&component((21, 21), 317, 84, 0)), "circle");
+        let disk = centered_silhouette(|x, y| x * x + y * y <= 100);
+        assert_eq!(disk.area, 317);
+        assert_eq!(shape(&disk), "circle");
+    }
+
+    #[test]
+    fn an_octagon_with_disk_like_area_keeps_the_generic_label() {
+        let octagon = centered_silhouette(|x, y| x <= 10 && y <= 10 && x + y <= 13);
+        assert_eq!(octagon.area, 329);
+        assert_eq!(octagon.perimeter, 84);
+        assert_eq!(octagon.corners_filled, 0);
+        assert_eq!(shape(&octagon), "region");
     }
 
     #[test]
