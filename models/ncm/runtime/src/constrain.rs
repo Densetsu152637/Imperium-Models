@@ -6,17 +6,12 @@
 //! materialises a vocabulary-sized mask: it only answers for the few candidates the sampler
 //! actually tries.
 //!
-//! Implemented now: [`ToolCallGuard`]. Free text is unconstrained; once the model writes
-//! `<tool_call>`, every token must keep the text a prefix of one JSON object, and `</tool_call>`
-//! is allowed only once that object is complete. A tool call is therefore always syntactically
-//! valid JSON.
-//!
-//! TODO (schema enforcement): constrain the object to `{"name": <one of the offered tools>,
-//! "arguments": <object matching that tool's `parameters` schema>}`. It plugs in as another
-//! [`Constraint`]: a [`JsonState`] extended with a schema cursor (expected key set, value types,
-//! enums, required keys), so `allows` rejects a key or value the schema forbids and
-//! `</tool_call>` waits for every required key. `tool_choice: "required"` and a named tool
-//! belong there too (force `<tool_call>` as the first token, then the name).
+//! [`ToolCallGuard`] checks JSON syntax inside optional calls. [`SchemaGuard`] enforces
+//! request schemas or a single required call to an offered tool.
+
+mod schema;
+
+pub use schema::SchemaGuard;
 
 use std::sync::Arc;
 
@@ -24,6 +19,19 @@ use crate::vocab::{Specials, Vocab};
 
 /// A mask over the next token.
 pub trait Constraint: Send {
+    /// Whether sampling must filter candidates with this constraint.
+    fn masks_tokens(&self) -> bool {
+        true
+    }
+
+    /// Whether the observer needs the full distribution before sampling.
+    fn needs_logits(&self) -> bool {
+        false
+    }
+
+    /// Record a sampled token and its original logits before advancing the grammar.
+    fn observe(&self, _token: u32, _logits: &[f32]) {}
+
     /// Whether `token` may come next.
     fn allows(&self, token: u32) -> bool;
 
