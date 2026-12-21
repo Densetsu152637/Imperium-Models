@@ -5,6 +5,9 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::{Json, Router, routing::post as route_post};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Scripted, TestServer};
 use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage, codecs::png::PngEncoder};
@@ -12,9 +15,11 @@ use ncm_server::engine::Backend;
 use ncm_server::sampling::SamplingParams;
 use ncm_server::server::AppState;
 use ncm_server::vision::VisionConfig;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Body, Client, Response, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 const LABELS: &str = "/v1/images/labels";
 const CHAT: &str = "/v1/chat/completions";
@@ -22,6 +27,7 @@ const TEMPLATE: &str = "/apply-template";
 const WIDTH: u32 = 48;
 const HEIGHT: u32 = 32;
 const SCRIPTED_REPLY: &str = "I received the observations.";
+const VISION_BODY_LIMIT_MIB: usize = 24;
 
 // The runtime shares its observation capacity across servers in the test process.
 static OBSERVATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -284,24 +290,106 @@ async fn chat_rejects_images_outside_user_turns_or_over_the_request_limit() {
     assert!(backend.prompts.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn labels_enforce_their_request_body_limit() {
-    const LABELS_BODY_LIMIT: usize = 24 * 1024 * 1024;
-    let state =
-        AppState::loading("scripted", "", 1, SamplingParams::GREEDY).with_vision(components());
-    let server = TestServer::start(Arc::new(state)).await;
-    let (url, _) = png_data_url(&scene());
-    let content = json!({"image_url": url}).to_string();
-    let mut body = String::with_capacity(LABELS_BODY_LIMIT + content.len());
-    body.extend(std::iter::repeat_n(' ', LABELS_BODY_LIMIT));
-    body.push_str(&content);
+fn oversized_json(content: &Value) -> Body {
+    let padding = Bytes::from(vec![b' '; 1024 * 1024]);
+    let chunks = std::iter::repeat_n(padding, VISION_BODY_LIMIT_MIB)
+        .chain(std::iter::once(Bytes::from(content.to_string())));
+    Body::wrap_stream(futures_util::stream::iter(chunks.map(Ok::<_, std::io::Error>)))
+}
 
-    let response = client()
-        .post(server.url(LABELS))
+async fn post_body(client: &Client, server: &TestServer, path: &str, body: Body) -> Response {
+    client
+        .post(server.url(path))
         .header("content-type", "application/json")
         .body(body)
         .send()
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        .unwrap()
+}
+
+#[tokio::test]
+async fn oversized_vision_requests_are_rejected_before_image_decoding() {
+    let (enabled, backend) = scripted_reply(components()).await;
+    let (disabled, _) = scripted_reply(VisionConfig::default()).await;
+    let client = client();
+    let invalid_image = "data:image/png;base64,!";
+    let label_body = json!({"image_url": invalid_image});
+    for server in [&enabled, &disabled] {
+        let response = post_body(&client, server, LABELS, oversized_json(&label_body)).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    let chat_body = user_message(json!([image_part(invalid_image)]));
+    for path in [CHAT, "/chat/completions", TEMPLATE] {
+        let response = post_body(&client, &enabled, path, oversized_json(&chat_body)).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+    }
+    assert!(backend.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn vision_disabled_retains_the_legacy_text_body_limit() {
+    let (disabled, _) = scripted_reply(VisionConfig::default()).await;
+    let client = client();
+    let body = oversized_json(&user_message(json!("Still a small prompt.")));
+    let response = post_body(&client, &disabled, TEMPLATE, body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let rendered: Value = response.json().await.unwrap();
+    assert!(rendered["prompt"].as_str().unwrap().contains("Still a small prompt."));
+}
+
+struct ExpertGate {
+    entered: Semaphore,
+    release: watch::Receiver<()>,
+}
+
+async fn wait_for_release(State(gate): State<Arc<ExpertGate>>) -> Json<Value> {
+    let mut release = gate.release.clone();
+    gate.entered.add_permits(1);
+    // Dropping the sender also releases both handlers if the test fails.
+    let _ = release.changed().await;
+    Json(json!({"choices": [{"message": {"content": "{\"features\":[]}"}}]}))
+}
+
+#[tokio::test]
+async fn busy_vision_routes_share_capacity_before_json_extraction() {
+    let _observation_slot = OBSERVATIONS.lock().await;
+    let (release, gate_release) = watch::channel(());
+    let gate = Arc::new(ExpertGate { entered: Semaphore::new(0), release: gate_release });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}{CHAT}", listener.local_addr().unwrap());
+    let expert = Router::new().route(CHAT, route_post(wait_for_release)).with_state(gate.clone());
+    let mut expert_task = JoinSet::new();
+    expert_task.spawn(async move { axum::serve(listener, expert).await.unwrap() });
+
+    let config = VisionConfig::new(false, Some(endpoint), Some("fixture".to_owned())).unwrap();
+    let (server, _) = scripted_reply(config).await;
+    let client = client();
+    let (url, _) = png_data_url(&scene());
+    let label_body = json!({"image_url": url});
+    let chat_body = user_message(json!([image_part(&url)]));
+    let verify_busy = async {
+        // The fake expert confirms both requests are holding a slot. A malformed third request
+        // must get the overload response before its body can produce a JSON error.
+        let _entered = tokio::time::timeout(Duration::from_secs(10), gate.entered.acquire_many(2))
+            .await
+            .expect("both dispatched images should reach the expert")
+            .unwrap();
+        let response = post_body(&client, &server, TEMPLATE, "{".into()).await;
+        drop(release);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["type"], "unavailable_error");
+        assert_eq!(error["error"]["message"], "image request capacity is busy");
+    };
+
+    let (label, chat, ()) = tokio::join!(
+        post(&client, &server, LABELS, &label_body),
+        post(&client, &server, CHAT, &chat_body),
+        verify_busy,
+    );
+    assert_eq!(label.status(), StatusCode::OK);
+    assert_eq!(chat.status(), StatusCode::OK);
+    let response = post(&client, &server, TEMPLATE, &user_message(json!("Now idle."))).await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
