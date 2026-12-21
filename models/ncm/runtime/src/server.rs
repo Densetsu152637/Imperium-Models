@@ -17,13 +17,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -37,7 +37,7 @@ use crate::engine::{Backend, EngineError, Finish, GenRequest, GenStats};
 use crate::registry::{ActiveGuard, ModelEntry};
 use crate::sampling::SamplingParams;
 use crate::scoring::{self, Trace};
-use crate::vision::{VisionConfig, chat::preprocess as preprocess_images};
+use crate::vision::VisionConfig;
 use crate::vocab::Vocab;
 
 mod vision;
@@ -59,6 +59,7 @@ pub struct AppState {
     pub vram_budget: Option<usize>,
     pub defaults: SamplingParams,
     vision: VisionConfig,
+    image_requests: Arc<Semaphore>,
     counter: AtomicU64,
     /// Requests that named a model this single-model server does not serve.
     mismatches: AtomicU64,
@@ -87,6 +88,7 @@ impl AppState {
             vram_budget,
             defaults,
             vision: VisionConfig::default(),
+            image_requests: Arc::new(Semaphore::new(vision::MAX_CONCURRENT_REQUESTS)),
             counter: AtomicU64::new(0),
             mismatches: AtomicU64::new(0),
         }
@@ -231,6 +233,12 @@ impl AppState {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
+    let chat_limit = if state.vision.enabled() { vision::MAX_REQUEST_BYTES } else { MAX_BODY_BYTES };
+    let chat_routes = Router::new()
+        .route("/apply-template", post(vision::apply_template))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/chat/completions", post(chat_completions))
+        .layer(DefaultBodyLimit::max(chat_limit));
     Router::new()
         .route("/health", get(health))
         .route("/v1/health", get(health))
@@ -239,10 +247,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/props", get(props))
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
-        .route("/apply-template", post(apply_template))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/chat/completions", post(chat_completions))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(chat_routes)
         .merge(vision::routes())
         .with_state(state)
 }
@@ -395,17 +401,6 @@ async fn detokenize(
         .filter_map(|t| t.as_u64().map(|t| t as u32))
         .collect();
     Ok(Json(json!({ "content": backend.vocab().decode(&tokens) })))
-}
-
-async fn apply_template(
-    State(state): State<Arc<AppState>>,
-    Json(mut body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    state.backend()?;
-    preprocess_images(&state.vision, &mut body).await.map_err(ApiError::invalid)?;
-    let request = parse_chat_request(&body, &state.defaults)?;
-    let prompt = chat::render(&request.messages, &request.tools, true);
-    Ok(Json(json!({ "prompt": prompt })))
 }
 
 // ------------------------------------------------------------------------- chat completions
@@ -564,8 +559,18 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
     let name = body.get("model").and_then(Value::as_str);
     let backend = state.backend_of(name)?.clone();
     let entry = state.model(name)?.clone();
+    let prepared = prepare_for(body, &state.defaults, backend.as_ref(), entry)?;
+    Ok((backend, prepared))
+}
+
+fn prepare_for(
+    body: &Value,
+    defaults: &SamplingParams,
+    backend: &dyn Backend,
+    entry: Arc<ModelEntry>,
+) -> Result<Prepared, ApiError> {
     check_slot(body, entry.slots)?;
-    let request = parse_chat_request(body, &state.defaults)?;
+    let request = parse_chat_request(body, defaults)?;
     let align = match body.get("align_prefix") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -596,7 +601,7 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
         cancel: Default::default(),
     };
     let check = output_check(&request, backend.vocab(), &mut generation, remaining)?;
-    Ok((backend, Prepared { entry, request, generation, check }))
+    Ok(Prepared { entry, request, generation, check })
 }
 
 /// Rejects an `id_slot` outside the model's slots (`-1` and `null` mean any slot, as in
@@ -617,16 +622,9 @@ fn check_slot(body: &Value, slots: usize) -> Result<(), ApiError> {
 
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    let Json(mut body) = body.map_err(|e| ApiError::invalid(e.body_text()))?;
-    preprocess_images(&state.vision, &mut body).await.map_err(ApiError::invalid)?;
-    // Rendering and tokenising a long prompt is work for a blocking thread, not the runtime's.
-    let prepare_state = state.clone();
-    let (backend, prepared) =
-        tokio::task::spawn_blocking(move || prepare(&prepare_state, &body)).await.map_err(
-            |e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
-        )??;
+    let (backend, prepared) = vision::prepare_chat(&state, request).await?;
     let id = format!("chatcmpl-{}", state.next_id());
     let created = unix_time();
     let Prepared { entry, request, generation, check } = prepared;
