@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use burn::tensor::{Device, FloatDType};
+use ncm_model::hybrid::HybridLm;
 use ncm_model::{Config, NcmLm, TokenLm};
 
 use crate::api::ApiError;
@@ -84,17 +85,19 @@ impl FromStr for ModelSpec {
     }
 }
 
-/// Device bytes a model will hold once loaded: its weights plus the caches for `ctx` tokens.
+/// Device bytes a model will hold once loaded: its weights plus the caches for `slots` slots of `ctx` tokens each.
 ///
 /// The parameter count comes from building the model on the CPU backend: Burn creates parameters
 /// lazily, so only their shapes exist and nothing is allocated.
-pub fn estimate_bytes(config: &Config, ctx: usize, dtype: FloatDType) -> usize {
+pub fn estimate_bytes(config: &Config, ctx: usize, slots: usize, dtype: FloatDType) -> usize {
     let device = Device::flex();
     let params = match config {
         Config::Tok(c) => TokenLm::new(c, &device).parts().total(),
+        Config::Ncm(c) if c.hybrid.is_some() => HybridLm::new(c, &device).parts().inference(),
         Config::Ncm(c) => NcmLm::new(c, &device).parts().total(),
     };
-    params * itemsize(dtype) + planned_cache_bytes(config, planned_capacity(config, ctx), dtype)
+    params * itemsize(dtype)
+        + planned_cache_bytes(config, planned_capacity(config, ctx), slots, dtype)
 }
 
 /// A model that does not fit the budget.
