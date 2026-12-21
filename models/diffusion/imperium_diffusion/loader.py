@@ -109,16 +109,29 @@ def _load_single_file(
         raise ValueError("Missing local checkpoint config.")
     config = str(spec.config)
 
-    if spec.family == "sd":
-        checker = pipeline_class.load_config(config).get("safety_checker")
-        if checker and checker[0] is not None:
-            # Diffusers skips this component during single-file loading.
-            from diffusers.pipelines.stable_diffusion.safety_checker import (
-                StableDiffusionSafetyChecker,
-            )
+    model_index = pipeline_class.load_config(config, local_files_only=True)
+    components: dict[str, object] = {}
+    checker = model_index.get("safety_checker")
+    if spec.family == "sd" and checker and checker[0] is not None:
+        # Diffusers skips this component during single-file loading.
+        from diffusers.pipelines.stable_diffusion.safety_checker import (
+            StableDiffusionSafetyChecker,
+        )
 
-            safety_checker = StableDiffusionSafetyChecker.from_pretrained(
-                str(spec.config / "safety_checker"), **options
-            )
-            options = {**options, "safety_checker": safety_checker}
-    return pipeline_class.from_single_file(str(spec.path), config=config, **options)
+        components["safety_checker"] = StableDiffusionSafetyChecker.from_pretrained(
+            str(spec.config / "safety_checker"), **options
+        )
+
+    image_encoder = model_index.get("image_encoder")
+    if image_encoder and image_encoder[0] is not None:
+        # Diffusers 0.32 searches for Diffusers-style weight names even for this
+        # Transformers component. Load its validated local layout directly.
+        from transformers import CLIPVisionModelWithProjection
+
+        components["image_encoder"] = CLIPVisionModelWithProjection.from_pretrained(
+            str(spec.config / "image_encoder"), **options
+        )
+
+    return pipeline_class.from_single_file(
+        str(spec.path), config=config, **options, **components
+    )
