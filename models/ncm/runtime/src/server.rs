@@ -6,6 +6,7 @@
 //! | `GET /v1/models` | the one loaded model |
 //! | `GET /props` | `default_generation_settings.n_ctx` (the context one request gets), slots and their state, the queue, cache size |
 //! | `POST /v1/chat/completions` | chat completion, optionally streamed as server-sent events |
+//! | `POST /v1/images/labels` | region labels for one inline image, when vision is configured |
 //! | `POST /tokenize`, `POST /detokenize` | the model's own tokenizer (Imperium counts context with it) |
 //! | `POST /apply-template` | the rendered prompt for `messages` and `tools` |
 
@@ -36,7 +37,10 @@ use crate::engine::{Backend, EngineError, Finish, GenRequest, GenStats};
 use crate::registry::{ActiveGuard, ModelEntry};
 use crate::sampling::SamplingParams;
 use crate::scoring::{self, Trace};
+use crate::vision::{VisionConfig, chat::preprocess as preprocess_images};
 use crate::vocab::Vocab;
+
+mod vision;
 
 /// Largest request body: long contexts are sent whole.
 const MAX_BODY_BYTES: usize = 1 << 30;
@@ -54,6 +58,7 @@ pub struct AppState {
     /// Device bytes the models may reserve together, if limited.
     pub vram_budget: Option<usize>,
     pub defaults: SamplingParams,
+    vision: VisionConfig,
     counter: AtomicU64,
     /// Requests that named a model this single-model server does not serve.
     mismatches: AtomicU64,
@@ -81,6 +86,7 @@ impl AppState {
             broken: Arc::new(OnceLock::new()),
             vram_budget,
             defaults,
+            vision: VisionConfig::default(),
             counter: AtomicU64::new(0),
             mismatches: AtomicU64::new(0),
         }
@@ -90,6 +96,12 @@ impl AppState {
         let state = Self::loading(alias, "", 1, defaults);
         state.set_backend(backend);
         state
+    }
+
+    /// Sets the image observation mode before serving requests.
+    pub fn with_vision(mut self, vision: VisionConfig) -> Self {
+        self.vision = vision;
+        self
     }
 
     /// Finishes the main model's load.
@@ -231,6 +243,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/chat/completions", post(chat_completions))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(vision::routes())
         .with_state(state)
 }
 
@@ -301,6 +314,7 @@ async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiErr
             "forced_continuation": true,
             "json_schema": true,
             "tool_choice_required": true,
+            "images": state.vision.enabled(),
         },
         "default_generation_settings": {
             "n_ctx": info.ctx,
@@ -385,9 +399,10 @@ async fn detokenize(
 
 async fn apply_template(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     state.backend()?;
+    preprocess_images(&state.vision, &mut body).await.map_err(ApiError::invalid)?;
     let request = parse_chat_request(&body, &state.defaults)?;
     let prompt = chat::render(&request.messages, &request.tools, true);
     Ok(Json(json!({ "prompt": prompt })))
@@ -604,7 +619,8 @@ async fn chat_completions(
     State(state): State<Arc<AppState>>,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::invalid(e.body_text()))?;
+    let Json(mut body) = body.map_err(|e| ApiError::invalid(e.body_text()))?;
+    preprocess_images(&state.vision, &mut body).await.map_err(ApiError::invalid)?;
     // Rendering and tokenising a long prompt is work for a blocking thread, not the runtime's.
     let prepare_state = state.clone();
     let (backend, prepared) =
