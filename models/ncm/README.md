@@ -1,6 +1,6 @@
 # NCM: Next Concept Modelling models for Imperium
 
-Training code, configs and the inference runtime for Princeps, the one model behind Imperium's Emperor and Consul harness profiles. The 250M Next Concept Modelling (NCM) model here is Princeps-Lite; the same-size token baseline is what it is compared with. Written in Rust on Burn 0.22. Nothing is trained yet.
+Training code, configs and the inference runtime for Princeps, integrated into Ratio. Emperor, Consul, Aedile, Apparitor, and Quaestor are evolving programs; evaluation also holds out a composition for transfer. No fixed two-program coupling is assumed. The 250M Next Concept Modelling (NCM) model here is Princeps-Lite; the same-size token baseline is what it is compared with. Written in Rust on Burn 0.22. No model training has been performed.
 
 Design notes are maintained privately. This folder holds code and data only.
 
@@ -13,7 +13,7 @@ Design notes are maintained privately. This folder holds code and data only.
 | `crates/ncm-bench/` | `ncm-bench`, the batch-1 decode-speed benchmark |
 | `crates/ncm-data/` | `ncm-data`, the data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
 | `configs/` | Model configs (TOML), embedded into `ncm-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
-| `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `chat-format.md` |
+| `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `chat-format.md`, `vision.md` (opt-in image observation and limits) |
 | `runtime/` | `ncm-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `runtime/README.md`). A training crate (Burn autodiff) will also build on `ncm-model` |
 | `scripts/check.sh` | CI checks: `cargo fmt --check`, `clippy`, `test` on the CPU backend, and a tiny benchmark run |
 | `data/`, `runs/`, `outputs/`, `weights/` | Local only, ignored by Git |
@@ -64,7 +64,7 @@ The speed gate passed. NCM against the token baseline: 1.45x to 2.02x at 2k cont
 | `emperor-tok-250m`, `consul-tok-250m` | Token baseline | `tok-250m-base` |
 | `emperor-ncm-250m`, `consul-ncm-250m` | NCM | `ncm-250m-base` |
 
-The `emperor-*` and `consul-*` names are earlier role-specific fine-tune variants. Emperor and Consul are now harness profiles over one model, Princeps, so a role no longer needs its own weights.
+The `emperor-*` and `consul-*` names are earlier role-specific fine-tune variants, not a fixed two-program coupling. Ratio is the integration target for the evolving Emperor, Consul, Aedile, Apparitor, and Quaestor programs, with a withheld composition used to evaluate transfer.
 
 All models support a context of at least 1M tokens. Tests allocate 2k to 16k.
 
