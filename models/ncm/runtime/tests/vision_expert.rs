@@ -14,17 +14,20 @@ use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Scripted, TestServer};
 use image::{ExtendedColorType, ImageFormat, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+use ncm_server::registry::ModelEntry;
 use ncm_server::sampling::SamplingParams;
 use ncm_server::server::AppState;
 use ncm_server::vision::VisionConfig;
 use serde_json::{Value, json};
 
 const MODEL: &str = "fixture-expert";
-const EXPERT_PATH: &str = "/v1/chat/completions";
+const CHAT_PATH: &str = "/v1/chat/completions";
 const LABELS_PATH: &str = "/v1/images/labels";
+const TEMPLATE_PATH: &str = "/apply-template";
 const JPEG_METADATA: &str = "private-jpeg-comment";
 const USER_TEXT: &str = "private-user-instruction";
 const EXPERT_PRIVATE: &str = "private-expert-reply";
+const INVALID_IMAGE: &str = "data:image/png;base64,cG5n";
 const FIRST_LABEL: &str = "fixture wrench";
 const SECOND_LABEL: &str = "fixture ladder";
 const WIDTH: u32 = 16;
@@ -43,26 +46,32 @@ impl Expert {
         handler: impl Fn(HeaderMap, Value) -> Response + Clone + Send + Sync + 'static,
     ) -> Self {
         let app = Router::new().route(
-            EXPERT_PATH,
+            CHAT_PATH,
             post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let handler = handler.clone();
                 async move { handler(headers, body) }
             }),
         );
+        Self::start_router(app).await
+    }
+
+    async fn start_router(app: Router) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}{EXPERT_PATH}", listener.local_addr().unwrap());
+        let endpoint = format!("http://{}{CHAT_PATH}", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         Self { endpoint, handle }
     }
 
+    fn config(&self) -> VisionConfig {
+        VisionConfig::new(false, Some(self.endpoint.clone()), Some(MODEL.into())).unwrap()
+    }
+
     async fn ncm_server(&self) -> TestServer {
-        let config =
-            VisionConfig::new(false, Some(self.endpoint.clone()), Some(MODEL.into())).unwrap();
         let backend = Arc::new(Scripted::new("Okay.<|im_end|>", 4096));
         let state =
-            AppState::ready(backend, "scripted", SamplingParams::GREEDY).with_vision(config);
+            AppState::ready(backend, "scripted", SamplingParams::GREEDY).with_vision(self.config());
         TestServer::start(Arc::new(state)).await
     }
 }
@@ -102,6 +111,27 @@ fn feature(label: &str, x: u32) -> Value {
 
 fn label_reply(label: &str, x: u32) -> Value {
     completion(&json!({"features": [feature(label, x)]}).to_string())
+}
+
+async fn counting_expert() -> (Expert, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorded_calls = calls.clone();
+    // Count even requests whose method, path, or body the ordinary fake would reject.
+    let app = Router::new().fallback(move || {
+        let recorded_calls = recorded_calls.clone();
+        async move {
+            recorded_calls.fetch_add(1, Ordering::Relaxed);
+            Json(label_reply(FIRST_LABEL, 0))
+        }
+    });
+    let expert = Expert::start_router(app).await;
+    (expert, calls)
+}
+
+fn image_chat(url: &str) -> Value {
+    json!({"model": "scripted", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": url}}
+    ]}]})
 }
 
 fn forwarded_pixels(headers: &HeaderMap, body: &Value) -> RgbImage {
@@ -159,6 +189,8 @@ fn assert_error_response(status: StatusCode, body: &str) {
     let error: Value = serde_json::from_str(body).unwrap();
     assert!(!error["error"]["message"].as_str().unwrap().is_empty());
     assert!(error.get("features").is_none());
+    assert!(error.get("prompt").is_none());
+    assert!(error.get("choices").is_none());
 }
 
 fn assert_observation(status: StatusCode, body: &str, label: &str, x: u32) -> Value {
@@ -202,7 +234,7 @@ async fn expert_receives_pixels_and_returns_labels_bound_to_each_image() {
     // Reverse the inputs to check prompt order and association independently of the prior calls.
     let (status, body) = post_json(
         &server,
-        "/apply-template",
+        TEMPLATE_PATH,
         json!({"messages": [{"role": "user", "content": [
             {"type": "text", "text": USER_TEXT},
             {"type": "image_url", "image_url": {"url": second_url}},
@@ -218,6 +250,92 @@ async fn expert_receives_pixels_and_returns_labels_bound_to_each_image() {
     let second_label_at = prompt.find(SECOND_LABEL).unwrap();
     let first_label_at = prompt.find(FIRST_LABEL).unwrap();
     assert!(user_text_at < second_label_at && second_label_at < first_label_at);
+}
+
+#[tokio::test]
+async fn malformed_image_chat_is_rejected_before_any_expert_call() {
+    let _observations = OBSERVATIONS.lock().await;
+    let (expert, calls) = counting_expert().await;
+    let server = expert.ncm_server().await;
+    let (url, _) = fixture_jpeg(Rgb([225, 22, 35]), Rgb([28, 42, 219]));
+    let mut bad_metadata = image_chat(&url);
+    bad_metadata["stream"] = json!("not a boolean");
+    let mut bad_model_type = image_chat(&url);
+    bad_model_type["model"] = json!(42);
+    let mut bad_image = image_chat(&url);
+    bad_image["messages"][0]["content"].as_array_mut().unwrap().push(json!({
+        "type": "image_url", "image_url": {"url": INVALID_IMAGE}
+    }));
+    let mut bad_part = image_chat(&url);
+    bad_part["messages"][0]["content"].as_array_mut().unwrap().push(json!({
+        "type": "input_audio", "input_audio": {"data": USER_TEXT}
+    }));
+
+    for path in [CHAT_PATH, TEMPLATE_PATH] {
+        for (case, input) in [
+            ("invalid metadata", &bad_metadata),
+            ("invalid model field type", &bad_model_type),
+            ("invalid second image", &bad_image),
+            ("unsupported later part", &bad_part),
+        ] {
+            let (status, body) = post_json(&server, path, input.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {case}");
+            assert_error_response(status, &body);
+            assert_eq!(calls.load(Ordering::Relaxed), 0, "{path}: {case}");
+        }
+    }
+
+    let (status, body) =
+        post_json(&server, LABELS_PATH, json!({"image_url": INVALID_IMAGE})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_error_response(status, &body);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn unknown_model_is_rejected_before_any_expert_call() {
+    let _observations = OBSERVATIONS.lock().await;
+    let (expert, calls) = counting_expert().await;
+    let entries = vec![
+        ModelEntry::new("scripted", "", 1, 0),
+        ModelEntry::new("alternate", "", 1, 0),
+    ];
+    for entry in &entries {
+        entry.set_backend(Arc::new(Scripted::new("Okay.<|im_end|>", 4096)));
+    }
+    let state = AppState::loading_many(entries, None, SamplingParams::GREEDY)
+        .with_vision(expert.config());
+    let server = TestServer::start(Arc::new(state)).await;
+    let (url, _) = fixture_jpeg(Rgb([225, 22, 35]), Rgb([28, 42, 219]));
+    let mut input = image_chat(&url);
+    input["model"] = json!("not-served");
+    for path in [CHAT_PATH, TEMPLATE_PATH] {
+        let (status, body) = post_json(&server, path, input.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_error_response(status, &body);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn chat_waits_for_the_backend_but_labels_do_not() {
+    let _observations = OBSERVATIONS.lock().await;
+    let (expert, calls) = counting_expert().await;
+    let state =
+        AppState::loading("scripted", "", 1, SamplingParams::GREEDY).with_vision(expert.config());
+    let server = TestServer::start(Arc::new(state)).await;
+    let (url, _) = fixture_jpeg(Rgb([225, 22, 35]), Rgb([28, 42, 219]));
+
+    for path in [CHAT_PATH, TEMPLATE_PATH] {
+        let (status, body) = post_json(&server, path, image_chat(&url)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_error_response(status, &body);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{path}");
+    }
+
+    let (status, body) = post_json(&server, LABELS_PATH, json!({"image_url": url})).await;
+    assert_observation(status, &body, FIRST_LABEL, 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
