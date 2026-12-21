@@ -256,7 +256,8 @@ fn evaluate_worker(arm: Arm) -> WorkerResult {
 fn worker_refuses_missing_artifacts_before_model_loading() {
     let result = run_isolated(Arm::LeftPadded, Duration::from_secs(10), false)
         .expect("worker launched and returned a structured result");
-    assert!(
-        matches!(result, Err(WorkerError::Inputs(reason)) if reason == "missing NCM_PREFIX_MANIFEST")
-    );
+    assert!(matches!(
+        result,
+        Err(WorkerError::Inputs(reason)) if reason == "missing NCM_PREFIX_MANIFEST"
+    ));
 }
