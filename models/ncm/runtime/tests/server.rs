@@ -224,10 +224,9 @@ async fn missing_scores_and_incomplete_forced_continuations_return_no_choices() 
     // Scripted emits text without scores. Weighted scores only two of three forced tokens.
     let (scripted, _) = TestServer::scripted("AB", 4096).await;
     let weighted = weighted_server().await;
-    for (server, options) in [
-        (&scripted, json!({"logprobs": true})),
-        (&weighted, json!({"forced_continuation": "ABA"})),
-    ] {
+    for (server, options) in
+        [(&scripted, json!({"logprobs": true})), (&weighted, json!({"forced_continuation": "ABA"}))]
+    {
         let response = post(server, "/v1/chat/completions", &chat_body(options)).await;
         assert_eq!(response.status(), 422);
         let body: Value = response.json().await.unwrap();
