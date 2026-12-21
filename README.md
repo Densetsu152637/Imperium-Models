@@ -1,5 +1,8 @@
 # Imperium-Models
 
+Standalone local diffusion image generation is documented in
+[models/diffusion](models/diffusion/README.md).
+
 Training code, evaluation harnesses and a local inference runtime for the models behind
 [Imperium](https://github.com/Densetsu152637/Imperium-AI)'s agent roles.
 

@@ -3,12 +3,15 @@
 
 pub mod api;
 pub mod app;
+pub mod batch;
 pub mod chat;
 pub mod cli;
 pub mod constrain;
 pub mod engine;
 pub mod registry;
 pub mod sampling;
+mod scoring;
 pub mod server;
 pub mod testing;
+pub mod vision;
 pub mod vocab;

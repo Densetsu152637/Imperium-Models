@@ -77,11 +77,13 @@ edit_doc() { echo more >> "$DOC"; }
 delete_doc() { git rm -q "$DOC"; }
 rename_doc() { git mv "$DOC" "$DOC2"; }
 edit_code() { echo more >> build.txt; }
+edit_diffusion_project() { mkdir -p models/diffusion; echo more > models/diffusion/pyproject.toml; }
 
 docs="$(change edit_doc)"
 deleted="$(change delete_doc)"
 renamed="$(change rename_doc)"
 code="$(change edit_code)"
+diffusion_project="$(change edit_diffusion_project)"
 
 # runs <sha> <status/conclusion>...: the CI workflow's runs on that commit.
 runs() {
@@ -170,6 +172,9 @@ expect "renamed documentation" false false pull_request "$renamed"
 
 runs "$base" completed/success
 expect "a file off the allow-list" false false pull_request "$code"
+
+runs "$base" completed/success
+expect "the diffusion project manifest" false false pull_request "$diffusion_project"
 
 runs "$base" completed/success
 expect "push of documentation on a green base" true true push "$base" "$docs"

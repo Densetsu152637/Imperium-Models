@@ -44,16 +44,19 @@ check emperor-and-dependent-consul '["emperor","consul"]' affected models/empero
 check emperor-and-ncm '["emperor","consul","ncm"]' affected models/emperor/a models/ncm/a
 check outside-models-nothing '[]' affected experiments/a archive/a README.md
 check mixed-with-outside '["ncm"]' affected models/ncm/a experiments/a
-check workflow-change-runs-all '["emperor","consul","ncm"]' full .github/w
-check root-file-runs-all '["emperor","consul","ncm"]' full pyproject.toml
-check new-model-runs-all '["emperor","consul","ncm"]' full models/new/a
+check diffusion-only '["diffusion"]' affected models/diffusion/imperium_diffusion/api.py
+check diffusion-and-ncm '["ncm","diffusion"]' affected models/diffusion/tests/test_api.py models/ncm/a
+check diffusion-manifest '["diffusion"]' affected models/diffusion/pyproject.toml
+check workflow-change-runs-all '["emperor","consul","ncm","diffusion"]' full .github/w
+check root-file-runs-all '["emperor","consul","ncm","diffusion"]' full pyproject.toml
+check new-model-runs-all '["emperor","consul","ncm","diffusion"]' full models/new/a
 
 # Non-pull-request events and a bad range run everything.
 git checkout -q -B t "$base"
 for ev in push workflow_dispatch ""; do
   got="$(classify EVENT_NAME="$ev")"
-  [ "$got" = 'models=["emperor","consul","ncm"] scope=full ' ] || { echo "FAIL event '$ev': $got"; fail=1; }
+  [ "$got" = 'models=["emperor","consul","ncm","diffusion"] scope=full ' ] || { echo "FAIL event '$ev': $got"; fail=1; }
 done
 got="$(classify EVENT_NAME=pull_request PR_BASE=bad PR_HEAD=bad)"
-[ "$got" = 'models=["emperor","consul","ncm"] scope=full ' ] || { echo "FAIL bad range: $got"; fail=1; }
+[ "$got" = 'models=["emperor","consul","ncm","diffusion"] scope=full ' ] || { echo "FAIL bad range: $got"; fail=1; }
 exit "$fail"

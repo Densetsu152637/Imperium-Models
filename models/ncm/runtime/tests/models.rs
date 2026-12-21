@@ -208,7 +208,7 @@ fn the_reservation_is_the_engines_own_allocation() {
         for ctx in [30, 64, 250] {
             let engine = common::engine(config.clone(), ctx);
             let info = engine.info();
-            let reserved = estimate_bytes(&config, ctx, FloatDType::F32);
+            let reserved = estimate_bytes(&config, ctx, 1, FloatDType::F32);
             assert_eq!(reserved, info.params * itemsize(FloatDType::F32) + info.cache_bytes);
         }
     }

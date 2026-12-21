@@ -1,0 +1,37 @@
+name: Task
+description: Planned work with a goal, a scope and checkable acceptance conditions.
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What this work achieves and why it matters. Two or three short sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: What this task covers. List the files, repositories or behaviors it touches.
+    validations:
+      required: true
+  - type: textarea
+    id: non-goals
+    attributes:
+      label: Non-goals
+      description: What this task does not cover, so reviewers do not expect it.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance checklist
+      description: Each item must be checkable by a reviewer.
+      value: |
+        - [ ] The behavior described under Goal works
+        - [ ] Checks in the pull request validation section pass
+        - [ ] Affected docs are updated, or the issue states why none need it
+    validations:
+      required: true

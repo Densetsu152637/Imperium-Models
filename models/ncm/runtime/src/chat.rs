@@ -175,6 +175,33 @@ pub fn render(messages: &[Message], tools: &[ToolDef], generation_prompt: bool) 
     text
 }
 
+/// Encodes chat with the leading system turn and tools ending on a concept boundary.
+pub fn encode_aligned_prefix(
+    vocab: &Vocab,
+    messages: &[Message],
+    tools: &[ToolDef],
+    concept_size: usize,
+) -> Result<(Vec<u32>, usize), crate::vocab::VocabError> {
+    let text = render(messages, tools, true);
+    let system_turns = usize::from(messages.first().is_some_and(|m| m.role == Role::System));
+    if concept_size <= 1 || (system_turns == 0 && tools.is_empty()) {
+        return vocab.encode(&text).map(|tokens| (tokens, 0));
+    }
+    let prefix = render(&messages[..system_turns], tools, false);
+    let suffix = text.strip_prefix(&prefix).expect("identical leading system turn");
+    let mut tokens = vocab.encode(&prefix)?;
+    tokens.push(vocab.ids.eoc);
+    tokens.resize(tokens.len().div_ceil(concept_size) * concept_size, vocab.ids.pad);
+    let prefix_len = tokens.len();
+    tokens.extend(vocab.encode(suffix)?);
+    Ok((tokens, prefix_len))
+}
+
+/// The stable prefix can only be saved at a complete, nonempty concept boundary.
+pub(crate) fn stable_boundary(requested: usize, whole: usize, unit: usize) -> usize {
+    if requested <= whole && requested.is_multiple_of(unit) { requested } else { 0 }
+}
+
 // ---------------------------------------------------------------------------- output parsing
 
 /// What the parser found in the generated tokens.
@@ -353,6 +380,19 @@ pub struct Reply {
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<(String, String)>,
+}
+
+/// Encode a continuation separately from the rendered prompt. Refuse layout tokens or
+/// normalisation that would make the scored bytes differ from the caller's text.
+pub(crate) fn continuation(vocab: &Vocab, text: &str) -> Result<Vec<u32>, String> {
+    let tokens = vocab.encode(text).map_err(|e| e.to_string())?;
+    if tokens.is_empty()
+        || tokens.iter().any(|&id| !vocab.is_text(id))
+        || !tokens.iter().flat_map(|&id| vocab.bytes(id).iter().copied()).eq(text.bytes())
+    {
+        return Err("forced_continuation must round-trip as ordinary text tokens".into());
+    }
+    Ok(tokens)
 }
 
 impl Reply {

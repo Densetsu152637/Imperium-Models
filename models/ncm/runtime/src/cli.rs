@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
+use ncm_model::quant::QuantSpec;
 
 use crate::registry::ModelSpec;
 
@@ -27,6 +28,17 @@ pub enum DeviceArg {
     Cpu,
     /// Needs a build with `--features cuda`.
     Cuda,
+}
+
+/// Weight-only quantisation of the linear layers (see `ncm_model::quant`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum QuantArg {
+    /// Dense weights at the run dtype.
+    None,
+    /// 8-bit codes, one scale per output channel (W8A16).
+    Q8,
+    /// 4-bit codes, one scale per `--quant-group` inputs (W4A16).
+    Q4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -74,7 +86,9 @@ pub struct Cli {
     /// With `--parallel N`, each request gets `ctx-size / N`.
     #[arg(short = 'c', long, default_value_t = 4096)]
     pub ctx_size: usize,
-    /// Slots. Requests run one at a time; this only divides the context, as in llama-server.
+    /// Slots: up to this many requests decode together (continuous batching), each with
+    /// `ctx-size / N` context tokens and caches of its own, as in llama-server. 1 serves
+    /// requests one at a time.
     #[arg(long, default_value_t = 1)]
     pub parallel: usize,
     /// Serves one more model beside `--model`: `ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]`, where
@@ -102,9 +116,50 @@ pub struct Cli {
     pub top_k: usize,
     #[arg(long, default_value_t = 0.95)]
     pub top_p: f32,
-    /// Prompt tokens fed to the model per step.
-    #[arg(long, default_value_t = 512)]
-    pub prefill_chunk: usize,
+    /// Prompt tokens fed to the model per step (default 8192 for the v2 design, 512 for the
+    /// fallback).
+    #[arg(long)]
+    pub prefill_chunk: Option<usize>,
+    /// Decode greedy, unconstrained NCM requests by self-speculation (draft and verify passes)
+    /// when the model has a draft head; CUDA only. Off by default: in bf16 the parallel verify
+    /// pass may resolve a near tie differently from step-by-step greedy decoding.
+    #[arg(long)]
+    pub speculate: bool,
+    /// Prefill every prompt from scratch instead of reusing the previous request's cache when
+    /// the prompt extends the previous prompt.
+    #[arg(long)]
+    pub no_prefix_reuse: bool,
+    /// Skip the warm-up requests at launch (the first request then compiles the kernels and
+    /// captures the decode graphs).
+    #[arg(long)]
+    pub no_warmup: bool,
+    /// Directory of the on-disk CUDA kernel cache (default: the user cache directory's
+    /// `ncm/kernels`): a restarted server skips compiling the kernels a previous run compiled.
+    #[arg(long, value_name = "DIR")]
+    pub kernel_cache_dir: Option<PathBuf>,
+    /// Compile every kernel anew instead of keeping them on disk.
+    #[arg(long)]
+    pub no_kernel_cache: bool,
+    /// Quantise the linear layers' weights at load. A quantised weight file loads as it is.
+    #[arg(long, value_enum, default_value = "none")]
+    pub quant: QuantArg,
+    /// Inputs per scale for `--quant q4` (a multiple of 32).
+    #[arg(long, default_value_t = 64)]
+    pub quant_group: usize,
+    /// Keep the tied output head dense when quantising.
+    #[arg(long)]
+    pub dense_head: bool,
+
+    /// Label visible colours and shapes from image pixels. Off by default.
+    #[arg(long)]
+    pub vision_components: bool,
+    /// Loopback HTTP /v1/chat/completions endpoint of an image-capable local model.
+    /// Requires --vision-expert-model and cannot be combined with --vision-components.
+    #[arg(long, value_name = "URL")]
+    pub vision_expert_url: Option<String>,
+    /// Model to request from --vision-expert-url.
+    #[arg(long, value_name = "MODEL")]
+    pub vision_expert_model: Option<String>,
 
     // llama-server flags: accepted so Imperium's launch line works unchanged.
     /// Layers on the GPU; 0 means CPU. Anything else uses the GPU when the build has one.
@@ -118,6 +173,7 @@ pub struct Cli {
     /// Ignored: the chat format is fixed.
     #[arg(long)]
     pub jinja: bool,
+    /// Ignored: native multimodal projectors are unsupported.
     #[arg(long, value_name = "PATH")]
     pub mmproj: Option<PathBuf>,
     #[arg(short = 't', long)]
@@ -162,6 +218,16 @@ pub fn normalize_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
 }
 
 impl Cli {
+    /// The quantisation `--quant`, `--quant-group` and `--dense-head` ask for.
+    pub fn quant_spec(&self) -> Result<Option<QuantSpec>, String> {
+        let mode = match self.quant {
+            QuantArg::None => "none",
+            QuantArg::Q8 => "q8",
+            QuantArg::Q4 => "q4",
+        };
+        QuantSpec::parse(mode, self.quant_group, !self.dense_head)
+    }
+
     pub fn parse_normalized() -> Self {
         Self::parse_from(normalize_args(std::env::args()))
     }
@@ -181,14 +247,7 @@ impl Cli {
             }
         }
         if self.mmproj.is_some() {
-            notes.push("--mmproj ignored: this runtime reads text only".into());
-        }
-        if self.parallel > 1 {
-            notes.push(format!(
-                "--parallel {}: requests run one at a time; each gets {} context tokens",
-                self.parallel,
-                self.ctx_size / self.parallel
-            ));
+            notes.push("--mmproj ignored: native multimodal projectors are unsupported".into());
         }
         notes
     }

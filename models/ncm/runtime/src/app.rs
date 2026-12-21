@@ -18,6 +18,7 @@ use crate::registry::{ModelEntry, ModelSpec, SpecSource, admit, estimate_bytes};
 use crate::sampling::SamplingParams;
 use crate::server::{AppState, serve};
 use crate::testing::byte_tokenizer;
+use crate::vision::VisionConfig;
 use crate::vocab::Vocab;
 
 /// Everything `load_engine` needs, resolved from the command line.
@@ -144,6 +145,14 @@ pub fn load_engine(plan: &Plan, cli: &Cli) -> Result<Engine, String> {
         None => Vocab::new(byte_tokenizer(), vocab_size),
     }
     .map_err(|e| e.to_string())?;
+    // Before the device is first used: CubeCL reads its configuration once per process.
+    #[cfg(feature = "cuda")]
+    if plan.device == DeviceChoice::Cuda && !cli.no_kernel_cache {
+        match ncm_model::kernels::enable_kernel_cache(cli.kernel_cache_dir.clone()) {
+            Some(dir) => eprintln!("ncm-server: kernel cache in {}", dir.display()),
+            None => eprintln!("ncm-server: kernel cache not enabled (no cache directory)"),
+        }
+    }
     let device = make_device(plan.device, plan.dtype).map_err(|e| e.to_string())?;
     let options = EngineOptions {
         config: plan.config.clone(),
@@ -153,7 +162,15 @@ pub fn load_engine(plan: &Plan, cli: &Cli) -> Result<Engine, String> {
         dtype: plan.dtype,
         weights: plan.weights.clone(),
         seed: cli.weights_seed,
-        prefill_chunk: cli.prefill_chunk,
+        prefill_chunk: cli.prefill_chunk.unwrap_or(match plan.config.design() {
+            ncm_model::Design::V2 => crate::engine::DEFAULT_PREFILL_CHUNK_V2,
+            ncm_model::Design::Fallback => crate::engine::DEFAULT_PREFILL_CHUNK,
+        }),
+        quant: cli.quant_spec()?,
+        speculate: cli.speculate,
+        prefix_reuse: !cli.no_prefix_reuse,
+        warmup: !cli.no_warmup,
+        slots: plan.slots,
     };
     Engine::new(options, Arc::new(vocab)).map_err(|e| e.to_string())
 }
@@ -226,7 +243,7 @@ fn plan_all(cli: &Cli) -> Result<Vec<(Plan, usize)>, String> {
     let sized: Vec<(Plan, usize)> = plans
         .into_iter()
         .map(|p| {
-            let bytes = estimate_bytes(&p.config, p.ctx, p.dtype);
+            let bytes = estimate_bytes(&p.config, p.ctx, p.slots, p.dtype);
             (p, bytes)
         })
         .collect();
@@ -267,6 +284,12 @@ fn load_all(state: &AppState, plans: &[(Plan, usize)], cli: &Cli) -> Result<(), 
 
 /// Binds the listener at once and loads the models in the background.
 pub async fn start(cli: Cli) -> Result<Running, String> {
+    let vision = VisionConfig::new(
+        cli.vision_components,
+        cli.vision_expert_url.clone(),
+        cli.vision_expert_model.clone(),
+    )
+    .map_err(|message| format!("invalid vision configuration: {message}"))?;
     let plans = plan_all(&cli)?;
     for note in cli.warnings() {
         eprintln!("ncm-server: {note}");
@@ -285,7 +308,7 @@ pub async fn start(cli: Cli) -> Result<Running, String> {
         })
         .collect();
     let budget = cli.vram_budget_mib.map(|mib| mib << 20);
-    let state = Arc::new(AppState::loading_many(entries, budget, defaults));
+    let state = Arc::new(AppState::loading_many(entries, budget, defaults).with_vision(vision));
     let stop = Arc::new(Notify::new());
     eprintln!("ncm-server: listening on http://{addr}, loading {} model(s)", plans.len());
 
@@ -316,4 +339,33 @@ pub async fn start(cli: Cli) -> Result<Running, String> {
         })
     };
     Ok(Running { addr, state, stop, server, loader })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn start_rejects_invalid_vision_options_before_model_planning() {
+        const LOCAL_EXPERT: &str = "http://127.0.0.1:9090/v1/chat/completions";
+        let cases: &[&[&str]] = &[
+            &["--vision-expert-url", LOCAL_EXPERT],
+            &["--vision-expert-model", "vision-model"],
+            &[
+                "--vision-components",
+                "--vision-expert-url",
+                LOCAL_EXPERT,
+                "--vision-expert-model",
+                "vision-model",
+            ],
+        ];
+        for flags in cases {
+            let cli = Cli::try_parse_from(["ncm-server"].into_iter().chain(flags.iter().copied()))
+                .expect("vision arguments parse");
+            let error = start(cli).await.err().expect("invalid vision configuration");
+            assert!(error.starts_with("invalid vision configuration:"), "{error}");
+        }
+    }
 }

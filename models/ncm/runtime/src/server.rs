@@ -4,25 +4,26 @@
 //! |---|---|
 //! | `GET /health` | 200 `{"status":"ok"}` when the model is loaded, 503 while it loads (Imperium polls this) |
 //! | `GET /v1/models` | the one loaded model |
-//! | `GET /props` | `default_generation_settings.n_ctx` (the context one request gets), slots, cache size |
+//! | `GET /props` | `default_generation_settings.n_ctx` (the context one request gets), slots and their state, the queue, cache size |
 //! | `POST /v1/chat/completions` | chat completion, optionally streamed as server-sent events |
+//! | `POST /v1/images/labels` | region labels for one inline image, when vision is configured |
 //! | `POST /tokenize`, `POST /detokenize` | the model's own tokenizer (Imperium counts context with it) |
 //! | `POST /apply-template` | the rendered prompt for `messages` and `tools` |
 
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -31,10 +32,15 @@ use crate::api::{
     tool_call_json, usage_chunk_json,
 };
 use crate::chat::{self, Event, OutputParser, Reply};
-use crate::constrain::{Constraint, ToolCallGuard};
-use crate::engine::{Backend, EngineError, GenRequest, GenStats};
+use crate::constrain::{Constraint, SchemaGuard, ToolCallGuard};
+use crate::engine::{Backend, EngineError, Finish, GenRequest, GenStats};
 use crate::registry::{ActiveGuard, ModelEntry};
 use crate::sampling::SamplingParams;
+use crate::scoring::{self, Trace};
+use crate::vision::VisionConfig;
+use crate::vocab::Vocab;
+
+mod vision;
 
 /// Largest request body: long contexts are sent whole.
 const MAX_BODY_BYTES: usize = 1 << 30;
@@ -43,6 +49,8 @@ const MAX_BODY_BYTES: usize = 1 << 30;
 pub struct AppState {
     /// The served models; the first is the default for requests that name none.
     models: Vec<Arc<ModelEntry>>,
+    /// Why the server broke, if generation panicked on the caller's thread.
+    broken: Arc<OnceLock<String>>,
     /// The main model's name, path and slots (also `models[0]`).
     pub alias: String,
     pub model_path: String,
@@ -50,6 +58,8 @@ pub struct AppState {
     /// Device bytes the models may reserve together, if limited.
     pub vram_budget: Option<usize>,
     pub defaults: SamplingParams,
+    vision: VisionConfig,
+    image_requests: Arc<Semaphore>,
     counter: AtomicU64,
     /// Requests that named a model this single-model server does not serve.
     mismatches: AtomicU64,
@@ -74,8 +84,11 @@ impl AppState {
             model_path: main.path.clone(),
             slots: main.slots,
             models,
+            broken: Arc::new(OnceLock::new()),
             vram_budget,
             defaults,
+            vision: VisionConfig::default(),
+            image_requests: Arc::new(Semaphore::new(vision::MAX_CONCURRENT_REQUESTS)),
             counter: AtomicU64::new(0),
             mismatches: AtomicU64::new(0),
         }
@@ -85,6 +98,12 @@ impl AppState {
         let state = Self::loading(alias, "", 1, defaults);
         state.set_backend(backend);
         state
+    }
+
+    /// Sets the image observation mode before serving requests.
+    pub fn with_vision(mut self, vision: VisionConfig) -> Self {
+        self.vision = vision;
+        self
     }
 
     /// Finishes the main model's load.
@@ -160,9 +179,25 @@ impl AppState {
         if let Some(loading) = self.models.iter().find(|m| !m.is_loaded()) {
             loading.backend()?;
         }
-        self.resolve(name)?.0.backend()
+        let backend = self.resolve(name)?.0.backend()?;
+        // A panic in any model breaks the whole server: every request, `/health` included,
+        // answers 503 so that Imperium's supervisor restarts it.
+        let broken = self
+            .broken
+            .get()
+            .cloned()
+            .or_else(|| self.models.iter().find_map(|m| m.backend().ok()?.broken()));
+        match broken {
+            Some(message) => Err(ApiError::unavailable(format!(
+                "the model stopped after an internal error: {message}"
+            ))),
+            None => Ok(backend),
+        }
     }
 
+    /// The loaded backend, or why there is none to serve with: still loading, failed to load,
+    /// or broken by a panic (then every request, `/health` included, answers 503, so that
+    /// Imperium's supervisor restarts the server).
     fn backend(&self) -> Result<&Arc<dyn Backend>, ApiError> {
         self.backend_of(None)
     }
@@ -198,6 +233,13 @@ impl AppState {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
+    let chat_limit =
+        if state.vision.enabled() { vision::MAX_REQUEST_BYTES } else { MAX_BODY_BYTES };
+    let chat_routes = Router::new()
+        .route("/apply-template", post(vision::apply_template))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/chat/completions", post(chat_completions))
+        .layer(DefaultBodyLimit::max(chat_limit));
     Router::new()
         .route("/health", get(health))
         .route("/v1/health", get(health))
@@ -206,10 +248,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/props", get(props))
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
-        .route("/apply-template", post(apply_template))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/chat/completions", post(chat_completions))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(chat_routes)
+        .merge(vision::routes())
         .with_state(state)
 }
 
@@ -250,8 +291,38 @@ async fn models(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiEr
 }
 
 async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let info = state.backend()?.info();
+    let backend = state.backend()?;
+    let info = backend.info();
+    let slots = backend.slots();
+    let batching = slots.as_ref().map(|r| {
+        let mean =
+            if r.decode_steps == 0 { 0.0 } else { r.decode_rows as f64 / r.decode_steps as f64 };
+        json!({
+            "slots": r.slots.iter().map(|s| json!({
+                "id": s.id,
+                "state": s.state,
+                "is_processing": s.state != "idle",
+                "n_tokens": s.tokens,
+                "n_prompt_tokens": s.prompt_tokens,
+                "n_decoded": s.generated,
+            })).collect::<Vec<_>>(),
+            "queued": r.queued,
+            "served": r.served,
+            "forks": r.forks,
+            "decode_steps": r.decode_steps,
+            "mean_batch": mean,
+        })
+    });
+    let processing = slots.as_ref().map(|r| r.slots.iter().filter(|s| s.state != "idle").count());
     Ok(Json(json!({
+        "capabilities": {
+            "logprobs": true,
+            "n_probs": true,
+            "forced_continuation": true,
+            "json_schema": true,
+            "tool_choice_required": true,
+            "images": state.vision.enabled(),
+        },
         "default_generation_settings": {
             "n_ctx": info.ctx,
             "params": {
@@ -262,6 +333,9 @@ async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiErr
             },
         },
         "total_slots": state.slots,
+        "is_processing": processing.map(|n| n > 0),
+        "n_processing": processing,
+        "batching": batching,
         "models": state.status_json(),
         "vram_budget_bytes": state.vram_budget,
         "vram_reserved_bytes": state.reserved_bytes(),
@@ -330,16 +404,6 @@ async fn detokenize(
     Ok(Json(json!({ "content": backend.vocab().decode(&tokens) })))
 }
 
-async fn apply_template(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    state.backend()?;
-    let request = parse_chat_request(&body, &state.defaults)?;
-    let prompt = chat::render(&request.messages, &request.tools, true);
-    Ok(Json(json!({ "prompt": prompt })))
-}
-
 // ------------------------------------------------------------------------- chat completions
 
 /// What the generation thread sends back.
@@ -349,18 +413,35 @@ enum Message {
 }
 
 /// Starts generation on a blocking thread and returns the channel its tokens arrive on. The
-/// thread stops by itself when the receiver is dropped (the client left).
+/// thread stops by itself when the receiver is dropped (the client left). A panic in the backend
+/// fails the request and marks the server broken (`broken`); `running` counts the request as
+/// running until the thread ends.
 fn start_generation(
     backend: Arc<dyn Backend>,
+    broken: Arc<OnceLock<String>>,
     request: GenRequest,
     running: ActiveGuard,
 ) -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel(256);
+    // A client that leaves drops the receiver: abandon the request then, even mid-prefill,
+    // before any token would have noticed.
+    let (watch, cancel) = (tx.clone(), request.cancel.clone());
+    tokio::spawn(async move {
+        watch.closed().await;
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
     tokio::task::spawn_blocking(move || {
         let _running = running;
         let sender = tx.clone();
-        let result = backend
-            .generate(request, &mut |token| sender.blocking_send(Message::Token(token)).is_ok());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend
+                .generate(request, &mut |token| sender.blocking_send(Message::Token(token)).is_ok())
+        }));
+        let result = result.unwrap_or_else(|panic| {
+            let message = crate::engine::panic_message(panic.as_ref());
+            broken.set(message.clone()).ok();
+            Err(EngineError::Device(format!("generation panicked: {message}")))
+        });
         tx.blocking_send(Message::Done(result)).ok();
     });
     rx
@@ -370,28 +451,158 @@ struct Prepared {
     entry: Arc<ModelEntry>,
     request: ChatRequest,
     generation: GenRequest,
-    parse_tools: bool,
+    check: ReplyCheck,
+}
+
+enum ReplyCheck {
+    Ordinary,
+    Strict(SchemaGuard),
+    Scores { trace: Trace, emitted: Vec<u32>, forced: Vec<u32> },
+}
+
+fn output_check(
+    request: &ChatRequest,
+    vocab: &Arc<Vocab>,
+    generation: &mut GenRequest,
+    remaining: usize,
+) -> Result<ReplyCheck, ApiError> {
+    let guard = match &request.output {
+        api::Output::Ordinary => {
+            if !request.tools.is_empty() {
+                generation.constraint = Some(Box::new(ToolCallGuard::new(vocab.clone())));
+            }
+            return Ok(ReplyCheck::Ordinary);
+        }
+        api::Output::Json(schema) => SchemaGuard::json(vocab.clone(), schema),
+        api::Output::Required => SchemaGuard::required(vocab.clone(), &request.tools),
+        api::Output::Scores { count, forced } => {
+            let forced = match forced {
+                None => Vec::new(),
+                Some(text) => {
+                    let tokens = chat::continuation(vocab, text).map_err(ApiError::invalid)?;
+                    if tokens.len() > remaining.min(generation.max_tokens) {
+                        return Err(ApiError::invalid("forced_continuation exceeds token budget"));
+                    }
+                    generation.max_tokens = tokens.len();
+                    tokens
+                }
+            };
+            let (constraint, trace) = scoring::track(None, *count, forced.clone());
+            generation.constraint = Some(constraint);
+            return Ok(ReplyCheck::Scores { trace, emitted: Vec::new(), forced });
+        }
+    }
+    .map_err(ApiError::invalid)?;
+    generation.constraint = Some(Box::new(guard.clone()));
+    Ok(ReplyCheck::Strict(guard))
+}
+
+fn invalid_reply(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_output_error", message)
+}
+
+impl ReplyCheck {
+    fn observe(&mut self, token: u32, vocab: &Vocab) -> Result<(), ApiError> {
+        match self {
+            Self::Strict(guard) => {
+                // Replay before the parser can normalise a missing arguments field into {}.
+                if !guard.allows(token) {
+                    return Err(invalid_reply("token violates the requested schema"));
+                }
+                guard.advance(token);
+            }
+            Self::Scores { emitted, .. } if !vocab.ids.is_stop(token) => emitted.push(token),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        reply: &mut Reply,
+        finish: Finish,
+        vocab: &Vocab,
+    ) -> Result<Option<Value>, ApiError> {
+        match self {
+            Self::Ordinary => Ok(None),
+            Self::Strict(guard) => {
+                if finish == Finish::Length || !guard.allows(vocab.ids.im_end) {
+                    return Err(invalid_reply("incomplete constrained response"));
+                }
+                guard.validate(reply).map_err(invalid_reply)?;
+                Ok(None)
+            }
+            Self::Scores { trace, emitted, forced } => {
+                if !forced.is_empty() {
+                    if emitted != forced {
+                        return Err(invalid_reply("incomplete forced continuation"));
+                    }
+                    // The ordinary chat parser trims leading and trailing whitespace.
+                    reply.content = vocab.decode(&forced);
+                }
+                let scores = trace.finish().map_err(invalid_reply)?;
+                let rows =
+                    scores["content"].as_array().ok_or_else(|| invalid_reply("no scores"))?;
+                if !rows
+                    .iter()
+                    .map(|row| row["token_id"].as_u64())
+                    .eq(emitted.iter().map(|&id| Some(u64::from(id))))
+                {
+                    return Err(invalid_reply("scores do not match emitted tokens"));
+                }
+                Ok(Some(scores))
+            }
+        }
+    }
 }
 
 fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared), ApiError> {
     let name = body.get("model").and_then(Value::as_str);
     let backend = state.backend_of(name)?.clone();
     let entry = state.model(name)?.clone();
+    let prepared = prepare_for(body, &state.defaults, backend.as_ref(), entry)?;
+    Ok((backend, prepared))
+}
+
+fn prepare_for(
+    body: &Value,
+    defaults: &SamplingParams,
+    backend: &dyn Backend,
+    entry: Arc<ModelEntry>,
+) -> Result<Prepared, ApiError> {
     check_slot(body, entry.slots)?;
-    let request = parse_chat_request(body, &state.defaults)?;
-    let text = chat::render(&request.messages, &request.tools, true);
-    let prompt = backend.vocab().encode(&text).map_err(|e| ApiError::invalid(e.to_string()))?;
+    let request = parse_chat_request(body, defaults)?;
+    let align = match body.get("align_prefix") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(ApiError::invalid("align_prefix must be a boolean")),
+    };
+    let info = backend.info();
+    let (prompt, stable_prefix) = if align && info.arch == "ncm" {
+        chat::encode_aligned_prefix(backend.vocab(), &request.messages, &request.tools, info.unit)
+    } else {
+        let text = chat::render(&request.messages, &request.tools, true);
+        backend.vocab().encode(&text).map(|tokens| (tokens, 0))
+    }
+    .map_err(|e| ApiError::invalid(e.to_string()))?;
     backend.check_prompt(prompt.len()).map_err(engine_error)?;
-    let parse_tools = !request.tools.is_empty();
-    let constraint: Option<Box<dyn Constraint>> = parse_tools
-        .then(|| Box::new(ToolCallGuard::new(backend.vocab().clone())) as Box<dyn Constraint>);
-    let generation = GenRequest {
+    let remaining = info.ctx.saturating_sub(prompt.len());
+    let mut generation = GenRequest {
         prompt,
+        stable_prefix,
+        background: match body.get("priority") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(value)) if value == "interactive" => false,
+            Some(Value::String(value)) if value == "background" => true,
+            Some(_) => return Err(ApiError::invalid("priority must be interactive or background")),
+        },
         max_tokens: request.max_tokens.unwrap_or(usize::MAX),
         sampling: request.sampling,
-        constraint,
+        constraint: None,
+        cancel: Default::default(),
     };
-    Ok((backend, Prepared { entry, request, generation, parse_tools }))
+    let check = output_check(&request, backend.vocab(), &mut generation, remaining)?;
+    Ok(Prepared { entry, request, generation, check })
 }
 
 /// Rejects an `id_slot` outside the model's slots (`-1` and `null` mean any slot, as in
@@ -412,36 +623,37 @@ fn check_slot(body: &Value, slots: usize) -> Result<(), ApiError> {
 
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::invalid(e.body_text()))?;
-    // Rendering and tokenising a long prompt is work for a blocking thread, not the runtime's.
-    let prepare_state = state.clone();
-    let (backend, prepared) =
-        tokio::task::spawn_blocking(move || prepare(&prepare_state, &body)).await.map_err(
-            |e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
-        )??;
+    let (backend, prepared) = vision::prepare_chat(&state, request).await?;
     let id = format!("chatcmpl-{}", state.next_id());
     let created = unix_time();
-    let Prepared { entry, request, generation, parse_tools } = prepared;
+    let Prepared { entry, request, generation, check } = prepared;
+    let parse_tools = !request.tools.is_empty();
     let model = entry.alias.clone();
     let cache_bytes = backend.info().cache_bytes;
-    let rx = start_generation(backend.clone(), generation, entry.begin());
+    let rx = start_generation(backend.clone(), state.broken.clone(), generation, entry.begin());
     if request.stream {
         Ok(stream_response(backend, rx, request, parse_tools, id, model, created, cache_bytes))
     } else {
-        collect_response(backend, rx, parse_tools, id, model, created, cache_bytes).await
+        let meta = Completion { id, model, created, cache_bytes };
+        collect_response(backend, rx, parse_tools, check, meta).await
     }
+}
+
+struct Completion {
+    id: String,
+    model: String,
+    created: u64,
+    cache_bytes: usize,
 }
 
 async fn collect_response(
     backend: Arc<dyn Backend>,
     mut rx: mpsc::Receiver<Message>,
     parse_tools: bool,
-    id: String,
-    model: String,
-    created: u64,
-    cache_bytes: usize,
+    mut check: ReplyCheck,
+    meta: Completion,
 ) -> Result<Response, ApiError> {
     let vocab = backend.vocab().clone();
     let mut parser = OutputParser::new(&vocab, parse_tools);
@@ -449,9 +661,12 @@ async fn collect_response(
     let mut stats = None;
     while let Some(message) = rx.recv().await {
         match message {
-            Message::Token(token) => parser.push(token).into_iter().for_each(|e| reply.apply(e)),
-            // `Done` is the last message: stop here rather than wait for the channel to close,
-            // as the streaming path does (a sender kept elsewhere would otherwise hang the reply).
+            Message::Token(token) => {
+                check.observe(token, &vocab)?;
+                parser.push(token).into_iter().for_each(|e| reply.apply(e));
+            }
+            // Stop here: the cancel watcher holds a sender until `rx` drops, so the channel
+            // never closes while we read it (`Done` is the last message).
             Message::Done(result) => {
                 stats = Some(result.map_err(engine_error)?);
                 break;
@@ -462,7 +677,12 @@ async fn collect_response(
     let stats = stats.ok_or_else(|| {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "generation stopped early")
     })?;
-    let body = completion_json(&id, created, &model, &reply, &stats, cache_bytes);
+    let scores = check.finish(&mut reply, stats.finish, &vocab)?;
+    let Completion { id, model, created, cache_bytes } = meta;
+    let mut body = completion_json(&id, created, &model, &reply, &stats, cache_bytes);
+    if let Some(scores) = scores {
+        body["choices"][0]["logprobs"] = scores;
+    }
     Ok(Json(body).into_response())
 }
 

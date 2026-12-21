@@ -4373,6 +4373,9 @@ name = "ncm-model"
 version = "0.0.0"
 dependencies = [
  "burn",
+ "burn-cubecl",
+ "cubecl-cuda",
+ "cubecl-runtime",
  "serde",
  "serde_json",
  "tempfile",
@@ -4385,13 +4388,16 @@ name = "ncm-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "burn",
  "clap",
  "futures-util",
+ "image",
  "ncm-model",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers",

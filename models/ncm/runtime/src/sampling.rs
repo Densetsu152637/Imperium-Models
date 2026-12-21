@@ -2,6 +2,7 @@
 //! optional [`Constraint`] mask.
 
 use crate::constrain::Constraint;
+use crate::vocab::Specials;
 
 /// Most allowed candidates a constrained step looks at before the top-k and top-p cuts.
 const CONSTRAINED_CANDIDATES: usize = 256;
@@ -64,7 +65,7 @@ pub struct Sampler {
 }
 
 /// A fresh seed when the request names none.
-fn entropy() -> u64 {
+pub fn entropy() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0x5EED, |d| d.as_nanos() as u64)
@@ -83,8 +84,30 @@ impl Sampler {
         self.params.is_greedy()
     }
 
+    /// Observe the original draw before replacing a missing token with a synthetic stop.
+    /// Only concept decoders suppress an end-of-concept marker.
+    pub(crate) fn pick_next(
+        &mut self,
+        logits: &[f32],
+        constraint: Option<&dyn Constraint>,
+        ids: Specials,
+        concept_end: Option<u32>,
+    ) -> u32 {
+        let selected = self.pick(logits, constraint);
+        let token = selected.unwrap_or(ids.im_end);
+        if let Some(c) = constraint {
+            if ids.is_stop(token) || Some(token) == concept_end {
+                c.observe_boundary(selected, logits);
+            } else {
+                c.observe(token, logits);
+            }
+        }
+        token
+    }
+
     /// The token to take, or `None` when the constraint allows no token at all.
     pub fn pick(&mut self, logits: &[f32], constraint: Option<&dyn Constraint>) -> Option<u32> {
+        let constraint = constraint.filter(|c| c.masks_tokens());
         if self.params.is_greedy() {
             return match constraint {
                 None => argmax(logits),
@@ -145,7 +168,7 @@ pub fn argmax(logits: &[f32]) -> Option<u32> {
 }
 
 /// The `k` largest logits, best first.
-fn top(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+pub(crate) fn top(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     let mut all: Vec<(u32, f32)> =
         logits.iter().enumerate().map(|(i, &l)| (i as u32, clean(l))).collect();
     if k < all.len() {
