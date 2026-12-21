@@ -32,10 +32,18 @@ impl Batcher {
     /// re-decode or a recheck), and one batched fill pass over the slots on their
     /// autoregressive fill; slots whose block is done emit its tokens.
     fn hybrid_step(&mut self, rows: &[usize]) {
+        let mut done = self.open_blocks(rows);
+        self.check_blocks(rows);
+        self.fill_blocks(rows);
+        self.close_blocks(rows, &mut done);
+        for (i, f) in done {
+            self.finish(i, f);
+        }
+    }
+
+    fn open_blocks(&mut self, rows: &[usize]) -> Vec<(usize, Finish)> {
         let capacity = self.core.capacity;
-        let ids = self.ids();
         let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
-        // Open the blocks.
         let mut done = Vec::new();
         for &i in rows {
             let Slot { caches: Caches::Hybrid(session), active: Some(a), .. } = &mut self.slots[i]
@@ -53,7 +61,13 @@ impl Batcher {
                 h.run = Some(session.begin_block(model, limit, &h.opts));
             }
         }
-        // Block passes, one batch per mode.
+        done
+    }
+
+    // Block passes, one batch per mode.
+    fn check_blocks(&mut self, rows: &[usize]) {
+        let ids = self.ids();
+        let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
         let mut due: Vec<(usize, PassMode, DrawSettings)> = Vec::new();
         for &i in rows {
             let Slot { caches: Caches::Hybrid(session), active: Some(a), .. } = &mut self.slots[i]
@@ -94,7 +108,12 @@ impl Batcher {
                 });
             }
         }
-        // Fill passes, one batch per draw kind.
+    }
+
+    // Fill passes, one batch per draw kind.
+    fn fill_blocks(&mut self, rows: &[usize]) {
+        let ids = self.ids();
+        let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
         for sampled in [false, true] {
             let mut key = Vec::new();
             let mut settings = Vec::new();
@@ -141,7 +160,12 @@ impl Batcher {
                 });
             }
         }
-        // Blocks done: close them together (one batched backbone step) and emit their tokens.
+    }
+
+    // One batched backbone step closes all completed blocks before emission.
+    fn close_blocks(&mut self, rows: &[usize], done: &mut Vec<(usize, Finish)>) {
+        let ids = self.ids();
+        let Model::Hybrid(model) = &self.model else { unreachable!("the hybrid") };
         let closing: Vec<usize> =
             rows.iter()
                 .copied()
@@ -188,9 +212,6 @@ impl Batcher {
                     done.push((i, f));
                 }
             }
-        }
-        for (i, f) in done {
-            self.finish(i, f);
         }
     }
 
