@@ -1,15 +1,20 @@
 # Comparing prefix cache hits
 
-Runtime maintainers can capture the P2 table from the repository root with the
-following command. The capture procedure is unverified until the test runs.
+In the NCM CI job, open **Project checks** and search for
+`packing | cache hits | requests`. After the workspace tests, the
+[check script](../scripts/check.sh) reruns just this fixture with
+`--show-output` so a successful run prints its table.
+
+To reproduce the capture from the repository root, use the following commands.
+The capture procedure is unverified until the test runs.
 
 ```sh
 git rev-parse HEAD
-cargo test --manifest-path models/ncm/Cargo.toml --locked -p ncm-server --test prefix_comparison -- --show-output
+cd models/ncm
+cargo test --locked -p ncm-server --test prefix_comparison -- --show-output
 ```
 
-Keep the revision, printed table and test verdict together. The regular workspace
-test run captures successful test output by default.
+Keep the revision, printed table and test verdict together.
 
 [The fixture](tests/prefix_comparison.rs) sends the same system turn, lookup tool
 and 50 user turns in order to two fresh, single-slot CPU engines. User text grows
