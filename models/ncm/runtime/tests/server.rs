@@ -194,7 +194,13 @@ async fn json_schema_masks_higher_scoring_invalid_tokens_during_generation() {
 #[tokio::test]
 async fn invalid_generation_options_fail_before_inference() {
     let (server, backend) = TestServer::scripted("unused", 4096).await;
+    let mut custom = tools();
+    custom[0]["type"] = json!("custom");
     for options in [
+        json!({"logprobs": true, "max_completion_tokens": 0}),
+        json!({"logprobs": true, "max_tokens": 0}),
+        json!({"logprobs": true, "n_predict": 0}),
+        json!({"n_probs": 2, "max_completion_tokens": 4, "n_predict": 0}),
         json!({"n_probs": 21}),
         json!({"n_probs": 0}),
         json!({"forced_continuation": ""}),
@@ -202,6 +208,7 @@ async fn invalid_generation_options_fail_before_inference() {
         json!({"top_logprobs": -1, "logprobs": true}),
         json!({"n_probs": 2, "stream": true}),
         json!({"tool_choice": "required"}),
+        json!({"tool_choice": "required", "tools": custom}),
         strict_json(json!({"type": "string", "pattern": "^x$"})),
     ] {
         let body = chat_body(options);
@@ -210,6 +217,24 @@ async fn invalid_generation_options_fail_before_inference() {
         assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], 400);
     }
     assert!(backend.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn missing_scores_and_incomplete_forced_continuations_return_no_choices() {
+    // Scripted emits text without scores. Weighted scores only two of three forced tokens.
+    let (scripted, _) = TestServer::scripted("AB", 4096).await;
+    let weighted = weighted_server().await;
+    for (server, options) in [
+        (&scripted, json!({"logprobs": true})),
+        (&weighted, json!({"forced_continuation": "ABA"})),
+    ] {
+        let response = post(server, "/v1/chat/completions", &chat_body(options)).await;
+        assert_eq!(response.status(), 422);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], 422);
+        assert_eq!(body["error"]["type"], "invalid_output_error");
+        assert!(body.get("choices").is_none());
+    }
 }
 
 // Scripted intentionally ignores token masks. The HTTP layer must still validate the reply.
