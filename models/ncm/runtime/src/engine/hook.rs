@@ -32,6 +32,9 @@ pub(crate) fn with_hooks<T>(
         let (c, sampler) = &mut *s;
         let token = sampler.pick(row, c.as_deref()).unwrap_or(ids.im_end);
         if let Some(c) = c.as_mut() {
+            if !ids.is_stop(token) {
+                c.observe(token, row);
+            }
             c.advance(token);
         }
         token as i32
@@ -46,4 +49,33 @@ pub(crate) fn with_hooks<T>(
     };
     *constraint = shared.into_inner().0;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scoring::track;
+    use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
+
+    #[test]
+    fn scoring_requires_ar_rows_and_excludes_the_stop() {
+        let ids = Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap().ids;
+        let params = SamplingParams::GREEDY;
+        assert!(!hybrid_options(params, None, ids).ar_only);
+        let (observer, trace) = track(None, 0, vec![]);
+        let mut constraint = Some(observer);
+        assert!(hybrid_options(params, constraint.as_deref(), ids).ar_only);
+        let mut sampler = Sampler::new(params);
+        with_hooks(&mut constraint, &mut sampler, ids, |hooks| {
+            let pick = hooks.pick.as_mut().unwrap();
+            let mut row = vec![0.0; BYTE_TOKENIZER_SIZE];
+            row[65] = 1.0;
+            assert_eq!(pick(&row), 65);
+            row[ids.im_end as usize] = 2.0;
+            assert_eq!(pick(&row), ids.im_end as i32);
+        });
+        let scores = trace.finish().unwrap();
+        assert_eq!(scores["content"].as_array().unwrap().len(), 1);
+        assert_eq!(scores["content"][0]["token_id"], 65);
+    }
 }

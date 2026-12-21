@@ -51,7 +51,7 @@ impl Core {
         self.sync();
         let prompt_s = started.elapsed().as_secs_f64();
         let params = run.params;
-        let opts = hybrid_options(params, run.constraint.is_some(), ids);
+        let opts = hybrid_options(params, run.constraint.as_deref(), ids);
         let mut sampler = Sampler::new(params);
         let mut acceptance = HybridAcceptance::default();
         let decode_started = Instant::now();
@@ -185,7 +185,7 @@ impl Core {
                 break Finish::Stop;
             }
             let token = run.choose(&row);
-            run.advance(token);
+            run.advance(token, &row);
             match run.emit(token) {
                 Emit::Stop => break Finish::Stop,
                 Emit::Limit => break Finish::Length,
@@ -426,14 +426,16 @@ impl Core {
                     if !host {
                         return logits.clone().argmax(2).reshape([1, 1]);
                     }
-                    let token = if ended {
+                    let limit = run.max_tokens.saturating_sub(run.emitted);
+                    let token = if ended || j - forced.len() >= limit {
                         ids.pad
                     } else {
-                        let token = run.choose(&read_logits(logits));
+                        let row = read_logits(logits);
+                        let token = run.choose(&row);
                         if token == ids.eoc || ids.is_stop(token) {
                             ended = true;
                         } else {
-                            run.advance(token);
+                            run.advance(token, &row);
                         }
                         token
                     };

@@ -513,7 +513,7 @@ impl Batcher {
         let hybrid = is_hybrid.then(|| HybridRequest {
             opts: crate::engine::hybrid_options(
                 request.sampling,
-                request.constraint.is_some(),
+                request.constraint.as_deref(),
                 self.core.vocab.ids,
             ),
             run: None,

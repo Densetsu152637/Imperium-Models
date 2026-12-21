@@ -85,6 +85,7 @@ impl Sampler {
 
     /// The token to take, or `None` when the constraint allows no token at all.
     pub fn pick(&mut self, logits: &[f32], constraint: Option<&dyn Constraint>) -> Option<u32> {
+        let constraint = constraint.filter(|c| c.masks_tokens());
         if self.params.is_greedy() {
             return match constraint {
                 None => argmax(logits),
@@ -145,7 +146,7 @@ pub fn argmax(logits: &[f32]) -> Option<u32> {
 }
 
 /// The `k` largest logits, best first.
-fn top(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+pub(crate) fn top(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     let mut all: Vec<(u32, f32)> =
         logits.iter().enumerate().map(|(i, &l)| (i as u32, clean(l))).collect();
     if k < all.len() {

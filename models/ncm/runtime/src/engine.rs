@@ -409,10 +409,10 @@ pub(crate) struct Core {
 
 /// The hybrid's decode options for a request: its sampling settings (seeded), verified mode
 /// for constrained requests, the stop tokens, and `<tool_call>` / `</tool_call>` as the
-/// mixed-block switch.
+/// mixed-block switch. Scoring needs the autoregressive row for every token.
 pub(crate) fn hybrid_options(
     params: SamplingParams,
-    constrained: bool,
+    constraint: Option<&dyn Constraint>,
     ids: Specials,
 ) -> ncm_model::hybrid::DecodeOptions {
     ncm_model::hybrid::DecodeOptions {
@@ -420,7 +420,8 @@ pub(crate) fn hybrid_options(
         top_p: f64::from(params.top_p),
         top_k: params.top_k,
         seed: params.seed.unwrap_or_else(crate::sampling::entropy),
-        verified: constrained,
+        verified: constraint.is_some(),
+        ar_only: constraint.is_some_and(Constraint::needs_logits),
         stop: [ids.im_end, ids.end_of_text, ids.im_start].iter().map(|&t| t as i32).collect(),
         switch_on: vec![ids.tool_call as i32],
         switch_off: vec![ids.tool_call_end as i32],
@@ -727,8 +728,11 @@ impl Run<'_> {
         token.unwrap_or(self.ids.im_end)
     }
 
-    fn advance(&mut self, token: u32) {
+    fn advance(&mut self, token: u32, row: &[f32]) {
         if let Some(constraint) = &mut self.constraint {
+            if !self.ids.is_stop(token) {
+                constraint.observe(token, row);
+            }
             constraint.advance(token);
         }
     }
