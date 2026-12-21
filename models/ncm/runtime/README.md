@@ -7,6 +7,9 @@ the context and appear in prompt usage. The standard packing is the default
 while the aligned packing is evaluated. `/apply-template` reports the rendered
 chat text.
 
+The [trained prefix comparison](PREFIX_COMPARISON.md#trained-quality-comparison)
+documents the offline CPU diagnostic and its evidence requirements.
+
 Chat completions default to `priority: "interactive"`. Use
 `priority: "background"` for requests that should wait while interactive work
 is queued. A running request keeps its slot until it finishes or is cancelled.
