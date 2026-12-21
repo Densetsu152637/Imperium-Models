@@ -186,10 +186,8 @@ fn arguments_before_name_still_bind_to_the_right_tool() {
     let read = r#"<tool_call>{"arguments":{"path":"f"},"name":"read"}</tool_call>"#;
     assert!(accepts(guard.clone(), read));
     assert!(!accepts(guard.clone(), &read.replace("read", "write")));
-    let reply = Reply {
-        tool_calls: vec![("write".into(), r#"{"path":"f"}"#.into())],
-        ..Reply::default()
-    };
+    let reply =
+        Reply { tool_calls: vec![("write".into(), r#"{"path":"f"}"#.into())], ..Reply::default() };
     assert!(guard.validate(&reply).is_err());
 }
 
