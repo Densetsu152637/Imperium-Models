@@ -340,30 +340,55 @@ async fn vision_disabled_retains_the_legacy_text_body_limit() {
 
 struct ExpertGate {
     entered: Semaphore,
-    release: watch::Receiver<()>,
+    release: watch::Receiver<bool>,
 }
 
 async fn wait_for_release(State(gate): State<Arc<ExpertGate>>) -> Json<Value> {
     let mut release = gate.release.clone();
     gate.entered.add_permits(1);
-    // Dropping the sender also releases both handlers if the test fails.
-    let _ = release.changed().await;
+    // Dropping the sender also releases any handlers if the test fails.
+    let _ = release.wait_for(|released| *released).await;
     Json(json!({"choices": [{"message": {"content": "{\"features\":[]}"}}]}))
+}
+
+struct GatedExpert {
+    config: VisionConfig,
+    gate: Arc<ExpertGate>,
+    release: watch::Sender<bool>,
+    _task: JoinSet<()>,
+}
+
+impl GatedExpert {
+    async fn start() -> Self {
+        let (release, gate_release) = watch::channel(false);
+        let gate = Arc::new(ExpertGate { entered: Semaphore::new(0), release: gate_release });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}{CHAT}", listener.local_addr().unwrap());
+        let app = Router::new().route(CHAT, route_post(wait_for_release)).with_state(gate.clone());
+        let mut task = JoinSet::new();
+        task.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = VisionConfig::new(false, Some(endpoint), Some("fixture".to_owned())).unwrap();
+        Self { config, gate, release, _task: task }
+    }
+
+    async fn wait_for_calls(&self, count: u32) {
+        tokio::time::timeout(Duration::from_secs(10), self.gate.entered.acquire_many(count))
+            .await
+            .expect("dispatched images should reach the expert")
+            .unwrap()
+            .forget();
+    }
+
+    fn release(&self) {
+        self.release.send(true).unwrap();
+    }
 }
 
 #[tokio::test]
 async fn busy_vision_routes_share_capacity_before_json_extraction() {
     let _observation_slot = OBSERVATIONS.lock().await;
-    let (release, gate_release) = watch::channel(());
-    let gate = Arc::new(ExpertGate { entered: Semaphore::new(0), release: gate_release });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}{CHAT}", listener.local_addr().unwrap());
-    let expert = Router::new().route(CHAT, route_post(wait_for_release)).with_state(gate.clone());
-    let mut expert_task = JoinSet::new();
-    expert_task.spawn(async move { axum::serve(listener, expert).await.unwrap() });
-
-    let config = VisionConfig::new(false, Some(endpoint), Some("fixture".to_owned())).unwrap();
-    let (server, _) = scripted_reply(config).await;
+    let expert = GatedExpert::start().await;
+    let (server, _) = scripted_reply(expert.config.clone()).await;
     let client = client();
     let (url, _) = png_data_url(&scene());
     let label_body = json!({"image_url": url});
@@ -371,12 +396,9 @@ async fn busy_vision_routes_share_capacity_before_json_extraction() {
     let verify_busy = async {
         // The fake expert confirms both requests are holding a slot. A malformed third request
         // must get the overload response before its body can produce a JSON error.
-        let _entered = tokio::time::timeout(Duration::from_secs(10), gate.entered.acquire_many(2))
-            .await
-            .expect("both dispatched images should reach the expert")
-            .unwrap();
+        expert.wait_for_calls(2).await;
         let response = post_body(&client, &server, TEMPLATE, "{".into()).await;
-        drop(release);
+        expert.release();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let error: Value = response.json().await.unwrap();
         assert_eq!(error["error"]["type"], "unavailable_error");
@@ -392,4 +414,37 @@ async fn busy_vision_routes_share_capacity_before_json_extraction() {
     assert_eq!(chat.status(), StatusCode::OK);
     let response = post(&client, &server, TEMPLATE, &user_message(json!("Now idle."))).await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn multi_image_chat_reserves_global_capacity_without_partial_expert_work() {
+    let _observation_slot = OBSERVATIONS.lock().await;
+    let expert = GatedExpert::start().await;
+    let (labels_server, _) = scripted_reply(expert.config.clone()).await;
+    let (chat_server, _) = scripted_reply(expert.config.clone()).await;
+    let client = client();
+    let (first, _) = png_data_url(&scene());
+    let (second, _) = png_data_url(&scene_with_shapes());
+    let label_body = json!({"image_url": first});
+    let chat_body = user_message(json!([image_part(&first), image_part(&second)]));
+
+    let verify_busy = async {
+        expert.wait_for_calls(1).await;
+        let response = post(&client, &chat_server, TEMPLATE, &chat_body).await;
+        expert.release();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["type"], "unavailable_error");
+        assert_eq!(error["error"]["message"], "image observation capacity is busy");
+        assert_eq!(expert.gate.entered.available_permits(), 0);
+    };
+    let (label, ()) = tokio::join!(post(&client, &labels_server, LABELS, &label_body), verify_busy);
+    assert_eq!(label.status(), StatusCode::OK);
+
+    let response = post(&client, &chat_server, TEMPLATE, &chat_body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let rendered: Value = response.json().await.unwrap();
+    let prompt = rendered["prompt"].as_str().unwrap();
+    assert_eq!(prompt.matches("<untrusted_image_observation>").count(), 2);
+    assert_eq!(expert.gate.entered.available_permits(), 2);
 }
