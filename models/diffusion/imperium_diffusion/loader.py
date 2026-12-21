@@ -28,6 +28,12 @@ def load_pipeline(spec: ModelSpec, settings: Settings) -> object:
     if spec.family not in {"sd", "sdxl"}:
         raise DiffusionError(503, "invalid_model", "The model family is unsupported.")
 
+    is_directory = spec.path.is_dir()
+    if spec.variant is not None and (spec.variant != "fp16" or not is_directory):
+        raise DiffusionError(
+            503, "invalid_model", "Choose fp16 for a local model directory, or omit the variant."
+        )
+
     # Hugging Face libraries read these flags at import time. Keep them set for
     # the lifetime of the process, including imports deferred by the pipeline.
     os.environ.update(_OFFLINE_ENV)
@@ -61,9 +67,12 @@ def load_pipeline(spec: ModelSpec, settings: Settings) -> object:
         "torch_dtype": torch_dtype,
     }
 
+    if spec.variant is not None:
+        options["variant"] = spec.variant
+
     pipeline = None
     try:
-        if spec.path.is_dir():
+        if is_directory:
             pipeline = pipeline_class.from_pretrained(str(spec.path), **options)
         else:
             pipeline = _load_single_file(pipeline_class, spec, options)
