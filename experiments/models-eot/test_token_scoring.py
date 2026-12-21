@@ -1,9 +1,13 @@
 """Synthetic completion traces for the paired evaluation adapter."""
 
 import unittest
+from functools import partial
 from unittest.mock import Mock
 
+import numpy as np
+
 from evaluation import Case, Outcome, paired_report, score_vectors
+from fisher_gate import verify_edit
 from token_scoring import TokenScorer
 
 
@@ -47,6 +51,31 @@ class TokenScoringTest(unittest.TestCase):
         self.assertEqual(scores, ([True, False], [True]))
         self.assertEqual(edited.call_args, guard.call_args)
         self.scorer.decode.assert_called_with([2])
+
+    def test_verify_edit_keeps_target_gain_only_when_retention_survives(self):
+        splits = {
+            "validation": [Case("a", "First", "Yes"), Case("b", "Second", "Yes")],
+            "retention": [self.case],
+        }
+
+        def generate(prompt, *, row, seed, max_tokens):
+            # The first weight closes target traces. The second disrupts retention.
+            if prompt == self.case.prompt:
+                return [8, 2, 9] if row[1] == 0 else [1, 1, 9]
+            return [1, 8, 2, 9] if row[0] > 0 else [1, 1, 1, 9]
+
+        def score(head):
+            run = self.scorer.runner(partial(generate, row=head[0]))
+            return score_vectors(splits, run, seed=11, max_tokens=4)
+
+        for delta, keep, change in [([1, 0], True, 0.0), ([1, 1], False, -1.0)]:
+            with self.subTest(delta=delta):
+                head = np.zeros(2)[None, :]
+                accepted, gain, _, retention_change = verify_edit(head, 0, delta, score)
+                self.assertEqual(accepted, keep)
+                self.assertEqual(gain, 1.0)
+                self.assertEqual(retention_change, change)
+                np.testing.assert_array_equal(head[0], delta if keep else [0, 0])
 
     def test_incomplete_or_missing_answer_is_wrong(self):
         for ids, count in [([], 0), ([2, 9], 1), ([1, 2], 2), ([1, 8, 10], 1)]:

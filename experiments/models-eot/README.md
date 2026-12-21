@@ -48,6 +48,7 @@ from evaluation import paired_report, score_vectors
 from fisher_gate import verify_edit
 from token_scoring import TokenScorer
 
+head = adapter.row()[None, :]
 scorer = TokenScorer(adapter.close, eos_ids, adapter.tokenizer.decode, detect)
 
 def edited_runner(head):
