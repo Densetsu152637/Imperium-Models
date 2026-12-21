@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use ncm_model::quant::QuantSpec;
 
+use crate::registry::ModelSpec;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ArchArg {
     /// The token baseline.
@@ -89,6 +91,15 @@ pub struct Cli {
     /// requests one at a time.
     #[arg(long, default_value_t = 1)]
     pub parallel: usize,
+    /// Serves one more model beside `--model`: `ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]`, where
+    /// SOURCE is a weight file or `random:tok` / `random:ncm`. Repeat for several. A request picks a model
+    /// by its `model` field (the main model's `--alias` or file name, or an added alias).
+    #[arg(long = "add-model", value_name = "SPEC")]
+    pub add_models: Vec<ModelSpec>,
+    /// Device memory in MiB that all models together (weights plus caches) may reserve; a model
+    /// that does not fit is refused at launch. Unlimited by default.
+    #[arg(long = "vram-budget", value_name = "MIB")]
+    pub vram_budget_mib: Option<usize>,
     /// `cuda` when built with it and `--n-gpu-layers` is not 0, else `cpu`.
     #[arg(long, value_enum)]
     pub device: Option<DeviceArg>,

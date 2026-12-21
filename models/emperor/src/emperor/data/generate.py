@@ -10,12 +10,11 @@ import copy
 import json
 import logging
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from emperor.data.parallel import Streak, run_items
+from emperor.data.parallel import NO_CONTROL, RunControl, Streak, run_items
 from emperor.data.prompts import PromptRecord
 from emperor.data.records import current
 from emperor.data.schema import LICENCE, MAX_TABLE_ROWS, table_rows, validate_sample
@@ -40,6 +39,8 @@ log = logging.getLogger("emperor.data.generate")
 
 
 class Chat(Protocol):
+    """What generation needs of a teacher or environment client: chat completions."""
+
     def chat(
         self,
         messages: list[dict],
@@ -49,11 +50,14 @@ class Chat(Protocol):
         seed: int | None = ...,
         max_tokens: int = ...,
         tool_choice: str | None = ...,
-    ) -> dict: ...
+    ) -> dict:
+        """One chat completion; returns the response message."""
 
 
 @dataclass
 class GenerationConfig:
+    """Settings for generating traces: turn limits, sampling, retries, filters and provenance."""
+
     max_turns: int = 14
     temperature: float = 0.7
     max_tokens: int = 4096
@@ -167,6 +171,7 @@ class Environment:
     """Simulates tool results; ids and bookkeeping are deterministic, content comes from the LLM."""
 
     def __init__(self, client: Chat, task_text: str, seed: int, max_tokens: int = 1200):
+        """Simulate tool results for `task_text` with `client`, seeded by `seed`."""
         self.client = client
         self.task_text = task_text
         self.seed = seed
@@ -201,6 +206,7 @@ class Environment:
         return text
 
     def run(self, name: str, arguments: dict) -> str:
+        """Run tool `name` with `arguments`; returns the tool result as text."""
         if name == "update_plan":
             return json.dumps({"ok": True, "steps": len(arguments.get("steps", []))})
         if name in ("spawn_agent", "delegate_chunks"):
@@ -291,17 +297,17 @@ def split_reports(text: str, task_ids: list[str]) -> dict[str, str]:
     return found
 
 
-def _normalise_calls(raw_calls: list[dict], counter: list[int]) -> list[dict]:
+def _normalise_calls(raw_calls: list[dict], made: int = 0) -> list[dict]:
+    """Calls with string arguments and sequential ids, numbered after the `made` earlier ones."""
     calls = []
-    for raw in raw_calls:
+    for number, raw in enumerate(raw_calls, start=made + 1):
         function = raw.get("function") or {}
         arguments = function.get("arguments", "")
         if not isinstance(arguments, str):
             arguments = json.dumps(arguments, ensure_ascii=False)
-        counter[0] += 1
         calls.append(
             {
-                "id": f"call_{counter[0]}",
+                "id": f"call_{number}",
                 "type": "function",
                 "function": {"name": function.get("name", ""), "arguments": arguments},
             }
@@ -323,6 +329,7 @@ TEACHER_REQUIRED_STEP = ("owner", "acceptance")
 
 
 def teacher_tools(names: list[str]) -> list[dict]:
+    """The OpenAI-style schemas of `names` for the teacher, with required fields tightened."""
     tools = copy.deepcopy(openai_tools(names))
     for tool in tools:
         function = tool["function"]
@@ -344,6 +351,7 @@ def sample_tokens(messages: list[dict], tools: list[dict]) -> int:
 
 
 def reasoning_of(reply: dict) -> str:
+    """The teacher's reasoning from `reply`, stripped, or an empty string."""
     reasoning = reply.get("reasoning_content")
     return reasoning.strip() if isinstance(reasoning, str) else ""
 
@@ -395,6 +403,189 @@ def check_teacher_reasoning(teacher: Chat, config: "GenerationConfig") -> None:
             )
 
 
+@dataclass
+class _Trace:
+    """One trace in progress: the teacher's view of the conversation, the stored one, and the
+    number of tool calls made so far (call ids are numbered across the whole trace)."""
+
+    record: PromptRecord
+    teacher: Chat
+    config: GenerationConfig
+    base_seed: int
+    env: Environment
+    tools: list[dict]
+    requires_tools: bool
+    teacher_messages: list[dict]
+    stored: list[dict]
+    calls_made: int = 0
+
+
+def _start_trace(
+    record: PromptRecord,
+    teacher: Chat,
+    environment_client: Chat,
+    config: GenerationConfig,
+    attempt: int,
+) -> _Trace:
+    base_seed = (record.seed + attempt * ATTEMPT_SEED_STEP) & SEED_MASK
+    context_tokens = record.context_budget_k * 1024
+    return _Trace(
+        record=record,
+        teacher=teacher,
+        config=config,
+        base_seed=base_seed,
+        env=Environment(environment_client, record.text, base_seed),
+        tools=openai_tools(record.tools),
+        requires_tools=record.task_class not in config.direct_classes,
+        teacher_messages=[
+            {"role": "system", "content": teacher_system(context_tokens)},
+            {"role": "user", "content": record.text},
+        ],
+        stored=[
+            {"role": "system", "content": system_prompt(context_tokens)},
+            {"role": "user", "content": record.text},
+        ],
+    )
+
+
+def _draw_reply(trace: _Trace, turn: int) -> dict:
+    """The teacher's reply for this turn, drawn again (another seed) while it ends the task
+    with nothing but a plan; the stored trace keeps only the turn that was used."""
+    record, config, stored = trace.record, trace.config, trace.stored
+    # A tool call is required on the first turn, and on the next ones while nothing but a
+    # plan (or a question) exists: in pilots 10-13 the teacher kept replying with the plan
+    # and questions even when every reply was drawn three times.
+    force = (
+        trace.requires_tools
+        and config.force_first_tool
+        and (turn == 0 or (turn < FORCE_WORK_TURNS and stops_at_plan(stored, record.task_class)))
+    )
+    extra = {"tool_choice": "required"} if force else {}
+    for resample in range(config.plan_only_resamples + 1):
+        reply = trace.teacher.chat(
+            trace.teacher_messages,
+            tools=teacher_tools(record.tools),
+            temperature=config.temperature,
+            seed=(trace.base_seed + turn + resample * RESAMPLE_SEED_STEP) & SEED_MASK,
+            max_tokens=config.max_tokens,
+            **extra,
+        )
+        if reply.get("tool_calls") or not stops_at_plan(stored, record.task_class):
+            break
+    return reply
+
+
+def _run_tool_calls(trace: _Trace, calls: list[dict]) -> str | None:
+    """Check and run each call against the environment; returns a rejection reason or None."""
+    for call in calls:
+        name = call["function"]["name"]
+        arguments, errors = check_call(name, call["function"]["arguments"], trace.record.tools)
+        if errors or arguments is None:
+            return "tool_call_invalid"
+        result = trace.env.run(name, arguments)
+        tool_message = {"role": "tool", "tool_call_id": call["id"], "content": result}
+        trace.teacher_messages.append(tool_message)
+        trace.stored.append(tool_message)
+    return None
+
+
+def _too_long(trace: _Trace) -> bool:
+    limit = trace.config.max_sample_tokens
+    return bool(limit) and sample_tokens(trace.stored, trace.tools) > limit
+
+
+def _play_turn(trace: _Trace, turn: int) -> tuple[str | None, bool]:
+    """Play one turn; returns (rejection reason or None, whether the trace is finished)."""
+    config, stored, record = trace.config, trace.stored, trace.record
+    reply = _draw_reply(trace, turn)
+    content = (reply.get("content") or "").strip()
+    calls = _normalise_calls(reply.get("tool_calls") or [], trace.calls_made)
+    trace.calls_made += len(calls)
+    if not calls and not content:
+        return "empty_reply", True
+    # Still only a plan after every draw: the judge failed each such trace in pilots 10-14
+    # (it asks or restates and does nothing), so it is rejected here, before judge time.
+    if not calls and stops_at_plan(stored, record.task_class):
+        return "plan_only", True
+    reasoning = reasoning_of(reply)
+    if config.require_reasoning and turn == 0 and not reasoning:
+        return "no_reasoning", True
+    message: dict = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = calls
+    # The teacher keeps its own reasoning for this task's earlier turns, as gpt-oss expects
+    # across tool calls and as the student will see it; the stored sample keeps it too.
+    # The field is sent even when empty: DeepSeek's thinking mode rejects a tool-calling
+    # request whose earlier assistant turns lack `reasoning_content` (HTTP 400, pilot 1).
+    trace.teacher_messages.append({**message, TEACHER_REASONING_FIELD: reasoning})
+    stored.append(with_reasoning(message, reasoning))
+    if not calls:
+        return None, True
+    reason = _run_tool_calls(trace, calls)
+    if reason:
+        return reason, True
+    if _too_long(trace):
+        return "too_long", True  # training would drop it; stop paying the teacher for it
+    return None, False
+
+
+def _rewrite_long_table(trace: _Trace) -> None:
+    """The teacher rewrites its own final reply once when it holds a long Markdown table that
+    the rest of the trace does not; the trace is not thrown away for it."""
+    config, stored = trace.config, trace.stored
+    if not (
+        config.rewrite_tables
+        and table_rows(stored[-1].get("content") or "") > MAX_TABLE_ROWS
+        and table_rows("\n".join(m.get("content") or "" for m in stored[2:-1])) <= MAX_TABLE_ROWS
+    ):
+        return
+    rewrite = trace.teacher.chat(
+        [*trace.teacher_messages, {"role": "user", "content": TABLE_REWRITE}],
+        temperature=config.temperature,
+        seed=(trace.base_seed + config.max_turns) & SEED_MASK,
+        max_tokens=config.max_tokens,
+    )
+    content = (rewrite.get("content") or "").strip()
+    if content:
+        # The stored turn takes the rewrite's reasoning too: the original reasoning led to the
+        # table, so keeping it would pair one answer with another answer's thinking.
+        final = {k: v for k, v in stored[-1].items() if k != "reasoning_content"}
+        stored[-1] = with_reasoning({**final, "content": content}, reasoning_of(rewrite))
+
+
+def _final_rejection(trace: _Trace) -> str | None:
+    """The rejection reason for a finished trace's content, or None when it can be kept."""
+    stored = trace.stored
+    if _too_long(trace):
+        return "too_long"
+    if trace.requires_tools and not any(m.get("tool_calls") for m in stored[2:]):
+        return "no_tool_use"
+    _rewrite_long_table(trace)
+    if table_rows("\n".join(m.get("content") or "" for m in stored[2:])) > MAX_TABLE_ROWS:
+        return "markdown_table"
+    return None
+
+
+def _assemble_sample(trace: _Trace) -> dict:
+    record, config = trace.record, trace.config
+    return {
+        "id": record.id,
+        "task_class": record.task_class,
+        "specificity": record.specificity,
+        "context_budget_k": record.context_budget_k,
+        "tools": record.tools,
+        "messages": trace.stored,
+        "meta": {
+            "teacher": config.teacher_model,
+            "licence": config.licence,
+            "seed": trace.base_seed,
+            "host": config.host,
+            "attempt": config.attempt,
+            **config.provenance,  # a hosted run's commit, config, models, guidance and pilot
+        },
+    }
+
+
 def generate_trace(
     record: PromptRecord,
     teacher: Chat,
@@ -408,126 +599,21 @@ def generate_trace(
     `attempt` shifts every seed, so a retry of the same prompt takes a different path.
     """
     config = config or GenerationConfig()
-    base_seed = (record.seed + attempt * ATTEMPT_SEED_STEP) & SEED_MASK
-    requires_tools = record.task_class not in config.direct_classes
-    context_tokens = record.context_budget_k * 1024
-    tools = openai_tools(record.tools)
-    env = Environment(environment_client, record.text, base_seed)
-    teacher_messages = [
-        {"role": "system", "content": teacher_system(context_tokens)},
-        {"role": "user", "content": record.text},
-    ]
-    stored = [
-        {"role": "system", "content": system_prompt(context_tokens)},
-        {"role": "user", "content": record.text},
-    ]
-    counter = [0]
+    trace = _start_trace(record, teacher, environment_client, config, attempt)
     for turn in range(config.max_turns):
-        # A tool call is required on the first turn, and on the next ones while nothing but a
-        # plan (or a question) exists: in pilots 10-13 the teacher kept replying with the plan
-        # and questions even when every reply was drawn three times.
-        force = (
-            requires_tools
-            and config.force_first_tool
-            and (
-                turn == 0 or (turn < FORCE_WORK_TURNS and stops_at_plan(stored, record.task_class))
-            )
-        )
-        extra = {"tool_choice": "required"} if force else {}
-        for resample in range(config.plan_only_resamples + 1):
-            reply = teacher.chat(
-                teacher_messages,
-                tools=teacher_tools(record.tools),
-                temperature=config.temperature,
-                seed=(base_seed + turn + resample * RESAMPLE_SEED_STEP) & SEED_MASK,
-                max_tokens=config.max_tokens,
-                **extra,
-            )
-            # A reply that ends the task while the only thing done is a plan is drawn again
-            # (another seed); the stored trace keeps only the turn that was used.
-            if reply.get("tool_calls") or not stops_at_plan(stored, record.task_class):
-                break
-        content = (reply.get("content") or "").strip()
-        calls = _normalise_calls(reply.get("tool_calls") or [], counter)
-        if not calls and not content:
-            return None, "empty_reply"
-        # Still only a plan after every draw: the judge failed each such trace in pilots 10-14
-        # (it asks or restates and does nothing), so it is rejected here, before judge time.
-        if not calls and stops_at_plan(stored, record.task_class):
-            return None, "plan_only"
-        reasoning = reasoning_of(reply)
-        if config.require_reasoning and turn == 0 and not reasoning:
-            return None, "no_reasoning"
-        message: dict = {"role": "assistant", "content": content}
-        if calls:
-            message["tool_calls"] = calls
-        # The teacher keeps its own reasoning for this task's earlier turns, as gpt-oss expects
-        # across tool calls and as the student will see it; the stored sample keeps it too.
-        # The field is sent even when empty: DeepSeek's thinking mode rejects a tool-calling
-        # request whose earlier assistant turns lack `reasoning_content` (HTTP 400, pilot 1).
-        teacher_messages.append({**message, TEACHER_REASONING_FIELD: reasoning})
-        stored.append(with_reasoning(message, reasoning))
-        if not calls:
+        reason, finished = _play_turn(trace, turn)
+        if reason:
+            return None, reason
+        if finished:
             break
-        for call in calls:
-            name = call["function"]["name"]
-            arguments, errors = check_call(name, call["function"]["arguments"], record.tools)
-            if errors or arguments is None:
-                return None, "tool_call_invalid"
-            result = env.run(name, arguments)
-            tool_message = {"role": "tool", "tool_call_id": call["id"], "content": result}
-            teacher_messages.append(tool_message)
-            stored.append(tool_message)
-        if config.max_sample_tokens and sample_tokens(stored, tools) > config.max_sample_tokens:
-            return None, "too_long"  # training would drop it; stop paying the teacher for it
     else:
         return None, "turn_limit"
-    if config.max_sample_tokens and sample_tokens(stored, tools) > config.max_sample_tokens:
-        return None, "too_long"
-
-    if requires_tools and not any(m.get("tool_calls") for m in stored[2:]):
-        return None, "no_tool_use"
-    if (
-        config.rewrite_tables
-        and table_rows(stored[-1].get("content") or "") > MAX_TABLE_ROWS
-        and table_rows("\n".join(m.get("content") or "" for m in stored[2:-1])) <= MAX_TABLE_ROWS
-    ):
-        # The teacher rewrites its own final reply once; the trace is not thrown away for it.
-        rewrite = teacher.chat(
-            [*teacher_messages, {"role": "user", "content": TABLE_REWRITE}],
-            temperature=config.temperature,
-            seed=(base_seed + config.max_turns) & SEED_MASK,
-            max_tokens=config.max_tokens,
-        )
-        content = (rewrite.get("content") or "").strip()
-        if content:
-            # The stored turn takes the rewrite's reasoning too: the original reasoning led to the
-            # table, so keeping it would pair one answer with another answer's thinking.
-            final = {k: v for k, v in stored[-1].items() if k != "reasoning_content"}
-            stored[-1] = with_reasoning({**final, "content": content}, reasoning_of(rewrite))
-    if table_rows("\n".join(m.get("content") or "" for m in stored[2:])) > MAX_TABLE_ROWS:
-        return None, "markdown_table"
-
-    sample = {
-        "id": record.id,
-        "task_class": record.task_class,
-        "specificity": record.specificity,
-        "context_budget_k": record.context_budget_k,
-        "tools": record.tools,
-        "messages": stored,
-        "meta": {
-            "teacher": config.teacher_model,
-            "licence": config.licence,
-            "seed": base_seed,
-            "host": config.host,
-            "attempt": config.attempt,
-            **config.provenance,  # a hosted run's commit, config, models, guidance and pilot
-        },
-    }
+    reason = _final_rejection(trace)
+    if reason:
+        return None, reason
+    sample = _assemble_sample(trace)
     check = validate_sample(sample)
-    if not check.ok:
-        return None, check.reasons[0]
-    return sample, None
+    return (sample, None) if check.ok else (None, check.reasons[0])
 
 
 def _sample_with_retries(
@@ -561,6 +647,7 @@ LEGACY_SAMPLE_LIMIT = 8192  # the limit of rejects recorded before the limit was
 
 
 def too_long_under_lower_limit(reject: dict, limit: int | None) -> bool:
+    """Whether `reject` was a too_long rejection under a lower limit than `limit`."""
     if reject.get("reason") != "too_long":
         return False
     was = reject.get("max_sample_tokens") or LEGACY_SAMPLE_LIMIT
@@ -574,10 +661,7 @@ def run_generation(
     environment_client: Chat | None = None,
     *,
     config: GenerationConfig | None = None,
-    limit: int | None = None,
-    should_stop: Callable[[], bool] = lambda: False,
-    log: Callable[[str], None] = lambda _: None,
-    workers: int = 1,
+    control: RunControl = NO_CONTROL,
 ) -> dict:
     """Generate traces for every prompt not yet done; resumable and safe to stop between samples.
     `workers` prompts run at once (hosted APIs; a local llama-server takes one at a time).
@@ -586,6 +670,12 @@ def run_generation(
     count as done. Returns counts and whether the run stopped early.
     """
     config = config or GenerationConfig()
+    limit, should_stop, log, workers = (
+        control.limit,
+        control.should_stop,
+        control.log,
+        control.workers,
+    )
     traces = ShardWriter(out_dir / "traces", "traces")
     rejects = ShardWriter(out_dir / "rejects", "rejects")
     # The latest record per id counts, and an excluded pilot's tasks are done again. A task

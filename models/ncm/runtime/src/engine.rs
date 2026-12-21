@@ -479,7 +479,33 @@ fn load_model<M: Module>(
     }
 }
 
-fn itemsize(dtype: FloatDType) -> usize {
+/// Tokens one slot's caches hold for a requested context `ctx`: whole concepts only, as the NCM
+/// reads and writes `unit` tokens at a time.
+pub fn planned_capacity(config: &Config, ctx: usize) -> usize {
+    let unit = config.unit();
+    ctx - ctx % unit
+}
+
+/// Key/value cache bytes the engine allocates for `slots` slots of `capacity` tokens each. The
+/// one figure both [`Engine::new`] (reported as `cache_bytes`) and the device-memory budget
+/// reserve, so a change to how many caches the engine holds changes both.
+pub fn planned_cache_bytes(
+    config: &Config,
+    capacity: usize,
+    slots: usize,
+    dtype: FloatDType,
+) -> usize {
+    let one = match config {
+        Config::Ncm(c) if c.hybrid.is_some() => {
+            ncm_model::hybrid::hybrid_cache_bytes(c, capacity, itemsize(dtype), 1)
+        }
+        _ => cache_bytes(config, capacity, itemsize(dtype), 1),
+    };
+    slots.max(1) * one
+}
+
+/// Bytes of one float of `dtype`.
+pub fn itemsize(dtype: FloatDType) -> usize {
     match dtype {
         FloatDType::F64 => 8,
         FloatDType::F32 | FloatDType::Flex32 => 4,
@@ -518,7 +544,7 @@ impl Core {
             return Err(EngineError::ContextTooSmall { ctx, min });
         }
         // Whole concepts only: the NCM reads and writes `k` tokens at a time.
-        let capacity = ctx - ctx % unit;
+        let capacity = planned_capacity(&config, ctx);
         device.seed(seed);
         let mut hybrid = None;
         let (state, params, arch) = match &config {
@@ -554,13 +580,7 @@ impl Core {
             arch,
             params,
             ctx: capacity,
-            cache_bytes: match &config {
-                Config::Ncm(c) if c.hybrid.is_some() => {
-                    slots.max(1)
-                        * ncm_model::hybrid::hybrid_cache_bytes(c, capacity, itemsize(dtype), 1)
-                }
-                _ => slots.max(1) * cache_bytes(&config, capacity, itemsize(dtype), 1),
-            },
+            cache_bytes: planned_cache_bytes(&config, capacity, slots, dtype),
             dtype: format!("{dtype:?}").to_lowercase(),
             device: device_name,
             vocab_size: config.vocab_size(),

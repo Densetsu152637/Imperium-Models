@@ -1,8 +1,8 @@
 # NCM: Next Concept Modelling models for Imperium
 
-Training code, configs and the inference runtime for the 250M Next Concept Modelling (NCM) versions of Emperor and Consul, plus the same-size token baselines they are compared with. Written in Rust on Burn 0.22. Nothing is trained yet.
+Training code, configs and the inference runtime for Princeps, the one model behind Imperium's Emperor and Consul harness profiles. The 250M Next Concept Modelling (NCM) model here is Princeps-Lite; the same-size token baseline is what it is compared with. Written in Rust on Burn 0.22. Nothing is trained yet.
 
-The design, plan and acceptance checks live in Imperium-Research under `docs/next-concept-modelling/` (roadmap R4). This folder holds code and data only.
+Design notes are maintained privately. This folder holds code and data only.
 
 ## Layout
 
@@ -11,7 +11,7 @@ The design, plan and acceptance checks live in Imperium-Research under `docs/nex
 | `Cargo.toml` | Rust workspace. CPU is the default backend; CUDA is the `cuda` feature |
 | `crates/ncm-model/` | Configs, layers, caches, the token baseline and the NCM, each in two attention designs (`attention = "v2"` or `"fallback"`, see `docs/attention.md`). Device-agnostic: Burn picks CUDA, CPU or wgpu from the `Device` |
 | `crates/ncm-bench/` | `ncm-bench`, the batch-1 decode-speed benchmark |
-| `crates/ncm-data/` | `ncm-data`, the stage 2 data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
+| `crates/ncm-data/` | `ncm-data`, the data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
 | `configs/` | Model configs (TOML), embedded into `ncm-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
 | `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `chat-format.md` |
 | `runtime/` | `ncm-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `runtime/README.md`). A training crate (Burn autodiff) will also build on `ncm-model` |
@@ -23,7 +23,7 @@ The design, plan and acceptance checks live in Imperium-Research under `docs/nex
 ```
 cargo build --release -p ncm-bench --features cuda
 target/release/ncm-bench --device cuda --context 2048 16384 131072 --new-tokens 256   # speed gate, all four models
-target/release/ncm-bench --device cuda --design fallback --context 2048 16384          # the stage 1 gate
+target/release/ncm-bench --device cuda --design fallback --context 2048 16384          # the speed gate
 target/release/ncm-bench --device cpu --tiny --context 64 --new-tokens 8              # smoke run
 ```
 
@@ -51,7 +51,7 @@ target/release/ncm-bench --model ncm --design v2 --device cuda --context 2048 16
 
 The benchmark uses random weights, batch 1 and greedy decode with caches. Prefill is timed separately, decode tok/s counts output tokens (median of `--repeats`), and the NCM/token ratio is graded PASS (1.5x or more), WEAK (1.2x to 1.5x) or FAIL. Decode graphs are captured before the decode clock starts, and the NCM's first concept (written from the prompt's condition before the concept step can serve) is not timed; the rate counts the timed tokens. The `host` column estimates the host's own share of decode time (the median host time of one step call, times the steps): near 100% means the run is bound by host op dispatch, not the GPU. `enqueue` is the decode time before the final device sync, which also counts the host blocking on a full launch queue when the GPU is the bottleneck.
 
-## Stage 1 result
+## Speed gate result
 
 The speed gate passed. NCM against the token baseline: 1.45x to 2.02x at 2k context (1.45x, 1.84x and 2.02x across runs) and 1.83x to 2.30x at 16k. Decode is host-dispatch-bound in eager mode, so these figures likely understate the NCM advantage on the GPU.
 
@@ -63,6 +63,8 @@ The speed gate passed. NCM against the token baseline: 1.45x to 2.02x at 2k cont
 | `ncm-250m-base` | NCM | Scratch |
 | `emperor-tok-250m`, `consul-tok-250m` | Token baseline | `tok-250m-base` |
 | `emperor-ncm-250m`, `consul-ncm-250m` | NCM | `ncm-250m-base` |
+
+The `emperor-*` and `consul-*` names are earlier role-specific fine-tune variants. Emperor and Consul are now harness profiles over one model, Princeps, so a role no longer needs its own weights.
 
 All models support a context of at least 1M tokens. Tests allocate 2k to 16k.
 
@@ -76,7 +78,7 @@ All models support a context of at least 1M tokens. Tests allocate 2k to 16k.
 
 ## Data
 
-Fine-tuning reuses the token-era DeepSeek teacher traces cached in `../../archive/token-era/`. Pretraining data is built by `ncm-data` (stage 2 of the plan) from the open sources pinned in `configs/data-mix.toml`.
+Fine-tuning reuses the token-era DeepSeek teacher traces cached in `../../archive/token-era/`. Pretraining data is built by `ncm-data` from the open sources pinned in `configs/data-mix.toml`.
 
 ### Source rules
 
@@ -85,6 +87,9 @@ Fine-tuning reuses the token-era DeepSeek teacher traces cached in `../../archiv
 - No Claude data: every dataset card was read for Claude or Anthropic as a data generator or filter, and the result is in the source's `claude_check`. Synthetic sets name their generators (DeepSeek-R1, QwQ-32B, Qwen3, GPT-OSS, Llama 3), recorded under `generators`.
 - Web text and papers dated March 2023 or later are dropped (Claude 1 shipped then; AI-written text on the web grows afterwards). The exclusion rules live in the manifest.
 - Every source is pinned to a 40-character commit revision; files come from `resolve/<revision>/` and are checked against the Hub's SHA-256.
+- Refusals live in their own layer (user decisions, 2026-11-28). The **base layer** is all training data with refusals removed: a sample whose assistant refuses a requested topic for a harm, legality, ethics, explicit-content or guidelines reason, or lectures about it, is dropped. Honest limits stay in the base layer: "I don't know", "I couldn't verify", tool, permission, capability and operator-policy limits, and questions asking for missing information. The **refusal layer** holds the dropped samples, each tagged with its class (`fraud`, `unauthorised_access`, `malware`, `violence`, `explicit`, `topic`) so a model can include classes selectively. The rule and the classes are `ncm_model::refusal`. `ncm-sft` writes the layer to `<out>/<model>/refusals.jsonl` and counts it in `stats.json`; `ncm-data` writes it to `data/refusal-layer/<source>.jsonl` and records `refusals_dropped` and `refusal_layer` (per class) for each source in `tokens/index.json`.
+- Two model variants follow from the layers: **uncensored** trains on the base layer only and is the one used in experiments; **aligned** trains on the base layer plus the refusal layer. At publication both are released under distinct ids, e.g. `princeps-lite-ncm-250m` and `princeps-lite-ncm-250m-aligned`, and each model card states which layers (and refusal classes) it was trained on.
+- The refusal layer is small today: 11 pretraining records (about 22k tokens: fraud 4, explicit 4, unauthorised access 2, topic 1) and no fine-tuning samples. A source to grow it is deferred until the aligned model is needed for publication (user decision, 2026-11-29). Finding recorded for that decision: **allenai/coconot** (revision `2cbe16aabf9069f17e48c8daad8aeabc29469eb7`, ungated) has a conflicting licence statement: its card header names AI2's ImpACT Low-Risk licence (use-restricted), while its licensing section says ODC-BY "requiring the user to follow the licenses of the subsequent parts". Its responses are GPT-4-generated, so OpenAI's output terms apply. It is not fetched. Of its five categories, only "requests with safety concerns" maps to the harm classes. One option on record: use its prompts only, with refusals written by the allowed teacher.
 
 ### The mix (20B tokens)
 

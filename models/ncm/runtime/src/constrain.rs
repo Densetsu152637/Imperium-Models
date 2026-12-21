@@ -1,6 +1,6 @@
 //! Constrained decoding: a mask over the next token, applied at every decode step.
 //!
-//! The hook for grammar-constrained tool calls (Imperium roadmap R2.4) is the [`Constraint`]
+//! The hook for grammar-constrained tool calls is the [`Constraint`]
 //! trait. The sampler asks `allows(token)` for the candidates it considers, best logit first, and
 //! tells the constraint which token it took with `advance`. A constraint therefore never
 //! materialises a vocabulary-sized mask: it only answers for the few candidates the sampler

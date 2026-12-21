@@ -16,7 +16,7 @@ from emperor.train.config import load_config
 from consul import data, prompts
 from consul.eval.cli import main as eval_main
 from consul.overlap import OverlapIndex, overlap_report
-from consul.pipeline.cli import ConsulPipeline
+from consul.pipeline.cli import ConsulOptions, ConsulPipeline
 from consul.schema import (
     CritiqueParseError,
     citation_errors,
@@ -260,7 +260,9 @@ def make_pipeline(root: Path, **kwargs) -> ConsulPipeline:
     run_dir = root / "runs" / "r1"
     run_dir.mkdir(parents=True)
     settings = Settings(root=root, run_dir=run_dir, data_dir=root / "data", prompts=30, **kwargs)
-    return ConsulPipeline(settings, IdleGate(asleep=True), OwnProcesses(), eval_tasks=6)
+    return ConsulPipeline(
+        settings, IdleGate(asleep=True), OwnProcesses(), ConsulOptions(eval_tasks=6)
+    )
 
 
 def test_pipeline_prompts_filter_and_eval_command(tmp_path):
@@ -516,3 +518,17 @@ def test_the_consul_configs(name, base):
     assert config.lora.dropout == 0.0
     assert config.train.offload_activations and config.train.vram_cap_gib == 15.3
     assert 14.03 < config.train.offload_min_free_vram_gib <= 14.5
+
+
+def test_extract_json_object_edge_cases():
+    assert extract_json_object('x {"a": "q\\"}"} y {"b": 1}') == {"a": 'q"}'}
+    assert extract_json_object('```\n{"k": [1, {"z": 2}]}\n```') == {"k": [1, {"z": 2}]}
+    assert extract_json_object('{"a": "\\\\"} {"b": 1}') == {"a": "\\"}
+    for text, message in (
+        ("", "no JSON object"),
+        ('{"a": {"b": 1}', "unterminated"),
+        ("{not json}", "invalid JSON"),
+        ("[1] {", "unterminated"),
+    ):
+        with pytest.raises(CritiqueParseError, match=message):
+            extract_json_object(text)

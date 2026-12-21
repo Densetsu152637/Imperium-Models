@@ -2,7 +2,7 @@ import pytest
 
 from emperor.eval.contract import validate
 from emperor.eval.models import ScriptedModel
-from emperor.eval.report import CeilingExceeded, CostMeter, report_schema, run_suite
+from emperor.eval.report import CeilingExceeded, CostMeter, SuiteSpec, report_schema, run_suite
 from emperor.eval.tasks import load_suite, task_from_dict
 
 
@@ -16,10 +16,10 @@ def suite_report(tasks, metrics=None, **overrides):
         backend="replay",
         dry_run=True,
         goals="G2",
-        meter=CostMeter(0.0),
     )
+    meter = overrides.pop("meter", CostMeter(0.0))
     options.update(overrides)
-    return run_suite(tasks, lambda task: ScriptedModel(task.reference), **options)
+    return run_suite(tasks, lambda task: ScriptedModel(task.reference), SuiteSpec(**options), meter)
 
 
 def test_report_matches_its_schema():

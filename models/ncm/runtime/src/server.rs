@@ -10,8 +10,8 @@
 //! | `POST /apply-template` | the rendered prompt for `messages` and `tools` |
 
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -33,6 +33,7 @@ use crate::api::{
 use crate::chat::{self, Event, OutputParser, Reply};
 use crate::constrain::{Constraint, ToolCallGuard};
 use crate::engine::{Backend, EngineError, GenRequest, GenStats};
+use crate::registry::{ActiveGuard, ModelEntry};
 use crate::sampling::SamplingParams;
 
 /// Largest request body: long contexts are sent whole.
@@ -40,31 +41,46 @@ const MAX_BODY_BYTES: usize = 1 << 30;
 
 /// Shared by every handler.
 pub struct AppState {
-    backend: OnceLock<Arc<dyn Backend>>,
-    /// Why loading failed, if it did.
-    failure: OnceLock<String>,
-    /// Why the backend broke, if generation panicked on the caller's thread.
+    /// The served models; the first is the default for requests that name none.
+    models: Vec<Arc<ModelEntry>>,
+    /// Why the server broke, if generation panicked on the caller's thread.
     broken: Arc<OnceLock<String>>,
-    /// The model name in responses.
+    /// The main model's name, path and slots (also `models[0]`).
     pub alias: String,
     pub model_path: String,
     pub slots: usize,
+    /// Device bytes the models may reserve together, if limited.
+    pub vram_budget: Option<usize>,
     pub defaults: SamplingParams,
     counter: AtomicU64,
+    /// Requests that named a model this single-model server does not serve.
+    mismatches: AtomicU64,
 }
 
 impl AppState {
     /// A server whose model is still loading; `set_backend` finishes it.
     pub fn loading(alias: &str, model_path: &str, slots: usize, defaults: SamplingParams) -> Self {
+        Self::loading_many(vec![ModelEntry::new(alias, model_path, slots, 0)], None, defaults)
+    }
+
+    /// A server for several models, the first being the default. `entries` must not be empty.
+    pub fn loading_many(
+        entries: Vec<ModelEntry>,
+        vram_budget: Option<usize>,
+        defaults: SamplingParams,
+    ) -> Self {
+        let models: Vec<Arc<ModelEntry>> = entries.into_iter().map(Arc::new).collect();
+        let main = &models[0];
         Self {
-            backend: OnceLock::new(),
-            failure: OnceLock::new(),
+            alias: main.alias.clone(),
+            model_path: main.path.clone(),
+            slots: main.slots,
+            models,
             broken: Arc::new(OnceLock::new()),
-            alias: alias.to_owned(),
-            model_path: model_path.to_owned(),
-            slots,
+            vram_budget,
             defaults,
             counter: AtomicU64::new(0),
+            mismatches: AtomicU64::new(0),
         }
     }
 
@@ -74,28 +90,88 @@ impl AppState {
         state
     }
 
+    /// Finishes the main model's load.
     pub fn set_backend(&self, backend: Arc<dyn Backend>) {
-        self.backend.set(backend).ok();
+        self.models[0].set_backend(backend);
     }
 
+    /// Records that the main model failed to load.
     pub fn set_failure(&self, message: String) {
-        self.failure.set(message).ok();
+        self.models[0].set_failure(message);
     }
 
-    /// Why the model failed to load, if it did.
+    /// Records a load failure that no model has recorded (a panic while loading).
+    pub fn set_failure_if_none(&self, message: String) {
+        if self.failure().is_none() {
+            self.models[0].set_failure(message);
+        }
+    }
+
+    /// The served models, main first.
+    pub fn models(&self) -> &[Arc<ModelEntry>] {
+        &self.models
+    }
+
+    /// Why a model failed to load, if one did.
     pub fn failure(&self) -> Option<String> {
-        self.failure.get().cloned()
+        self.models.iter().find_map(|m| m.failure().cloned())
     }
 
-    /// The loaded backend, or why there is none to serve with: still loading, failed to load,
-    /// or broken by a panic (then every request, `/health` included, answers 503, so that
-    /// Imperium's supervisor restarts the server).
-    fn backend(&self) -> Result<&Arc<dyn Backend>, ApiError> {
-        let backend = self.backend.get().ok_or_else(|| match self.failure.get() {
-            Some(message) => ApiError::unavailable(format!("the model failed to load: {message}")),
-            None => ApiError::unavailable("Loading model"),
-        })?;
-        match self.broken.get().cloned().or_else(|| backend.broken()) {
+    /// The model a request names, without side effects: by alias, the main model when it names
+    /// none, and (as before with one model) the main model for an unknown name unless several
+    /// are served. The bool says the name was unknown and the main model stands in.
+    fn resolve(&self, name: Option<&str>) -> Result<(&Arc<ModelEntry>, bool), ApiError> {
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            return Ok((&self.models[0], false));
+        };
+        match self.models.iter().find(|m| m.alias == name) {
+            Some(model) => Ok((model, false)),
+            None if self.models.len() == 1 => Ok((&self.models[0], true)),
+            None => Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                format!("the model `{name}` is not served here"),
+            )),
+        }
+    }
+
+    /// The model a chat request names (see [`Self::resolve`]); call once per request: every
+    /// stand-in is counted, and the first is logged.
+    pub fn model(&self, name: Option<&str>) -> Result<&Arc<ModelEntry>, ApiError> {
+        let (model, stood_in) = self.resolve(name)?;
+        // Generic OpenAI clients send their own model name: serve it, but say so once.
+        if stood_in && self.mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
+            eprintln!(
+                "ncm-server: model `{}` asked for, serving `{}` (one model is loaded: any name is served)",
+                name.unwrap_or_default(),
+                model.alias
+            );
+        }
+        Ok(model)
+    }
+
+    /// Requests so far that named a model this single-model server does not serve.
+    pub fn model_mismatches(&self) -> u64 {
+        self.mismatches.load(Ordering::Relaxed)
+    }
+
+    /// The backend of the model a request names; 503 until every model is loaded.
+    fn backend_of(&self, name: Option<&str>) -> Result<&Arc<dyn Backend>, ApiError> {
+        if let Some(failed) = self.models.iter().find(|m| m.failure().is_some()) {
+            failed.backend()?;
+        }
+        if let Some(loading) = self.models.iter().find(|m| !m.is_loaded()) {
+            loading.backend()?;
+        }
+        let backend = self.resolve(name)?.0.backend()?;
+        // A panic in any model breaks the whole server: every request, `/health` included,
+        // answers 503 so that Imperium's supervisor restarts it.
+        let broken = self
+            .broken
+            .get()
+            .cloned()
+            .or_else(|| self.models.iter().find_map(|m| m.backend().ok()?.broken()));
+        match broken {
             Some(message) => Err(ApiError::unavailable(format!(
                 "the model stopped after an internal error: {message}"
             ))),
@@ -103,10 +179,40 @@ impl AppState {
         }
     }
 
+    /// The loaded backend, or why there is none to serve with: still loading, failed to load,
+    /// or broken by a panic (then every request, `/health` included, answers 503, so that
+    /// Imperium's supervisor restarts the server).
+    fn backend(&self) -> Result<&Arc<dyn Backend>, ApiError> {
+        self.backend_of(None)
+    }
+
     fn next_id(&self) -> String {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         format!("{:x}{n:04x}", now & 0xFFFF_FFFF_FFFF)
+    }
+
+    /// Every model's state, slots, reservation and load, for `/health`, `/props` and `/v1/models`.
+    fn status_json(&self) -> Vec<Value> {
+        self.models
+            .iter()
+            .map(|m| {
+                let ctx = m.backend().ok().map(|b| b.info().ctx);
+                json!({
+                    "id": m.alias,
+                    "state": m.state_name(),
+                    "slots": m.slots,
+                    "slots_processing": m.processing(), // requests admitted and not finished, queued ones included
+                    "requests_served": m.served(),
+                    "n_ctx": ctx,
+                    "reserved_bytes": m.reserved_bytes,
+                })
+            })
+            .collect()
+    }
+
+    fn reserved_bytes(&self) -> usize {
+        self.models.iter().map(|m| m.reserved_bytes).sum()
     }
 }
 
@@ -138,22 +244,28 @@ fn unix_time() -> u64 {
 }
 
 async fn models(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    let info = state.backend()?.info();
-    Ok(Json(json!({
-        "object": "list",
-        "data": [{
-            "id": state.alias,
-            "object": "model",
-            "created": unix_time(),
-            "owned_by": "ncm-server",
-            "meta": {
-                "arch": info.arch,
-                "n_params": info.params,
-                "n_ctx": info.ctx,
-                "n_vocab": info.vocab_size,
-            },
-        }],
-    })))
+    state.backend()?;
+    let data: Vec<Value> = state
+        .models()
+        .iter()
+        .filter_map(|m| {
+            let info = m.backend().ok()?.info();
+            Some(json!({
+                "id": m.alias,
+                "object": "model",
+                "created": unix_time(),
+                "owned_by": "ncm-server",
+                "meta": {
+                    "arch": info.arch,
+                    "n_params": info.params,
+                    "n_ctx": info.ctx,
+                    "n_vocab": info.vocab_size,
+                    "n_slots": m.slots,
+                },
+            }))
+        })
+        .collect();
+    Ok(Json(json!({ "object": "list", "data": data })))
 }
 
 async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
@@ -194,6 +306,9 @@ async fn props(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiErr
         "is_processing": processing.map(|n| n > 0),
         "n_processing": processing,
         "batching": batching,
+        "models": state.status_json(),
+        "vram_budget_bytes": state.vram_budget,
+        "vram_reserved_bytes": state.reserved_bytes(),
         "model_path": state.model_path,
         "model_alias": state.alias,
         "chat_template": "",
@@ -231,7 +346,7 @@ async fn tokenize(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let backend = state.backend()?;
+    let backend = state.backend_of(body.get("model").and_then(Value::as_str))?;
     let content = match body.get("content") {
         Some(Value::String(text)) => text.clone(),
         _ => return Err(ApiError::invalid("`content` must be a string")),
@@ -248,7 +363,7 @@ async fn detokenize(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let backend = state.backend()?;
+    let backend = state.backend_of(body.get("model").and_then(Value::as_str))?;
     let tokens: Vec<u32> = body
         .get("tokens")
         .and_then(Value::as_array)
@@ -279,11 +394,13 @@ enum Message {
 
 /// Starts generation on a blocking thread and returns the channel its tokens arrive on. The
 /// thread stops by itself when the receiver is dropped (the client left). A panic in the backend
-/// fails the request and marks the server broken (`broken`).
+/// fails the request and marks the server broken (`broken`); `running` counts the request as
+/// running until the thread ends.
 fn start_generation(
     backend: Arc<dyn Backend>,
     broken: Arc<OnceLock<String>>,
     request: GenRequest,
+    running: ActiveGuard,
 ) -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel(256);
     // A client that leaves drops the receiver: abandon the request then, even mid-prefill,
@@ -294,6 +411,7 @@ fn start_generation(
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     tokio::task::spawn_blocking(move || {
+        let _running = running;
         let sender = tx.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             backend
@@ -310,13 +428,17 @@ fn start_generation(
 }
 
 struct Prepared {
+    entry: Arc<ModelEntry>,
     request: ChatRequest,
     generation: GenRequest,
     parse_tools: bool,
 }
 
 fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared), ApiError> {
-    let backend = state.backend()?.clone();
+    let name = body.get("model").and_then(Value::as_str);
+    let backend = state.backend_of(name)?.clone();
+    let entry = state.model(name)?.clone();
+    check_slot(body, entry.slots)?;
     let request = parse_chat_request(body, &state.defaults)?;
     let text = chat::render(&request.messages, &request.tools, true);
     let prompt = backend.vocab().encode(&text).map_err(|e| ApiError::invalid(e.to_string()))?;
@@ -331,7 +453,23 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
         constraint,
         cancel: Default::default(),
     };
-    Ok((backend, Prepared { request, generation, parse_tools }))
+    Ok((backend, Prepared { entry, request, generation, parse_tools }))
+}
+
+/// Rejects an `id_slot` outside the model's slots (`-1` and `null` mean any slot, as in
+/// llama-server). The request is not yet pinned to the slot: the sequential engine has no
+/// per-slot cache to reuse.
+fn check_slot(body: &Value, slots: usize) -> Result<(), ApiError> {
+    let raw = body.get("id_slot").filter(|v| !v.is_null());
+    if raw.is_some_and(|v| v.as_i64().is_none()) {
+        return Err(ApiError::invalid("`id_slot` must be an integer"));
+    }
+    match raw.and_then(Value::as_i64) {
+        Some(id) if id >= slots as i64 || id < -1 => Err(ApiError::invalid(format!(
+            "`id_slot` {id} is outside this model's {slots} slot(s)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 async fn chat_completions(
@@ -346,11 +484,11 @@ async fn chat_completions(
             |e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
         )??;
     let id = format!("chatcmpl-{}", state.next_id());
-    let model = state.alias.clone();
     let created = unix_time();
-    let Prepared { request, generation, parse_tools } = prepared;
+    let Prepared { entry, request, generation, parse_tools } = prepared;
+    let model = entry.alias.clone();
     let cache_bytes = backend.info().cache_bytes;
-    let rx = start_generation(backend.clone(), state.broken.clone(), generation);
+    let rx = start_generation(backend.clone(), state.broken.clone(), generation, entry.begin());
     if request.stream {
         Ok(stream_response(backend, rx, request, parse_tools, id, model, created, cache_bytes))
     } else {
@@ -375,7 +513,7 @@ async fn collect_response(
         match message {
             Message::Token(token) => parser.push(token).into_iter().for_each(|e| reply.apply(e)),
             // Stop here: the cancel watcher holds a sender until `rx` drops, so the channel
-            // never closes while we read it.
+            // never closes while we read it (`Done` is the last message).
             Message::Done(result) => {
                 stats = Some(result.map_err(engine_error)?);
                 break;

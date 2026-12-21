@@ -1,21 +1,19 @@
 from pathlib import Path
 
+from emperor.pipeline.gated import GatedResource, GateWatcher, Pacing, run_gated
 from emperor.pipeline.idle import (
     IdleGate,
+    IdleProbes,
     parse_pmon_other,
     parse_total_utilisation,
     wait_until_idle,
 )
-from emperor.pipeline.run import GateWatcher, run_gated
 
 
 def gate(idle=None, gpu=None, **kwargs):
     state = {"idle": idle, "gpu": gpu}
-    g = IdleGate(
-        input_probe=lambda: state["idle"],
-        gpu_probe=lambda pids: state["gpu"],
-        **kwargs,
-    )
+    probes = IdleProbes(input_probe=lambda: state["idle"], gpu_probe=lambda pids: state["gpu"])
+    g = IdleGate(probes=probes, **kwargs)
     g.state = state
     return g
 
@@ -57,9 +55,11 @@ def test_running_phase_pauses_on_input_or_foreign_gpu_load():
 def test_gate_passes_the_pipelines_own_pids_to_the_gpu_probe():
     seen = []
     g = IdleGate(
-        input_probe=lambda: 9999,
-        gpu_probe=lambda pids: seen.append(pids) or 0.0,
-        own_pids=lambda: (123, 456),
+        probes=IdleProbes(
+            input_probe=lambda: 9999,
+            gpu_probe=lambda pids: seen.append(pids) or 0.0,
+            own_pids=lambda: (123, 456),
+        )
     )
     g.can_continue()
     assert seen == [(123, 456)]
@@ -138,12 +138,9 @@ def test_run_gated_pauses_when_the_user_returns_then_resumes():
     result = run_gated(
         gate=g,
         quit_flag=lambda: False,
-        start=start,
-        stop=stop,
+        resource=GatedResource(start, stop),
         work=work,
-        poll_seconds=1,
-        sleep=fake_sleep,
-        watch_interval=0,
+        pacing=Pacing(poll_seconds=1, sleep=fake_sleep, watch_interval=0),
     )
     assert result == {"status": "done", "pauses": 1, "done": 6}
     assert log == ["start", "stop", "start", "stop"]
@@ -159,11 +156,9 @@ def test_run_gated_stops_after_repeated_failures():
     result = run_gated(
         gate=g,
         quit_flag=lambda: False,
-        start=lambda: object(),
-        stop=lambda r: None,
+        resource=GatedResource(lambda: object(), lambda r: None),
         work=work,
-        sleep=lambda s: None,
-        max_failures=2,
+        pacing=Pacing(sleep=lambda s: None, max_failures=2),
     )
     assert result["status"] == "failed" and "server crashed" in result["error"]
 
@@ -182,11 +177,9 @@ def test_run_gated_forgives_failures_after_progress():
     result = run_gated(
         gate=g,
         quit_flag=lambda: False,
-        start=lambda: object(),
-        stop=lambda r: None,
+        resource=GatedResource(lambda: object(), lambda r: None),
         work=work,
-        sleep=lambda s: None,
-        max_failures=2,
+        pacing=Pacing(sleep=lambda s: None, max_failures=2),
     )
     assert result["status"] == "done" and runs["n"] == 6
 
@@ -197,10 +190,9 @@ def test_run_gated_quits_without_starting_when_asked():
     result = run_gated(
         gate=g,
         quit_flag=lambda: True,
-        start=lambda: started.append(1),
-        stop=lambda r: None,
+        resource=GatedResource(lambda: started.append(1), lambda r: None),
         work=lambda r, s: {},
-        sleep=lambda s: None,
+        pacing=Pacing(sleep=lambda s: None),
     )
     assert result["status"] == "quit" and not started
 
@@ -226,12 +218,9 @@ def test_monitor_stops_the_resource_mid_request_when_the_user_returns():
     result = run_gated(
         gate=g,
         quit_flag=lambda: False,
-        start=lambda: object(),
-        stop=lambda r: killed.set(),
+        resource=GatedResource(lambda: object(), lambda r: killed.set()),
         work=work,
-        sleep=fake_sleep,
-        watch_interval=0,
-        monitor_seconds=0.01,
+        pacing=Pacing(sleep=fake_sleep, watch_interval=0, monitor_seconds=0.01),
     )
     assert result["status"] == "done" and result["pauses"] == 1
 
@@ -259,10 +248,8 @@ def test_teacher_and_judge_run_on_their_own_servers(tmp_path, monkeypatch):
     )
     calls = []
 
-    def fake_server_phase(
-        name, gguf, port, context, work, parallel=None, extra_args=None, vram_margin_mib=1536
-    ):
-        calls.append((name, str(gguf), parallel, extra_args))
+    def fake_server_phase(name, server, work):
+        calls.append((name, str(server.gguf), server.parallel, server.extra_args))
         return {"status": "done"}
 
     monkeypatch.setattr(pipeline, "_server_phase", fake_server_phase)
@@ -379,10 +366,8 @@ def test_eval_serves_the_model_with_the_training_template_options(tmp_path, monk
     gguf.write_bytes(b"")
     calls = []
 
-    def fake_server_phase(
-        name, gguf, port, context, work, parallel=None, extra_args=None, vram_margin_mib=1536
-    ):
-        calls.append(extra_args)
+    def fake_server_phase(name, server, work):
+        calls.append(server.extra_args)
         return {"status": "failed"}
 
     for config, expected in (

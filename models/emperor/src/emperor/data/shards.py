@@ -22,15 +22,18 @@ def read_jsonl(path: Path) -> Iterator[dict]:
 
 
 def shard_files(directory: Path) -> list[Path]:
+    """The JSONL shard files of a directory, in order (none if it does not exist)."""
     return sorted(directory.glob("*.jsonl")) if directory.is_dir() else []
 
 
 def iter_records(directory: Path) -> Iterator[dict]:
+    """Yield every record of every shard in the directory."""
     for path in shard_files(directory):
         yield from read_jsonl(path)
 
 
 def done_ids(directory: Path, key: str = "id") -> set[str]:
+    """The string values of `key` across the directory's records."""
     return {r[key] for r in iter_records(directory) if isinstance(r.get(key), str)}
 
 
@@ -42,6 +45,7 @@ class ShardWriter:
     """
 
     def __init__(self, directory: Path, prefix: str = "shard", max_records: int = 500):
+        """Write to numbered shards in `directory` of at most `max_records` records each."""
         self.directory = Path(directory)
         self.prefix = prefix
         self.max_records = max_records
@@ -67,6 +71,7 @@ class ShardWriter:
         return self.directory / f"{self.prefix}-{self._index:05d}.jsonl"
 
     def write(self, record: dict) -> None:
+        """Append `record` as one JSON line, starting a new shard when the current one is full."""
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
         with self._lock:
             if self._count >= self.max_records:

@@ -1,6 +1,6 @@
 # ncm-server
 
-An OpenAI-compatible HTTP server over the NCM and the token baseline (`ncm-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It is stage 8 of the NCM plan, started early: it works today with random weights and loads trained weights once they exist.
+An OpenAI-compatible HTTP server over the NCM and the token baseline (`ncm-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It works today with random weights and loads trained weights once they exist.
 
 ```bash
 # CPU (what CI builds)
@@ -21,10 +21,10 @@ Imperium (`imperium-local`) starts `llama-server --model <path> --host 127.0.0.1
 
 | Endpoint | Status |
 |---|---|
-| `GET /health` | 200 `{"status":"ok"}` once loaded; 503 while loading. The listener opens at once, the model loads in the background; a failed load prints the reason and exits non-zero. |
+| `GET /health` | 200 `{"status":"ok"}` once every model is loaded; 503 while loading. The listener opens at once, the model loads in the background; a failed load prints the reason and exits non-zero. |
 | `POST /v1/chat/completions` | Non-streaming and SSE streaming, `tools`, `tool_choice: "none"`, `max_tokens` / `max_completion_tokens` / `n_predict`, `temperature`, `top_p`, `top_k`, `seed`, `stream_options.include_usage`. Other fields are accepted and ignored. Errors use llama-server's `{"error":{"code","message","type"}}`; a prompt over the context is a 400 `exceed_context_size_error` with `n_prompt_tokens` and `n_ctx`. |
 | `GET /v1/models` | The one model (id is `--alias`, default the weight file's name). |
-| `GET /props` | `default_generation_settings.n_ctx` (per request), `total_slots`, plus an `ncm` object: arch, parameters, dtype, device, `cache_bytes`, tokens per pass. |
+| `GET /props` | `default_generation_settings.n_ctx` (per request), `total_slots`, plus an `ncm` object: arch, parameters, dtype, device, `cache_bytes`, tokens per pass, and `models` (below). |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | As above. |
 
 Not implemented: `stop` strings, penalties, `response_format`, images (`--mmproj` is ignored with a note), `/slots`, `/metrics`, an API key, `tool_choice` other than `none`/auto.
@@ -46,9 +46,15 @@ Each graph is captured once, on the first request that can use it (for the NCM, 
 
 Short runs on an RTX 5080 (random weights, bf16, a 2,048-byte chat prompt, 256 tokens streamed, `predicted_per_second` of later requests): NCM v2 about 1,230 greedy and 1,080 sampled, with `--quant q4` about 1,430 and 1,400; token baseline v2 about 515 greedy and 495 sampled. `ncm-bench` measured 1,244, 1,588 and 564 greedy on the same card earlier.
 
+## Several models in one server
+
+`--add-model ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]` (repeatable) serves more models beside `--model`. `SOURCE` is a weight file (config in its header, `tokenizer.json` beside it) or `random:tok` / `random:ncm` (needs `config=` for a small model). `slots` and `ctx` default to `--parallel` and `--ctx-size`. `--vram-budget <MiB>` caps what all models together may reserve (each model's weights at the run dtype plus its key/value cache (the engine's own `planned_cache_bytes`, so the two cannot drift), estimated before anything loads): the first model that would overflow is named in the launch error and nothing is loaded. Device and dtype are shared by all models. The budget is a declared number checked against steady-state weights and caches: activations, load-time peaks and the CUDA context are not counted, so leave headroom.
+
+A request names its model in the `model` field (also accepted by `/tokenize` and `/detokenize`): an added alias, or the main model's `--alias` / file name; none means the main model. With several models an unknown name is a 404; with one model any name is accepted (generic OpenAI clients send their own), answered under the served model's name, and the first such mismatch is logged on stderr. `/health` stays 503 until every model has loaded; `/props` (`models`) and `/v1/models` report each model's `state` (`loading`, `ready`, `failed`), `slots`, `slots_processing` (requests admitted and not finished, queued ones included), `requests_served` (finished or aborted), `n_ctx` and `reserved_bytes`; `/props` adds `vram_budget_bytes` and `vram_reserved_bytes`. A request's `id_slot` must be -1 or below the model's slot count (else 400); it does not pin yet, because slots here still run one request at a time (batching and prefix reuse are the speed backlog's, draft PR #42).
+
 ## Command line
 
-`--model/-m`, `--host`, `--port` (0 picks a free one), `--ctx-size/-c` (total, allocated at launch; each request gets `ctx / parallel`), `--parallel/-np` (slots decoding together, below), `--n-gpu-layers/-ngl` (0 means CPU), `--alias/-a`, `--temp`, `--top-k`, `--top-p` (llama-server's defaults: 0.8, 40, 0.95) are llama-server's. `--cache-type-k/-v`, `--jinja`, `--threads`, `--batch-size`, `--flash-attn`, `--mlock`, `--no-mmap` and a few more are accepted and ignored so the launch line works unchanged (`-ngl`, `-np`, `-fa`, `-ctk`, `-ctv`, `-ub`, `-tb`, `-cb` are mapped to their long forms). NCM-specific: `--arch tok|ncm`, `--random-weights` (+ `--weights-seed`), `--tokenizer`, `--config`, `--device cpu|cuda`, `--dtype bf16|f32`, `--prefill-chunk` (default 8192 for the v2 design, whose fused prefill kernels want long chunks; 512 for the fallback), `--quant none|q8|q4` (+ `--quant-group`, `--dense-head`; weight-only quantisation at load, a dense bf16 file converted as it loads, see `../docs/quantisation.md`), `--speculate` (self-speculative decoding, below). Defaults: CUDA with bf16 when built with `--features cuda` and `-ngl` is not 0, else CPU with f32.
+`--model/-m`, `--host`, `--port` (0 picks a free one), `--ctx-size/-c` (total, allocated at launch; each request gets `ctx / parallel`), `--parallel/-np` (slots decoding together, below), `--n-gpu-layers/-ngl` (0 means CPU), `--alias/-a`, `--temp`, `--top-k`, `--top-p` (llama-server's defaults: 0.8, 40, 0.95) are llama-server's. `--cache-type-k/-v`, `--jinja`, `--threads`, `--batch-size`, `--flash-attn`, `--mlock`, `--no-mmap` and a few more are accepted and ignored so the launch line works unchanged (`-ngl`, `-np`, `-fa`, `-ctk`, `-ctv`, `-ub`, `-tb`, `-cb` are mapped to their long forms). NCM-specific: `--arch tok|ncm`, `--random-weights` (+ `--weights-seed`), `--tokenizer`, `--config`, `--device cpu|cuda`, `--dtype bf16|f32`, `--prefill-chunk` (default 8192 for the v2 design, whose fused prefill kernels want long chunks; 512 for the fallback), `--quant none|q8|q4` (+ `--quant-group`, `--dense-head`; weight-only quantisation at load, a dense bf16 file converted as it loads, see `../docs/quantisation.md`), `--speculate` (self-speculative decoding, below), `--add-model`, `--vram-budget` (several models, above). Defaults: CUDA with bf16 when built with `--features cuda` and `-ngl` is not 0, else CPU with f32.
 
 The architecture and config come from `--config`, else the weight file's header, else `config.toml` beside the weights, else the 250M config of `--arch` (the fallback attention design; pass `--config configs/ncm-250m-v2.toml` or `tok-250m-v2.toml` for v2, see `../docs/attention.md`). The tokenizer is `--tokenizer`, else `tokenizer.json` beside the weights; with `--random-weights` and none, a built-in byte-level tokenizer (ids 0 to 10 are the special tokens, 11 to 15 reserved, 16 to 271 bytes) is used.
 
@@ -62,7 +68,7 @@ One safetensors file, written by `ncm_model::weights::save_weights` and read by 
 
 ## Chat format
 
-Identical to `ncm-sft`'s `format.rs` (stage 3), which the models are fine-tuned on:
+Identical to `ncm-sft`'s `format.rs`, which the models are fine-tuned on:
 
 ```text
 <|im_start|>system
@@ -104,7 +110,7 @@ Tool definitions go in the system turn (one compact `{"name","description","para
 
 Every response has llama-server's `timings` object: `prompt_n`, `prompt_ms`, `prompt_per_second` (prompt processing) and `predicted_n`, `predicted_ms`, `predicted_per_second` (decoding), timed separately with a device sync, plus `cache_bytes`, `graph_capture_ms` (capturing the request's decode graph, counted in neither `prompt_ms` nor `predicted_ms`) and `decode_path` (below). Tokens are reference-tokenizer tokens (the NCM's `k` per pass are counted individually). `predicted_per_second` excludes the token baseline's first token, which comes out of the prompt pass. The streaming finish chunk carries `timings` and the usage chunk (with `include_usage`) repeats them.
 
-## Grammar-constrained tool calls (R2.4)
+## Grammar-constrained tool calls
 
 The hook is `constrain::Constraint`: `allows(token)` is asked for the candidates the sampler tries, best logit first, and `advance(token)` follows each choice; no vocabulary-sized mask is built. `ToolCallGuard` is on whenever a request has tools: free text is unconstrained, and after `<tool_call>` every token must keep the text a prefix of one JSON object (a byte-level parser, `JsonState`), `</tool_call>` is allowed only once the object is closed, and special tokens and long runs of whitespace outside the object are refused, so a tool call is always syntactically valid JSON. With constraints active sampling looks at the top 256 allowed candidates. TODO: schema enforcement (a `JsonState` that also tracks the tool name, required keys and value types from the request's `tools`), `tool_choice: "required"` and a named tool (force `<tool_call>` first), and `response_format`.
 

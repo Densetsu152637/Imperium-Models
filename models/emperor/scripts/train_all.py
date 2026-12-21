@@ -16,13 +16,26 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
+
+
+class Model(NamedTuple):
+    """One model to train: its name, model folder, config, pipeline module and eval data dir."""
+
+    name: str
+    folder: str
+    config: str
+    module: str
+    data_dir: str
+
 
 MODELS = [
-    # (name, model folder, config, pipeline module, eval data dir)
-    ("emperor-4b", "emperor", "configs/emperor-4b.toml", "emperor.pipeline.cli", "data"),
-    ("emperor-lite-2b", "emperor", "configs/emperor-lite-2b.toml", "emperor.pipeline.cli", "data"),
-    ("consul-4b", "consul", "configs/consul-4b.toml", "consul.pipeline.cli", "data/hosted-1"),
-    (
+    Model("emperor-4b", "emperor", "configs/emperor-4b.toml", "emperor.pipeline.cli", "data"),
+    Model(
+        "emperor-lite-2b", "emperor", "configs/emperor-lite-2b.toml", "emperor.pipeline.cli", "data"
+    ),
+    Model("consul-4b", "consul", "configs/consul-4b.toml", "consul.pipeline.cli", "data/hosted-1"),
+    Model(
         "consul-lite-2b",
         "consul",
         "configs/consul-lite-2b.toml",
@@ -34,6 +47,7 @@ EVAL_TIER = "32k"  # the zero-shot baselines ran at 32K
 
 
 def python_of(folder: Path) -> str:
+    """The Python executable of a model folder's virtual environment."""
     exe = folder / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     return str(exe)
 
@@ -45,6 +59,7 @@ FINAL_PHASES = ("merge", "export", "eval")  # the final adapter is never trained
 def pipeline(
     folder: Path, module: str, config: str, run: str, data_dir: str, phases=BASE_PHASES
 ) -> list[str]:
+    """The pipeline command for one run folder, limited to `phases` with --only."""
     only = [arg for phase in phases for arg in ("--only", phase)]
     return [
         python_of(folder), "-m", module, "--root", str(folder),
@@ -54,6 +69,7 @@ def pipeline(
 
 
 def final_step(folder: Path, module: str, stage_run: str, data_dir: str):
+    """The final-adapter command and its config path: merge, export and eval only."""
     final = folder / stage_run / "final.toml"
     return (
         pipeline(folder, module, str(final), f"{stage_run}-final", data_dir, FINAL_PHASES),
@@ -61,10 +77,10 @@ def final_step(folder: Path, module: str, stage_run: str, data_dir: str):
     )
 
 
-def steps(
-    repo: Path, name: str, folder_name: str, config: str, module: str, data_dir: str, env=None
-):
-    folder = repo / "models" / folder_name
+def steps(repo: Path, model: Model, env=None):
+    """The (label, command, working directory) steps that train and release one model."""
+    name, config, module, data_dir = model.name, model.config, model.module, model.data_dir
+    folder = repo / "models" / model.folder
     base_run = f"runs/{name}-12k"
     stage_run = f"runs/{name}-long"
     yield (
@@ -91,6 +107,7 @@ def steps(
 
 
 def main() -> int:
+    """Run each model's steps in order, skipping finished ones; returns the exit code."""
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--only", action="append", default=[], help="model names to run")
@@ -115,12 +132,10 @@ def main() -> int:
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     for label in args.done:
         state.setdefault(label, {"status": "done", "note": "recorded by hand (--done)"})
-    for name, folder_name, config, module, data_dir in MODELS:
-        if args.only and name not in args.only:
+    for model in MODELS:
+        if args.only and model.name not in args.only:
             continue
-        for label, command, cwd in steps(
-            args.repo, name, folder_name, config, module, data_dir, env
-        ):
+        for label, command, cwd in steps(args.repo, model, env):
             if state.get(label, {}).get("status") == "done":
                 continue
             if (

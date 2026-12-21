@@ -479,3 +479,14 @@ async fn a_panic_in_the_engine_worker_breaks_the_server() {
     assert!(queued.text().await.unwrap().contains("the test hook's panic"));
     assert_eq!(reqwest::get(server.url("/health")).await.unwrap().status(), 503);
 }
+
+#[tokio::test]
+async fn a_single_model_server_serves_any_model_name_and_counts_the_mismatch() {
+    let (server, _) = TestServer::scripted("Hi.<|im_end|>", 2048).await;
+    for (name, mismatches) in [("scripted", 0), ("gpt-4o", 1), ("other", 2)] {
+        let body = chat_body(json!({"model": name}));
+        let reply: Value = post(&server, "/v1/chat/completions", &body).await.json().await.unwrap();
+        assert_eq!(reply["model"], "scripted", "the served model answers under its own name");
+        assert_eq!(server.state.model_mismatches(), mismatches, "{name}");
+    }
+}

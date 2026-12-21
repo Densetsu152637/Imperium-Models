@@ -41,14 +41,14 @@ pub fn vocab() -> Arc<Vocab> {
     Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).expect("byte tokenizer"))
 }
 
-pub fn engine(config: Config, ctx: usize) -> Engine {
-    engine_with_slots(config, ctx, 1)
-}
-
 /// Engines seed the CPU device and draw their weights from its one random stream: two built at
 /// once (tests run in parallel) would interleave their draws and get other weights than the
 /// seed gives. Every test engine is built under this lock.
 static BUILD: Mutex<()> = Mutex::new(());
+
+pub fn engine(config: Config, ctx: usize) -> Engine {
+    engine_with_slots(config, ctx, 1)
+}
 
 /// An engine serving `slots` requests at once (continuous batching), `ctx` tokens each.
 pub fn engine_with_slots(config: Config, ctx: usize, slots: usize) -> Engine {

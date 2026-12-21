@@ -24,6 +24,7 @@ pub mod layers;
 pub mod mlp_fused;
 pub mod ncm;
 pub mod quant;
+pub mod refusal;
 pub mod retrieval;
 #[cfg(feature = "cuda")]
 pub mod rope_fused;

@@ -93,9 +93,9 @@ def test_export_clones_pinned_tag_converts_then_quantizes(model_dir, tmp_path):
         out,
         "emperor-4b",
         ["Q8_0", "Q4_K_M"],
-        cache=model_dir / "tools" / "llama.cpp",
-        quantize_binary=quantize,
-        run=run,
+        gguf.ExportTools(
+            cache=model_dir / "tools" / "llama.cpp", quantize_binary=quantize, run=run
+        ),
     )
     clone, convert, q8, q4 = run.commands
     assert clone[:6] == ["git", "clone", "--depth", "1", "--branch", gguf.LLAMA_CPP_TAG]
@@ -113,20 +113,20 @@ def test_export_is_resumable(model_dir, tmp_path):
     quantize = tmp_path / "llama-quantize"
     quantize.write_text("", encoding="utf-8")
     args = (model_dir / "weights" / "emperor-4b-bf16", model_dir / "weights" / "g", "m", ["Q8_0"])
-    kwargs = {"cache": model_dir / "tools" / "llama.cpp", "quantize_binary": quantize}
-    gguf.export_gguf(*args, run=FakeRun(), **kwargs)
+    cache = model_dir / "tools" / "llama.cpp"
+    gguf.export_gguf(*args, gguf.ExportTools(cache, quantize_binary=quantize, run=FakeRun()))
     again = FakeRun()
-    gguf.export_gguf(*args, run=again, **kwargs)
+    gguf.export_gguf(*args, gguf.ExportTools(cache, quantize_binary=quantize, run=again))
     assert again.commands == []  # converter cached, every file present
 
 
 def test_export_needs_merged_weights_and_a_quantizer(tmp_path, monkeypatch):
     monkeypatch.setattr(gguf, "find_llama_tool", lambda *a, **k: None)
     with pytest.raises(gguf.ExportError, match="no merged model"):
-        gguf.export_gguf(tmp_path, tmp_path / "g", "m", ["Q8_0"], cache=tmp_path / "c")
+        gguf.export_gguf(tmp_path, tmp_path / "g", "m", ["Q8_0"], gguf.ExportTools(tmp_path / "c"))
     (tmp_path / "config.json").write_text("{}", encoding="utf-8")
     with pytest.raises(gguf.ExportError, match="llama-quantize"):
-        gguf.export_gguf(tmp_path, tmp_path / "g", "m", ["Q8_0"], cache=tmp_path / "c")
+        gguf.export_gguf(tmp_path, tmp_path / "g", "m", ["Q8_0"], gguf.ExportTools(tmp_path / "c"))
 
 
 def test_explicit_llama_cpp_checkout_is_used_without_cloning(tmp_path):

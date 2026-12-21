@@ -104,13 +104,30 @@ def other_gpu_utilisation(own_pids: Collection[int] = ()) -> float | None:
 
 @dataclass(frozen=True)
 class GateStatus:
+    """Whether the machine may start or continue work, and why not when it may not."""
+
     ok: bool
     reason: str
     idle_seconds: float | None = None
     gpu_other: float | None = None
 
 
+@dataclass(frozen=True)
+class IdleProbes:
+    """How the gate measures the machine: keyboard idleness, other processes' GPU use, and the
+    pipeline's own PIDs to leave out of it. Injectable for tests."""
+
+    input_probe: Callable[[], float | None] = last_input_idle_seconds
+    gpu_probe: Callable[[Collection[int]], float | None] = other_gpu_utilisation
+    own_pids: Callable[[], Collection[int]] = lambda: ()
+
+
+DEFAULT_PROBES = IdleProbes()
+
+
 class IdleGate:
+    """Decides from keyboard idleness and other processes' GPU use whether to run or pause."""
+
     def __init__(
         self,
         *,
@@ -118,17 +135,16 @@ class IdleGate:
         min_idle_seconds: float = DEFAULT_MIN_IDLE_SECONDS,
         active_seconds: float = DEFAULT_ACTIVE_SECONDS,
         max_gpu_util: float = DEFAULT_MAX_GPU_UTIL,
-        input_probe: Callable[[], float | None] = last_input_idle_seconds,
-        gpu_probe: Callable[[Collection[int]], float | None] = other_gpu_utilisation,
-        own_pids: Callable[[], Collection[int]] = lambda: (),
+        probes: IdleProbes = DEFAULT_PROBES,
     ):
+        """Configure the idle and GPU-use thresholds; `asleep` skips the idleness check."""
         self.asleep = asleep
         self.min_idle_seconds = min_idle_seconds
         self.active_seconds = active_seconds
         self.max_gpu_util = max_gpu_util
-        self.input_probe = input_probe
-        self.gpu_probe = gpu_probe
-        self.own_pids = own_pids
+        self.input_probe = probes.input_probe
+        self.gpu_probe = probes.gpu_probe
+        self.own_pids = probes.own_pids
 
     def can_start(self) -> GateStatus:
         """May a GPU phase begin now?"""
