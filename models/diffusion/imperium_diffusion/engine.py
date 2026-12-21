@@ -23,6 +23,7 @@ class Engine:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._pipeline: _Pipeline | None = None
+        self._pending_release_device: str | None = None
 
     def load(self, spec: ModelSpec) -> None:
         """Replace any loaded pipeline with the configured local model."""
@@ -30,22 +31,24 @@ class Engine:
         self._pipeline = cast("_Pipeline", load_pipeline(spec, self._settings))
 
     def unload(self) -> None:
-        """Drop the pipeline before reclaiming unused backend memory."""
-        pipeline = self._pipeline
-        self._pipeline = None
-        if pipeline is None:
+        """Detach the pipeline and retry backend cleanup if needed."""
+        if self._pipeline is not None:
+            self._pending_release_device = self._pipeline.device.type
+            self._pipeline = None
+
+        device = self._pending_release_device
+        if device is None:
             return
 
         import torch
 
-        device = pipeline.device.type
-        del pipeline
         try:
             release_memory(torch, device)
         except Exception:
             raise DiffusionError(
                 500, "memory_release_failed", "Model memory could not be released."
             ) from None
+        self._pending_release_device = None
 
     def generate(self, request: Request, cancel: Event, deadline: float) -> bytes:
         """Render one PNG before the monotonic deadline or raise a public error."""

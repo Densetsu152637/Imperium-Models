@@ -6,7 +6,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, sentinel
+from unittest.mock import Mock, call, patch, sentinel
+from weakref import ref
 
 from imperium_diffusion import engine
 from imperium_diffusion.contract import DiffusionError, ModelSpec, Request, Settings
@@ -91,6 +92,36 @@ class EngineTests(unittest.TestCase):
             self.engine.generate(self.request, self.cancel, self.deadline)
         self.assertEqual(failure.exception.code, "model_not_loaded")
         self.pipeline.assert_not_called()
+
+    def test_load_retries_cleanup_of_detached_pipeline(self) -> None:
+        class DisposablePipeline:
+            device = SimpleNamespace(type="cuda")
+
+        old_pipeline = DisposablePipeline()
+        old_reference = ref(old_pipeline)
+        self.loader.return_value = old_pipeline
+        self.engine.load(self.spec)
+        self.loader.return_value = self.pipeline
+        del old_pipeline
+
+        detached_during_release: list[bool] = []
+
+        def release_with_one_failure(_torch: object, _device: str) -> None:
+            detached_during_release.append(old_reference() is None)
+            if len(detached_during_release) == 1:
+                raise RuntimeError("private cleanup error")
+
+        self.release.side_effect = release_with_one_failure
+        with self.assertRaises(DiffusionError) as failure:
+            self.engine.unload()
+        self.assertEqual(failure.exception.code, "memory_release_failed")
+        self.loader.assert_called_once_with(self.spec, self.settings)
+
+        self.engine.load(self.spec)
+        self.assertEqual(detached_during_release, [True, True])
+        self.assertEqual(self.release.call_args_list, [call(self.torch, "cuda")] * 2)
+        self.assertEqual(self.loader.call_count, 2)
+        self.assertEqual(self.engine.generate(self.request, self.cancel, self.deadline), b"PNG")
 
     def test_callback_stops_cancelled_inference(self) -> None:
         self.engine.load(self.spec)
@@ -180,6 +211,11 @@ class EngineTests(unittest.TestCase):
             self.engine.generate(self.request, self.cancel, self.deadline)
         self.assertEqual(failure.exception.code, "out_of_memory")
         self.assertNotIn("private", failure.exception.message)
+
+        self.release.side_effect = None
+        self.engine.unload()
+        self.engine.unload()
+        self.assertEqual(self.release.call_args_list, [call(self.torch, "cuda")] * 2)
 
     def test_backend_failure_hides_prompt_and_model_path(self) -> None:
         self.engine.load(self.spec)
