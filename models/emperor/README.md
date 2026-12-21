@@ -6,7 +6,7 @@
 > history, and its eval harness is shared with the other projects.
 
 Training, evaluation, and export for **Emperor**, an open-weight model built to be the root
-agent of an [Imperium](https://github.com/Densetsu152637/Imperium-AI) session on a 16 GB GPU:
+agent of an [Imperium](https://github.com/Densetsu152637/Imperium-App) session on a 16 GB GPU:
 it plans, writes compact briefs, and delegates the work to hosted and local subagents through
 Imperium's `spawn_agent` and `await_tasks` tools.
 
@@ -249,12 +249,12 @@ uv run eval --model llamacpp:emperor --tasks path/to/tasks/ --output results/run
 ```
 
 The `harness` backend (default) runs every task through Imperium's own agent loop with
-`imperium run --headless --json` (Imperium-AI docs/03, "Running evals through the harness"): the
+`imperium run --headless --json` (Imperium-App docs/03, "Running evals through the harness"): the
 engine's root prompt, tool schemas and loop, with the model as the root agent. Subagents are
 answered from the task's recordings (`--subagent-replay`), so runs are deterministic and cost
 nothing as long as the endpoint is local. The binary is `--imperium`, else `IMPERIUM_BIN`, else
 the installed `%LOCALAPPDATA%/Imperium/imperium.exe`, else `imperium` on PATH; it needs
-Imperium-AI bdc237a or later. `--variant <name|path>` and `--flag k=v` pick a harness variant,
+Imperium-App bdc237a or later. `--variant <name|path>` and `--flag k=v` pick a harness variant,
 so the same model can be compared across harness changes; the report keeps each run's
 `prompt_hash` and the variant. Inside the harness, `ask_user` gets the recommended answers and
 web tools are off, so a task's `user_answers` and `web` are not used. Scores that are compared

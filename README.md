@@ -4,7 +4,7 @@ Standalone local diffusion image generation is documented in
 [models/diffusion](models/diffusion/README.md).
 
 Training code, evaluation harnesses and a local inference runtime for the models behind
-[Imperium](https://github.com/Densetsu152637/Imperium-AI)'s agent roles.
+[Imperium](https://github.com/Densetsu152637/Imperium-App)'s agent roles.
 
 **Status:** no model has been trained or released yet. The repository holds the code, configs,
 tests and data tooling; weights do not exist. When training is done, weights are planned for
@@ -16,7 +16,7 @@ Hugging Face under Apache-2.0.
   follows. The Next Concept Modelling (NCM) code in [`models/ncm`](models/ncm) is its home.
 - **Emperor and Consul are harness profiles, not separate models.** Emperor is the root profile
   and Consul the critic profile, both running over the one local model. The harnesses live in the
-  [Imperium-AI](https://github.com/Densetsu152637/Imperium-AI/tree/experimental/harnesses)
+  [Imperium-App](https://github.com/Densetsu152637/Imperium-App/tree/experimental/harnesses)
   repository; the evals that score them stay here.
 - **The earlier Qwen3.5 LoRA line is retired.** Emperor (4B and 2B) and Consul (4B and 2B) were
   planned as LoRA fine-tunes of Qwen3.5. Their pipelines remain in `models/emperor` and
@@ -111,7 +111,7 @@ The data pipeline, the benchmark and CUDA builds are covered in
 - **Runners.** All jobs run on GitHub-hosted runners. Routing owner pull requests to local
   self-hosted runners is not set up: the longest job (NCM, up to 25 minutes cold) is cached and
   the rest finish within minutes. If local runners are registered for this repository later, add
-  the guarded owner-pull-request routing from Imperium-AI's `docs/11-ci-cd.md` (with its
+  the guarded owner-pull-request routing from Imperium-App's `docs/11-ci-cd.md` (with its
   `vars.IMPERIUM_LOCAL_RUNNERS != 'off'` kill switch and allow-list guard) rather than a bare
   `runs-on`.
 

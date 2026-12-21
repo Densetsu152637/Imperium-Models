@@ -20,7 +20,7 @@ stages out.
 - **Teachers.** Only the allowed open-licence teachers produce training
   data. A closed frontier model may be *evaluated* (stage 3 reference) but its outputs never
   enter the dataset.
-- **Imperium checks.** Imperium-AI's full Rust checks run in PR CI; locally run only
+- **Imperium checks.** Imperium-App's full Rust checks run in PR CI; locally run only
   `cargo fmt --all` and `cargo check`.
 - **Publishing** (stage 8) needs the user's explicit go-ahead.
 
@@ -37,7 +37,7 @@ stages out.
 | Local teacher, F16 GGUF | `F:/AI-Models/unsloth/gpt-oss-120b-GGUF/gpt-oss-120b-F16.gguf` |
 | Local judge, Q4_K_XL GGUF | `D:/AI-Models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf` |
 | Round 1 teacher and judge | `D:/AI-Models/unsloth/gpt-oss-20b-GGUF/gpt-oss-20b-Q4_K_M.gguf` |
-| llama.cpp runtime | Imperium's pinned build (`runtimes/llama-cpp.env` in Imperium-AI) |
+| llama.cpp runtime | Imperium's pinned build (`runtimes/llama-cpp.env` in Imperium-App) |
 
 Still missing: the Hugging Face organisation (create it on the website; `Imperium.AI` is a
 placeholder name), and real (not recorded) subagents in the eval's harness backend, which the
@@ -229,7 +229,7 @@ Use bf16 LoRA, never QLoRA. Code lives in `train/`.
 
 ## Stage 7: Imperium integration
 
-In Imperium-AI, on a branch off `experimental`:
+In Imperium-App, on a branch off `experimental`:
 
 1. Add the bundled model-table entry and the "Emperor root" preset (session model Emperor,
    `routing.prefer = "cheapest"`, cloud rows for `strong` and `frontier`, `marcus_aurelius`

@@ -87,7 +87,7 @@ authentication is enabled, configure the endpoint credential using Imperium's ex
 endpoint secret mechanism. The media client sends one request to
 `POST /v1/images/generations` with `model`, `prompt`, `n = 1`, `size`, and
 `response_format = "b64_json"`; the service returns base64 PNG data in
-`data[0].b64_json`. In Imperium-AI, configure the image backend under `[media.image]`
+`data[0].b64_json`. In Imperium-App, configure the image backend under `[media.image]`
 and the OpenAI-compatible service under `[endpoints.<id>]`.
 
 ## HTTP interface and limits
