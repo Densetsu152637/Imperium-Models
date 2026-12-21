@@ -670,3 +670,68 @@ fn kept_match(kept: &[SlotKept], stream: &[i32]) -> Option<(usize, usize)> {
 
 mod decode;
 mod prefill;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{DeviceChoice, EngineOptions, GenRequest, make_device};
+    use crate::sampling::SamplingParams;
+    use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
+    use crate::vocab::Vocab;
+    use burn::tensor::FloatDType;
+    use ncm_model::{Config, TokConfig, tiny_tok};
+
+    fn waiting(prompt: Vec<u32>, background: bool) -> (Waiting, mpsc::Receiver<Event>) {
+        let (events, receiver) = mpsc::sync_channel(8);
+        let request = GenRequest {
+            prompt,
+            stable_prefix: 0,
+            background,
+            max_tokens: 1,
+            sampling: SamplingParams::GREEDY,
+            constraint: None,
+            cancel: Default::default(),
+        };
+        let cancel = Arc::clone(&request.cancel);
+        (Waiting { job: Job { request, events, cancel }, queued: Instant::now() }, receiver)
+    }
+
+    #[test]
+    fn a_background_fork_cannot_take_the_slot_of_waiting_interactive_work() {
+        let vocab = Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap());
+        let leader = vocab.encode("same").unwrap();
+        let foreground = vocab.encode("next").unwrap();
+        let options = EngineOptions {
+            config: Config::Tok(TokConfig { vocab_size: BYTE_TOKENIZER_SIZE, ..tiny_tok(8) }),
+            ctx: 64,
+            device: make_device(DeviceChoice::Cpu, FloatDType::F32).unwrap(),
+            device_name: "cpu".into(),
+            dtype: FloatDType::F32,
+            weights: None,
+            seed: 3,
+            prefill_chunk: 16,
+            speculate: false,
+            prefix_reuse: true,
+            warmup: false,
+            slots: 2,
+            quant: None,
+        };
+        let core = Core::build(options, vocab).unwrap();
+        let mut batch = Batcher::new(core, 2, Arc::new(Mutex::new(SlotsReport::default())));
+        let (lead, _lead_events) = waiting(leader.clone(), false);
+        let (background, _background_events) = waiting(leader, true);
+        let (interactive, _interactive_events) = waiting(foreground.clone(), false);
+        batch.start(0, lead);
+        batch.queue.extend([background, interactive]);
+
+        batch.prefill_step();
+        assert_eq!(batch.slots[0].active.as_ref().unwrap().phase, Phase::Decode);
+        assert!(batch.slots[1].active.is_none(), "background request must not fork");
+
+        batch.start_queued();
+        let active = batch.slots[1].active.as_ref().expect("interactive job starts");
+        assert_eq!(active.stream, foreground.into_iter().map(|id| id as i32).collect::<Vec<_>>());
+        assert_eq!(batch.queue.len(), 1);
+        assert!(batch.queue[0].job.request.background);
+    }
+}

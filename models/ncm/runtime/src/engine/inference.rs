@@ -37,7 +37,14 @@ impl Core {
                 0
             }
         };
-        session.prefill(model, &stream[cached..]);
+        let chunk = self.chunk.clamp(1, ncm_model::ncm::ENCODER_CHUNK);
+        if !prefill_hybrid_chunks(&stream[cached..], chunk, run.cancel, |piece| {
+            session.prefill(model, piece);
+        }) {
+            // Later positions may have been overwritten since the kept snapshots were taken.
+            kept.clear();
+            return Ok(aborted(prompt.len()));
+        }
         let mut next = Vec::new();
         if self.prefix_reuse {
             next.push(session.snapshot());
@@ -478,6 +485,38 @@ impl Core {
         }
         concept.resize(k, ids.pad as i32);
         Ok(concept)
+    }
+}
+
+fn prefill_hybrid_chunks(
+    tokens: &[i32],
+    chunk: usize,
+    cancel: &AtomicBool,
+    mut prefill: impl FnMut(&[i32]),
+) -> bool {
+    for piece in tokens.chunks(chunk) {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        prefill(piece);
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_prefill_stops_between_chunks_after_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let complete = prefill_hybrid_chunks(&[1, 2, 3, 4, 5], 2, &cancel, |piece| {
+            seen.extend_from_slice(piece);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(!complete);
+        assert_eq!(seen, [1, 2]);
     }
 }
 

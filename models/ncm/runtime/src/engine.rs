@@ -520,7 +520,8 @@ pub fn itemsize(dtype: FloatDType) -> usize {
 impl Core {
     /// Builds the model (loading `options.weights` or initialising random weights) and
     /// allocates the caches for `options.ctx` tokens.
-    fn build(options: EngineOptions, vocab: Arc<Vocab>) -> Result<Self, EngineError> {
+    /// Loads the model and allocates its runtime state on the caller's device thread.
+    pub(crate) fn build(options: EngineOptions, vocab: Arc<Vocab>) -> Result<Self, EngineError> {
         let EngineOptions {
             config,
             ctx,
