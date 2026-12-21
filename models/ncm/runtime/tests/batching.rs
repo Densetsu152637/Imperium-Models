@@ -115,9 +115,10 @@ fn a_slot_reuses_its_kept_prefix() {
 fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
     use ncm_server::chat::{Message, Role, ToolDef, encode_aligned_prefix};
 
-    let engine = engine_with_slots(tiny_ncm_config(), 512, 2);
-    let vocab = engine.vocab();
-    let unit = engine.info().unit;
+    let aligned = engine_with_slots(tiny_ncm_config(), 512, 2);
+    let standard = engine_with_slots(tiny_ncm_config(), 512, 2);
+    let vocab = aligned.vocab();
+    let unit = aligned.info().unit;
     let system = Message::new(Role::System, "Answer using the configured tools.");
     let tools = [ToolDef {
         name: "lookup".into(),
@@ -128,6 +129,8 @@ fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
     let eoc_at = vocab.encode(&prefix).unwrap().len();
     let prefix_end = (eoc_at + 1).div_ceil(unit) * unit;
     let mut expected = None;
+    let mut aligned_hits = 0;
+    let mut standard_hits = 0;
     for length in 1..=50 {
         let messages = [system.clone(), Message::new(Role::User, "x".repeat(length))];
         let (prompt, stable_prefix) = encode_aligned_prefix(vocab, &messages, &tools, unit).unwrap();
@@ -139,11 +142,18 @@ fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
 
         let mut job = request(prompt, 1, SamplingParams::GREEDY);
         job.stable_prefix = stable_prefix;
-        let stats = engine.generate(job, &mut |_| true).unwrap();
+        let stats = aligned.generate(job, &mut |_| true).unwrap();
+        aligned_hits += usize::from(stats.cached_tokens > 0);
+        let plain = ncm_server::chat::render(&messages, &tools, true);
+        let (_, plain_stats) = run(&standard, &plain, 1, SamplingParams::GREEDY);
+        standard_hits += usize::from(plain_stats.cached_tokens > 0);
         if length > 1 {
             assert!(stats.cached_tokens >= prefix_end);
         }
     }
+    eprintln!(
+        "packing | cache hits / 50\nstandard | {standard_hits} / 50\naligned | {aligned_hits} / 50"
+    );
 }
 
 #[test]
@@ -152,7 +162,7 @@ fn cancelling_a_running_request_releases_the_slot() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let engine = Arc::new(sequential(tiny_ncm_config(), 512));
+    let engine = Arc::new(sequential(tiny_tok_config(), 512));
     let job = request(prompt("begin a long response"), 256, SamplingParams::GREEDY);
     let cancel = job.cancel.clone();
     let (started, running) = mpsc::sync_channel(1);

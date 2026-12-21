@@ -5,7 +5,8 @@
 //! ([`Kept`]). Every iteration of [`Batcher::serve`]:
 //!
 //! 1. takes new requests into a FIFO queue, and drops requests whose listener left;
-//! 2. starts queued requests on free slots: the slot whose kept prefix the prompt extends
+//! 2. starts queued requests on free slots, withholding background requests while any
+//!    interactive request waits. It picks the slot whose kept prefix the prompt extends
 //!    furthest (restored, then only the rest prefilled), else the least recently used one. A
 //!    request whose prompt equals one a slot is prefilling right now waits instead, and is
 //!    **forked** from that slot when its prefill ends: the caches are copied into the waiting
@@ -29,7 +30,7 @@
 //! greedy unconstrained tokens picked on the device (TODO: NCM graphs per slot set); with
 //! `--speculate` and a draft head, all-greedy slot sets write their concepts by batched
 //! self-speculation instead ([`ncm_model::speculate_slots`]). With one
-//! slot the engine runs [`crate::engine`]'s sequential loop instead, unchanged.
+//! slot the engine runs [`crate::engine`]'s sequential loop.
 //!
 //! The NCM hybrid batches at block granularity: each decoding slot has an open block
 //! ([`ncm_model::hybrid::BlockRun`]); per iteration one batched block pass per pass mode runs
