@@ -447,12 +447,7 @@ fn prepare(state: &AppState, body: &Value) -> Result<(Arc<dyn Backend>, Prepared
     };
     let info = backend.info();
     let (prompt, stable_prefix) = if align && info.arch == "ncm" {
-        chat::encode_aligned_prefix(
-            backend.vocab(),
-            &request.messages,
-            &request.tools,
-            info.unit,
-        )
+        chat::encode_aligned_prefix(backend.vocab(), &request.messages, &request.tools, info.unit)
     } else {
         let text = chat::render(&request.messages, &request.tools, true);
         backend.vocab().encode(&text).map(|tokens| (tokens, 0))

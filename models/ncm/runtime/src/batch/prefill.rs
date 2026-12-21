@@ -31,11 +31,8 @@ impl Batcher {
                 continue;
             }
             let a = self.slots[i].active.as_ref().expect("prefilling");
-            let end = if a.prefilled < a.stable_boundary {
-                a.stable_boundary
-            } else {
-                a.stream.len()
-            };
+            let end =
+                if a.prefilled < a.stable_boundary { a.stable_boundary } else { a.stream.len() };
             let left = end - a.prefilled;
             let len = chunk.min(left).min(budget - budget % k);
             if len == 0 {

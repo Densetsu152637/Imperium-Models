@@ -520,11 +520,9 @@ impl Batcher {
         let cached = prefilled.saturating_sub(pad);
         let history = stream.clone();
         let stable_boundary = match &self.model {
-            Model::Ncm(m) if reuse => crate::chat::stable_boundary(
-                request.stable_prefix,
-                stream.len(),
-                m.concept_size(),
-            ),
+            Model::Ncm(m) if reuse => {
+                crate::chat::stable_boundary(request.stable_prefix, stream.len(), m.concept_size())
+            }
             _ => 0,
         };
         let stable_kept = (stable_boundary > 0)

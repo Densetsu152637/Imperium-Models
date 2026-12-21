@@ -133,7 +133,8 @@ fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
     let mut standard_hits = 0;
     for length in 1..=50 {
         let messages = [system.clone(), Message::new(Role::User, "x".repeat(length))];
-        let (prompt, stable_prefix) = encode_aligned_prefix(vocab, &messages, &tools, unit).unwrap();
+        let (prompt, stable_prefix) =
+            encode_aligned_prefix(vocab, &messages, &tools, unit).unwrap();
         assert_eq!(stable_prefix, prefix_end);
         assert_eq!(prompt[eoc_at], vocab.ids.eoc);
         assert!(prompt[eoc_at + 1..prefix_end].iter().all(|&id| id == vocab.ids.pad));
