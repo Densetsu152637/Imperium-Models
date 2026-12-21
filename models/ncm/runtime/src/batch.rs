@@ -375,15 +375,23 @@ impl Batcher {
     /// Requests whose listener left: queued ones are answered at once, active ones end.
     fn drop_cancelled(&mut self) {
         let mut kept = VecDeque::new();
+        let mut aborted = Vec::new();
         for waiting in self.queue.drain(..) {
             if waiting.job.cancel.load(Ordering::Relaxed) {
-                let stats = crate::engine::aborted(waiting.job.request.prompt.len());
-                waiting.job.events.send(Event::Done(Ok(stats))).ok();
+                aborted.push((waiting.job.events, waiting.job.request.prompt.len()));
             } else {
                 kept.push_back(waiting);
             }
         }
         self.queue = kept;
+        if !aborted.is_empty() {
+            // Queued cancellations leave the queue without consuming a slot or counting as served.
+            self.publish(0);
+            for (events, prompt_tokens) in aborted {
+                let stats = crate::engine::aborted(prompt_tokens);
+                events.send(Event::Done(Ok(stats))).ok();
+            }
+        }
         for i in 0..self.slots.len() {
             let cancelled =
                 self.slots[i].active.as_ref().is_some_and(|a| a.cancel.load(Ordering::Relaxed));
@@ -696,11 +704,7 @@ mod tests {
         (Waiting { job: Job { request, events, cancel }, queued: Instant::now() }, receiver)
     }
 
-    #[test]
-    fn a_background_fork_cannot_take_the_slot_of_waiting_interactive_work() {
-        let vocab = Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap());
-        let leader = vocab.encode("same").unwrap();
-        let foreground = vocab.encode("next").unwrap();
+    fn two_slot_batch(vocab: Arc<Vocab>) -> Batcher {
         let options = EngineOptions {
             config: Config::Tok(TokConfig { vocab_size: BYTE_TOKENIZER_SIZE, ..tiny_tok(8) }),
             ctx: 64,
@@ -717,7 +721,59 @@ mod tests {
             quant: None,
         };
         let core = Core::build(options, vocab).unwrap();
-        let mut batch = Batcher::new(core, 2, Arc::new(Mutex::new(SlotsReport::default())));
+        Batcher::new(core, 2, Arc::new(Mutex::new(SlotsReport::default())))
+    }
+
+    #[test]
+    fn queued_cancellations_publish_the_retained_queue_before_notifying_callers() {
+        let vocab = Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap());
+        let mut batch = two_slot_batch(Arc::clone(&vocab));
+        let (left, _left_events) = waiting(vocab.encode("left").unwrap(), false);
+        let (right, _right_events) = waiting(vocab.encode("right").unwrap(), false);
+        batch.start(0, left);
+        batch.start(1, right);
+
+        let (mut first, _) = waiting(vocab.encode("a").unwrap(), false);
+        let (kept, kept_events) = waiting(vocab.encode("keep").unwrap(), false);
+        let (mut last, _) = waiting(vocab.encode("bc").unwrap(), false);
+        first.job.cancel.store(true, Ordering::Relaxed);
+        last.job.cancel.store(true, Ordering::Relaxed);
+        // The second send cannot complete until the observer has checked the first notification.
+        let (events, receiver) = mpsc::sync_channel(0);
+        first.job.events = events.clone();
+        last.job.events = events;
+        batch.queue.extend([first, kept, last]);
+        batch.publish(0);
+
+        let report = Arc::clone(&batch.report);
+        let observer = std::thread::spawn(move || {
+            let timeout = std::time::Duration::from_secs(5);
+            for expected in [1, 2] {
+                let Ok(Event::Done(Ok(stats))) = receiver.recv_timeout(timeout) else {
+                    panic!("expected queued cancellation");
+                };
+                assert_eq!(stats.prompt_tokens, expected);
+                assert_eq!(stats.completion_tokens, 0);
+                assert_eq!(stats.finish, Finish::Stop);
+                let snapshot = report.try_lock().unwrap();
+                assert_eq!(snapshot.queued, 1);
+                assert_eq!(snapshot.served, 0);
+                assert_eq!(snapshot.slots.len(), 2);
+                assert!(snapshot.slots.iter().all(|slot| slot.state == "prefill"));
+            }
+        });
+        batch.drop_cancelled();
+        observer.join().unwrap();
+        assert_eq!(batch.queue.len(), 1);
+        assert!(matches!(kept_events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn a_background_fork_cannot_take_the_slot_of_waiting_interactive_work() {
+        let vocab = Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap());
+        let leader = vocab.encode("same").unwrap();
+        let foreground = vocab.encode("next").unwrap();
+        let mut batch = two_slot_batch(vocab);
         let (lead, lead_events) = waiting(leader.clone(), false);
         let (background, _background_events) = waiting(leader, true);
         let (interactive, _interactive_events) = waiting(foreground.clone(), false);
