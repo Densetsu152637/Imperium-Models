@@ -1,5 +1,7 @@
 # MODELS-EOT comparison protocol, version models-eot-2.2
 
+**Status: retired.** This protocol was never run on a real model, and the owner dropped the comparison on 2026-12-22. It has no results, so nothing may be claimed from it about loop rate, thinking tokens or accuracy. If the question returns, ask it on Princeps and review this protocol again, under a new version number, before any run.
+
 Fixed before any model run. A change after a measured run needs a new version
 number, and results under different versions are not pooled.
 
@@ -135,7 +137,7 @@ norm. It is descriptive and does not change the verdict.
 
 ## Running
 
-No run has been made. From this directory, with PyTorch and Transformers
+No run has been made, and none will be: the comparison is dropped (see the status note at the top). The command is kept for reference only. From this directory, with PyTorch and Transformers
 installed, give one `--file-sha256` for every file in the snapshot (arguments can
 be read from a file with `@args.txt`):
 
