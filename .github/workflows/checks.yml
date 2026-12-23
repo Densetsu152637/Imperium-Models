@@ -1,10 +1,6 @@
 name: Checks
 on:
   pull_request:
-  push:
-    # A release train's full run is its pull request into main (see "Affected models" below).
-    # Pushes to train/** run every model too. Hosted runners only.
-    branches: [main, 'train/**']
 permissions:
   contents: read
 concurrency:
