@@ -28,8 +28,8 @@
 //! output at a position depends on nothing else bit for bit: verified output at temperature 0 is
 //! its greedy output whatever the codes, ẑ, drafts or re-decodes.
 //!
-//! Every pass recomputes the memory's keys and the whole block (no incremental caches inside the
-//! block); fused kernels, ring-projected memory keys and CUDA graphs come later (TODO).
+//! This is the reference path: every pass recomputes the memory's keys and the whole block (no
+//! incremental caches inside the block). Memory rings and CUDA graphs are in [`super::fast`].
 
 use burn::tensor::{Device, Int, Tensor, TensorData};
 

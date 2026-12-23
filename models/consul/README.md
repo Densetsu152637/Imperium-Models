@@ -1,13 +1,13 @@
 # Consul
 
-> **Retired line.** Consul is no longer a separate model. It is now a harness profile (the
+> **Retired line.** Consul is no longer a separate model. It is now a Ratio profile (the
 > critic profile) running over Princeps, Imperium's one local model; see the
 > [top-level README](../../README.md). This project is the earlier Qwen3.5 LoRA pipeline, kept as
 > history.
 
 Training, evaluation, and export for **Consul**, an open-weight critic model for
 [Imperium](https://github.com/Densetsu152637/Imperium-App). Consul keeps
-[Emperor](https://github.com/Densetsu152637/emperor), Imperium's orchestrator model, in check:
+[Emperor](../emperor), Imperium's orchestrator model, in check:
 given a plan, a diff or an agent report, it returns ranked findings (location, impact,
 confidence, fix or check) and a verdict in a strict JSON result schema.
 
@@ -35,8 +35,8 @@ as the `<think>` block), and the eval removes the thinking before it scores the 
 | `data/`, `runs/`, `outputs/`, `weights/`, `tools/` | Generated locally and ignored by Git |
 
 Training, merge, GGUF export, model cards and the guarded publish are
-[Emperor's code](https://github.com/Densetsu152637/emperor) (a git dependency pinned in
-`pyproject.toml`), driven by this repository's config.
+[Emperor's code](../emperor) (a path dependency in
+`pyproject.toml`), driven by Consul's config.
 
 ## Development
 
@@ -47,8 +47,8 @@ uv sync --group data --group train   # data generation and training (multi-GB to
 ```
 
 Emperor installs scripts with the same names (`pipeline`, `eval`, `data`). They hand over to
-Consul's through `[tool.emperor.entrypoints]` in `pyproject.toml`, so run the commands from the
-repository root.
+Consul's through `[tool.emperor.entrypoints]` in `pyproject.toml`, so run the commands from
+`models/consul`.
 
 ## Build the model
 
@@ -142,7 +142,7 @@ uv run eval --backend imperium --imperium <path to imperium> --root-model http:/
 
 - **Labels.** Without `--harness` the stock loop runs with `CONSUL_SYSTEM` as a prompt overlay:
   the report's `backend` is `imperium-overlay`, which measures the prompt. With `--harness consul`
-  (the Ratio harness in Imperium-App `harnesses/consul`, once Imperium runs Ratio) it is
+  (the Ratio profile in Imperium-App `harnesses/consul`) it is
   `imperium-harness:consul`. The two are never pooled.
 - **Plan only.** Every run is in `plan` permission mode, where Imperium refuses edits, commands
   and any tool that would ask; no other mode is accepted, and `extra_args` may not change it

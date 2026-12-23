@@ -13,7 +13,7 @@ Fixes #
 <!-- Tick one box and delete the other. Release-train policy: node PRs merge into the current train, train PRs merge into the integration branch. -->
 
 - [ ] Node PR into the current `release/<version>` train: before merge into the train, the fast checks must be green (`Test the decision script`, `Test the affected-models script` and `Affected models` in the Checks workflow). CI may run more.
-- [ ] Train PR into `main`, the integration branch: the full suite must be green on the train head (each `checks (<model>)` job for emperor, consul and ncm, and the `CI gate` job).
+- [ ] Train PR into `main`, the integration branch: the full suite must be green on the train head (each `checks (<model>)` job for emperor, consul, ncm and diffusion, and the `CI gate` job).
 
 ## Changes
 
@@ -23,7 +23,7 @@ Fixes #
 
 <!-- Node PR: the fast checks must be green before merge into the train: the Checks workflow jobs "Test the decision script", "Test the affected-models script" and "Affected models". CI may run more. -->
 
-<!-- Train PR: the full suite must be green on the train head: each "checks (<model>)" job and the "CI gate" job. Today this full run happens on pushes to train/**, which checks.yml treats as the merge evidence. -->
+<!-- Train PR: the full suite must be green on the train head: each "checks (<model>)" job and the "CI gate" job. checks.yml runs every model on a pull request from release/<version> into main. -->
 
 <!-- List the checks that ran and their result. -->
 

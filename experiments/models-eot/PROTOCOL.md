@@ -109,8 +109,8 @@ qualified.
 
 ## Loop rule
 
-Source: [`loop_guard.rs`](https://github.com/Densetsu152637/Imperium-AI/blob/1770b5cd104f9546fa00a174414a8cc89d032780/crates/imperium-engine/src/loop_guard.rs)
-in Imperium-AI, with its defaults `loop_repeat_limit = 3` and `loop_window = 12`.
+Source: [`loop_guard.rs`](https://github.com/Densetsu152637/Imperium-App/blob/1770b5cd104f9546fa00a174414a8cc89d032780/crates/imperium-engine/src/loop_guard.rs)
+in Imperium-App, with its defaults `loop_repeat_limit = 3` and `loop_window = 12`.
 
 The source watches tool calls and whole replies across rounds. These prompts give
 one reply and no tool calls, so the source rule applied literally could never

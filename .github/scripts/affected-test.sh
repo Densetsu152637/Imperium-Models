@@ -3,15 +3,17 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/affected.sh"
+workflow="$here/../workflows/checks.yml"
 work="$(mktemp -d)"
-trap 'rm -rf "$work" "$work.out"' EXIT
+trap 'rm -rf "$work" "$work.out" "$work.step"' EXIT
 cd "$work"
 git init -q .
 git config user.email t@example.com
 git config user.name t
 git config core.autocrlf false
 out="$work.out"
-mkdir -p models/emperor models/consul models/ncm experiments archive .github
+mkdir -p models/emperor models/consul models/ncm experiments archive .github/scripts
+cp "$script" .github/scripts/affected.sh
 for f in models/emperor/a models/consul/a models/ncm/a experiments/a archive/a README.md LICENSE .github/w; do echo x > "$f"; done
 git add -A; git commit -qm base
 base="$(git rev-parse HEAD)"
@@ -59,4 +61,26 @@ for ev in push workflow_dispatch ""; do
 done
 got="$(classify EVENT_NAME=pull_request PR_BASE=bad PR_HEAD=bad)"
 [ "$got" = 'models=["emperor","consul","ncm","diffusion"] scope=full ' ] || { echo "FAIL bad range: $got"; fail=1; }
+
+# The workflow's own "Affected models" step: a release train into main is not narrowed (no
+# outputs, so the matrix falls back to every model); any other pull request is.
+step="$work.step"
+tr -d '\r' < "$workflow" | awk '/- name: Affected models/ {s=1; next} s && /run: \|/ {r=1; next} r && !/^          / {exit} r {sub(/^          /, ""); print}' > "$step"
+[ -s "$step" ] || { echo "FAIL no Affected models step in $workflow"; fail=1; }
+git checkout -q -B t "$base"
+echo y >> models/ncm/a
+git commit -qam ncm-only
+head="$(git rev-parse HEAD)"
+workflow_step() { # base_ref head_ref
+  : > "$work.out"
+  env EVENT_NAME=pull_request BASE_REF="$1" HEAD_REF="$2" PR_BASE="$base" PR_HEAD="$head" \
+    GITHUB_OUTPUT="$work.out" bash "$step" > /dev/null
+  tr '\n' ' ' < "$work.out"
+}
+got="$(workflow_step main release/0.1.1)"
+[ -z "$got" ] || { echo "FAIL release train into main is narrowed: $got"; fail=1; }
+for refs in "release/0.1.1 node/x" "main node/x" "release/0.1.1 release/x"; do
+  got="$(workflow_step $refs)"
+  [ "$got" = 'models=["ncm"] scope=affected ' ] || { echo "FAIL pull request $refs: $got"; fail=1; }
+done
 exit "$fail"

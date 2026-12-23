@@ -14,8 +14,8 @@ Hugging Face under Apache-2.0.
 
 - **One model family, Princeps.** A 250M "Princeps-Lite" comes first, and a larger final model
   follows. The Next Concept Modelling (NCM) code in [`models/ncm`](models/ncm) is its home.
-- **Emperor and Consul are harness profiles, not separate models.** Emperor is the root profile
-  and Consul the critic profile, both running over the one local model. The harnesses live in the
+- **Emperor and Consul are Ratio profiles, not separate models.** Emperor is the root profile
+  and Consul the critic profile, both running over the one local model. The profiles live in the
   [Imperium-App](https://github.com/Densetsu152637/Imperium-App/tree/experimental/harnesses)
   repository; the evals that score them stay here.
 - **The earlier Qwen3.5 LoRA line is retired.** Emperor (4B and 2B) and Consul (4B and 2B) were
@@ -29,8 +29,10 @@ Hugging Face under Apache-2.0.
 | [`models/ncm`](models/ncm) | Rust workspace on Burn: the NCM and a same-size token baseline (`ncm-model`), a decode-speed benchmark (`ncm-bench`), the pretraining data pipeline (`ncm-data`), fine-tuning dataset builders (`ncm-sft`) and `ncm-server`, an OpenAI-compatible inference server |
 | [`models/emperor`](models/emperor) | Python project: the retired Qwen LoRA pipeline for Emperor (data, training, GGUF export, eval harness, release). Its eval harness is still used by the other projects |
 | [`models/consul`](models/consul) | Python project: the retired Qwen LoRA pipeline for Consul, a critic scored on seeded-defect plans, diffs and reports. Builds on the `emperor` package |
+| [`models/diffusion`](models/diffusion) | Local loopback image-generation service for Imperium, with offline validation of Stable Diffusion and Stable Diffusion XL artifacts |
 | [`experiments/guided-harness-pilot`](experiments/guided-harness-pilot) | Pilot measuring a small model with and without Imperium's agent loop |
 | [`experiments/h1c-delegation`](experiments/h1c-delegation) | A deterministic multi-step delegation task set |
+| [`experiments/models-eot`](experiments/models-eot) | Retired FisherGate end-of-thought experiment; CI runs its synthetic tests |
 | [`archive`](archive) | Notes on cached data from the earlier model generation (the data itself is local only) |
 | [`.github/workflows/checks.yml`](.github/workflows/checks.yml) | CI |
 
@@ -48,12 +50,14 @@ the options that are not implemented.
 
 ## Build and run
 
-Each model folder has its own toolchain and a `scripts/check.sh` that CI runs:
+Each model folder has its own toolchain. CI runs a `scripts/check.sh` in each, except
+`models/diffusion`, whose tests it runs directly:
 
 ```sh
 bash models/ncm/scripts/check.sh        # Rust: fmt, clippy, tests, tiny benchmark (CPU)
 bash models/emperor/scripts/check.sh    # Python (uv): ruff, pytest, CLI smoke tests
 bash models/consul/scripts/check.sh
+(cd models/diffusion && python3 -S -m unittest discover -s tests -v)
 ```
 
 A change that only edits documentation takes a fast path in CI. The `changes` job runs
@@ -97,14 +101,15 @@ The data pipeline, the benchmark and CUDA builds are covered in
 - **Affected models only on a pull request.** The `changes` job also runs
   `.github/scripts/affected.sh` (again the copy at the base revision) and passes the result to the
   check matrix: `models/emperor/**` runs Emperor and Consul (Consul depends on the Emperor
-  package), `models/consul/**` runs Consul, `models/ncm/**` runs the NCM, and `experiments/**`,
-  `archive/**`, `README.md` and `LICENSE` run nothing. Any other path (`.github/`, a root file, a
+  package), `models/consul/**` runs Consul, `models/ncm/**` runs the NCM, `models/diffusion/**` runs
+  diffusion, and `experiments/**`, `archive/**`, `README.md` and `LICENSE` run no model (the
+  `changes` job still runs the `experiments/models-eot` tests when that folder changes). Any other path (`.github/`, a root file, a
   new model folder), a push, a manual run or any error runs every model. The `checks (<model>)` jobs of unaffected models are absent from the run, not failed, and the
   `CI gate` accepts the skipped checks when no model is affected. `.github/scripts/affected-test.sh` tests the script and
   runs in the `changes` job.
-- **Full run on `main` and on the merge train.** A push to `main` or to `train/**` runs every
-  model; the train's run is the merge evidence for the pull requests it carries. Train pushes run
-  on hosted runners only.
+- **Full run on `main` and on the release train.** A push to `main` or to `train/**` runs every
+  model, and so does a pull request from `release/<version>` into `main`; the train's run is the
+  merge evidence for the pull requests it carries.
 - **Caches.** The Python checks use the `uv` cache (`setup-uv`, keyed by the lockfile); the NCM
   check compiles through `sccache` on the GitHub cache backend and prints its statistics at the
   end of the job.
