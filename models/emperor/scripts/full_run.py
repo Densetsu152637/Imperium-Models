@@ -43,6 +43,7 @@ STATUS, LOG, PID, STOP = (HOME / n for n in ("status.json", "full_run.log", "ful
 BUDGETS = HOME / "budgets.json"
 DEFAULT_BUDGETS = {"deepseek": 95.0, "kimi": 37.0}  # the user's top-up, both models together
 DATA = "data/hosted-1"
+DEVICE_LOST_EXIT_CODE = 88  # emperor.device_loss: this script imports no package
 BUDGET_WAIT = 1800  # seconds between checks while a provider's budget cap holds a stage
 RESTART_WAIT = 300
 TRAIN_PHASES = ["filter", "train", "merge", "export", "eval", "card"]
@@ -260,6 +261,11 @@ def build_stage(name: str, repo: Path, args, state: dict) -> bool:
             return False
         code = run(command, repo, repo / "runs" / "full-train", state, f"{name} build")
         if STOP.exists():
+            return False
+        if code == DEVICE_LOST_EXIT_CODE:
+            state["note"] = f"{name} build lost the graphics device; not started again"
+            log(state["note"])
+            write_status(state)
             return False
         if not build_done(repo):
             restarts += 1

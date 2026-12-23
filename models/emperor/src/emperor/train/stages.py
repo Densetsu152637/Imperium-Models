@@ -31,6 +31,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from emperor.device_loss import DEVICE_LOST_EXIT_CODE, is_device_lost
 from emperor.train.config import SftConfig
 from emperor.train.data import load_combined, split_records
 
@@ -39,6 +40,7 @@ if TYPE_CHECKING:  # imported at use: the idle gate pulls in the pipeline packag
 
 log = logging.getLogger("emperor.stages")
 PAUSED = 75
+DEVICE_LOST_NOTE = "device lost"
 OOM_MARKER = "OutOfMemoryError"
 MAX_INTERRUPTIONS = 3
 # Exit codes of `train fit` that are results, not interruptions: 2 a config error, 3 a refusal
@@ -331,12 +333,18 @@ def _train_stage(run: _Run, stage: Stage, stage_dir: Path, config_path: Path, lo
     # another failure of the child (a traceback). An attempt cut short by a kill or a reboot
     # (no traceback) runs again without counting, up to MAX_INTERRUPTIONS times in a row.
     interruptions = 0
+    stage.note = ""  # an earlier run's
     while stage.attempts < 2:
         log_path = stage_dir / f"train-{stage.attempts + 1}-{interruptions}.log"
         code = run_fit(
             config_path, log_path, run.gate, stage_dir / "PAUSE", run.args.poll_seconds, run.root
         )
         text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        if code == DEVICE_LOST_EXIT_CODE or (code != 0 and is_device_lost(text)):
+            # Not counted and not repeated: the stage stays pending until a person runs it again.
+            stage.note = DEVICE_LOST_NOTE
+            log.error("stage %d lost the graphics device; nothing is started again", cap)
+            return
         failed_clearly = code in CLEAR_FAILURE_CODES or "Traceback" in text
         if code != 0 and not failed_clearly and interruptions < MAX_INTERRUPTIONS:
             interruptions += 1
@@ -362,8 +370,9 @@ def _train_stage(run: _Run, stage: Stage, stage_dir: Path, config_path: Path, lo
 
 
 def _run_stage(run: _Run, stage: Stage, previous: int) -> str:
-    """Plan and (unless `--plan-only`) train one stage; returns "next" to go on to the next cap
-    or "stop" when the stage failed and the caps are not raised further."""
+    """Plan and (unless `--plan-only`) train one stage; returns "next" to go on to the next cap,
+    "stop" when it failed and the caps are not raised further, or "lost" when it lost the graphics
+    device and nothing may start on the card."""
     state, cap = run.state, stage.cap
     band = StageBand(previous, cap, run.base_cap, run.args.replay, run.config.data.split_seed)
     long, replay = plan_stage(run.train, run.lengths, set(state.trained), band)
@@ -383,11 +392,14 @@ def _run_stage(run: _Run, stage: Stage, previous: int) -> str:
     if stage.status == "failed":
         log.warning("stopping: the last good adapter is %s", state.last_adapter())
         return "stop"
+    if stage.note == DEVICE_LOST_NOTE and stage.status == "pending":
+        return "lost"
     return "next"
 
 
-def _run_stages(run: _Run, caps: list[int]) -> None:
-    """Take each cap in turn, skipping stages already done or skipped."""
+def _run_stages(run: _Run, caps: list[int]) -> bool:
+    """Take each cap in turn, skipping stages already done or skipped; returns False when the
+    graphics device was lost."""
     previous = run.base_cap
     for cap in caps:
         stage = next((s for s in run.state.stages if s.cap == cap), None)
@@ -400,9 +412,13 @@ def _run_stages(run: _Run, caps: list[int]) -> None:
         if stage.status == "failed":
             log.info("stage %d failed before; caps are not raised further", cap)
             break
-        if _run_stage(run, stage, previous) == "stop":
+        outcome = _run_stage(run, stage, previous)
+        if outcome == "lost":
+            return False
+        if outcome == "stop":
             break
         previous = cap
+    return True
 
 
 def _write_results(run: _Run) -> None:
@@ -461,6 +477,7 @@ def main(args, config: SftConfig) -> int:
         args, config, root, run_dir, raw, state, state_path, base_cap, train, lengths,
         IdleGate(asleep=args.asleep),
     )  # fmt: skip
-    _run_stages(run, caps)
+    if not _run_stages(run, caps):
+        return DEVICE_LOST_EXIT_CODE  # no results: the next step would use the card
     _write_results(run)
     return 0

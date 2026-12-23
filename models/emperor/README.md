@@ -203,6 +203,15 @@ and by PID. While a pipeline process is on the GPU, other processes' load comes 
 applies during the run. Tunables: `--min-idle-minutes`, `--active-seconds`, `--max-gpu-util`,
 `--poll-seconds`.
 
+### Lost graphics device
+
+When the driver resets the card (a CUDA launch timeout, `ErrorDeviceLost`, "unknown error"), the
+run ends at once, because new work soon after a reset can take the whole computer down. The
+trainer exits with code 88, the phase is recorded as `failed` with `"reason": "device_lost"`,
+and neither `pipeline`, `train stages`, `scripts/train_all.py` nor `scripts/full_run.py` starts
+anything on the card again. Restart the computer, check the card's clocks, then start the same
+command by hand; training resumes from its last checkpoint.
+
 `llama-server` is found through `--llama-server`, `EMPEROR_LLAMA_SERVER`, `PATH`, then the newest
 runtime under `%LOCALAPPDATA%\Imperium\data\runtimes\llama.cpp`.
 

@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from emperor.data.teacher import EFFORTS, ENVIRONMENT_EFFORT, GENERATE_EFFORT, JUDGE_EFFORT
+from emperor.device_loss import DEVICE_LOST, DEVICE_LOST_EXIT_CODE
 from emperor.eval.cli import CONTEXT_TIERS
 from emperor.export.gguf import DEFAULT_CACHE
 from emperor.pipeline.idle import (
@@ -258,6 +259,9 @@ def main(
     finally:
         own.terminate_all()
     print(json.dumps({"status": summary["status"], "summary": str(run_dir / "summary.json")}))
+    lost = any(phase.get("reason") == DEVICE_LOST for phase in summary["phases"].values())
+    if summary["status"] == "failed" and lost:
+        return DEVICE_LOST_EXIT_CODE  # the caller must not start the run again by itself
     return 0 if summary["status"] in ("done", "insufficient_data") else 1
 
 

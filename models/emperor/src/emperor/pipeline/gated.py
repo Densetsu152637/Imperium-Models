@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from emperor.data.teacher import TeacherSetupError
+from emperor.device_loss import DEVICE_LOST, is_device_lost
 from emperor.pipeline.idle import IdleGate, wait_until_idle
 
 log = logging.getLogger("emperor.pipeline")
@@ -86,10 +87,15 @@ class ServerSpec:
 
 @dataclass(frozen=True)
 class GatedResource:
-    """A resource that exists only while the machine is idle: how to start and stop it."""
+    """A resource that exists only while the machine is idle: how to start and stop it.
+
+    `lost` tells whether the last one started lost the graphics device; a worker only sees its
+    connection close, while the resource's own log names the cause.
+    """
 
     start: Callable[[], object]
     stop: Callable[[object], None]
+    lost: Callable[[], bool] = lambda: False
 
 
 @dataclass(frozen=True)
@@ -120,9 +126,11 @@ def run_gated(
     Waits for the start condition, starts the resource, and lets `work(resource, should_stop)`
     run until it reports `stopped: False` (finished). When the user returns, `should_stop`
     turns true, the worker returns `stopped: True`, the resource is stopped and the loop waits
-    for idle again. Repeated failures with the gate still open end the phase as failed.
+    for idle again. Repeated failures with the gate still open end the phase as failed. A lost
+    graphics device ends it at once (`reason: device_lost`), whatever got done before: nothing
+    is started on the card again.
     """
-    start, stop = resource.start, resource.stop
+    start, stop, resource_lost = resource.start, resource.stop, resource.lost
     poll_seconds, sleep, max_failures = pacing.poll_seconds, pacing.sleep, pacing.max_failures
     watch_interval, monitor_seconds = pacing.watch_interval, pacing.monitor_seconds
     pauses, failures, result = 0, 0, {}
@@ -155,6 +163,14 @@ def run_gated(
             if resource is not None:
                 finished.set()
                 stop(resource)
+        if result.get("stopped") and (is_device_lost(result.get("error")) or resource_lost()):
+            log.error("%s: the graphics device was lost; not starting again", name)
+            return {
+                "status": "failed",
+                "reason": DEVICE_LOST,
+                "error": result.get("error") or "the graphics device was lost",
+                "pauses": pauses,
+            }
         if not result.get("stopped"):
             return {
                 "status": "done",

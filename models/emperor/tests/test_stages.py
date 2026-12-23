@@ -149,9 +149,10 @@ def test_the_child_trainer_gets_the_same_root(tmp_path):
     assert command[command.index("--config") + 1] == "c.toml"
 
 
-def stage_run(tmp_path, monkeypatch, outcomes):
+def stage_run(tmp_path, monkeypatch, outcomes, codes=None):
     """Run `train stages` on a tiny plan with `run_fit` replaced by scripted outcomes:
-    (exit code, log text); a successful outcome writes the adapter's train_result."""
+    (exit code, log text); a successful outcome writes the adapter's train_result. The
+    command's own exit code is appended to `codes`."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     rows = [{"id": f"s{i}", "messages": []} for i in range(4)]
     (tmp_path / "data.jsonl").write_text(
@@ -181,12 +182,14 @@ def stage_run(tmp_path, monkeypatch, outcomes):
         return code
 
     monkeypatch.setattr(stages, "run_fit", fake_run_fit)
-    train_main(
+    code = train_main(
         [
             "stages", "--config", str(config), "--root", str(tmp_path),
             "--base-adapter", "outputs/m/adapter", "--run-dir", "runs/m-long", "--asleep",
         ]
     )  # fmt: skip
+    if codes is not None:
+        codes.append(code)
     state = json.loads((tmp_path / "runs" / "m-long" / "stages.json").read_text("utf-8"))
     return state["stages"][0], calls
 
