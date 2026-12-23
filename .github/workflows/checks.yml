@@ -3,8 +3,8 @@ on:
   pull_request:
   push:
     # A release train's full run is its pull request into main (see "Affected models" below).
-    # Pushes to train/** run every model too. Hosted runners only.
-    branches: [main, 'train/**']
+    # No model checks run after a merge into main. Pushes to train/** run every model. Hosted runners only.
+    branches: ['train/**']
 permissions:
   contents: read
 concurrency:
