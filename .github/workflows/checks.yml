@@ -1,10 +1,6 @@
 name: Checks
 on:
   pull_request:
-  push:
-    # A release train's full run is its pull request into main (see "Affected models" below).
-    # No model checks run after a merge into main. Pushes to train/** run every model. Hosted runners only.
-    branches: ['train/**']
 permissions:
   contents: read
 concurrency:

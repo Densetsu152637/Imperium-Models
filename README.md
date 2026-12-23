@@ -107,7 +107,7 @@ The data pipeline, the benchmark and CUDA builds are covered in
   new model folder), a push, a manual run or any error runs every model. The `checks (<model>)` jobs of unaffected models are absent from the run, not failed, and the
   `CI gate` accepts the skipped checks when no model is affected. `.github/scripts/affected-test.sh` tests the script and
   runs in the `changes` job.
-- **Full run on `main` and on the release train.** A push to `main` or to `train/**` runs every
+- **Full run on the release train.** Nothing runs on a push. The script's default takes every
   model, and so does a pull request from `release/<version>` into `main`; the train's run is the
   merge evidence for the pull requests it carries.
 - **Caches.** The Python checks use the `uv` cache (`setup-uv`, keyed by the lockfile); the NCM
