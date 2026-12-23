@@ -15,8 +15,22 @@ from emperor.train.config import TrainConfig
 
 log = logging.getLogger("emperor.train")
 
+CARD_REFUSED_EXIT_CODE = 89  # the card must not or cannot be used now; nothing was trained
+CARD_REFUSED = "card_refused"  # the `reason` of a phase that ended this way
+REFUSAL_PREFIX = "train: not now: "
+
 NVML_GRAPHICS, NVML_MEMORY = 0, 2
 TOP_STATE = 0  # P0
+
+
+class CardRefused(Exception):
+    """Training must not start on the card now; the same command may, once a person has acted."""
+
+
+def refusal_reason(log_text: str) -> str:
+    """The reason a refused trainer gave in its log, or a general one."""
+    lines = [line for line in log_text.splitlines() if line.startswith(REFUSAL_PREFIX)]
+    return lines[-1].removeprefix(REFUSAL_PREFIX) if lines else "the card must not be used now"
 
 
 class Card(NamedTuple):
@@ -48,7 +62,7 @@ def refusal(card: Card, max_core: int, max_memory: int) -> str | None:
     if not over:
         return None
     return (
-        f"not training: {' and '.join(over)}. Long full load on raised clocks can reset the "
+        f"{' and '.join(over)}. Long full load on raised clocks can reset the "
         f"driver and freeze the computer. Set the card to stock clocks, or allow exactly this "
         f"with {' and '.join(settings)} under [train] in the config"
     )
@@ -66,7 +80,7 @@ def check_clocks(train: TrainConfig) -> None:
             log.warning("the card's %s clock cannot be read", name)
     reason = refusal(card, train.max_core_offset_mhz, train.max_memory_offset_mhz)
     if reason:
-        raise SystemExit(reason)
+        raise CardRefused(reason)
 
 
 def used_card(cards: list[Card], address: tuple[int, int, int]) -> Card:

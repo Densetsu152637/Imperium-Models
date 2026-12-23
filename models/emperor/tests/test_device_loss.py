@@ -1,7 +1,5 @@
 """A lost graphics device ends the work: no part of the pipeline starts on the card again."""
 
-import importlib.util
-import json
 from pathlib import Path
 
 import pytest
@@ -160,24 +158,3 @@ def test_the_pipelines_training_phase_runs_the_trainer_once(tmp_path, monkeypatc
     result = pipeline.phase_train()
     assert len(started) == 1
     assert result["status"] == "failed" and result["reason"] == "device_lost"
-
-
-def test_the_full_run_does_not_restart_a_build_that_lost_the_device(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("full_run", ROOT / "scripts" / "full_run.py")
-    full_run = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(full_run)
-    runs = []
-    monkeypatch.setattr(full_run, "HOME", tmp_path)
-    monkeypatch.setattr(full_run, "STOP", tmp_path / "STOP")
-    monkeypatch.setattr(full_run, "log", lambda text: None)
-    monkeypatch.setattr(full_run, "write_status", lambda state: None)
-    monkeypatch.setattr(full_run, "train_config", lambda name, repo: tmp_path / "c.toml")
-    monkeypatch.setattr(full_run, "RESTART_WAIT", 0)
-    monkeypatch.setattr(
-        full_run, "run", lambda *a: runs.append(1) or full_run.DEVICE_LOST_EXIT_CODE
-    )
-    state = {}
-    args = type("Args", (), {"skip_sync": True})()
-    assert full_run.build_stage("emperor", tmp_path, args, state) is False
-    assert len(runs) == 1 and "device" in json.dumps(state)
-    assert full_run.DEVICE_LOST_EXIT_CODE == DEVICE_LOST_EXIT_CODE

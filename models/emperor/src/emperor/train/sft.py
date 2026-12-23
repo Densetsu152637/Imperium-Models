@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from emperor.gpu_clocks import CardRefused
 from emperor.train.config import SftConfig
 from emperor.train.data import (
     NO_REASONING,
@@ -408,7 +409,8 @@ def train(config: SftConfig, root: Path, pause_file: Path | None = None) -> int:
     from trl import SFTConfig, SFTTrainer
 
     if not torch.cuda.is_available():
-        raise SystemExit("CUDA is not available; check the torch build (cu128 for RTX 50 series)")
+        # Temporary, for example after trouble with the driver: not a result of this training.
+        raise CardRefused("CUDA is not available; check the driver and the torch build (cu128)")
     offload = config.train.offload_activations
     log.info("VRAM cap for training: %.1f GiB", prepare_vram(config))
     log.info("CUDA allocator config: %s", allocator_config())

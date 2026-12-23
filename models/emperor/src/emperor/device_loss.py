@@ -31,12 +31,22 @@ def is_device_lost(text: str | None) -> bool:
     return bool(text) and _LOST.search(text) is not None
 
 
-def lost_in_log(path: Path, start: int = 0) -> bool:
-    """Whether the end of a log, from byte `start` on, reports a lost device."""
+def log_size(path: Path) -> int:
+    """Where the next process's output will begin in a log that is appended to."""
+    return path.stat().st_size if path.exists() else 0
+
+
+def log_tail(path: Path, start: int = 0) -> str:
+    """The end of a log, from byte `start` on; empty when it cannot be read."""
     try:
         with path.open("rb") as log:
             size = log.seek(0, 2)
             log.seek(max(start, size - LOG_TAIL_BYTES))
-            return is_device_lost(log.read().decode("utf-8", errors="replace"))
+            return log.read().decode("utf-8", errors="replace")
     except OSError:
-        return False
+        return ""
+
+
+def lost_in_log(path: Path, start: int = 0) -> bool:
+    """Whether the end of a log, from byte `start` on, reports a lost device."""
+    return is_device_lost(log_tail(path, start))

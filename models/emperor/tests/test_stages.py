@@ -171,7 +171,8 @@ def stage_run(tmp_path, monkeypatch, outcomes, codes=None):
     def fake_run_fit(config_path, log_path, gate, pause_file, poll, root):
         code, text = outcomes.pop(0)
         calls.append(log_path.name)
-        log_path.write_text(text, encoding="utf-8")
+        with log_path.open("a", encoding="utf-8") as log:  # as the real process
+            log.write(text)
         if code == 0:
             out = config_path.parent / "out"
             out.mkdir(exist_ok=True)

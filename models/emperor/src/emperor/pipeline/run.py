@@ -31,9 +31,16 @@ from emperor.data.teacher import (
     ChatClient,
     model_name,
 )
-from emperor.device_loss import DEVICE_LOST, DEVICE_LOST_EXIT_CODE, lost_in_log
+from emperor.device_loss import (
+    DEVICE_LOST,
+    DEVICE_LOST_EXIT_CODE,
+    log_size,
+    log_tail,
+    lost_in_log,
+)
 from emperor.eval.cli import CONTEXT_TIERS
 from emperor.export.gguf import DEFAULT_CACHE, gguf_dir_for, gguf_name
+from emperor.gpu_clocks import CARD_REFUSED, CARD_REFUSED_EXIT_CODE, refusal_reason
 from emperor.pipeline.gated import (
     GatedResource,
     GateWatcher,
@@ -217,7 +224,7 @@ class Pipeline:
 
         def start():
             nonlocal log_start
-            log_start = server_log.stat().st_size if server_log.exists() else 0
+            log_start = log_size(server_log)
             command = llama_server_command(
                 binary, gguf, port, context, parallel, vram_margin_mib=vram_margin_mib
             )
@@ -433,7 +440,7 @@ class Pipeline:
                 return {"status": "quit", "pauses": pauses}
             pause_file.unlink(missing_ok=True)
             train_log = self.s.run_dir / "train.log"
-            log_start = train_log.stat().st_size if train_log.exists() else 0
+            log_start = log_size(train_log)
             trainer = ManagedProcess(command, train_log, self.own).start()
             log.info(
                 "train: pid %s (resumes from the last checkpoint in %s)", trainer.pid, output_dir
@@ -459,6 +466,13 @@ class Pipeline:
                     "status": "failed",
                     "reason": DEVICE_LOST,
                     "error": f"the trainer lost the graphics device (exit code {code})",
+                    "pauses": pauses,
+                }
+            if code == CARD_REFUSED_EXIT_CODE:
+                return {
+                    "status": "failed",
+                    "reason": CARD_REFUSED,
+                    "error": refusal_reason(log_tail(train_log, log_start)),
                     "pauses": pauses,
                 }
             if self.quit_requested():

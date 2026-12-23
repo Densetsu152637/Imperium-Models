@@ -5,7 +5,15 @@ import logging
 import pytest
 
 from emperor import gpu_clocks
-from emperor.gpu_clocks import Card, check_clocks, pci_address, raise_above_stock, refusal
+from emperor.gpu_clocks import (
+    CARD_REFUSED_EXIT_CODE,
+    Card,
+    CardRefused,
+    check_clocks,
+    pci_address,
+    raise_above_stock,
+    refusal,
+)
 from emperor.train import cli, sft
 from emperor.train.config import ConfigError, TrainConfig, load_config
 
@@ -45,7 +53,7 @@ def test_only_the_card_that_cuda_uses_is_judged(machine, caplog):
     machine(raised, stock)
     check_clocks(TrainConfig())
     machine(raised, stock, used=OTHER)
-    with pytest.raises(SystemExit, match="1000 MHz above stock"):
+    with pytest.raises(CardRefused, match="1000 MHz above stock"):
         check_clocks(TrainConfig())
     check_clocks(TrainConfig(max_core_offset_mhz=400, max_memory_offset_mhz=1000))
     machine(raised, used=HERE)
@@ -60,7 +68,7 @@ def test_fit_reads_the_clocks_at_every_start(tmp_path, monkeypatch, capsys, mach
     config = tmp_path / "c.toml"
     config.write_text("", encoding="utf-8")
     machine(Card(HERE, 0, 1000))
-    assert cli.main(["fit", "--config", str(config)]) == cli.TRAIN_ERROR_EXIT_CODE
+    assert cli.main(["fit", "--config", str(config)]) == CARD_REFUSED_EXIT_CODE
     assert not trained and "max_memory_offset_mhz = 1000" in capsys.readouterr().err
     machine(Card(HERE, 0, 0))  # set back to stock between the runs
     assert cli.main(["fit", "--config", str(config)]) == 0 and trained == [1]

@@ -213,6 +213,10 @@ read at every start. The refusal names the settings that would allow them:
 `max_core_offset_mhz` and `max_memory_offset_mhz` under `[train]`. Clocks that cannot be read
 are a warning.
 
+A refusal is temporary: the trainer exits with code 89 (also when CUDA is not available), the
+phase is recorded with `"reason": "card_refused"`, a length stage stays pending, and every
+caller ends at once with that code. After the clocks are back at stock, the same command trains.
+
 ### Lost graphics device
 
 When the driver resets the card (a CUDA launch timeout, `ErrorDeviceLost`, "unknown error"), the
