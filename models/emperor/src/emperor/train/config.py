@@ -82,6 +82,11 @@ class TrainConfig:
     lr_scheduler: str = "cosine"
     warmup_ratio: float = 0.03
     weight_decay: float = 0.0
+    # MHz the card's clocks may be above stock when training starts; higher and it does not
+    # start (`emperor.gpu_clocks`). 150 covers cards sold with raised clocks; it is a judgement,
+    # not a measurement. A raised memory clock is the case that froze the computer.
+    max_core_offset_mhz: int = 150
+    max_memory_offset_mhz: int = 0
     per_device_batch_size: int = 1
     gradient_accumulation_steps: int = 16
     gradient_checkpointing: bool = True
@@ -237,6 +242,8 @@ def parse_config(raw: dict) -> SftConfig:
         raise ConfigError("[train] batch size and accumulation steps must be at least 1")
     if config.train.save_steps < 1 or config.train.eval_steps < 1:
         raise ConfigError("[train] save_steps and eval_steps must be at least 1")
+    if config.train.max_core_offset_mhz < 0 or config.train.max_memory_offset_mhz < 0:
+        raise ConfigError("[train] max_core_offset_mhz and max_memory_offset_mhz must be 0 or more")
     if config.lora.r < 1:
         raise ConfigError("[lora] r must be at least 1")
     name = config.release.name

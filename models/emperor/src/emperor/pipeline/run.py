@@ -31,8 +31,16 @@ from emperor.data.teacher import (
     ChatClient,
     model_name,
 )
+from emperor.device_loss import (
+    DEVICE_LOST,
+    DEVICE_LOST_EXIT_CODE,
+    log_size,
+    log_tail,
+    lost_in_log,
+)
 from emperor.eval.cli import CONTEXT_TIERS
 from emperor.export.gguf import DEFAULT_CACHE, gguf_dir_for, gguf_name
+from emperor.gpu_clocks import CARD_REFUSED, CARD_REFUSED_EXIT_CODE, refusal_reason
 from emperor.pipeline.gated import (
     GatedResource,
     GateWatcher,
@@ -211,12 +219,17 @@ class Pipeline:
         if parallel is None:
             parallel = self.s.parallel if name != "eval" else 1
 
+        server_log = self.s.run_dir / f"llama-{name}.log"
+        log_start = 0  # where the log of the server started last begins
+
         def start():
+            nonlocal log_start
+            log_start = log_size(server_log)
             command = llama_server_command(
                 binary, gguf, port, context, parallel, vram_margin_mib=vram_margin_mib
             )
             command += extra_args or []
-            server = ManagedProcess(command, self.s.run_dir / f"llama-{name}.log", self.own).start()
+            server = ManagedProcess(command, server_log, self.own).start()
             log.info("%s: llama-server pid %s on port %d", name, server.pid, port)
             if not wait_for_health(f"http://127.0.0.1:{port}", server, SERVER_LOAD_SECONDS):
                 server.stop()
@@ -226,7 +239,9 @@ class Pipeline:
         return run_gated(
             gate=self.gate,
             quit_flag=self.quit_requested,
-            resource=GatedResource(start, lambda server: server.stop()),
+            resource=GatedResource(
+                start, lambda server: server.stop(), lambda: lost_in_log(server_log, log_start)
+            ),
             work=work,
             pacing=Pacing(poll_seconds=self.s.poll_seconds, monitor_seconds=5.0),
             name=name,
@@ -424,7 +439,9 @@ class Pipeline:
             ):
                 return {"status": "quit", "pauses": pauses}
             pause_file.unlink(missing_ok=True)
-            trainer = ManagedProcess(command, self.s.run_dir / "train.log", self.own).start()
+            train_log = self.s.run_dir / "train.log"
+            log_start = log_size(train_log)
+            trainer = ManagedProcess(command, train_log, self.own).start()
             log.info(
                 "train: pid %s (resumes from the last checkpoint in %s)", trainer.pid, output_dir
             )
@@ -444,6 +461,20 @@ class Pipeline:
             pause_file.unlink(missing_ok=True)
             if code == 0:
                 return {"status": "done", "pauses": pauses}
+            if code == DEVICE_LOST_EXIT_CODE or lost_in_log(train_log, log_start):
+                return {
+                    "status": "failed",
+                    "reason": DEVICE_LOST,
+                    "error": f"the trainer lost the graphics device (exit code {code})",
+                    "pauses": pauses,
+                }
+            if code == CARD_REFUSED_EXIT_CODE:
+                return {
+                    "status": "failed",
+                    "reason": CARD_REFUSED,
+                    "error": refusal_reason(log_tail(train_log, log_start)),
+                    "pauses": pauses,
+                }
             if self.quit_requested():
                 return {"status": "quit", "pauses": pauses}
             if watcher.reason or code == PAUSED:

@@ -6,7 +6,7 @@ impl Batcher {
     /// One prefill chunk of every prefilling slot, round robin from the next one, up to
     /// [`PREFILL_BUDGET`] tokens in all: chunks of different lengths (each up to the chunk size
     /// and to what its prompt has left) packed into one varlen forward.
-    pub(super) fn prefill_step(&mut self) {
+    pub(super) fn prefill_step(&mut self) -> Result<(), EngineError> {
         let n = self.slots.len();
         let prefilling = |s: &Slot| s.active.as_ref().is_some_and(|a| a.phase == Phase::Prefill);
         let k = match &self.model {
@@ -43,7 +43,7 @@ impl Batcher {
             last = Some(i);
             budget -= len;
         }
-        let Some(last) = last else { return };
+        let Some(last) = last else { return Ok(()) };
         self.next_prefill = (last + 1) % n;
         let device = self.device().clone();
         if rows.len() == 1 {
@@ -55,10 +55,11 @@ impl Batcher {
             let active = self.slots[i].active.as_ref().expect("prefilling");
             if active.prefilled >= active.stream.len() {
                 self.slots[i].active.as_mut().expect("prefilling").phase = Phase::Decode;
-                self.prompt_done(i);
-                self.fork_from(i);
+                self.prompt_done(i)?;
+                self.fork_from(i)?;
             }
         }
+        Ok(())
     }
 
     /// The next `len` prompt tokens of slot `i` alone; the output once the prompt is in.
@@ -158,8 +159,8 @@ impl Batcher {
     }
 
     /// The prompt of slot `i` is in: keep its state (prefix reuse) and start the clock.
-    pub(super) fn prompt_done(&mut self, i: usize) {
-        self.core.sync();
+    pub(super) fn prompt_done(&mut self, i: usize) -> Result<(), EngineError> {
+        self.core.sync()?;
         let reuse = self.core.prefix_reuse;
         let slot = &mut self.slots[i];
         let active = slot.active.as_mut().expect("active");
@@ -178,11 +179,12 @@ impl Batcher {
                 Caches::Hybrid(c) => SlotKept::Hybrid(Box::new(c.snapshot())),
             });
         }
+        Ok(())
     }
 
     /// Forks every queued request whose prompt slot `leader` just prefilled onto free slots:
     /// copies of the leader's caches, decoding from the same output.
-    fn fork_from(&mut self, leader: usize) {
+    fn fork_from(&mut self, leader: usize) -> Result<(), EngineError> {
         let interactive_waiting = self.queue.iter().any(|w| !w.job.request.background);
         let (stream, pending, out) = {
             let a = self.slots[leader].active.as_ref().expect("the leader");
@@ -202,7 +204,7 @@ impl Batcher {
                 Some(j) if s == stream && p == pending => {
                     // Its kept prefixes describe the old contents, which the copy replaces.
                     self.slots[j].kept.clear();
-                    self.start(j, w);
+                    self.start(j, w)?;
                     let (a, b) = if j < leader {
                         let (lo, hi) = self.slots.split_at_mut(leader);
                         (&hi[0], &mut lo[j])
@@ -224,12 +226,13 @@ impl Batcher {
                     active.out = out.clone();
                     active.phase = Phase::Decode;
                     active.forked = true;
-                    self.prompt_done(j);
+                    self.prompt_done(j)?;
                     self.report.lock().unwrap_or_else(|p| p.into_inner()).forks += 1;
                 }
                 _ => rest.push_back(w),
             }
         }
         self.queue = rest;
+        Ok(())
     }
 }

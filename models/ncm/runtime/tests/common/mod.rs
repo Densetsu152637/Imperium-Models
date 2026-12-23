@@ -11,8 +11,8 @@ use ncm_model::{
 };
 use ncm_server::api::ApiError;
 use ncm_server::engine::{
-    Backend, DeviceChoice, Engine, EngineError, EngineOptions, Finish, GenRequest, GenStats,
-    ModelInfo, make_device,
+    Backend, DeviceChoice, DeviceGuard, Engine, EngineError, EngineOptions, Finish, GenRequest,
+    GenStats, ModelInfo, make_device,
 };
 use ncm_server::sampling::SamplingParams;
 use ncm_server::server::{AppState, router};
@@ -52,6 +52,17 @@ pub fn engine(config: Config, ctx: usize) -> Engine {
 
 /// An engine serving `slots` requests at once (continuous batching), `ctx` tokens each.
 pub fn engine_with_slots(config: Config, ctx: usize, slots: usize) -> Engine {
+    guarded_engine(config, ctx, slots, None, DeviceGuard::default()).expect("a tiny engine")
+}
+
+/// [`engine_with_slots`] with the weights of a file and the device checks of `guard`.
+pub fn guarded_engine(
+    config: Config,
+    ctx: usize,
+    slots: usize,
+    weights: Option<std::path::PathBuf>,
+    guard: DeviceGuard,
+) -> Result<Engine, EngineError> {
     let _build = BUILD.lock().unwrap_or_else(|e| e.into_inner());
     let options = EngineOptions {
         config,
@@ -59,7 +70,7 @@ pub fn engine_with_slots(config: Config, ctx: usize, slots: usize) -> Engine {
         device: make_device(DeviceChoice::Cpu, FloatDType::F32).expect("cpu device"),
         device_name: "cpu".into(),
         dtype: FloatDType::F32,
-        weights: None,
+        weights,
         seed: 3,
         prefill_chunk: 16,
         speculate: false,
@@ -68,7 +79,7 @@ pub fn engine_with_slots(config: Config, ctx: usize, slots: usize) -> Engine {
         slots,
         quant: None,
     };
-    Engine::new(options, vocab()).expect("a tiny engine")
+    Engine::guarded(options, vocab(), guard)
 }
 
 pub fn request(prompt: Vec<u32>, max_tokens: usize, sampling: SamplingParams) -> GenRequest {

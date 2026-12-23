@@ -6,6 +6,18 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+
+@pytest.fixture(autouse=True)
+def no_real_card(monkeypatch):
+    """No test reads the clocks of the computer it runs on."""
+    from emperor import gpu_clocks
+
+    def absent():
+        raise OSError("no card in tests")
+
+    monkeypatch.setattr(gpu_clocks, "read_cards", absent)
+
+
 BRIEF = (
     "## Goal\nAdd pagination to the API.\n\n## Context\nRepo at ~/code/x.\n\n"
     "## Constraints\nKeep the public API.\n\n## Acceptance\n- tests pass\n\n"

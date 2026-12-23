@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
+use ncm_guard::start::GpuArgs;
 use ncm_model::quant::QuantSpec;
 
 use crate::registry::ModelSpec;
@@ -97,9 +98,12 @@ pub struct Cli {
     #[arg(long = "add-model", value_name = "SPEC")]
     pub add_models: Vec<ModelSpec>,
     /// Device memory in MiB that all models together (weights plus caches) may reserve; a model
-    /// that does not fit is refused at launch. Unlimited by default.
+    /// that does not fit is refused at launch. On CUDA never more than what is free at launch
+    /// less `--vram-reserve`; otherwise unlimited by default.
     #[arg(long = "vram-budget", value_name = "MIB")]
     pub vram_budget_mib: Option<usize>,
+    #[command(flatten)]
+    pub gpu: GpuArgs,
     /// `cuda` when built with it and `--n-gpu-layers` is not 0, else `cpu`.
     #[arg(long, value_enum)]
     pub device: Option<DeviceArg>,

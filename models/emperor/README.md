@@ -203,6 +203,29 @@ and by PID. While a pipeline process is on the GPU, other processes' load comes 
 applies during the run. Tunables: `--min-idle-minutes`, `--active-seconds`, `--max-gpu-util`,
 `--poll-seconds`.
 
+### Raised clocks
+
+`train fit` (also when the pipeline or `train stages` starts it) refuses to train on a card whose
+clocks are more than 150 MHz (core) or 0 MHz (memory) above stock, because hours of full load on
+raised clocks can reset the driver and freeze the computer. 150 is a judgement that leaves room
+for cards sold with raised clocks, not a measurement. The clocks of the card that CUDA uses are
+read at every start. The refusal names the settings that would allow them:
+`max_core_offset_mhz` and `max_memory_offset_mhz` under `[train]`. Clocks that cannot be read
+are a warning.
+
+A refusal is temporary: the trainer exits with code 89 (also when CUDA is not available), the
+phase is recorded with `"reason": "card_refused"`, a length stage stays pending, and every
+caller ends at once with that code. After the clocks are back at stock, the same command trains.
+
+### Lost graphics device
+
+When the driver resets the card (a CUDA launch timeout, `ErrorDeviceLost`, "unknown error"), the
+run ends at once, because new work soon after a reset can take the whole computer down. The
+trainer exits with code 88, the phase is recorded as `failed` with `"reason": "device_lost"`,
+and neither `pipeline`, `train stages`, `scripts/train_all.py` nor `scripts/full_run.py` starts
+anything on the card again. Restart the computer, check the card's clocks, then start the same
+command by hand; training resumes from its last checkpoint.
+
 `llama-server` is found through `--llama-server`, `EMPEROR_LLAMA_SERVER`, `PATH`, then the newest
 runtime under `%LOCALAPPDATA%\Imperium\data\runtimes\llama.cpp`.
 

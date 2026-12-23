@@ -9,11 +9,14 @@ use cubecl::prelude::*;
 pub(crate) const CUBE: usize = 256;
 
 /// `out[r]` is the index of the largest value of row `r` of `x` `[rows, n]` (the first one on
-/// ties, as Burn's `argmax`).
+/// ties, as Burn's `argmax`). NaN is never the largest; a row that holds one sets `nan[0]`, which
+/// stays set until the host reads it ([`crate::nan_picks`]).
 #[cube(launch_unchecked)]
+#[allow(clippy::eq_op)] // `v == v` is the NaN test
 pub(crate) fn argmax_kernel<F: Float>(
     x: &Tensor<F>,
     out: &mut Tensor<i32>,
+    nan: &mut Tensor<i32>,
     n: usize,
     #[define(F)] _dtype: ElemType,
 ) {
@@ -24,7 +27,10 @@ pub(crate) fn argmax_kernel<F: Float>(
     let base = row * x.stride(0);
     let xs = x.stride(1);
     let mut best = f32::new(-3.0e38f32);
-    let mut at = u32::new(u32::MAX as i64);
+    // Start at 0, never at a sentinel: a row of NaN or -inf keeps this and still names a valid
+    // index, which the embedding lookup that follows reads unchecked.
+    let mut at = u32::new(0);
+    let mut seen_nan = u32::new(0);
     let mut i = tid;
     while i < n {
         let v = f32::cast_from(x[base + i * xs]);
@@ -33,7 +39,11 @@ pub(crate) fn argmax_kernel<F: Float>(
             best = v;
             at = u32::cast_from(i);
         }
+        seen_nan = select(v == v, seen_nan, 1u32);
         i += CUBE;
+    }
+    if seen_nan == 1u32 {
+        nan[0] = 1i32;
     }
     vals[tid] = best;
     idxs[tid] = at;

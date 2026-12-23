@@ -4,6 +4,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use ncm_guard::loss::{DEVICE_LOST, DeviceLost};
 use serde_json::{Value, json};
 
 use crate::chat::{Message, Reply, Role, ToolCall, ToolDef};
@@ -27,6 +28,15 @@ impl ApiError {
 
     pub fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
         Self { status, kind, message: message.into(), extra: None }
+    }
+
+    /// The device is gone: 503 with `reason: device_lost`, which tells a supervisor not to start
+    /// the server again by itself.
+    pub fn device_lost(lost: &DeviceLost) -> Self {
+        Self {
+            extra: Some(json!({ "reason": DEVICE_LOST })),
+            ..Self::unavailable(lost.to_string())
+        }
     }
 
     pub fn unavailable(message: impl Into<String>) -> Self {

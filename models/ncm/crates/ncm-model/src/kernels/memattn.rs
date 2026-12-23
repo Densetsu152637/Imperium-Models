@@ -26,12 +26,16 @@ pub(crate) const TK: usize = 32;
 /// A score that stands for a hidden key.
 const HIDDEN: f32 = -3.0e38;
 
-/// The key range of `blk`'s rows in source `src` (0: the sequence window, 1: its entries).
+/// The key range of `blk`'s rows in source `src` (0: the sequence window, 1: its entries),
+/// clamped to the `limit` keys the source tensor holds: a window from device memory that points
+/// past it reads nothing instead of addressing outside the tensor.
 #[cube]
-fn key_range(win: &Tensor<i32>, blk: usize, e: usize, src: u32) -> (usize, usize) {
+fn key_range(win: &Tensor<i32>, blk: usize, e: usize, src: u32, limit: usize) -> (usize, usize) {
     let seq = src == 0u32;
     let lo = select(seq, usize::cast_from(win[2 * blk]), blk * e);
     let hi = select(seq, usize::cast_from(win[2 * blk + 1]), blk * e + e);
+    let hi = select(hi < limit, hi, limit);
+    let lo = select(lo < hi, lo, hi);
     (lo, hi)
 }
 
@@ -110,7 +114,8 @@ pub(crate) fn mem_attn_fwd_kernel<F: Float>(
     sync_cube();
 
     for src in 0..2u32 {
-        let (lo, hi) = key_range(win, blk, e, src);
+        let limit = select(src == 0u32, sk.shape(2), ek.shape(2));
+        let (lo, hi) = key_range(win, blk, e, src, limit);
         let mut s0 = lo;
         while s0 < hi {
             let kn = select(hi - s0 < TK, hi - s0, TK);
@@ -317,7 +322,8 @@ pub(crate) fn mem_attn_dq_kernel<F: Float>(
     sync_cube();
 
     for src in 0..2u32 {
-        let (lo, hi) = key_range(win, blk, e, src);
+        let limit = select(src == 0u32, sk.shape(2), ek.shape(2));
+        let (lo, hi) = key_range(win, blk, e, src, limit);
         let mut s0 = lo;
         while s0 < hi {
             let kn = select(hi - s0 < TK, hi - s0, TK);
@@ -482,7 +488,7 @@ pub(crate) fn mem_attn_dkv_kernel<F: Float>(
     let blk_hi = select(entries, (j0 + kn - 1) / e + 1, nb);
     let tiles = qp.div_ceil(TQ);
     for blk in blk_lo..blk_hi {
-        let (lo, hi) = key_range(win, blk, e, src);
+        let (lo, hi) = key_range(win, blk, e, src, k.shape(2));
         if lo < j0 + kn && hi > j0 {
             for g in 0..groups {
                 for tt in 0..tiles {

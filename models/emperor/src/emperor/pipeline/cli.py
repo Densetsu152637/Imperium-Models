@@ -17,8 +17,10 @@ from datetime import datetime
 from pathlib import Path
 
 from emperor.data.teacher import EFFORTS, ENVIRONMENT_EFFORT, GENERATE_EFFORT, JUDGE_EFFORT
+from emperor.device_loss import DEVICE_LOST, DEVICE_LOST_EXIT_CODE
 from emperor.eval.cli import CONTEXT_TIERS
 from emperor.export.gguf import DEFAULT_CACHE
+from emperor.gpu_clocks import CARD_REFUSED, CARD_REFUSED_EXIT_CODE
 from emperor.pipeline.idle import (
     DEFAULT_ACTIVE_SECONDS,
     DEFAULT_MAX_GPU_UTIL,
@@ -258,6 +260,13 @@ def main(
     finally:
         own.terminate_all()
     print(json.dumps({"status": summary["status"], "summary": str(run_dir / "summary.json")}))
+    if summary["status"] == "failed":
+        reasons = {phase.get("reason") for phase in summary["phases"].values()}
+        # The caller must not start the run again by itself.
+        if DEVICE_LOST in reasons:
+            return DEVICE_LOST_EXIT_CODE
+        if CARD_REFUSED in reasons:
+            return CARD_REFUSED_EXIT_CODE
     return 0 if summary["status"] in ("done", "insufficient_data") else 1
 
 

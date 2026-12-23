@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 
+from emperor.device_loss import DEVICE_LOST_EXIT_CODE, is_device_lost
 from emperor.train.config import ConfigError, load_config
 
 TRAIN_ERROR_EXIT_CODE = 3  # training refused with a reason; config errors exit with 2
@@ -62,10 +63,17 @@ def main(argv: list[str] | None = None) -> int:
         from emperor.train.stages import main as stages_main
 
         return stages_main(args, config)
+    from emperor.gpu_clocks import (
+        CARD_REFUSED_EXIT_CODE,
+        REFUSAL_PREFIX,
+        CardRefused,
+        check_clocks,
+    )
     from emperor.train import sft
 
     if args.command == "fit":
         try:
+            check_clocks(config.train)
             return sft.train(config, args.root, args.pause_file)
         except SystemExit as error:
             if isinstance(error.code, int) or error.code is None:
@@ -74,6 +82,19 @@ def main(argv: list[str] | None = None) -> int:
             # told apart from a process that was killed.
             print(f"train: error: {error.code}", file=sys.stderr, flush=True)
             return TRAIN_ERROR_EXIT_CODE
+        except CardRefused as error:  # temporary: no caller may record it as a result
+            print(f"{REFUSAL_PREFIX}{error}", file=sys.stderr, flush=True)
+            return CARD_REFUSED_EXIT_CODE
+        except RuntimeError as error:  # torch raises its CUDA errors as this
+            if not is_device_lost(str(error)):
+                raise
+            print(
+                f"train: the graphics device was lost: {error}\n"
+                "train: nothing is started again; restart the computer before the next run",
+                file=sys.stderr,
+                flush=True,
+            )
+            return DEVICE_LOST_EXIT_CODE
     print(sft.merge(config, args.root))
     return 0
 

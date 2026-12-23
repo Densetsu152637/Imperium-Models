@@ -15,7 +15,7 @@ impl Core {
     ) -> Result<GenStats, EngineError> {
         let HybridState { model, session, kept } = hybrid;
         let ids = run.ids;
-        self.sync();
+        self.sync()?;
         let started = Instant::now();
         if run.cancel.load(Ordering::Relaxed) {
             return Ok(aborted(prompt.len()));
@@ -48,7 +48,7 @@ impl Core {
         if self.prefix_reuse {
             next.push(session.snapshot());
         }
-        self.sync();
+        self.sync()?;
         let prompt_s = started.elapsed().as_secs_f64();
         let params = run.params;
         let opts = hybrid_options(params, run.constraint.as_deref(), ids);
@@ -83,7 +83,7 @@ impl Core {
             next.push(session.snapshot());
         }
         *kept = next;
-        self.sync();
+        self.sync()?;
         acceptance.graphed = cfg!(feature = "cuda")
             && ncm_model::fused::graphs_active(&self.device)
             && session.failure().is_none();
@@ -128,7 +128,7 @@ impl Core {
         run: &mut Run<'_>,
     ) -> Result<GenStats, EngineError> {
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-        self.sync();
+        self.sync()?;
         let started = Instant::now();
         let restore = |caches: &mut [LayerCache], k: &TokKept| {
             caches.iter_mut().zip(&k.snapshot).for_each(|(c, s)| c.restore(s));
@@ -163,9 +163,9 @@ impl Core {
         let mut history = ids.clone();
         #[cfg(feature = "cuda")]
         if self.graphs() && run.constraint.is_none() {
-            self.sync();
+            self.sync()?;
             let prompt_s = started.elapsed().as_secs_f64();
-            let stats = self.graphed_tok(model, caches, graphs, logits, &mut history, run);
+            let stats = self.graphed_tok(model, caches, graphs, logits, &mut history, run)?;
             self.keep_reply(kept, next, history, || {
                 caches.iter().map(LayerCache::snapshot).collect()
             });
@@ -340,7 +340,7 @@ impl Core {
         stream.extend(prompt.iter().map(|&t| t as i32));
         let whole = stream.len() - stream.len() % k;
         let (head, pending) = stream.split_at(whole);
-        self.sync();
+        self.sync()?;
         let started = Instant::now();
         let (cond, cached, stable) = self.condition_prompt(model, cache, kept, head, run);
         let Some(mut cond) = cond else {
@@ -358,11 +358,11 @@ impl Core {
             }
         }
         let mut history = head.to_vec();
-        self.sync();
+        self.sync()?;
         let prompt_s = started.elapsed().as_secs_f64();
         #[cfg(feature = "cuda")]
         if self.graphs() && run.constraint.is_none() {
-            let stats = self.graphed_ncm(model, cache, graphs, cond, pending, &mut history, run);
+            let stats = self.graphed_ncm(model, cache, graphs, cond, pending, &mut history, run)?;
             self.keep_reply(kept, next, history, || cache.snapshot());
             return Ok(GenStats {
                 prompt_tokens: prompt.len(),
@@ -424,7 +424,7 @@ impl Core {
                         return Tensor::from_data(TensorData::new(vec![token], [1, 1]), &device);
                     }
                     if !host {
-                        return logits.clone().argmax(2).reshape([1, 1]);
+                        return ncm_model::fused::argmax_last(logits.clone()).reshape([1, 1]);
                     }
                     let limit = run.max_tokens.saturating_sub(run.emitted);
                     let token = if ended || j - forced.len() >= limit {
@@ -537,7 +537,7 @@ impl Core {
         logits: Tensor<3>,
         history: &mut Vec<i32>,
         run: &mut Run<'_>,
-    ) -> GenStats {
+    ) -> Result<GenStats, EngineError> {
         use ncm_model::tok::GraphedTok;
         let sampled = !run.params.is_greedy();
         let graphed = if sampled {
@@ -553,7 +553,7 @@ impl Core {
         let fresh = !graphed.is_captured();
         let capture_started = Instant::now();
         graphed.prepare(model, &token, caches);
-        self.sync();
+        self.sync()?;
         let capture_s = if fresh && graphed.is_captured() {
             capture_started.elapsed().as_secs_f64()
         } else {
@@ -576,7 +576,7 @@ impl Core {
             token = graphed.step(model, token, caches);
             history.push(id as i32);
         };
-        GenStats {
+        Ok(GenStats {
             prompt_tokens: 0,
             completion_tokens: run.emitted,
             finish,
@@ -589,7 +589,7 @@ impl Core {
             queue_s: 0.0,
             mean_batch: 1.0,
             forked: false,
-        }
+        })
     }
 
     /// The NCM after its prompt (`cond`; the pending prompt tokens `pending` start the first
@@ -609,7 +609,7 @@ impl Core {
         pending: &[i32],
         history: &mut Vec<i32>,
         run: &mut Run<'_>,
-    ) -> GenStats {
+    ) -> Result<GenStats, EngineError> {
         use ncm_model::ncm::GraphedStep;
         let k = model.concept_size();
         let sampled = !run.params.is_greedy();
@@ -667,7 +667,7 @@ impl Core {
                     step.prepare(model, &input, cache)
                 };
                 if captured && fresh {
-                    self.sync();
+                    self.sync()?;
                     capture_s = capture_started.elapsed().as_secs_f64();
                 }
             }
@@ -684,7 +684,7 @@ impl Core {
             (false, true) => DecodePath::GraphedSampled,
             (false, false) => DecodePath::GraphedGreedy,
         };
-        GenStats {
+        Ok(GenStats {
             prompt_tokens: 0,
             completion_tokens: run.emitted,
             finish,
@@ -697,6 +697,6 @@ impl Core {
             queue_s: 0.0,
             mean_batch: 1.0,
             forked: false,
-        }
+        })
     }
 }

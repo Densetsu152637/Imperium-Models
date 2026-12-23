@@ -56,7 +56,7 @@ use ncm_model::{LayerCache, NcmCache, NcmLm, TokenLm};
 use crate::constrain::Constraint;
 use crate::engine::{
     Core, DecodePath, EngineError, Event, Finish, GenStats, HybridAcceptance, Job, Kept,
-    MAX_EMPTY_CONCEPTS, State, panic_message, read_ids, read_logits,
+    MAX_EMPTY_CONCEPTS, NAN_CHECK_TOKENS, State, Stopped, read_ids, read_logits,
 };
 use crate::sampling::{Sampler, argmax};
 use crate::vocab::Specials;
@@ -218,6 +218,11 @@ pub(crate) struct Batcher {
     ncm_graphs: ncm_model::ncm::GraphedNcmSlots,
     /// The hybrid's batched block and fill passes' graphs, per slot set and mode.
     hybrid_graphs: PassGraphs,
+    /// A token of this iteration was picked from NaN logits. The batch shares the note, so
+    /// every request on a slot fails.
+    nan: bool,
+    /// Iterations run, for the check of long replies.
+    iterations: usize,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -305,6 +310,8 @@ impl Batcher {
                 #[cfg(feature = "cuda")]
                 ncm_graphs: Default::default(),
                 hybrid_graphs: PassGraphs::default(),
+                nan: false,
+                iterations: 0,
             };
         }
         let state = std::mem::replace(
@@ -354,12 +361,14 @@ impl Batcher {
             #[cfg(feature = "cuda")]
             ncm_graphs: Default::default(),
             hybrid_graphs,
+            nan: false,
+            iterations: 0,
         }
     }
 
-    /// Serves `jobs` until the engine is dropped, or a panic (recorded in `dead`; every request
-    /// in flight or queued then fails).
-    pub(crate) fn serve(mut self, jobs: mpsc::Receiver<Job>, dead: Arc<OnceLock<String>>) {
+    /// Serves `jobs` until the engine is dropped, a panic or a lost device (recorded in `dead`;
+    /// every request in flight or queued then fails).
+    pub(crate) fn serve(mut self, jobs: mpsc::Receiver<Job>, dead: Arc<OnceLock<Stopped>>) {
         loop {
             let idle = self.queue.is_empty() && self.slots.iter().all(|s| s.active.is_none());
             if idle {
@@ -372,30 +381,88 @@ impl Batcher {
                 self.queue.push_back(Waiting { job, queued: Instant::now() });
             }
             let step = catch_unwind(AssertUnwindSafe(|| self.iterate()));
-            if let Err(panic) = step {
-                let message = panic_message(panic.as_ref());
-                dead.set(message.clone()).ok();
-                let error = || EngineError::Device(format!("generation panicked: {message}"));
-                for slot in &mut self.slots {
-                    if let Some(active) = slot.active.take() {
-                        active.events.send(Event::Done(Err(error()))).ok();
-                    }
-                }
-                for waiting in self.queue.drain(..) {
-                    waiting.job.events.send(Event::Done(Err(error()))).ok();
-                }
-                return;
+            let stopped = match step {
+                Ok(Ok(())) => continue,
+                Ok(Err(EngineError::DeviceLost(lost))) => Stopped::Lost(lost),
+                Ok(Err(error)) => Stopped::Panicked(error.to_string()),
+                Err(panic) => Stopped::from_panic(panic.as_ref()),
+            };
+            dead.set(stopped.clone()).ok();
+            let mut listeners: Vec<_> =
+                self.queue.drain(..).map(|waiting| waiting.job.events).collect();
+            if stopped.lost().is_some() {
+                // Dropping a request or the model would free buffers on the lost device.
+                listeners.extend(
+                    self.slots.iter().filter_map(|s| Some(s.active.as_ref()?.events.clone())),
+                );
+                std::mem::forget(self);
+            } else {
+                listeners
+                    .extend(self.slots.iter_mut().filter_map(|s| Some(s.active.take()?.events)));
             }
+            for events in listeners {
+                events.send(Event::Done(Err(stopped.error()))).ok();
+            }
+            return;
         }
     }
 
     /// One scheduling iteration (module docs).
-    fn iterate(&mut self) {
+    fn iterate(&mut self) -> Result<(), EngineError> {
         self.drop_cancelled();
-        self.start_queued();
-        self.prefill_step();
+        let free_slot = self.slots.iter().any(|s| s.active.is_none());
+        if !self.queue.is_empty() && free_slot && self.room_in_pool()? {
+            self.start_queued()?;
+        }
+        self.prefill_step()?;
         self.decode_step();
+        self.fail_after_nan();
         self.publish(0);
+        Ok(())
+    }
+
+    /// Whether the memory pool is under its cap; if not, the queued requests fail.
+    fn room_in_pool(&mut self) -> Result<bool, EngineError> {
+        // The states of running requests too: the requests go on without them.
+        let slots = &mut self.slots;
+        let drop_kept = || {
+            for slot in slots {
+                slot.kept.clear();
+                if let Some(active) = &mut slot.active {
+                    active.prompt_kept = None;
+                    active.stable_kept = None;
+                }
+            }
+        };
+        match self.core.check_pool(drop_kept) {
+            Ok(()) => Ok(true),
+            Err(EngineError::PoolFull { held, cap }) => {
+                for waiting in self.queue.drain(..) {
+                    let error = EngineError::PoolFull { held, cap };
+                    waiting.job.events.send(Event::Done(Err(error))).ok();
+                }
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fails every request on a slot when a token was picked from NaN logits, and drops the kept
+    /// states, which may hold NaN too.
+    fn fail_after_nan(&mut self) {
+        if self.iterations.is_multiple_of(NAN_CHECK_TOKENS) {
+            self.nan |= self.core.picked_from_nan();
+        }
+        self.iterations += 1;
+        if !std::mem::take(&mut self.nan) {
+            return;
+        }
+        for slot in &mut self.slots {
+            slot.kept.clear();
+            if let Some(active) = slot.active.take() {
+                active.events.send(Event::Done(Err(EngineError::NotFinite))).ok();
+            }
+        }
     }
 
     fn ids(&self) -> Specials {
@@ -461,7 +528,7 @@ impl Batcher {
 
     /// Starts queued requests on free slots, in order; a request whose prompt a slot is
     /// prefilling waits to be forked from it.
-    fn start_queued(&mut self) {
+    fn start_queued(&mut self) -> Result<(), EngineError> {
         let interactive_waiting = self.queue.iter().any(|w| !w.job.request.background);
         let mut waiting = VecDeque::new();
         while let Some(w) = self.queue.pop_front() {
@@ -480,11 +547,12 @@ impl Batcher {
                 continue;
             }
             match self.pick_slot(&stream) {
-                Some(i) => self.start(i, w),
+                Some(i) => self.start(i, w)?,
                 None => waiting.push_back(w),
             }
         }
         self.queue = waiting;
+        Ok(())
     }
 
     /// The free slot for `stream`: the one whose kept prefix covers the most of it, else the
@@ -506,7 +574,7 @@ impl Batcher {
 
     /// Puts request `w` on slot `i`: restores its best kept prefix (or resets the caches) and
     /// leaves the rest of the prompt to prefill.
-    fn start(&mut self, i: usize, w: Waiting) {
+    fn start(&mut self, i: usize, w: Waiting) -> Result<(), EngineError> {
         let Waiting { job, queued } = w;
         let Job { request, events, cancel } = job;
         let (stream, pending, pad) = self.stream_of(&request.prompt);
@@ -582,8 +650,9 @@ impl Batcher {
             hybrid,
         });
         if phase == Phase::Decode {
-            self.prompt_done(i);
+            self.prompt_done(i)?;
         }
+        Ok(())
     }
 
     /// Ends the request on slot `i`: its stats go back, and the slot keeps the prompt's state
@@ -594,6 +663,13 @@ impl Batcher {
         let slot = &mut self.slots[i];
         slot.last_used = self.clock;
         let Some(a) = slot.active.take() else { return };
+        self.nan |= self.core.picked_from_nan();
+        if self.nan {
+            // The rest of the batch fails at the end of the iteration (`fail_after_nan`).
+            slot.kept.clear();
+            a.events.send(Event::Done(Err(EngineError::NotFinite))).ok();
+            return;
+        }
         let mut next = Vec::new();
         if let (Some(_), Caches::Hybrid(c)) = (&a.prompt_kept, &slot.caches) {
             // The hybrid keeps the point after the prompt and the end of the reply (an open
@@ -693,7 +769,7 @@ mod prefill;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{DeviceChoice, EngineOptions, GenRequest, make_device};
+    use crate::engine::{DeviceChoice, DeviceGuard, EngineOptions, GenRequest, make_device};
     use crate::sampling::SamplingParams;
     use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
     use crate::vocab::Vocab;
@@ -716,6 +792,10 @@ mod tests {
     }
 
     fn two_slot_batch(vocab: Arc<Vocab>) -> Batcher {
+        guarded_two_slot_batch(vocab, DeviceGuard::default())
+    }
+
+    fn guarded_two_slot_batch(vocab: Arc<Vocab>, guard: DeviceGuard) -> Batcher {
         let options = EngineOptions {
             config: Config::Tok(TokConfig { vocab_size: BYTE_TOKENIZER_SIZE, ..tiny_tok(8) }),
             ctx: 64,
@@ -731,8 +811,46 @@ mod tests {
             slots: 2,
             quant: None,
         };
-        let core = Core::build(options, vocab).unwrap();
+        let core = Core::build(options, vocab, guard).unwrap();
         Batcher::new(core, 2, Arc::new(Mutex::new(SlotsReport::default())))
+    }
+
+    /// A device whose pool holds what it is told.
+    #[derive(Default)]
+    struct Pool(std::sync::atomic::AtomicU64);
+
+    impl ncm_guard::probe::DeviceProbe for Pool {
+        fn sync(&self, _: &Device) -> Result<(), ncm_guard::loss::DeviceLost> {
+            Ok(())
+        }
+
+        fn reserved(&self, _: &Device) -> Option<u64> {
+            Some(self.0.load(Ordering::SeqCst))
+        }
+
+        fn release_unused(&self, _: &Device) {}
+    }
+
+    #[test]
+    fn the_pool_is_checked_only_when_a_slot_is_free() {
+        let vocab = Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap());
+        let pool = Arc::new(Pool::default());
+        let guard = DeviceGuard { probe: pool.clone(), cap: Some(100) };
+        let mut batch = guarded_two_slot_batch(Arc::clone(&vocab), guard);
+        let requests = ["left", "right", "next"].map(|p| waiting(vocab.encode(p).unwrap(), false));
+        let [(left, _left), (right, _right), (next, next_events)] = requests;
+        batch.start(0, left).unwrap();
+        batch.start(1, right).unwrap();
+        batch.queue.push_back(next);
+        pool.0.store(101, Ordering::SeqCst);
+        batch.iterate().unwrap();
+        assert_eq!(batch.queue.len(), 1, "both slots are taken: the request waits");
+        while batch.slots.iter().all(|s| s.active.is_some()) {
+            batch.iterate().unwrap();
+        }
+        batch.iterate().unwrap();
+        let Ok(Event::Done(Err(error))) = next_events.try_recv() else { panic!("refused") };
+        assert!(matches!(error, EngineError::PoolFull { .. }), "{error}");
     }
 
     #[test]
@@ -741,8 +859,8 @@ mod tests {
         let mut batch = two_slot_batch(Arc::clone(&vocab));
         let (left, _left_events) = waiting(vocab.encode("left").unwrap(), false);
         let (right, _right_events) = waiting(vocab.encode("right").unwrap(), false);
-        batch.start(0, left);
-        batch.start(1, right);
+        batch.start(0, left).unwrap();
+        batch.start(1, right).unwrap();
 
         let (mut first, _) = waiting(vocab.encode("a").unwrap(), false);
         let (kept, kept_events) = waiting(vocab.encode("keep").unwrap(), false);
@@ -788,14 +906,14 @@ mod tests {
         let (lead, lead_events) = waiting(leader.clone(), false);
         let (background, _background_events) = waiting(leader, true);
         let (interactive, _interactive_events) = waiting(foreground.clone(), false);
-        batch.start(0, lead);
+        batch.start(0, lead).unwrap();
         batch.queue.extend([background, interactive]);
 
-        batch.prefill_step();
+        batch.prefill_step().unwrap();
         assert_eq!(batch.slots[0].active.as_ref().unwrap().phase, Phase::Decode);
         assert!(batch.slots[1].active.is_none(), "background request must not fork");
 
-        batch.start_queued();
+        batch.start_queued().unwrap();
         let active = batch.slots[1].active.as_ref().expect("interactive job starts");
         assert_eq!(active.stream, foreground.into_iter().map(|id| id as i32).collect::<Vec<_>>());
         assert_eq!(batch.queue.len(), 1);

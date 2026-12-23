@@ -114,13 +114,16 @@ mod kernel {
     /// Row `CUBE_POS` of `x` `[rows, n]`: `params` `[temperature, top_p, top_k, 0]` (f32), `state`
     /// `[seed_lo, seed_hi, counter]` (i32 bits); draw `counter + offset + row`. Writes the token to
     /// `out[row]`. With one such set per row (`params` of `4 * rows`, `state` of `3 * rows`),
-    /// row r reads set r and draws `counter_r + offset`.
+    /// row r reads set r and draws `counter_r + offset`. A row that holds a NaN sets `nan[0]`,
+    /// which stays set until the host reads it ([`crate::nan_picks`]).
     #[cube(launch_unchecked)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sample_kernel<F: Float>(
         x: &Tensor<F>,
         params: &Tensor<f32>,
         state: &Tensor<i32>,
         out: &mut Tensor<i32>,
+        nan: &mut Tensor<i32>,
         n: usize,
         offset: u32,
         #[define(F)] _dtype: ElemType,
@@ -138,12 +141,18 @@ mod kernel {
         // The largest logit and the lowest.
         let mut hi = f32::new(-3.0e38f32);
         let mut lo = f32::new(3.0e38f32);
+        let mut seen_nan = u32::new(0);
         let mut i = tid;
         while i < n {
-            let v = logit(x, row, i);
+            let raw = f32::cast_from(x[row * x.stride(0) + i * x.stride(1)]);
+            seen_nan = select(raw == raw, seen_nan, 1u32);
+            let v = select(raw == raw, raw, f32::new(-3.0e38f32));
             hi = f32::max(hi, v);
             lo = f32::min(lo, v);
             i += CUBE;
+        }
+        if seen_nan == 1u32 {
+            nan[0] = 1i32;
         }
         let hi = cube_max(hi, &mut part);
         let lo = -cube_max(-lo, &mut part);
@@ -385,6 +394,9 @@ mod kernel {
             for p in 0..PLANES {
                 pick = u32::min(pick, ids[p]);
             }
+            // A row with nothing to pick (all -inf or NaN) leaves the sentinel: name index 0
+            // instead, which is always in range for the lookup that consumes it.
+            let pick = select(pick == u32::new(0x7FFF_FFFF), u32::new(0), pick);
             out[row] = i32::cast_from(pick);
         }
     }
@@ -421,6 +433,7 @@ impl NcmSampling for CubeBackend {
         );
         let dtype = elem(x.dtype);
         let client = x.client.clone();
+        let nan = crate::kernels::nan_flag(&x);
         unsafe {
             kernel::sample_kernel::launch_unchecked(
                 &client,
@@ -430,6 +443,7 @@ impl NcmSampling for CubeBackend {
                 params.into_tensor_arg(),
                 state.into_tensor_arg(),
                 out.clone().into_tensor_arg(),
+                nan.into_tensor_arg(),
                 n,
                 offset,
                 dtype,

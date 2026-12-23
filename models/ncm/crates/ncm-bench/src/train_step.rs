@@ -3,7 +3,8 @@
 //! backward pass and an AdamW update; warm-up steps first (kernel compilation, autotuning),
 //! then timed steps, each ending in a device sync. It reports seconds per step, training tokens
 //! per second and the days a token budget takes. No weights are saved: a measurement, not a
-//! training run.
+//! training run. The training guard ([`ncm_guard::training`]) checks every step, outside the
+//! timed part, and ends the run on NaN, stray codes, a runaway step, a full pool or a lost device.
 
 use std::time::Instant;
 
@@ -11,6 +12,9 @@ use burn::module::Module;
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 use clap::Parser;
+use ncm_guard::probe::{BurnProbe, DeviceProbe};
+use ncm_guard::start::GpuArgs;
+use ncm_guard::training::{Guard, GuardConfig, GuardError};
 use ncm_model::hybrid::train::training_device;
 use ncm_model::hybrid::{HybridLm, TrainPlan};
 use ncm_model::{ncm_250m_hybrid, ncm_hybrid_1b};
@@ -56,6 +60,8 @@ pub struct TrainStepCli {
     /// Also write the result as JSON.
     #[arg(long)]
     pub json: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    pub gpu: GpuArgs,
 }
 
 fn device(dtype: FloatDType) -> Device {
@@ -79,7 +85,8 @@ fn random_tokens(vocab: usize, n: usize, seed: u64) -> Vec<i32> {
         .collect()
 }
 
-pub fn run(cli: &TrainStepCli) -> Value {
+/// Runs the steps under a guard of `config`; a guard that stops the run is the error.
+pub fn run(cli: &TrainStepCli, config: GuardConfig) -> Result<Value, GuardError> {
     let dtype = match cli.dtype.as_str() {
         "f32" => FloatDType::F32,
         _ => FloatDType::BF16,
@@ -102,10 +109,12 @@ pub fn run(cli: &TrainStepCli) -> Value {
     let l = h.block;
     assert_eq!(cli.seq % l, 0, "--seq must be a multiple of the block length {l}");
     let ad = training_device(&base, cli.checkpointing);
-    let mem = |what: &str| {
+    let sync = || BurnProbe.sync(&base);
+    let mut guard = Guard::new(config);
+    let mem = |what: &str| -> Result<(), GuardError> {
         #[cfg(feature = "cuda")]
         if cli.phases {
-            base.sync().ok();
+            sync()?;
             let (used, reserved, allocs) = ncm_model::kernels::memory_usage(&base);
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             println!(
@@ -115,6 +124,7 @@ pub fn run(cli: &TrainStepCli) -> Value {
             );
         }
         let _ = what;
+        Ok(())
     };
     base.seed(0);
     let mut model = HybridLm::new(&cfg, &ad);
@@ -138,32 +148,39 @@ pub fn run(cli: &TrainStepCli) -> Value {
     let mut times = Vec::new();
     let mut phases = Vec::new();
     for step in 0..cli.warmup + cli.steps {
+        guard.begin_step(step as u64 + 1)?;
         let toks = random_tokens(vocab, b * n, step as u64 + 1);
         let toks = Tensor::<2, Int>::from_data(TensorData::new(toks, [b, n]), &ad);
         // The frozen tokenizer's codes: integers, outside the gradient.
         let codes = model.tokenizer().encode(toks.clone().reshape([b * n / l, l]));
+        guard.record_codes(&codes, h.codebook);
+        // A stray code must not reach the kernels that index with it before the guard reads.
+        let codes = codes.clamp(0, h.codebook as i64 - 1);
         let plan = TrainPlan::sample(&h, codes.clone(), &mut uniform);
-        mem("before forward");
-        base.sync().ok();
+        mem("before forward")?;
+        sync()?;
         let t0 = Instant::now();
         let out = model.forward_train_targets(toks.clone(), codes.clone(), &plan);
         let loss = model.loss_targets(&out, toks, codes, &plan);
         let total = loss.code + loss.token;
         if cli.phases {
-            base.sync().ok();
+            sync()?;
         }
         let t1 = Instant::now();
-        mem("after forward + loss");
+        mem("after forward + loss")?;
+        guard.record_loss(&total);
         let grads = total.backward();
         let grads = GradientsParams::from_grads(grads, &model);
         if cli.phases {
-            base.sync().ok();
+            sync()?;
         }
         let t2 = Instant::now();
-        mem("after backward");
+        mem("after backward")?;
         model = optim.step(1e-4, model, grads);
-        base.sync().ok();
+        sync()?;
         let t3 = Instant::now();
+        // Every step ends in a sync here, so checking each one costs no extra stall.
+        guard.end_step(step as u64 + 1, true, &base)?;
         let secs = (t3 - t0).as_secs_f64();
         let what = if step < cli.warmup { "warm-up" } else { "timed" };
         println!(
@@ -191,7 +208,7 @@ pub fn run(cli: &TrainStepCli) -> Value {
         cli.budget_b,
         5e9 / tok_s / 86_400.0,
     );
-    json!({
+    Ok(json!({
         "size": cli.size,
         "params": params,
         "seq": n,
@@ -205,5 +222,5 @@ pub fn run(cli: &TrainStepCli) -> Value {
         "train_tok_s": tok_s,
         "budget_b": cli.budget_b,
         "days": days,
-    })
+    }))
 }

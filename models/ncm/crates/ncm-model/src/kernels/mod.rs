@@ -16,6 +16,8 @@ mod norm;
 pub(crate) mod quant;
 mod retrieval;
 
+use std::mem::ManuallyDrop;
+
 use burn::backend::tensor::{BoolTensor, FloatTensor, IntTensor};
 use burn::backend::{Backend, Dispatch, backend_extension};
 use burn::tensor::{Bool, DType, Int, Tensor};
@@ -149,6 +151,9 @@ struct RetrievalGrid {
 pub trait NcmKernels: Backend {
     /// See [`argmax_last`].
     fn ncm_argmax(x: FloatTensor<Self>) -> IntTensor<Self>;
+
+    /// See [`take_nan_flag`]: the flag buffer of `x`'s device.
+    fn ncm_nan_flag(x: FloatTensor<Self>) -> IntTensor<Self>;
 
     /// See [`gemv`].
     fn ncm_gemv(
@@ -707,6 +712,7 @@ impl NcmKernels for CubeBackend {
     fn ncm_argmax(x: CubeTensor) -> CubeTensor {
         let [rows, n] = x.meta.shape().dims::<2>();
         let out = scratch(&x, vec![rows, 1], DType::I32);
+        let nan = nan_flag(&x);
         let dtype = elem(x.dtype);
         let client = x.client.clone();
         unsafe {
@@ -716,11 +722,16 @@ impl NcmKernels for CubeBackend {
                 CubeDim::new_1d(argmax::CUBE as u32),
                 x.into_tensor_arg(),
                 out.clone().into_tensor_arg(),
+                nan.into_tensor_arg(),
                 n,
                 dtype,
             );
         }
         out
+    }
+
+    fn ncm_nan_flag(x: CubeTensor) -> CubeTensor {
+        nan_flag(&x)
     }
 
     fn ncm_delta_step(
@@ -1221,6 +1232,44 @@ fn launch_attend_decode(
         }
     }
     out
+}
+
+thread_local! {
+    /// One i32 per device that the token picks set to 1 when a row of logits holds a NaN. Kept
+    /// for the thread's life: captured graphs write to its address. Per thread because each has
+    /// its own device stream, and the reads must follow the writes. Never freed: the thread may
+    /// end because the device was lost, and nothing may touch it then.
+    static NAN_FLAGS: std::cell::RefCell<Vec<ManuallyDrop<CubeTensor>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// This thread's NaN flag on `x`'s device, zero when first made.
+pub(crate) fn nan_flag(x: &CubeTensor) -> CubeTensor {
+    NAN_FLAGS.with_borrow_mut(|flags| {
+        if let Some(flag) = flags.iter().find(|f| f.device == x.device) {
+            return CubeTensor::clone(flag);
+        }
+        let flag = burn_cubecl::ops::numeric::zeros_client(
+            x.client.clone(),
+            x.device.clone(),
+            vec![1].into(),
+            DType::I32,
+        );
+        flags.push(ManuallyDrop::new(flag.clone()));
+        flag
+    })
+}
+
+/// Whether a token pick on this thread met a NaN on `device` since the last call; clears the
+/// flag. Waits for the device.
+pub(crate) fn take_nan_flag(device: &burn::tensor::Device) -> bool {
+    let x = Tensor::<1>::zeros([1], device);
+    let flag =
+        Tensor::<1, Int>::from_dispatch(<Dispatch as NcmKernels>::ncm_nan_flag(x.into_dispatch()));
+    let set = flag.to_data().convert::<i32>().try_to_vec::<i32>().expect("the flag") != [0];
+    if set {
+        assign_int_into(&flag, flag.zeros_like(), 0, 0);
+    }
+    set
 }
 
 static PROBE: [std::sync::atomic::AtomicU64; 3] =

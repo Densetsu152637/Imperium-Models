@@ -22,6 +22,7 @@ pub mod kernels;
 pub mod layers;
 #[cfg(feature = "cuda")]
 pub mod mlp_fused;
+pub mod nan_picks;
 pub mod ncm;
 pub mod quant;
 pub mod refusal;

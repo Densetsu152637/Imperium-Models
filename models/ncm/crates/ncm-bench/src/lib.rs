@@ -150,6 +150,8 @@ pub struct Cli {
     pub new_tokens: usize,
     #[arg(long, value_enum, default_value = "cuda")]
     pub device: DeviceChoice,
+    #[command(flatten)]
+    pub gpu: ncm_guard::start::GpuArgs,
     /// Defaults to bf16 on cuda and f32 elsewhere.
     #[arg(long, value_enum)]
     pub dtype: Option<DtypeChoice>,
