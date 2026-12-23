@@ -340,7 +340,7 @@ impl Batcher {
             let mut pick = |j: usize, logits: &Tensor<3>| -> Tensor<2, Int> {
                 let device_only = (0..b).all(|r| !host[r] && forced[r].get(j).is_none());
                 if device_only {
-                    return logits.clone().argmax(2).reshape([b, 1]);
+                    return ncm_model::fused::argmax_last(logits.clone()).reshape([b, 1]);
                 }
                 let v = logits.dims()[2];
                 let all = read_logits(logits);

@@ -1,7 +1,36 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use ncm_bench::{Cli, run};
+use ncm_bench::train_step::{self, TrainStepCli};
+use ncm_bench::{Cli, DeviceChoice, run};
+use ncm_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
+use ncm_guard::start::{GpuArgs, check_start, system_reader};
+use ncm_guard::training::{GuardConfig, GuardError};
+
+/// Checks the card before it is touched ([`check_start`]) and prints what is worth knowing;
+/// returns the pool's cap, at most `limit`.
+fn start_gpu(args: &GpuArgs, limit: Option<u64>) -> Result<Option<u64>, String> {
+    let start = check_start(system_reader().as_ref(), args, limit)?;
+    for warning in &start.warnings {
+        eprintln!("ncm-bench: {warning}");
+    }
+    Ok(start.cap)
+}
+
+/// `train-step` under the training guard, its memory capped by what is free on the card.
+fn train_step(cli: &TrainStepCli) -> Result<serde_json::Value, GuardError> {
+    let mut config = GuardConfig::from_env();
+    if cfg!(feature = "cuda") {
+        config.vram_cap = start_gpu(&cli.gpu, config.vram_cap).map_err(GuardError::Stopped)?;
+    }
+    catch_device_loss(|| train_step::run(cli, config))?
+}
+
+/// Ends the process after a lost device, without freeing anything on it.
+fn exit_lost(lost: DeviceLost) -> ! {
+    eprintln!("ncm-bench: {lost}");
+    std::process::exit(DEVICE_LOST_EXIT.into())
+}
 
 fn main() -> ExitCode {
     // `ncm-bench train-memory [flags]`: the training-memory estimate (no GPU).
@@ -9,8 +38,15 @@ fn main() -> ExitCode {
     // `ncm-bench train-step [flags]`: the hybrid's measured training step time.
     if args.get(1).map(String::as_str) == Some("train-step") {
         let rest = std::iter::once(args[0].clone()).chain(args[2..].iter().cloned());
-        let cli = ncm_bench::train_step::TrainStepCli::parse_from(rest);
-        let payload = ncm_bench::train_step::run(&cli);
+        let cli = TrainStepCli::parse_from(rest);
+        let payload = match train_step(&cli) {
+            Ok(payload) => payload,
+            Err(GuardError::Lost(lost)) => exit_lost(lost),
+            Err(stopped) => {
+                eprintln!("ncm-bench: {stopped}");
+                return ExitCode::FAILURE;
+            }
+        };
         if let Some(path) = &cli.json {
             let text = serde_json::to_string_pretty(&payload).expect("serialisable");
             if let Err(e) = std::fs::write(path, text) {
@@ -48,7 +84,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let cli = Cli::parse();
-    match run(&cli) {
+    if cfg!(feature = "cuda")
+        && cli.device == DeviceChoice::Cuda
+        && let Err(message) = start_gpu(&cli.gpu, None)
+    {
+        eprintln!("ncm-bench: {message}");
+        return ExitCode::FAILURE;
+    }
+    match catch_device_loss(|| run(&cli)).unwrap_or_else(|lost| exit_lost(lost)) {
         Ok(payload) => {
             if let Some(path) = &cli.json {
                 let text = serde_json::to_string_pretty(&payload).expect("serialisable");

@@ -210,3 +210,21 @@ fn rope_tables_match_reference_f32() {
     let (device, _lock) = setup(DTYPE);
     rope_tables_match(&device, TOL);
 }
+
+#[test]
+fn argmax_reports_nan_and_stays_in_range_f32() {
+    let (device, _lock) = setup(DTYPE);
+    argmax_reports_nan_and_stays_in_range(&device);
+}
+
+#[test]
+fn sampler_degenerate_rows_stay_in_range_f32() {
+    let (device, _lock) = setup(DTYPE);
+    sampler_degenerate_rows_stay_in_range(&device);
+}
+
+#[test]
+fn level_tail_clamps_stray_codes_f32() {
+    let (device, _lock) = setup(DTYPE);
+    level_tail_clamps_stray_codes(&device);
+}

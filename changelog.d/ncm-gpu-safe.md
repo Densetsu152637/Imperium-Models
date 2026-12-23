@@ -1,0 +1,1 @@
+Added GPU safeguards to the NCM's CUDA programs: a start is refused on raised core or memory clocks or without free memory, a lost device ends the server with exit code 88 and `reason: device_lost` instead of a restart, NaN logits fail the request, and `ncm-bench train-step` runs under a training guard. Emperor's pipeline no longer starts anything on the card after a device loss.

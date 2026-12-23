@@ -28,6 +28,14 @@ mod kernel {
     /// Widest latent the kernel stages (three rows of it in shared memory).
     pub(super) const MAX_C: usize = 1024;
 
+    /// A codebook index from a device-side code, clamped into `[0, entries)`: a stray code (a
+    /// NaN row, a negative value) reads a valid entry instead of addressing outside the book.
+    #[cube]
+    fn clamp_code(code: i32, entries: usize) -> usize {
+        let c = usize::cast_from(code);
+        select(code >= 0 && c < entries, c, 0usize)
+    }
+
     /// Output row `CUBE_POS` = b * L + j of `out` `[B, L, C]`.
     #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
@@ -61,13 +69,17 @@ mod kernel {
                 let mut v = 0.0f32;
                 if inside {
                     if comptime!(identity) {
-                        let code =
-                            usize::cast_from(codes[b * codes.stride(0) + src * codes.stride(1)]);
+                        let code = clamp_code(
+                            codes[b * codes.stride(0) + src * codes.stride(1)],
+                            book.shape(0),
+                        );
                         v = f32::cast_from(book[code * book.stride(0) + i * book.stride(1)]);
                     } else {
                         for m in 0..n {
-                            let code =
-                                usize::cast_from(codes[b * codes.stride(0) + m * codes.stride(1)]);
+                            let code = clamp_code(
+                                codes[b * codes.stride(0) + m * codes.stride(1)],
+                                book.shape(0),
+                            );
                             v += f32::cast_from(up[src * up.stride(0) + m * up.stride(1)])
                                 * f32::cast_from(book[code * book.stride(0) + i * book.stride(1)]);
                         }

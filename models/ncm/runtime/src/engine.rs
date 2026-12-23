@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
+use ncm_guard::loss::DeviceLost;
 use ncm_model::cache::LayerSnapshot;
 use ncm_model::hybrid::{FastSession, HybridLm};
 use ncm_model::ncm::NcmSnapshot;
@@ -56,6 +57,17 @@ pub enum EngineError {
     QuantMismatch { file: String, asked: String },
     #[error("device: {0}")]
     Device(String),
+    /// The engine stops: nothing touches the device again.
+    #[error(transparent)]
+    DeviceLost(#[from] DeviceLost),
+    /// A NaN in the logits: the tokens picked from them mean nothing.
+    #[error("the model's output was not a number (NaN logits); the reply was dropped")]
+    NotFinite,
+    #[error(
+        "the GPU memory pool holds {held:.2} GiB, over its cap of {cap:.2} GiB; use a smaller \
+         --ctx-size or fewer slots"
+    )]
+    PoolFull { held: f64, cap: f64 },
     #[error("{0}")]
     Unsupported(String),
 }
@@ -226,6 +238,12 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Set once the backend lost its device: the process must end, and nothing may start on the
+    /// device by itself.
+    fn device_lost(&self) -> Option<DeviceLost> {
+        None
+    }
+
     /// The slots and the queue of a continuously batching backend (`--parallel` above 1), or
     /// None.
     fn slots(&self) -> Option<crate::batch::SlotsReport> {
@@ -249,15 +267,6 @@ pub(crate) fn aborted(prompt_tokens: usize) -> GenStats {
         mean_batch: 0.0,
         forked: false,
     }
-}
-
-/// The message of a panic payload.
-pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "a panic without a message".into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +414,7 @@ pub(crate) struct Core {
     pub(crate) state: Mutex<State>,
     /// The NCM hybrid and its decode session (then `state` is empty).
     hybrid: Option<Mutex<HybridState>>,
+    guard: DeviceGuard,
 }
 
 /// The hybrid's decode options for a request: its sampling settings (seeded), verified mode
@@ -526,7 +536,11 @@ impl Core {
     /// Builds the model (loading `options.weights` or initialising random weights) and
     /// allocates the caches for `options.ctx` tokens.
     /// Loads the model and allocates its runtime state on the caller's device thread.
-    pub(crate) fn build(options: EngineOptions, vocab: Arc<Vocab>) -> Result<Self, EngineError> {
+    pub(crate) fn build(
+        options: EngineOptions,
+        vocab: Arc<Vocab>,
+        guard: DeviceGuard,
+    ) -> Result<Self, EngineError> {
         let EngineOptions {
             config,
             ctx,
@@ -606,10 +620,12 @@ impl Core {
             speculate,
             state: Mutex::new(state),
             hybrid,
+            guard,
         };
         if warmup {
-            core.warm_up();
+            core.warm_up()?;
         }
+        core.check_pool()?;
         Ok(core)
     }
 
@@ -617,8 +633,8 @@ impl Core {
     /// [`NcmLm::warm_up`], or the token baseline's equivalent), then serves two throwaway
     /// requests (greedy, then sampled) long enough for the decode graphs to be captured (past
     /// the NCM's cross-attention ring), compiling every decode kernel on the way, and forgets
-    /// them. Errors are ignored: a real request would meet them again.
-    fn warm_up(&self) {
+    /// them. Only a lost device is an error here: a real request would meet any other again.
+    fn warm_up(&self) -> Result<(), EngineError> {
         let ids = self.vocab.ids;
         let unit = self.info.unit;
         let shapes = self.chunk.min(self.capacity.saturating_sub(2 * unit)).max(unit);
@@ -652,7 +668,11 @@ impl Core {
                 constraint: None,
                 cancel: Default::default(),
             };
-            self.generate(request, &never, &mut |_| true).ok();
+            if let Err(lost @ EngineError::DeviceLost(_)) =
+                self.generate(request, &never, &mut |_| true)
+            {
+                return Err(lost);
+            }
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *state {
@@ -666,14 +686,11 @@ impl Core {
             }
             State::Empty => {}
         }
+        Ok(())
     }
 
     fn int_tensor(&self, ids: &[i32]) -> Tensor<2, Int> {
         Tensor::from_data(TensorData::new(ids.to_vec(), [1, ids.len()]), &self.device)
-    }
-
-    pub(crate) fn sync(&self) {
-        self.device.sync().ok();
     }
 
     /// Whether requests may take the graphed device paths: CUDA with the fused kernels and
@@ -697,7 +714,9 @@ pub(crate) fn device_sampling(params: SamplingParams) -> ncm_model::sample::Samp
 }
 
 pub(crate) fn read_logits(logits: &Tensor<3>) -> Vec<f32> {
-    logits.to_data_as::<f32>().try_into_vec::<f32>().expect("logits are floats")
+    let values = logits.to_data_as::<f32>().try_into_vec::<f32>().expect("logits are floats");
+    ncm_model::nan_picks::note_host(&values);
+    values
 }
 
 pub(crate) fn read_ids(tokens: &Tensor<2, Int>) -> Vec<u32> {
@@ -757,10 +776,13 @@ enum Emit {
     Limit,
 }
 
+mod guard;
 mod hook;
 mod inference;
 mod worker;
 
+pub use guard::DeviceGuard;
+pub(crate) use guard::Stopped;
 pub(crate) use hook::with_hooks;
 pub use worker::Engine;
-pub(crate) use worker::{Event, Job};
+pub(crate) use worker::{Event, Job, NAN_CHECK_TOKENS};

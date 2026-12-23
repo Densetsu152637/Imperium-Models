@@ -1,0 +1,22 @@
+[package]
+name = "ncm-guard"
+description = "Safeguards for work on a shared GPU: clocks, memory, lost devices, runaway training steps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Reads the card's clocks and memory through NVML, and the pool through ncm-model's kernels.
+cuda = ["ncm-model/cuda", "dep:nvml-wrapper"]
+
+[dependencies]
+ncm-model = { path = "../ncm-model" }
+burn = { workspace = true }
+clap = { workspace = true }
+thiserror = { workspace = true }
+nvml-wrapper = { version = "0.13", optional = true }
+
+[dev-dependencies]
+burn = { workspace = true, features = ["flex"] }

@@ -11,10 +11,11 @@ Design notes are maintained privately. This folder holds code and data only.
 | `Cargo.toml` | Rust workspace. CPU is the default backend; CUDA is the `cuda` feature |
 | `crates/ncm-model/` | Configs, layers, caches, the token baseline and the NCM, each in two attention designs (`attention = "v2"` or `"fallback"`, see `docs/attention.md`). Device-agnostic: Burn picks CUDA, CPU or wgpu from the `Device` |
 | `crates/ncm-bench/` | `ncm-bench`, the batch-1 decode-speed benchmark |
+| `crates/ncm-guard/` | Safeguards of the CUDA programs: clocks and memory before the start, lost devices, the training guard (`docs/gpu-safety.md`) |
 | `crates/ncm-data/` | `ncm-data`, the data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
 | `crates/ncm-sft/` | `ncm-sft`, the fine-tuning dataset builders (`ncm-sft build`) |
 | `configs/` | Model configs (TOML), embedded into `ncm-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
-| `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `chat-format.md`, `vision.md` (opt-in image observation and limits) |
+| `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `gpu-safety.md` (clock and memory limits, lost devices), `chat-format.md`, `vision.md` (opt-in image observation and limits) |
 | `runtime/` | `ncm-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `runtime/README.md`). A training crate (Burn autodiff) will also build on `ncm-model` |
 | `scripts/check.sh` | CI checks: `cargo fmt --check`, `clippy`, `test` on the CPU backend, and a tiny benchmark run |
 | `data/`, `runs/`, `outputs/`, `weights/` | Local only, ignored by Git |

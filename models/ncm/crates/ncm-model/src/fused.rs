@@ -77,23 +77,25 @@ pub(crate) fn trainable_active(device: &Device) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-fn on_cuda(device: &Device) -> bool {
+pub(crate) fn on_cuda(device: &Device) -> bool {
     use burn::backend::DispatchDevice;
     matches!(device.as_dispatch(), DispatchDevice::Cube(burn_cubecl::CubeDevice::Cuda(_)))
 }
 
 #[cfg(not(feature = "cuda"))]
-fn on_cuda(_device: &Device) -> bool {
+pub(crate) fn on_cuda(_device: &Device) -> bool {
     false
 }
 
 /// `x.argmax(D - 1)`, the greedy token pick: one kernel on CUDA when the fused kernels are
-/// active ([`crate::kernels::argmax_last`]), Burn's reduction otherwise.
+/// active ([`crate::kernels::argmax_last`]), Burn's reduction otherwise. Always a valid index; a
+/// NaN in `x` is noted for [`crate::nan_picks::take`].
 pub fn argmax_last<const D: usize>(x: Tensor<D>) -> Tensor<D, Int> {
     #[cfg(feature = "cuda")]
     if active(&x.device()) {
         return crate::kernels::argmax_last(x);
     }
+    crate::nan_picks::note(&x);
     x.argmax(D - 1)
 }
 

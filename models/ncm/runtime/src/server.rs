@@ -2,7 +2,7 @@
 //!
 //! | Route | Purpose |
 //! |---|---|
-//! | `GET /health` | 200 `{"status":"ok"}` when the model is loaded, 503 while it loads (Imperium polls this) |
+//! | `GET /health` | 200 `{"status":"ok"}` when the model is loaded, 503 while it loads (Imperium polls this) or, with `error.reason` `device_lost`, after the GPU was lost |
 //! | `GET /v1/models` | the one loaded model |
 //! | `GET /props` | `default_generation_settings.n_ctx` (the context one request gets), slots and their state, the queue, cache size |
 //! | `POST /v1/chat/completions` | chat completion, optionally streamed as server-sent events |
@@ -22,6 +22,7 @@ use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use ncm_guard::loss::DeviceLost;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::StreamExt;
@@ -33,7 +34,7 @@ use crate::api::{
 };
 use crate::chat::{self, Event, OutputParser, Reply};
 use crate::constrain::{Constraint, SchemaGuard, ToolCallGuard};
-use crate::engine::{Backend, EngineError, Finish, GenRequest, GenStats};
+use crate::engine::{Backend, EngineError, Finish, GenRequest, GenStats, Stopped};
 use crate::registry::{ActiveGuard, ModelEntry};
 use crate::sampling::SamplingParams;
 use crate::scoring::{self, Trace};
@@ -50,7 +51,9 @@ pub struct AppState {
     /// The served models; the first is the default for requests that name none.
     models: Vec<Arc<ModelEntry>>,
     /// Why the server broke, if generation panicked on the caller's thread.
-    broken: Arc<OnceLock<String>>,
+    broken: Arc<OnceLock<Stopped>>,
+    /// Set when a model lost the device while loading.
+    lost: OnceLock<DeviceLost>,
     /// The main model's name, path and slots (also `models[0]`).
     pub alias: String,
     pub model_path: String,
@@ -85,6 +88,7 @@ impl AppState {
             slots: main.slots,
             models,
             broken: Arc::new(OnceLock::new()),
+            lost: OnceLock::new(),
             vram_budget,
             defaults,
             vision: VisionConfig::default(),
@@ -121,6 +125,17 @@ impl AppState {
         if self.failure().is_none() {
             self.models[0].set_failure(message);
         }
+    }
+
+    /// Records that a model lost the device while loading.
+    pub fn set_device_lost(&self, lost: DeviceLost) {
+        self.lost.set(lost).ok();
+    }
+
+    /// The loss of the device, once any model met it. The process must then end.
+    pub fn device_lost(&self) -> Option<DeviceLost> {
+        let here = self.lost.get().or_else(|| self.broken.get()?.lost());
+        here.cloned().or_else(|| self.models.iter().find_map(|m| m.backend().ok()?.device_lost()))
     }
 
     /// The served models, main first.
@@ -173,6 +188,9 @@ impl AppState {
 
     /// The backend of the model a request names; 503 until every model is loaded.
     fn backend_of(&self, name: Option<&str>) -> Result<&Arc<dyn Backend>, ApiError> {
+        if let Some(lost) = self.device_lost() {
+            return Err(ApiError::device_lost(&lost));
+        }
         if let Some(failed) = self.models.iter().find(|m| m.failure().is_some()) {
             failed.backend()?;
         }
@@ -185,7 +203,7 @@ impl AppState {
         let broken = self
             .broken
             .get()
-            .cloned()
+            .map(Stopped::message)
             .or_else(|| self.models.iter().find_map(|m| m.backend().ok()?.broken()));
         match broken {
             Some(message) => Err(ApiError::unavailable(format!(
@@ -364,6 +382,7 @@ fn engine_error(error: EngineError) -> ApiError {
             api
         }
         EngineError::EmptyPrompt => ApiError::invalid("the prompt is empty"),
+        EngineError::DeviceLost(lost) => ApiError::device_lost(&lost),
         other => {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", other.to_string())
         }
@@ -418,7 +437,7 @@ enum Message {
 /// running until the thread ends.
 fn start_generation(
     backend: Arc<dyn Backend>,
-    broken: Arc<OnceLock<String>>,
+    broken: Arc<OnceLock<Stopped>>,
     request: GenRequest,
     running: ActiveGuard,
 ) -> mpsc::Receiver<Message> {
@@ -438,9 +457,9 @@ fn start_generation(
                 .generate(request, &mut |token| sender.blocking_send(Message::Token(token)).is_ok())
         }));
         let result = result.unwrap_or_else(|panic| {
-            let message = crate::engine::panic_message(panic.as_ref());
-            broken.set(message.clone()).ok();
-            Err(EngineError::Device(format!("generation panicked: {message}")))
+            let stopped = Stopped::from_panic(panic.as_ref());
+            broken.set(stopped.clone()).ok();
+            Err(stopped.error())
         });
         tx.blocking_send(Message::Done(result)).ok();
     });

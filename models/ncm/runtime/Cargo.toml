@@ -16,9 +16,10 @@ path = "src/main.rs"
 
 [features]
 # The CPU backend is always built; CUDA is opt-in (CI has no GPU).
-cuda = ["burn/cuda", "ncm-model/cuda"]
+cuda = ["burn/cuda", "ncm-model/cuda", "ncm-guard/cuda"]
 
 [dependencies]
+ncm-guard = { path = "../crates/ncm-guard" }
 ncm-model = { path = "../crates/ncm-model" }
 burn = { workspace = true, features = ["flex"] }
 serde = { workspace = true }
