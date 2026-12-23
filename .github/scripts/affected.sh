@@ -5,16 +5,18 @@
 #   scope   `affected` when the list was narrowed, `full` when every model runs
 #
 # Only a pull request is narrowed. A push (main, train/**), a manual run, an unknown event or any
-# error runs every model: the full run on main and on the merge train is the merge evidence, the
-# narrowed run is a fast approximation. A path this script cannot place runs every model.
+# error runs every model, and checks.yml does not call this script for a release train into main:
+# those full runs are the merge evidence, the narrowed run is a fast approximation. A path this
+# script cannot place runs every model.
 #
 #   models/emperor/**  emperor, and consul (which depends on the emperor package)
 #   models/consul/**   consul
 #   models/ncm/**      ncm
 #   models/diffusion/**  diffusion
 #   experiments/**, archive/**, README.md, LICENSE
-#                      nothing: no check reads them (the documentation fast path still decides
-#                      whether the checks are skipped on its own allow-list)
+#                      no model: no model check reads them (the documentation fast path still
+#                      decides whether the checks are skipped on its own allow-list). The
+#                      `changes` job runs the experiments/models-eot tests itself.
 #   anything else      every model: .github/, root files, a new model folder
 #
 # On a pull request the workflow runs this script as it is at the base revision, so a pull request

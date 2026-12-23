@@ -78,7 +78,7 @@ Short runs on an RTX 5080 (random weights, bf16, a 2,048-byte chat prompt, 256 t
 
 `--add-model ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]` (repeatable) serves more models beside `--model`. `SOURCE` is a weight file (config in its header, `tokenizer.json` beside it) or `random:tok` / `random:ncm` (needs `config=` for a small model). `slots` and `ctx` default to `--parallel` and `--ctx-size`. `--vram-budget <MiB>` caps what all models together may reserve (each model's weights at the run dtype plus its key/value cache (the engine's own `planned_cache_bytes`, so the two cannot drift), estimated before anything loads): the first model that would overflow is named in the launch error and nothing is loaded. Device and dtype are shared by all models. The budget is a declared number checked against steady-state weights and caches: activations, load-time peaks and the CUDA context are not counted, so leave headroom.
 
-A request names its model in the `model` field (also accepted by `/tokenize` and `/detokenize`): an added alias, or the main model's `--alias` / file name; none means the main model. With several models an unknown name is a 404; with one model any name is accepted (generic OpenAI clients send their own), answered under the served model's name, and the first such mismatch is logged on stderr. `/health` stays 503 until every model has loaded; `/props` (`models`) and `/v1/models` report each model's `state` (`loading`, `ready`, `failed`), `slots`, `slots_processing` (requests admitted and not finished, queued ones included), `requests_served` (finished or aborted), `n_ctx` and `reserved_bytes`; `/props` adds `vram_budget_bytes` and `vram_reserved_bytes`. A request's `id_slot` must be -1 or below the model's slot count (else 400); it does not pin yet, because slots here still run one request at a time (batching and prefix reuse are the speed backlog's, draft PR #42).
+A request names its model in the `model` field (also accepted by `/tokenize` and `/detokenize`): an added alias, or the main model's `--alias` / file name; none means the main model. With several models an unknown name is a 404; with one model any name is accepted (generic OpenAI clients send their own), answered under the served model's name, and the first such mismatch is logged on stderr. `/health` stays 503 until every model has loaded; `/props` (`models`) and `/v1/models` report each model's `state` (`loading`, `ready`, `failed`), `slots`, `slots_processing` (requests admitted and not finished, queued ones included), `requests_served` (finished or aborted), `n_ctx` and `reserved_bytes`; `/props` adds `vram_budget_bytes` and `vram_reserved_bytes`. A request's `id_slot` must be -1 or below the model's slot count (else 400); it does not pin yet.
 
 ## Command line
 
@@ -150,7 +150,7 @@ String escapes must encode valid Unicode, so a lone surrogate is invalid. The gr
 
 ## Out of scope for now
 
-Quantised weights and cache (`--cache-type-k q8_0` warns), batching or concurrent requests, prompt reuse beyond the previous request's prompt, parity tests against the training model (they need trained weights), and the 1M-context check (a launch option; the plan checks it separately).
+Quantised KV cache (`--cache-type-k q8_0` warns), prompt reuse beyond each slot's previous request, parity tests against the training model (they need trained weights), and the 1M-context check (a launch option; the plan checks it separately).
 
 ## Tests
 

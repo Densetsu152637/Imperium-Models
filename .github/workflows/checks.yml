@@ -2,7 +2,8 @@ name: Checks
 on:
   pull_request:
   push:
-    # train/** is the merge train's branch: its full run is the merge evidence. Hosted runners only.
+    # A release train's full run is its pull request into main (see "Affected models" below).
+    # Pushes to train/** run every model too. Hosted runners only.
     branches: [main, 'train/**']
 permissions:
   contents: read
@@ -62,7 +63,8 @@ jobs:
             fi
           fi
           bash "$script"
-      # Which models a pull request affects (.github/scripts/affected.sh). Pushes run every model.
+      # Which models a pull request affects (.github/scripts/affected.sh). Pushes run every model,
+      # and so does a release train (release/<version> into main): its head is the merge evidence.
       # Run from the base revision on a pull request, like the step above; a base without the
       # script, or any error that prevents narrowing, uses the full workflow inventory.
       - name: Affected models
@@ -71,7 +73,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ "$BASE_REF" = main ] && [[ "$HEAD_REF" == release/* ]]; then
+            echo "release train into main: every model"
+            exit 0
+          fi
           script=.github/scripts/affected.sh
           if [ "$EVENT_NAME" = pull_request ]; then
             dir="$(mktemp -d)"

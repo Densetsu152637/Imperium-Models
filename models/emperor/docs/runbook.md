@@ -1,5 +1,10 @@
 # Runbook: from baselines to publication
 
+> **Retired line.** Emperor is no longer a separate model. It is now a Ratio profile (the root
+> profile) running over Princeps, Imperium's one local model; see the
+> [top-level README](../../../README.md). This runbook is for the earlier Qwen3.5 LoRA pipeline,
+> kept as history.
+
 The step-by-step procedure for stages 3–8 of Emperor's path from baselines to publication
 on one Windows machine: an RTX 5080 (16 GB VRAM) and 64 GB of RAM. The goals are named G1–G17 in
 the eval harness's reports (`src/emperor/eval/metrics.py`); this file only says how to carry the
@@ -32,7 +37,7 @@ stages out.
 | Tool contract and prompts | vendored under `src/emperor/eval/vendor/` (pin in `SOURCE`) |
 | Lead base, bf16 (Qwen3.5-4B, thinking on by default, Apache-2.0) | `F:/AI-Models/Qwen/Qwen3.5-4B/` |
 | Round 1 base, bf16 (non-thinking) | `D:/AI-Models/unsloth/Qwen3-4B-Instruct-2507/` |
-| Lead base, Q4_K_M GGUF | `D:/AI-Models/unsloth/Qwen3-4B-Instruct-2507-GGUF/` |
+| Round 1 base, Q4_K_M GGUF | `D:/AI-Models/unsloth/Qwen3-4B-Instruct-2507-GGUF/` |
 | Fallback base, Q4_K_M GGUF | `D:/AI-Models/unsloth/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf` |
 | Local teacher, F16 GGUF | `F:/AI-Models/unsloth/gpt-oss-120b-GGUF/gpt-oss-120b-F16.gguf` |
 | Local judge, Q4_K_XL GGUF | `D:/AI-Models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf` |
@@ -83,7 +88,7 @@ plan for offload in stage 5, because 8B bf16 weights alone take about 16 GB.
 Target: 20,000–50,000 trajectories, disjoint from the held-out set by task family. Code lives
 in `data/`; the dataset goes to a private Hugging Face repository (`<org>/emperor-traces`).
 
-1. **Teacher server.** Run gpt-oss-20b as the teacher with `llama-server --jinja`, overnight.
+1. **Teacher server.** Run gpt-oss-120b as the teacher with `llama-server --jinja`, overnight.
    Only allowed open-licence teachers may be used.
 2. **Sources** (record the teacher and host for every sample, so a licence problem can be
    removed later):

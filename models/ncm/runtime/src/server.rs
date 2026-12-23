@@ -606,8 +606,7 @@ fn prepare_for(
 }
 
 /// Rejects an `id_slot` outside the model's slots (`-1` and `null` mean any slot, as in
-/// llama-server). The request is not yet pinned to the slot: the sequential engine has no
-/// per-slot cache to reuse.
+/// llama-server). The request is not yet pinned to the slot.
 fn check_slot(body: &Value, slots: usize) -> Result<(), ApiError> {
     let raw = body.get("id_slot").filter(|v| !v.is_null());
     if raw.is_some_and(|v| v.as_i64().is_none()) {

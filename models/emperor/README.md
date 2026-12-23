@@ -1,6 +1,6 @@
 # Emperor
 
-> **Retired line.** Emperor is no longer a separate model. It is now a harness profile (the
+> **Retired line.** Emperor is no longer a separate model. It is now a Ratio profile (the
 > root profile) running over Princeps, Imperium's one local model; see the
 > [top-level README](../../README.md). This project is the earlier Qwen3.5 LoRA pipeline, kept as
 > history, and its eval harness is shared with the other projects.
