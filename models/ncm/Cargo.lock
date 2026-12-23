@@ -4375,6 +4375,7 @@ version = "0.0.0"
 dependencies = [
  "burn",
  "clap",
+ "cudarc",
  "ncm-model",
  "nvml-wrapper",
  "thiserror 2.0.21",

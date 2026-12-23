@@ -253,7 +253,7 @@ impl Core {
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenStats, EngineError> {
         check_prompt(&self.info, request.prompt.len())?;
-        self.check_pool()?;
+        self.check_pool(|| self.forget_kept())?;
         self.picked_from_nan(); // a note left by an earlier, abandoned request
         // The check reads the device once: before the first token leaves, then now and then.
         let (mut sent, mut nan) = (0usize, false);

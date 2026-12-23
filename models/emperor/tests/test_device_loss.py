@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
         "RuntimeError: CUDA error: the launch timed out and was terminated",
         "torch.AcceleratorError: CUDA error: unknown error",
         "CUDA error: device not ready: CUDA_ERROR_LAUNCH_TIMEOUT",
+        "graph replay: cuGraphLaunch failed: DriverError(CUDA_ERROR_HARDWARE_STACK_ERROR, x)",
         "ggml_vulkan: vk::Queue::submit: ErrorDeviceLost",
         "vk::DeviceLostError",
         "RuntimeError: CUDA error: an illegal memory access was encountered",

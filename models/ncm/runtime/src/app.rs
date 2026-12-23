@@ -5,13 +5,14 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use burn::tensor::FloatDType;
-use ncm_guard::loss::DeviceLost;
-use ncm_guard::probe::BurnProbe;
-use ncm_guard::start::{GpuReader, Start, check_start, system_reader};
+use ncm_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
+use ncm_guard::probe::{BurnProbe, DeviceProbe};
+use ncm_guard::start::{GpuReader, Load, Start, check_start, system_reader};
 use ncm_model::weights;
 use ncm_model::{Config, ncm_250m, tok_250m};
 use tokio::sync::Notify;
@@ -151,9 +152,9 @@ pub enum LoadError {
     Setup(String),
 }
 
-/// Loads the tokenizer, builds the model and allocates its caches, the device pool staying under
-/// `cap` bytes. Slow for big models.
-pub fn load_engine(plan: &Plan, cli: &Cli, cap: Option<u64>) -> Result<Engine, LoadError> {
+/// Loads the tokenizer, builds the model and allocates its caches, with the device checks of
+/// `guard`. Slow for big models.
+pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine, LoadError> {
     let vocab_size = plan.config.vocab_size();
     let vocab = match &plan.tokenizer {
         Some(path) => Vocab::from_file(path, vocab_size),
@@ -168,7 +169,9 @@ pub fn load_engine(plan: &Plan, cli: &Cli, cap: Option<u64>) -> Result<Engine, L
             None => eprintln!("ncm-server: kernel cache not enabled (no cache directory)"),
         }
     }
-    let device = make_device(plan.device, plan.dtype)?;
+    // The first use of the device: CubeCL panics where the driver refuses.
+    let device =
+        catch_device_loss(|| make_device(plan.device, plan.dtype)).map_err(EngineError::from)??;
     let options = EngineOptions {
         config: plan.config.clone(),
         ctx: plan.ctx,
@@ -187,7 +190,6 @@ pub fn load_engine(plan: &Plan, cli: &Cli, cap: Option<u64>) -> Result<Engine, L
         warmup: !cli.no_warmup,
         slots: plan.slots,
     };
-    let guard = DeviceGuard { probe: Arc::new(BurnProbe), cap };
     Ok(Engine::guarded(options, Arc::new(vocab), guard)?)
 }
 
@@ -299,11 +301,10 @@ fn reservations(plans: &[(Plan, usize)]) -> Vec<(String, usize)> {
 /// Checks the card before the first model touches it, when any runs on CUDA: its clocks, and
 /// that the models fit in the memory other programs leave free.
 fn check_gpu(plans: &[(Plan, usize)], cli: &Cli, reader: &dyn GpuReader) -> Result<Start, String> {
-    let budget = cli.vram_budget_mib.map(|mib| (mib as u64) << 20);
     if plans.iter().all(|(p, _)| p.device != DeviceChoice::Cuda) {
-        return Ok(Start { cap: budget, warnings: Vec::new() });
+        return Ok(Start::default());
     }
-    let start = check_start(reader, &cli.gpu, budget)?;
+    let start = check_start(reader, &cli.gpu, Load::Serving, None)?;
     let cap = start.cap.map(|c| usize::try_from(c).unwrap_or(usize::MAX));
     admit(&reservations(plans), cap)
         .map_err(|e| format!("not enough free memory on the GPU: {e}"))?;
@@ -315,11 +316,11 @@ fn load_all(
     state: &AppState,
     plans: &[(Plan, usize)],
     cli: &Cli,
-    cap: Option<u64>,
+    guard: &DeviceGuard,
 ) -> Result<(), String> {
     for ((plan, _), entry) in plans.iter().zip(state.models()) {
         let started = std::time::Instant::now();
-        match load_engine(plan, cli, cap) {
+        match load_engine(plan, cli, guard.clone()) {
             Ok(engine) => {
                 let info = crate::engine::Backend::info(&engine).clone();
                 eprintln!(
@@ -349,11 +350,48 @@ fn load_all(
 
 /// Binds the listener at once and loads the models in the background.
 pub async fn start(cli: Cli) -> Result<Running, String> {
-    start_on(cli, system_reader().as_ref()).await
+    start_on(cli, &Machine::real()).await
 }
 
-/// [`start`] on the card that `reader` describes.
-pub async fn start_on(cli: Cli, reader: &(dyn GpuReader + Sync)) -> Result<Running, String> {
+/// The computer as the server sees it: what its cards report, and its device's health.
+pub struct Machine {
+    pub reader: Box<dyn GpuReader + Send + Sync>,
+    pub probe: Arc<dyn DeviceProbe>,
+}
+
+impl Machine {
+    pub fn real() -> Self {
+        Self { reader: system_reader(), probe: Arc::new(BurnProbe) }
+    }
+}
+
+/// Serves until Ctrl-C, a model that fails to load (exit code 1) or a lost device, which ends the
+/// process here with [`DEVICE_LOST_EXIT`].
+pub async fn run(cli: Cli, machine: &Machine) -> ExitCode {
+    let failed = |message: String| {
+        eprintln!("ncm-server: {message}");
+        ExitCode::FAILURE
+    };
+    let running = match start_on(cli, machine).await {
+        Ok(running) => running,
+        Err(message) => return failed(message),
+    };
+    let stop = running.stop_signal();
+    tokio::spawn(async move {
+        tokio::signal::ctrl_c().await.ok();
+        stop.notify_one();
+    });
+    let device_loss = running.wait_for_device_loss();
+    tokio::select! {
+        ended = running.wait() => ended.map_or_else(failed, |()| ExitCode::SUCCESS),
+        // Not a return: ending the runtime waits for its threads, and one may be stuck in a call
+        // to the lost device.
+        _ = device_loss => std::process::exit(DEVICE_LOST_EXIT.into()),
+    }
+}
+
+/// [`start`] on `machine`.
+pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
     let vision = VisionConfig::new(
         cli.vision_components,
         cli.vision_expert_url.clone(),
@@ -361,7 +399,8 @@ pub async fn start_on(cli: Cli, reader: &(dyn GpuReader + Sync)) -> Result<Runni
     )
     .map_err(|message| format!("invalid vision configuration: {message}"))?;
     let plans = plan_all(&cli)?;
-    let Start { cap, warnings } = check_gpu(&plans, &cli, reader)?;
+    let Start { cap, warnings } = check_gpu(&plans, &cli, machine.reader.as_ref())?;
+    let guard = DeviceGuard { probe: machine.probe.clone(), cap };
     for note in cli.warnings().into_iter().chain(warnings) {
         eprintln!("ncm-server: {note}");
     }
@@ -378,7 +417,7 @@ pub async fn start_on(cli: Cli, reader: &(dyn GpuReader + Sync)) -> Result<Runni
             ModelEntry::new(&p.alias, &path, p.slots, *bytes)
         })
         .collect();
-    let budget = cap.map(|c| usize::try_from(c).unwrap_or(usize::MAX));
+    let budget = cli.vram_budget_mib.map(|mib| mib << 20);
     let state = Arc::new(AppState::loading_many(entries, budget, defaults).with_vision(vision));
     let stop = Arc::new(Notify::new());
     eprintln!("ncm-server: listening on http://{addr}, loading {} model(s)", plans.len());
@@ -394,7 +433,7 @@ pub async fn start_on(cli: Cli, reader: &(dyn GpuReader + Sync)) -> Result<Runni
         tokio::spawn(async move {
             let loaded = tokio::task::spawn_blocking({
                 let state = state.clone();
-                move || load_all(&state, &plans, &cli, cap)
+                move || load_all(&state, &plans, &cli, &guard)
             })
             .await;
             let failed = match loaded {

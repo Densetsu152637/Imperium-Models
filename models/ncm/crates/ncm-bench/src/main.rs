@@ -4,13 +4,13 @@ use clap::Parser;
 use ncm_bench::train_step::{self, TrainStepCli};
 use ncm_bench::{Cli, DeviceChoice, run};
 use ncm_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
-use ncm_guard::start::{GpuArgs, check_start, system_reader};
+use ncm_guard::start::{GpuArgs, Load, check_start, system_reader};
 use ncm_guard::training::{GuardConfig, GuardError};
 
 /// Checks the card before it is touched ([`check_start`]) and prints what is worth knowing;
-/// returns the pool's cap, at most `limit`.
+/// returns the pool's cap, at most `limit`. Both measurements load the card fully.
 fn start_gpu(args: &GpuArgs, limit: Option<u64>) -> Result<Option<u64>, String> {
-    let start = check_start(system_reader().as_ref(), args, limit)?;
+    let start = check_start(system_reader().as_ref(), args, Load::Full, limit)?;
     for warning in &start.warnings {
         eprintln!("ncm-bench: {warning}");
     }
@@ -26,7 +26,8 @@ fn train_step(cli: &TrainStepCli) -> Result<serde_json::Value, GuardError> {
     catch_device_loss(|| train_step::run(cli, config))?
 }
 
-/// Ends the process after a lost device, without freeing anything on it.
+/// Ends the process after a lost device without waiting for its threads or freeing what is still
+/// held. A run that returned or unwound with the loss has already dropped its model.
 fn exit_lost(lost: DeviceLost) -> ! {
     eprintln!("ncm-bench: {lost}");
     std::process::exit(DEVICE_LOST_EXIT.into())

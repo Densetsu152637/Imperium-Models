@@ -625,7 +625,7 @@ impl Core {
         if warmup {
             core.warm_up()?;
         }
-        core.check_pool()?;
+        core.check_pool(|| core.forget_kept())?;
         Ok(core)
     }
 

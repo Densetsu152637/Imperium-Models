@@ -410,7 +410,8 @@ impl Batcher {
     /// One scheduling iteration (module docs).
     fn iterate(&mut self) -> Result<(), EngineError> {
         self.drop_cancelled();
-        if self.queue.is_empty() || self.room_in_pool()? {
+        let free_slot = self.slots.iter().any(|s| s.active.is_none());
+        if !self.queue.is_empty() && free_slot && self.room_in_pool()? {
             self.start_queued()?;
         }
         self.prefill_step()?;
@@ -422,7 +423,18 @@ impl Batcher {
 
     /// Whether the memory pool is under its cap; if not, the queued requests fail.
     fn room_in_pool(&mut self) -> Result<bool, EngineError> {
-        match self.core.check_pool() {
+        // The states of running requests too: the requests go on without them.
+        let slots = &mut self.slots;
+        let drop_kept = || {
+            for slot in slots {
+                slot.kept.clear();
+                if let Some(active) = &mut slot.active {
+                    active.prompt_kept = None;
+                    active.stable_kept = None;
+                }
+            }
+        };
+        match self.core.check_pool(drop_kept) {
             Ok(()) => Ok(true),
             Err(EngineError::PoolFull { held, cap }) => {
                 for waiting in self.queue.drain(..) {
@@ -757,7 +769,7 @@ mod prefill;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{DeviceChoice, EngineOptions, GenRequest, make_device};
+    use crate::engine::{DeviceChoice, DeviceGuard, EngineOptions, GenRequest, make_device};
     use crate::sampling::SamplingParams;
     use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
     use crate::vocab::Vocab;
@@ -780,6 +792,10 @@ mod tests {
     }
 
     fn two_slot_batch(vocab: Arc<Vocab>) -> Batcher {
+        guarded_two_slot_batch(vocab, DeviceGuard::default())
+    }
+
+    fn guarded_two_slot_batch(vocab: Arc<Vocab>, guard: DeviceGuard) -> Batcher {
         let options = EngineOptions {
             config: Config::Tok(TokConfig { vocab_size: BYTE_TOKENIZER_SIZE, ..tiny_tok(8) }),
             ctx: 64,
@@ -795,8 +811,46 @@ mod tests {
             slots: 2,
             quant: None,
         };
-        let core = Core::build(options, vocab, Default::default()).unwrap();
+        let core = Core::build(options, vocab, guard).unwrap();
         Batcher::new(core, 2, Arc::new(Mutex::new(SlotsReport::default())))
+    }
+
+    /// A device whose pool holds what it is told.
+    #[derive(Default)]
+    struct Pool(std::sync::atomic::AtomicU64);
+
+    impl ncm_guard::probe::DeviceProbe for Pool {
+        fn sync(&self, _: &Device) -> Result<(), ncm_guard::loss::DeviceLost> {
+            Ok(())
+        }
+
+        fn reserved(&self, _: &Device) -> Option<u64> {
+            Some(self.0.load(Ordering::SeqCst))
+        }
+
+        fn release_unused(&self, _: &Device) {}
+    }
+
+    #[test]
+    fn the_pool_is_checked_only_when_a_slot_is_free() {
+        let vocab = Arc::new(Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap());
+        let pool = Arc::new(Pool::default());
+        let guard = DeviceGuard { probe: pool.clone(), cap: Some(100) };
+        let mut batch = guarded_two_slot_batch(Arc::clone(&vocab), guard);
+        let requests = ["left", "right", "next"].map(|p| waiting(vocab.encode(p).unwrap(), false));
+        let [(left, _left), (right, _right), (next, next_events)] = requests;
+        batch.start(0, left).unwrap();
+        batch.start(1, right).unwrap();
+        batch.queue.push_back(next);
+        pool.0.store(101, Ordering::SeqCst);
+        batch.iterate().unwrap();
+        assert_eq!(batch.queue.len(), 1, "both slots are taken: the request waits");
+        while batch.slots.iter().all(|s| s.active.is_some()) {
+            batch.iterate().unwrap();
+        }
+        batch.iterate().unwrap();
+        let Ok(Event::Done(Err(error))) = next_events.try_recv() else { panic!("refused") };
+        assert!(matches!(error, EngineError::PoolFull { .. }), "{error}");
     }
 
     #[test]

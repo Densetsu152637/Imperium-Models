@@ -1,6 +1,6 @@
 //! Safeguards for programs that work on a GPU the user's desktop and other programs share.
 //!
-//! Before the first device call, [`start::check_start`] refuses raised clocks and works out how
+//! Before the first device call, [`start::check_start`] judges the card's clocks and works out how
 //! much memory the program may hold ([`clocks`], [`memory`]). While it runs, [`training::Guard`]
 //! watches a training loop, and [`probe::DeviceProbe`] reports a lost device ([`loss`]), after
 //! which the program stops with [`loss::DEVICE_LOST_EXIT`] and starts nothing on the card again.

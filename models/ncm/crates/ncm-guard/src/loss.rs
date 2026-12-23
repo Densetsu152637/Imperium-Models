@@ -15,10 +15,29 @@ pub const DEVICE_LOST_EXIT: u8 = 88;
 /// The machine-readable name of the condition, as in an HTTP error's `reason`.
 pub const DEVICE_LOST: &str = "device_lost";
 
-/// CUDA statuses that end the device although CubeCL does not call them poisoned: the device is
-/// unavailable (46), the context is invalid (201), an unknown internal error (999), which is what
-/// some driver resets return. Out of memory (2) is not one: the device works on after it.
-const LOST_STATUSES: [u32; 3] = [46, 201, 999];
+/// The CUDA statuses after which the device is gone, as number and as name: those that CubeCL
+/// calls poisoned (`cubecl-cuda`, `compute/events.rs`) and three more, the unavailable device,
+/// the invalid context and the unknown internal error, which some driver resets return.
+///
+/// The poison mark alone is not enough. CubeCL sets it only where it decodes a status itself; a
+/// graph launch (`compute/capture.rs`) and the unwrapped driver calls print the status name, and
+/// the plain status check (`cubecl-server`, `driver.rs`) prints its number, without the mark.
+const LOST_STATUSES: [(u32, &str); 14] = [
+    (46, "DEVICE_UNAVAILABLE"),
+    (201, "INVALID_CONTEXT"),
+    (214, "ECC_UNCORRECTABLE"),
+    (700, "ILLEGAL_ADDRESS"),
+    (702, "LAUNCH_TIMEOUT"),
+    (709, "CONTEXT_IS_DESTROYED"),
+    (710, "ASSERT"),
+    (714, "HARDWARE_STACK_ERROR"),
+    (715, "ILLEGAL_INSTRUCTION"),
+    (716, "MISALIGNED_ADDRESS"),
+    (717, "INVALID_ADDRESS_SPACE"),
+    (718, "INVALID_PC"),
+    (719, "LAUNCH_FAILED"),
+    (999, "UNKNOWN"),
+];
 
 /// The device can no longer be used by this process.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -42,16 +61,21 @@ impl DeviceLost {
         let poisoned = ["device is poisoned", "device was poisoned", "DevicePoisoned"]
             .iter()
             .any(|text| message.contains(text));
-        (poisoned || statuses(message).any(|s| LOST_STATUSES.contains(&s)))
-            .then(|| Self { reason: headline(message) })
+        (poisoned || names_lost_status(message)).then(|| Self { reason: headline(message) })
     }
 }
 
-/// The CUDA statuses named in `message` ("cuStreamSynchronize failed with status 999").
-fn statuses(message: &str) -> impl Iterator<Item = u32> {
-    message.split("failed with status ").skip(1).filter_map(|rest| {
-        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        rest[..digits].parse().ok()
+/// Whether `message` holds a status of [`LOST_STATUSES`], as "failed with status 702" or as
+/// "CUDA_ERROR_LAUNCH_TIMEOUT".
+fn names_lost_status(message: &str) -> bool {
+    let word = |rest: &str| {
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        rest[..end.unwrap_or(rest.len())].to_owned()
+    };
+    let numbers = message.split("failed with status ").skip(1).map(word);
+    let names = message.split("CUDA_ERROR_").skip(1).map(word);
+    numbers.chain(names).any(|found| {
+        LOST_STATUSES.iter().any(|(number, name)| found == *name || found == number.to_string())
     })
 }
 
@@ -85,20 +109,70 @@ pub fn catch_device_loss<T>(work: impl FnOnce() -> T) -> Result<T, DeviceLost> {
 mod tests {
     use super::*;
 
+    /// The texts CubeCL 0.11.4 and cudarc 0.19 make of a driver status, one row per form.
     #[test]
-    fn messages_of_a_lost_device_are_recognised() {
-        for text in [
-            "Error while reading data: The device is poisoned\nCaused by:\n  x",
-            "The device was poisoned during launch",
-            "cuEventSynchronize failed with status 999",
-            "An error happened\nCaused by:\n  cuMemAlloc failed with status 46\nBacktrace:\n 0: a",
-        ] {
+    fn a_lost_device_is_recognised_in_every_form_of_the_text() {
+        type Form = fn(u32, &str) -> String;
+        let forms: [(&str, Form); 7] = [
+            ("a graph launch", |_, name| {
+                format!(
+                    "step graph replay: An error happened during execution\nCaused by:\n  \
+                     cuGraphLaunch failed: DriverError(CUDA_ERROR_{name}, \"text\")\nBacktrace:"
+                )
+            }),
+            ("an unwrapped driver call", |_, name| {
+                format!(
+                    "called `Result::unwrap()` on an `Err` value: \
+                     DriverError(CUDA_ERROR_{name}, \"<Failure when calling cuGetErrorString()>\")"
+                )
+            }),
+            ("a copy", |_, name| {
+                format!("CUDA cuMemcpy2DAsync_v2 failed: DriverError(CUDA_ERROR_{name}, \"text\")")
+            }),
+            ("a host allocation", |_, name| {
+                format!("cuMemAllocHost_v2 failed with error code: CUDA_ERROR_{name}")
+            }),
+            ("loading a kernel", |_, name| {
+                format!("Unable to load the PTX: DriverError(CUDA_ERROR_{name}, \"text\")")
+            }),
+            ("a checked status", |number, _| format!("cuMemAlloc_v2 failed with status {number}")),
+            ("an event", |number, _| {
+                format!("cuEventSynchronize failed with status {number}\nBacktrace:\n 0: a")
+            }),
+        ];
+        // The device works on after these, or never had the fault.
+        let usable = [
+            (1, "INVALID_VALUE"),
+            (2, "OUT_OF_MEMORY"),
+            (100, "NO_DEVICE"),
+            (101, "INVALID_DEVICE"),
+            (218, "INVALID_PTX"),
+            (400, "INVALID_HANDLE"),
+            (600, "NOT_READY"),
+            (701, "LAUNCH_OUT_OF_RESOURCES"),
+            (801, "NOT_SUPPORTED"),
+        ];
+        for (form, text) in forms {
+            for (number, name) in LOST_STATUSES {
+                let text = text(number, name);
+                assert!(DeviceLost::from_message(&text).is_some(), "{form}: {text}");
+            }
+            for (number, name) in usable {
+                let text = text(number, name);
+                assert_eq!(DeviceLost::from_message(&text), None, "{form}: {text}");
+            }
+        }
+        for text in
+            ["The device is poisoned\nCaused by:\n  x", "The device was poisoned during launch"]
+        {
             assert!(DeviceLost::from_message(text).is_some(), "{text}");
         }
+        // Longer numbers and names, and texts without a status.
         for text in [
-            "cuMemAllocAsync failed with status 2",
-            "x failed with status 9990",
+            "x failed with status 7020",
+            "CUDA_ERROR_UNKNOWN_THING",
             "index out of bounds",
+            "generation took 702 ms",
             "",
         ] {
             assert_eq!(DeviceLost::from_message(text), None, "{text}");

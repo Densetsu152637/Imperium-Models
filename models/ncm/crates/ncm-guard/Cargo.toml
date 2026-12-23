@@ -8,14 +8,17 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Reads the card's clocks and memory through NVML, and the pool through ncm-model's kernels.
-cuda = ["ncm-model/cuda", "dep:nvml-wrapper"]
+# Reads the card's clocks and memory through NVML, its address from the CUDA driver, and the pool
+# through ncm-model's kernels.
+cuda = ["ncm-model/cuda", "dep:cudarc", "dep:nvml-wrapper"]
 
 [dependencies]
 ncm-model = { path = "../ncm-model" }
 burn = { workspace = true }
 clap = { workspace = true }
 thiserror = { workspace = true }
+# The binding cubecl-cuda uses, with the features it selects.
+cudarc = { version = "0.19.6", default-features = false, features = ["std", "driver"], optional = true }
 nvml-wrapper = { version = "0.13", optional = true }
 
 [dev-dependencies]

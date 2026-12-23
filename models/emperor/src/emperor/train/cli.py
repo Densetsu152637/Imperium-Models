@@ -63,10 +63,12 @@ def main(argv: list[str] | None = None) -> int:
         from emperor.train.stages import main as stages_main
 
         return stages_main(args, config)
+    from emperor.gpu_clocks import check_clocks
     from emperor.train import sft
 
     if args.command == "fit":
         try:
+            check_clocks(config.train)
             return sft.train(config, args.root, args.pause_file)
         except SystemExit as error:
             if isinstance(error.code, int) or error.code is None:

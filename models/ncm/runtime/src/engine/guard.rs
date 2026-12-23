@@ -14,7 +14,8 @@ use super::{Core, EngineError, State};
 #[derive(Clone)]
 pub struct DeviceGuard {
     pub probe: Arc<dyn DeviceProbe>,
-    /// Bytes the process's pool may hold (`ncm_guard::start::check_start`).
+    /// Bytes the process's pool may hold: what other programs left free at the start
+    /// (`ncm_guard::start::check_start`).
     pub cap: Option<u64>,
 }
 
@@ -29,21 +30,11 @@ impl DeviceGuard {
         Ok(self.probe.sync(device)?)
     }
 
-    /// Fails when the pool holds more than its cap even after unused memory was given back.
-    fn check_pool(&self, device: &Device) -> Result<(), EngineError> {
-        let Some(cap) = self.cap else { return Ok(()) };
-        let mut held = 0;
-        for unused_released in [false, true] {
-            if unused_released {
-                self.probe.release_unused(device);
-            }
-            self.sync(device)?;
-            match self.probe.reserved(device) {
-                Some(bytes) if bytes > cap => held = bytes,
-                _ => return Ok(()),
-            }
-        }
-        Err(EngineError::PoolFull { held: gib(held), cap: gib(cap) })
+    /// The bytes the pool holds and its cap, when it is over it.
+    fn over_cap(&self, device: &Device) -> Result<Option<(u64, u64)>, EngineError> {
+        let Some(cap) = self.cap else { return Ok(None) };
+        self.sync(device)?;
+        Ok(self.probe.reserved(device).filter(|held| *held > cap).map(|held| (held, cap)))
     }
 }
 
@@ -106,9 +97,20 @@ impl Core {
         self.guard.sync(&self.device)
     }
 
-    /// See [`DeviceGuard::check_pool`]; call it between requests.
-    pub(crate) fn check_pool(&self) -> Result<(), EngineError> {
-        self.guard.check_pool(&self.device)
+    /// Fails when the memory pool holds more than its cap. First it gives back what it can: the
+    /// kept prompt states (`drop_kept`), which only cost a later prefill, and unused memory.
+    /// Call it between requests.
+    pub(crate) fn check_pool(&self, drop_kept: impl FnOnce()) -> Result<(), EngineError> {
+        if self.guard.over_cap(&self.device)?.is_none() {
+            return Ok(());
+        }
+        drop_kept();
+        self.guard.sync(&self.device)?;
+        self.guard.probe.release_unused(&self.device);
+        match self.guard.over_cap(&self.device)? {
+            None => Ok(()),
+            Some((held, cap)) => Err(EngineError::PoolFull { held: gib(held), cap: gib(cap) }),
+        }
     }
 
     /// Whether a token was picked from logits with a NaN since the last call.
@@ -116,7 +118,8 @@ impl Core {
         ncm_model::nan_picks::take(&self.device)
     }
 
-    /// Drops the kept prompt states: after NaN logits they may hold NaN themselves.
+    /// Drops the kept prompt states: to free memory, or after NaN logits, when they may hold NaN
+    /// themselves.
     pub(super) fn forget_kept(&self) {
         match &mut *self.state.lock().unwrap_or_else(|p| p.into_inner()) {
             State::Tok { kept, .. } => kept.clear(),

@@ -203,6 +203,16 @@ and by PID. While a pipeline process is on the GPU, other processes' load comes 
 applies during the run. Tunables: `--min-idle-minutes`, `--active-seconds`, `--max-gpu-util`,
 `--poll-seconds`.
 
+### Raised clocks
+
+`train fit` (also when the pipeline or `train stages` starts it) refuses to train on a card whose
+clocks are more than 150 MHz (core) or 0 MHz (memory) above stock, because hours of full load on
+raised clocks can reset the driver and freeze the computer. 150 is a judgement that leaves room
+for cards sold with raised clocks, not a measurement. The clocks of the card that CUDA uses are
+read at every start. The refusal names the settings that would allow them:
+`max_core_offset_mhz` and `max_memory_offset_mhz` under `[train]`. Clocks that cannot be read
+are a warning.
+
 ### Lost graphics device
 
 When the driver resets the card (a CUDA launch timeout, `ErrorDeviceLost`, "unknown error"), the

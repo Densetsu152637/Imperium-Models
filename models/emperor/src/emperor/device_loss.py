@@ -19,8 +19,9 @@ _LOST = re.compile(
     r"device(?: is| was)? (?:lost|poisoned)|device_?lost|GPU is lost"
     r"|CUDA error: (?:unknown error|the launch timed out|an illegal memory access"
     r"|uncorrectable ECC|unspecified launch failure|hardware stack error)"
-    r"|CUDA_ERROR_(?:LAUNCH_TIMEOUT|LAUNCH_FAILED|ILLEGAL_ADDRESS|ECC_UNCORRECTABLE"
-    r"|DEVICE_UNAVAILABLE|CONTEXT_IS_DESTROYED|UNKNOWN)",
+    r"|CUDA_ERROR_(?:DEVICE_UNAVAILABLE|INVALID_CONTEXT|ECC_UNCORRECTABLE|ILLEGAL_ADDRESS"
+    r"|LAUNCH_TIMEOUT|CONTEXT_IS_DESTROYED|ASSERT|HARDWARE_STACK_ERROR|ILLEGAL_INSTRUCTION"
+    r"|MISALIGNED_ADDRESS|INVALID_ADDRESS_SPACE|INVALID_PC|LAUNCH_FAILED|UNKNOWN)\b",
     re.IGNORECASE,
 )
 

@@ -1,7 +1,8 @@
 //! The clock ceiling: how far above its stock clocks a card may run and still be used.
 //!
 //! Sustained CUDA load on raised clocks has reset the driver and frozen the computer where the
-//! same load at stock clocks ran clean, so CUDA programs refuse raised clocks by default.
+//! same load at stock clocks ran clean, so programs that load the card fully for long refuse
+//! raised clocks by default ([`crate::start::Load`]).
 
 /// What a card reports about one clock domain, MHz; `None` where the driver does not say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,30 +36,42 @@ pub struct CardClocks {
     pub memory: ClockReading,
 }
 
-/// How far above stock each domain may be, MHz.
+/// How far above stock each domain may be, MHz; `None`: any raise is allowed, with a warning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClockCeiling {
-    pub core: u32,
-    pub memory: u32,
+    pub core: Option<u32>,
+    pub memory: Option<u32>,
 }
 
-/// The domains of `cards` above `ceiling`, and those that cannot be read, each as a sentence.
-pub fn compare(cards: &[CardClocks], ceiling: ClockCeiling) -> (Vec<String>, Vec<String>) {
-    let (mut over, mut unknown) = (Vec::new(), Vec::new());
-    for (i, card) in cards.iter().enumerate() {
-        for (name, reading, limit) in
-            [("core", card.core, ceiling.core), ("memory", card.memory, ceiling.memory)]
-        {
-            match reading.raise() {
-                Some(raise) if raise > limit as i32 => over.push(format!(
-                    "the {name} clock of GPU {i} is {raise} MHz above stock (allowed: {limit})"
-                )),
-                Some(_) => {}
-                None => unknown.push(format!("the {name} clock of GPU {i} cannot be read")),
-            }
+/// What a card's clocks mean under a ceiling.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// Per domain above its ceiling: what is wrong, and the flag that would allow exactly that.
+    pub over: Vec<(String, String)>,
+    /// Raised domains without a ceiling, and domains that cannot be read.
+    pub warnings: Vec<String>,
+}
+
+/// Judges `card` under `ceiling`.
+pub fn judge(card: &CardClocks, ceiling: ClockCeiling) -> Verdict {
+    let mut verdict = Verdict::default();
+    for (name, reading, limit) in
+        [("core", card.core, ceiling.core), ("memory", card.memory, ceiling.memory)]
+    {
+        match (reading.raise(), limit) {
+            (None, _) => verdict.warnings.push(format!("the {name} clock cannot be read")),
+            (Some(raise), Some(limit)) if raise > limit as i32 => verdict.over.push((
+                format!("the {name} clock is {raise} MHz above stock (allowed: {limit})"),
+                format!("--max-{name}-offset {raise}"),
+            )),
+            (Some(raise), None) if raise > 0 => verdict.warnings.push(format!(
+                "the {name} clock is {raise} MHz above stock; raised clocks have reset the driver \
+                 and frozen the computer under sustained load"
+            )),
+            _ => {}
         }
     }
-    (over, unknown)
+    verdict
 }
 
 #[cfg(test)]
@@ -85,10 +98,22 @@ mod tests {
             core: reading(Some(100), None, None),
             memory: reading(Some(500), None, None),
         };
-        let over = |core, memory| compare(&[card], ClockCeiling { core, memory }).0;
-        assert_eq!(over(0, 0).len(), 2);
-        assert_eq!(over(100, 500).len(), 0);
-        let memory = over(100, 499);
-        assert!(memory.len() == 1 && memory[0].contains("memory clock of GPU 0 is 500 MHz"));
+        let judge = |core, memory| judge(&card, ClockCeiling { core, memory });
+        assert_eq!(judge(Some(0), Some(0)).over.len(), 2);
+        assert_eq!(judge(Some(100), Some(500)), Verdict::default());
+        let over = judge(Some(100), Some(499)).over;
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].0, "the memory clock is 500 MHz above stock (allowed: 499)");
+        assert_eq!(over[0].1, "--max-memory-offset 500");
+    }
+
+    #[test]
+    fn without_a_ceiling_a_raise_is_a_warning() {
+        let card =
+            CardClocks { core: reading(Some(100), None, None), memory: ClockReading::default() };
+        let verdict = judge(&card, ClockCeiling::default());
+        assert!(verdict.over.is_empty());
+        assert!(verdict.warnings[0].contains("100 MHz above stock"), "{verdict:?}");
+        assert!(verdict.warnings[1].contains("memory clock cannot be read"), "{verdict:?}");
     }
 }
