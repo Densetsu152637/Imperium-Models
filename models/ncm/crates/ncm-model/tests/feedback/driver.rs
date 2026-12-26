@@ -1,5 +1,6 @@
 //! Versioned initialized drivers for ordinary and shared-loop contrasts.
 
+#[path = "driver/baseline.rs"]
 mod baseline;
 
 use burn::module::Module;

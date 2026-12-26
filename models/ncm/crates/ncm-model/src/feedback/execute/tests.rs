@@ -5,7 +5,7 @@ use super::{Feedback, FeedbackError, FeedbackMode, Pass, TokenWork};
 use crate::looped::Depth;
 
 #[test]
-fn rejects_stale_key_and_value_payloads_under_final_metadata() {
+fn rejects_intact_provisional_applications_and_stale_payloads() {
     let device = Device::flex();
     let model = model(config(Some(2)), &device);
     let feedback =
@@ -50,6 +50,8 @@ fn rejects_stale_key_and_value_payloads_under_final_metadata() {
             ));
         }
     }
+    // The original provisional suffix still has valid receipts and row tags.
+    assert!(matches!(provisional.prepare(prefix, lead), Err(FeedbackError::RowOrigin(1))));
     assert_eq!(state.position(), 1);
     let retained = state.tokens().back().unwrap();
     assert_eq!(retained.middle[0].tag, original.middle[0].tag);
