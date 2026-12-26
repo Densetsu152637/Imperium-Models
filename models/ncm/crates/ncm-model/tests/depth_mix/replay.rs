@@ -25,6 +25,15 @@ fn fixed_depth_sequence_serial_and_chunked_cache_use_the_same_sources() {
             let reference = init(Reference::new(&cfg, &device), &device, None);
             let explicit = reference.forward(&IDS, &cfg, &device, Routing::Gate);
             tensor_close(&parallel.output.logits, &explicit.logits);
+            let layers = passes + 2;
+            assert_eq!(parallel.output.rows.len(), layers);
+            assert_eq!(explicit.rows.len(), layers);
+            for ((key, value), (expected_key, expected_value)) in
+                parallel.output.rows.iter().zip(&explicit.rows)
+            {
+                tensor_close(key, expected_key);
+                tensor_close(value, expected_value);
+            }
             assert_eq!(parallel.inputs[1].selected, 0..=1);
             assert_eq!(parallel.inputs[2].selected, 1..=2);
             assert!(different(&parallel.output.rows[1].1, &parallel.output.rows[2].1));

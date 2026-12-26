@@ -40,21 +40,24 @@ computes a second full QKV projection and query/key rotation for each block afte
 It uses the first projection's query and the second projection's key and value. The ledger
 charges both passes, including their discarded portions. The mixer reports its added linear
 and rotation MACs, scalar blend arithmetic, gate reduction and sigmoid counts separately.
-The parallel training ledger estimates the extra matrix backward work from operand shapes.
-It excludes elementwise backward, optimizer arithmetic and the memory retained by autodiff.
+The parallel training ledger estimates the extra backward matrix MACs for derivatives of
+the second QKV projection and rotation. It excludes any replay recomputation, elementwise
+backward work, optimizer arithmetic and the memory retained by autodiff.
 
 The driver bounds the payload of the single carried source before running either arm. In
 the fixture it is at most 160 bytes in parallel and 32 bytes per streamed token. Mixed input
-and gate trace payloads have separate fields. Logical training retention uses a save-and-recompute
-policy. Save the feature delta and gate at each active logical layer and position, reuse the
-ordinary saved block inputs, and recompute the mixed input and its projection during replay.
+and gate trace payloads have separate fields. The logical training retention estimate assumes
+a hypothetical save-and-recompute policy. The forward pass would save a feature delta and
+gate for each active layer and position. Replay would reuse those tensors and the ordinary
+saved block inputs to recompute the mixed input and its projection.
 With three middle passes this needs four 160-byte deltas and four 20-byte gate vectors.
 With one middle pass it needs two deltas and two gate vectors. The saved gate vectors are also
 reported as gate trace payload, so count each only once. The fixed mean can be replayed from the
 ordinary inputs alone. These estimates exclude allocator overhead, physical graph storage,
 ordinary saved activations and transient projection and rotation buffers. The streaming state
-retains zero raw source bytes. Its K/V payload is measured from the retained row shapes and dtype. The driver reports training, prefill and decode work separately,
-with persistent cache payload and initialized target NLL in separate fields. Elapsed time,
+retains zero raw source bytes. Its K/V payload is measured from the retained row shapes and
+dtype. The driver reports training, prefill and decode work separately, with persistent cache
+payload and initialized target NLL in separate fields. Elapsed time,
 device peak memory and trained quality are unmeasured. The initialized NLL checks scoring and
 execution parity. It supplies no evidence of a quality improvement.
 
