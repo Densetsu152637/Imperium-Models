@@ -2,7 +2,7 @@
 
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, RmsNorm};
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Device, Tensor};
 use ncm_model::cache::KvCache;
 use ncm_model::halting::HaltTrace;
 use ncm_model::layers::{Attention, Mlp, Rope, rms_norm};
