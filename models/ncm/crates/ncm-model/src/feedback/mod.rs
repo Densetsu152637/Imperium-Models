@@ -1,0 +1,235 @@
+//! Token-ordered delayed feedback and a single correction on an untied dense decoder.
+//!
+//! Both arms tap the tail residual before normalization. The lead is their common stem.
+//! Feedback enters after the stem through a lower-rank, bias-free map with a clipped
+//! expansion. The delayed arm uses the prior committed token's compact projection.
+//! The correction arm uses this token's provisional tail residual and replays the suffix
+//! once against the same committed prefix. Only the final pass reaches the vocabulary head.
+//!
+//! Ordered prefill and training use the same graph. Burn tracks tensors across tokens,
+//! layers and the two correction passes according to the caller's device and input
+//! parameters. Starting a new request drops the previous request's cache and summary.
+//! Inference borrows the backbone and applies fixed feedback weights.
+
+mod execute;
+#[cfg(test)]
+mod fixture;
+mod state;
+mod work;
+
+use std::sync::Arc;
+
+use burn::tensor::Tensor;
+
+use super::{CachedToken, LoopError, LoopLm, MiddleWeights, TokenTrace};
+#[cfg(test)]
+use super::LoopConfig;
+
+pub use state::{FeedbackSnapshot, FeedbackState};
+pub use work::TokenWork;
+
+/// Bias-free compression and expansion matrices, in input-major order.
+#[derive(Debug)]
+pub struct FeedbackWeights {
+    /// Compresses the tail residual, with shape (width, bottleneck).
+    pub down: Tensor<2>,
+    /// Expands back to the lead residual, with shape (bottleneck, width).
+    pub up: Tensor<2>,
+}
+
+impl FeedbackWeights {
+    fn bottleneck(&self) -> usize {
+        self.down.dims()[1]
+    }
+
+    fn validate(&self, model: &LoopLm) -> Result<(), FeedbackError> {
+        let width = model.config().width;
+        let bottleneck = self.bottleneck();
+        let reference = model.embedding_weight();
+        if bottleneck == 0
+            || bottleneck >= width
+            || self.down.dims() != [width, bottleneck]
+            || self.up.dims() != [bottleneck, width]
+            || [&self.down, &self.up].into_iter().any(|weights| {
+                weights.device() != reference.device() || weights.dtype() != reference.dtype()
+            })
+        {
+            return Err(FeedbackError::Weights);
+        }
+        Ok(())
+    }
+
+    fn compress(&self, tail: &Tensor<3>) -> Tensor<3> {
+        tail.clone().matmul(self.down.clone().unsqueeze_dim(0))
+    }
+
+    fn expand(&self, summary: Tensor<3>) -> Tensor<3> {
+        summary.matmul(self.up.clone().unsqueeze_dim(0)).clamp(-1.0, 1.0)
+    }
+}
+
+/// Selects one execution semantics for the lifetime of the reference and its states.
+#[derive(Debug)]
+pub enum FeedbackMode {
+    /// Ordinary untied streaming at full depth, with no sidecar or extra applications.
+    Disabled,
+    /// Use a compact summary of the preceding committed token. Reset starts with zero carry.
+    Delayed(FeedbackWeights),
+    /// Recompute once using a correction from this token's provisional tail residual.
+    SingleCorrection(FeedbackWeights),
+}
+
+impl FeedbackMode {
+    fn delayed_bottleneck(&self) -> Option<usize> {
+        match self {
+            Self::Delayed(weights) => Some(weights.bottleneck()),
+            Self::Disabled | Self::SingleCorrection(_) => None,
+        }
+    }
+}
+
+/// Invalid feedback configuration, causal source, or transaction.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FeedbackError {
+    /// Underlying dense decoder validation.
+    #[error(transparent)]
+    Loop(#[from] LoopError),
+    /// The reference arms use one distinct block per logical depth.
+    #[error("feedback requires an untied dense decoder")]
+    UntiedRequired,
+    /// Projection geometry, device or dtype is incompatible.
+    #[error("feedback requires compatible [width, bottleneck] and [bottleneck, width] matrices")]
+    Weights,
+    /// State or snapshot belongs to a different reference.
+    #[error("feedback state belongs to a different reference")]
+    ForeignState,
+    /// A summary is missing or did not come from the immediately preceding committed token.
+    #[error("invalid delayed summary at next position {0}")]
+    Summary(usize),
+    /// The staged output no longer extends the branch revision that issued it.
+    #[error("feedback stage does not extend the current branch revision")]
+    StaleStage,
+    /// A cache row came from the wrong pass or slot.
+    #[error("feedback cache row is from the wrong pass or slot at position {0}")]
+    RowOrigin(usize),
+}
+
+/// Immutable borrow of the backbone with one independent feedback policy.
+#[derive(Debug)]
+pub struct Feedback<'model> {
+    model: &'model LoopLm,
+    mode: FeedbackMode,
+    owner: Arc<()>,
+}
+
+impl<'model> Feedback<'model> {
+    /// Binds a feedback policy and frozen map to an untied backbone.
+    pub fn new(model: &'model LoopLm, mode: FeedbackMode) -> Result<Self, FeedbackError> {
+        if model.config().middle_weights != MiddleWeights::Untied {
+            return Err(FeedbackError::UntiedRequired);
+        }
+        match &mode {
+            FeedbackMode::Disabled => {}
+            FeedbackMode::Delayed(weights) | FeedbackMode::SingleCorrection(weights) => {
+                weights.validate(model)?;
+            }
+        }
+        Ok(Self { model, mode, owner: Arc::new(()) })
+    }
+
+    /// Starts an independent request with an absolute position bound.
+    pub fn new_state(
+        &self,
+        request: u64,
+        max_positions: usize,
+    ) -> Result<FeedbackState, FeedbackError> {
+        Ok(FeedbackState::new(
+            Arc::clone(&self.owner),
+            self.model.new_state(request, max_positions)?,
+            self.mode.delayed_bottleneck(),
+        ))
+    }
+
+    /// Evaluates a token without changing the branch or exposing logits.
+    ///
+    /// Dropping the returned stage cancels the work. A fork, reset, restore or later
+    /// commit cannot use a stage prepared against the previous branch revision.
+    pub fn stage(&self, state: &FeedbackState, token: usize) -> Result<StagedToken, FeedbackError> {
+        self.check_state(state)?;
+        state.prefix.check_room(1)?;
+        self.model.config().check_token(token)?;
+        self.evaluate(state, token)
+    }
+
+    /// Publishes the final token and optional delayed summary together, then yields its logits.
+    pub fn commit(
+        &self,
+        state: &mut FeedbackState,
+        staged: StagedToken,
+    ) -> Result<FeedbackOutput, FeedbackError> {
+        self.check_state(state)?;
+        if !Arc::ptr_eq(&state.revision, &staged.expected) {
+            return Err(FeedbackError::StaleStage);
+        }
+        state.commit(staged.cached, staged.summary);
+        Ok(staged.output)
+    }
+
+    /// Stages and commits one token.
+    pub fn step(
+        &self,
+        state: &mut FeedbackState,
+        token: usize,
+    ) -> Result<FeedbackOutput, FeedbackError> {
+        let staged = self.stage(state, token)?;
+        self.commit(state, staged)
+    }
+
+    /// Processes a chunk in token order. Validation errors leave the original state intact.
+    pub fn prefill(
+        &self,
+        state: &mut FeedbackState,
+        tokens: &[usize],
+    ) -> Result<Vec<FeedbackOutput>, FeedbackError> {
+        self.check_state(state)?;
+        state.prefix.check_room(tokens.len())?;
+        for &token in tokens {
+            self.model.config().check_token(token)?;
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut branch = state.fork();
+        let output = tokens
+            .iter()
+            .map(|&token| self.step(&mut branch, token))
+            .collect::<Result<_, _>>()?;
+        *state = branch;
+        Ok(output)
+    }
+
+    fn check_state(&self, state: &FeedbackState) -> Result<(), FeedbackError> {
+        if !Arc::ptr_eq(&self.owner, &state.owner) {
+            return Err(FeedbackError::ForeignState);
+        }
+        Ok(state.prefix.check_model(self.model)?)
+    }
+}
+
+/// A staged token whose logits and cache are accessible upon commit.
+pub struct StagedToken {
+    expected: Arc<()>,
+    cached: CachedToken,
+    summary: Option<state::DelayedSummary>,
+    output: FeedbackOutput,
+}
+
+/// Final output and actual executed tensor extents for a committed token.
+#[derive(Debug)]
+pub struct FeedbackOutput {
+    /// The ordinary trace for the final rows, ending with the sole vocabulary readout.
+    pub trace: TokenTrace,
+    /// Work and payload counters for all executed applications.
+    pub work: TokenWork,
+}

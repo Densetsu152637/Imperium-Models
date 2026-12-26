@@ -159,7 +159,7 @@ impl LoopLm {
         }
     }
 
-    fn stream_block(
+    pub(super) fn stream_block(
         &self,
         block: &DenseBlock,
         depth: Depth,

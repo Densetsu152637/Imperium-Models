@@ -17,3 +17,6 @@ pub use model::{LoopLm, SequenceOutput};
 pub use state::{CachedToken, Depth, KvRow, LoopState, RowTag, StateSnapshot};
 pub use stream::{BlockTrace, DepthFork, TokenTrace};
 pub use work::{SequenceLayout, WorkLedger};
+
+#[path = "../feedback/mod.rs"]
+pub mod feedback;
