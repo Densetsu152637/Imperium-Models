@@ -63,10 +63,7 @@ impl RefBlock {
         }
         let mixed = self.attn.forward(self.n1.forward(input.clone()), rope, Some(&mut cache));
         let (key, value) = cache.view();
-        (
-            self.finish(input + mixed),
-            (key.narrow(2, past.len(), 1), value.narrow(2, past.len(), 1)),
-        )
+        (self.finish(input + mixed), (key.narrow(2, past.len(), 1), value.narrow(2, past.len(), 1)))
     }
 }
 

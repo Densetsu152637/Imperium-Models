@@ -42,10 +42,8 @@ impl DenseAttention {
         let qkv = self.qkv.forward(input);
         let qk_heads = self.heads + self.kv_heads;
         let qk = qkv.clone().narrow(2, 0, qk_heads * self.head_dim);
-        let qk = apply_rope(
-            qk.reshape([batch, tokens, qk_heads, self.head_dim]).swap_dims(1, 2),
-            rope,
-        );
+        let qk =
+            apply_rope(qk.reshape([batch, tokens, qk_heads, self.head_dim]).swap_dims(1, 2), rope);
         let value = qkv
             .narrow(2, qk_heads * self.head_dim, self.kv_heads * self.head_dim)
             .reshape([batch, tokens, self.kv_heads, self.head_dim])

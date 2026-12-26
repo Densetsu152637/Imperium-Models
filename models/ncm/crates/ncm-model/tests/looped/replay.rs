@@ -43,11 +43,13 @@ fn explicit(
             let pass = index + 1;
             let past: Vec<_> = prefix
                 .iter()
-                .map(|token| &token.rows[if token.schedule.executed < pass {
-                    token.schedule.executed
-                } else {
-                    pass
-                }])
+                .map(|token| {
+                    &token.rows[if token.schedule.executed < pass {
+                        token.schedule.executed
+                    } else {
+                        pass
+                    }]
+                })
                 .collect();
             let (output, row) = block.token(activations[index].clone(), &rope, &past, cfg);
             rows.push(row);

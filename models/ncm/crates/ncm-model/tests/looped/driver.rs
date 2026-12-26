@@ -40,7 +40,10 @@ enum Measurement {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
-    Initialized { timing: Measurement, peak_memory: Measurement },
+    Initialized {
+        timing: Measurement,
+        peak_memory: Measurement,
+    },
     Trained {
         #[serde(rename = "optimizer_steps")]
         _optimizer_steps: NonZeroUsize,
@@ -291,11 +294,8 @@ fn illustrative_shared_anchor_and_untied_controls_need_no_model_allocation() {
         rope_scale: 1.0,
         norm_eps: 1e-6,
     };
-    let weight = LoopConfig {
-        middle_weights: MiddleWeights::Untied,
-        middle_passes: 1,
-        ..shared.clone()
-    };
+    let weight =
+        LoopConfig { middle_weights: MiddleWeights::Untied, middle_passes: 1, ..shared.clone() };
     let work = LoopConfig { middle_weights: MiddleWeights::Untied, ..shared.clone() };
     let [share_count, weights_count, work_count] =
         [&shared, &weight, &work].map(|cfg| cfg.weights().unwrap());
@@ -304,9 +304,8 @@ fn illustrative_shared_anchor_and_untied_controls_need_no_model_allocation() {
     assert_eq!(share_count.unique, 250_248_960);
     assert_eq!(weights_count, share_count);
     assert_eq!(work_count.unique, 367_928_064);
-    let [share_work, weights_work, work_work] = [&shared, &weight, &work].map(|cfg| {
-        cfg.work(&[cfg.full_schedule(); 5], SequenceLayout::Uncached, 4).unwrap()
-    });
+    let [share_work, weights_work, work_work] = [&shared, &weight, &work]
+        .map(|cfg| cfg.work(&[cfg.full_schedule(); 5], SequenceLayout::Uncached, 4).unwrap());
     assert_eq!(share_work.backward_shared_parameter_adds, Some(117_679_104));
     assert_eq!(work_work.backward_shared_parameter_adds, Some(0));
     assert_eq!(
@@ -355,10 +354,7 @@ fn invalid_schedules_and_capacity_leave_state_unchanged() {
         assert!(matches!(model.step(&mut state, IDS[0], schedule), Err(LoopError::Schedule(_))));
         assert_eq!(state.position(), 0);
     }
-    assert!(matches!(
-        model.prefill(&mut state, &[2, 17], shallow),
-        Err(LoopError::Token(17))
-    ));
+    assert!(matches!(model.prefill(&mut state, &[2, 17], shallow), Err(LoopError::Token(17))));
     assert_eq!(state.position(), 0);
     assert!(matches!(model.prefill(&mut state, &IDS, shallow), Err(LoopError::Bounds)));
     assert_eq!(state.position(), 0);
