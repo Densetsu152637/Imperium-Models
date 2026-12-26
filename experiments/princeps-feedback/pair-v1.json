@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "backbone": {
+    "vocab": 17,
+    "width": 8,
+    "heads": 2,
+    "kv_heads": 1,
+    "head_dim": 4,
+    "ff": 12,
+    "middle_passes": 2,
+    "middle_weights": "untied",
+    "window": 3,
+    "rope_base": 10000,
+    "rope_scale": 1,
+    "norm_eps": 0.000001
+  },
+  "bottleneck": 6,
+  "ids": [
+    2,
+    11,
+    5,
+    13,
+    3
+  ],
+  "targets": [
+    11,
+    5,
+    13,
+    3,
+    7
+  ],
+  "prompt_chunks": [
+    2,
+    1
+  ],
+  "weight_control": {
+    "middle_passes": 2,
+    "ff": 13
+  },
+  "delayed_work": {
+    "config": {
+      "middle_passes": 3,
+      "ff": 8
+    },
+    "forward_delta": 32,
+    "backward_delta": 80
+  },
+  "correction_work": {
+    "config": {
+      "middle_passes": 5,
+      "ff": 13
+    },
+    "forward_delta": 360,
+    "backward_delta": 720
+  },
+  "timing": "unmeasured",
+  "peak_memory": "unmeasured"
+}

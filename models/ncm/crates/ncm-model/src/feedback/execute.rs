@@ -6,8 +6,8 @@ use crate::layers::Rope;
 
 use super::super::{BlockTrace, CachedToken, Depth, KvRow, LoopState, RowTag, TokenTrace};
 use super::state::DelayedSummary;
-use super::{Feedback, FeedbackError, FeedbackMode, FeedbackOutput, FeedbackState, StagedToken};
 use super::work::TokenWork;
+use super::{Feedback, FeedbackError, FeedbackMode, FeedbackOutput, FeedbackState, StagedToken};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
@@ -88,20 +88,22 @@ impl Feedback<'_> {
         let mut work = TokenWork::default();
         work.observe_block(cfg, &lead, false);
         let stem = lead.activation.clone();
-        let injection = match (&self.mode, previous) {
-            (FeedbackMode::Delayed(weights), Some(previous)) => {
-                work.sidecar_read_bytes = work.scalar_bytes * weights.bottleneck() as u128;
-                work.observe_expansion(cfg.width, weights.bottleneck());
-                Some(weights.expand(previous.value.clone()))
-            }
-            (FeedbackMode::SingleCorrection(weights), _) => {
+        let injection = match &self.mode {
+            FeedbackMode::Disabled => None,
+            FeedbackMode::Delayed(weights) => previous
+                .map(|previous| {
+                    work.sidecar_read_bytes = work.scalar_bytes * weights.bottleneck() as u128;
+                    work.observe_expansion(cfg.width, weights.bottleneck());
+                    weights.expand(previous.value.clone())
+                })
+                .transpose()?,
+            FeedbackMode::SingleCorrection(weights) => {
                 let draft = self.suffix(prefix, &rope, stem.clone(), Pass::Provisional, &mut work);
-                let summary = weights.compress(&draft.tail.trace.activation);
+                let summary = weights.compress(&draft.tail.trace.activation)?;
                 work.observe_compression(cfg.width, weights.bottleneck());
                 work.observe_expansion(cfg.width, weights.bottleneck());
-                Some(weights.expand(summary))
+                Some(weights.expand(summary)?)
             }
-            _ => None,
         };
         let input = match injection {
             Some(delta) => stem + delta,
@@ -113,9 +115,10 @@ impl Feedback<'_> {
             FeedbackMode::Delayed(weights) => {
                 work.sidecar_write_bytes = work.scalar_bytes * weights.bottleneck() as u128;
                 work.observe_compression(cfg.width, weights.bottleneck());
-                Some(DelayedSummary { source: tail.row.tag, value: weights.compress(&tail.activation) })
+                let value = weights.compress(&tail.activation)?;
+                Some(DelayedSummary { source: tail.row.tag, value })
             }
-            _ => None,
+            FeedbackMode::Disabled | FeedbackMode::SingleCorrection(_) => None,
         };
         let (hidden, logits) = self.model.readout(tail.activation.clone());
         let (cached, blocks) = final_pass.prepare(prefix, lead)?;

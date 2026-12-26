@@ -33,6 +33,10 @@ pub struct TokenWork {
     pub readout_macs: u128,
     /// Matrix MACs in the two feedback projections.
     pub feedback_macs: u128,
+    /// Scalar Boolean readbacks used to verify finite projection results.
+    pub validation_readbacks: usize,
+    /// Payload of the compact projection produced for this token, when evaluated.
+    pub compression_bytes: u128,
     /// Historical K/V payload supplied to attention, charged for each application even if masked.
     pub cache_read_bytes: u128,
     /// Final K/V row payload appended to the request cache.
@@ -91,11 +95,14 @@ impl TokenWork {
 
     pub(super) fn observe_compression(&mut self, width: usize, bottleneck: usize) {
         self.compressions += 1;
+        self.validation_readbacks += 1;
+        self.compression_bytes = self.scalar_bytes * bottleneck as u128;
         self.feedback_macs += width as u128 * bottleneck as u128;
     }
 
     pub(super) fn observe_expansion(&mut self, width: usize, bottleneck: usize) {
         self.expansions += 1;
+        self.validation_readbacks += 1;
         self.feedback_macs += width as u128 * bottleneck as u128;
         self.injection_bytes = self.scalar_bytes * width as u128;
     }

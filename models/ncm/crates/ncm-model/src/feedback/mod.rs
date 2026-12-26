@@ -14,6 +14,10 @@
 mod execute;
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+mod gradient;
+#[cfg(test)]
+mod oracle;
 mod state;
 mod work;
 
@@ -22,6 +26,7 @@ use std::sync::Arc;
 use burn::tensor::Tensor;
 
 use super::{CachedToken, LoopError, LoopLm, MiddleWeights, TokenTrace};
+
 #[cfg(test)]
 use super::LoopConfig;
 
@@ -51,7 +56,9 @@ impl FeedbackWeights {
             || self.down.dims() != [width, bottleneck]
             || self.up.dims() != [bottleneck, width]
             || [&self.down, &self.up].into_iter().any(|weights| {
-                weights.device() != reference.device() || weights.dtype() != reference.dtype()
+                weights.device() != reference.device()
+                    || weights.dtype() != reference.dtype()
+                    || !is_finite(weights)
             })
         {
             return Err(FeedbackError::Weights);
@@ -59,16 +66,28 @@ impl FeedbackWeights {
         Ok(())
     }
 
-    fn compress(&self, tail: &Tensor<3>) -> Tensor<3> {
-        tail.clone().matmul(self.down.clone().unsqueeze_dim(0))
+    fn compress(&self, tail: &Tensor<3>) -> Result<Tensor<3>, FeedbackError> {
+        checked_projection(tail.clone().matmul(self.down.clone().unsqueeze_dim(0)))
     }
 
-    fn expand(&self, summary: Tensor<3>) -> Tensor<3> {
-        summary.matmul(self.up.clone().unsqueeze_dim(0)).clamp(-1.0, 1.0)
+    fn expand(&self, summary: Tensor<3>) -> Result<Tensor<3>, FeedbackError> {
+        let projected = checked_projection(summary.matmul(self.up.clone().unsqueeze_dim(0)))?;
+        Ok(projected.clamp(-1.0, 1.0))
     }
 }
 
-/// Selects one execution semantics for the lifetime of the reference and its states.
+fn is_finite<const D: usize>(tensor: &Tensor<D>) -> bool {
+    tensor.clone().is_finite().all().into_data().iter::<bool>().all(|finite| finite)
+}
+
+fn checked_projection(output: Tensor<3>) -> Result<Tensor<3>, FeedbackError> {
+    if !is_finite(&output) {
+        return Err(FeedbackError::NonFiniteProjection);
+    }
+    Ok(output)
+}
+
+/// Selects one execution schedule for the lifetime of the reference and its states.
 #[derive(Debug)]
 pub enum FeedbackMode {
     /// Ordinary untied streaming at full depth, with no sidecar or extra applications.
@@ -98,9 +117,12 @@ pub enum FeedbackError {
     /// The reference arms use one distinct block per logical depth.
     #[error("feedback requires an untied dense decoder")]
     UntiedRequired,
-    /// Projection geometry, device or dtype is incompatible.
-    #[error("feedback requires compatible [width, bottleneck] and [bottleneck, width] matrices")]
+    /// Projection geometry, device, dtype or matrix entries are invalid.
+    #[error("feedback requires finite, compatible down and up matrices")]
     Weights,
+    /// A compression or pre-clip expansion produced a nonfinite value.
+    #[error("feedback projection produced a nonfinite value")]
+    NonFiniteProjection,
     /// State or snapshot belongs to a different reference.
     #[error("feedback state belongs to a different reference")]
     ForeignState,
@@ -125,6 +147,8 @@ pub struct Feedback<'model> {
 
 impl<'model> Feedback<'model> {
     /// Binds a feedback policy and frozen map to an untied backbone.
+    ///
+    /// Active policies perform one Boolean readback per matrix to validate finite weights.
     pub fn new(model: &'model LoopLm, mode: FeedbackMode) -> Result<Self, FeedbackError> {
         if model.config().middle_weights != MiddleWeights::Untied {
             return Err(FeedbackError::UntiedRequired);

@@ -40,11 +40,15 @@ impl ModuleMapper for Initialize<'_> {
         let mut key = name
             .bytes()
             .fold(2_166_136_261_u32, |acc, byte| acc.wrapping_mul(16_777_619) ^ u32::from(byte));
-        let data: Vec<_> = (0..shape.into_iter().product())
+        let data: Vec<_> = (0..shape.into_iter().product::<usize>())
             .map(|_| {
                 key = key.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let fraction = (key >> 8) as f32 / 16_777_216.0;
-                if name.ends_with(".gamma") { 0.87 + 0.26 * fraction } else { 0.5 * (fraction - 0.5) }
+                if name.ends_with(".gamma") {
+                    0.87 + 0.26 * fraction
+                } else {
+                    0.5 * (fraction - 0.5)
+                }
             })
             .collect();
         Param::from_tensor(Tensor::from_data(TensorData::new(data, shape), self.device))
@@ -74,7 +78,8 @@ pub fn close(got: &[f32], want: &[f32], abs: f32, rel: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}");
     for (i, (&actual, &expected)) in got.iter().zip(want).enumerate() {
         let limit = abs + rel * expected.abs();
-        assert!((actual - expected).abs() <= limit, "{label}[{i}] {actual} vs {expected} ± {limit}");
+        let difference = (actual - expected).abs();
+        assert!(difference <= limit, "{label}[{i}] {actual} vs {expected} within {limit}");
     }
 }
 

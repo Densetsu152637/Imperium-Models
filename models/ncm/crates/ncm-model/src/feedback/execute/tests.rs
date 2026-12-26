@@ -53,3 +53,18 @@ fn scalar_signals_have_the_ordered_values_and_gradients() {
     let grad = w.grad(&corrected.backward()).unwrap();
     close(&values(&grad), &[2.0], 0.0, 0.0, "correction derivative");
 }
+
+#[test]
+fn finite_expansions_clip_both_signs_and_overflowing_summaries_fail() {
+    let device = Device::flex();
+    let mut matrices = weights(&device, false);
+    matrices.down = Tensor::full([8, 6], 2.0, &device);
+    matrices.up = Tensor::full([6, 8], 2.0, &device);
+    for sign in [-1.0, 1.0] {
+        let compact = Tensor::full([1, 1, 6], sign, &device);
+        let injection = matrices.expand(compact).unwrap();
+        close(&values(&injection), &[sign; 8], 0.0, 0.0, "clipped injection");
+    }
+    let residual = Tensor::full([1, 1, 8], f32::MAX, &device);
+    assert!(matches!(matrices.compress(&residual), Err(FeedbackError::NonFiniteProjection)));
+}
