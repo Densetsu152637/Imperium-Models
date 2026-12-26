@@ -6,6 +6,8 @@
 mod block;
 mod checkpoint;
 mod config;
+#[path = "../depth_mix/mod.rs"]
+pub mod depth_mix;
 mod model;
 mod state;
 mod stream;
