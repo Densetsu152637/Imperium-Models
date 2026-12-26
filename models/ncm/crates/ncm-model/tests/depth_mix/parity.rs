@@ -1,9 +1,12 @@
 use burn::tensor::{Device, Tensor, TensorData};
-use ncm_model::looped::depth_mix::{DepthMix, MixMode, MixSequence, MixWork, TrainingSourceRetention};
+use ncm_model::looped::depth_mix::{
+    DepthMix, MixMode, MixSequence, MixWork, TrainingSourceRetention,
+};
 use ncm_model::looped::{LoopError, LoopLm, SequenceOutput};
 
 use super::fixture::{
-    GRADIENT, IDS, close, comparison_bound, config, different, gradients, init, tensor_close, values,
+    GRADIENT, IDS, close, comparison_bound, config, different, gradients, init, tensor_close,
+    values,
 };
 use super::oracle::{Reference, Routing};
 
@@ -46,10 +49,9 @@ fn both_active_routes_match_explicit_separate_projections() {
     let model = init(LoopLm::new(cfg.clone(), &device).unwrap(), &device, None);
     let reference = init(Reference::new(&cfg, &device), &device, None);
     let plain = model.forward(&IDS).unwrap();
-    for (mode, routing) in [
-        (MixMode::PreviousAndCurrent, Routing::Mean),
-        (MixMode::Gated, Routing::Gate),
-    ] {
+    for (mode, routing) in
+        [(MixMode::PreviousAndCurrent, Routing::Mean), (MixMode::Gated, Routing::Gate)]
+    {
         let actual = DepthMix::new(&model, mode).forward(&IDS).unwrap();
         assert_outputs(&actual.output, &reference.forward(&IDS, &cfg, &device, routing));
         assert!(different(&actual.output.logits, &plain.logits));

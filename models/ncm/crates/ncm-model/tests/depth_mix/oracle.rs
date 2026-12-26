@@ -96,9 +96,7 @@ impl Reference {
         Self {
             emb: EmbeddingConfig::new(config.vocab, config.width).init(device),
             lead: ReferenceBlock::new(config, device),
-            middle: (0..stored_middle)
-                .map(|_| ReferenceBlock::new(config, device))
-                .collect(),
+            middle: (0..stored_middle).map(|_| ReferenceBlock::new(config, device)).collect(),
             tail: ReferenceBlock::new(config, device),
             norm: rms_norm(config.width, config.norm_eps, device),
         }

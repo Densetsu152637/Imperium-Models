@@ -6,7 +6,9 @@ use crate::cache::build_mask;
 use crate::layers::Rope;
 
 use super::super::block::DenseBlock;
-use super::super::{BlockTrace, CachedToken, Depth, LoopError, LoopState, StateSnapshot, TokenTrace};
+use super::super::{
+    BlockTrace, CachedToken, Depth, LoopError, LoopState, StateSnapshot, TokenTrace,
+};
 use super::mixer::{InputMixer, payload_bytes};
 use super::{DepthMix, InputUse, MixWork};
 

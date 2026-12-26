@@ -135,7 +135,10 @@ pub fn compare_initialized(model: &LoopLm, spec: &PairSpec) -> Result<PairRecord
     let item_bytes = model.embedding_weight().dtype().size();
     let required = spec.tokens.len() as u128 * config.width as u128 * item_bytes as u128;
     if required > spec.source_carry_budget_bytes {
-        return Err(PairError::SourceCarryBudget { required, budget: spec.source_carry_budget_bytes });
+        return Err(PairError::SourceCarryBudget {
+            required,
+            budget: spec.source_carry_budget_bytes,
+        });
     }
     let schedules = vec![config.full_schedule(); spec.tokens.len()];
     let training = config.work(&schedules, SequenceLayout::Uncached, item_bytes)?;
