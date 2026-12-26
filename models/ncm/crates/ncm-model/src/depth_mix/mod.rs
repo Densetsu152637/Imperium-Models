@@ -18,7 +18,7 @@ use burn::tensor::Tensor;
 use super::block::DenseBlock;
 use super::{Depth, LoopError, LoopLm};
 
-pub use mixer::MixWork;
+pub use mixer::{MixWork, TrainingSourceRetention};
 pub use sequence::MixSequence;
 pub use stream::{MixSnapshot, MixState, MixToken};
 

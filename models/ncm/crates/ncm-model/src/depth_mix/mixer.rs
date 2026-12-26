@@ -34,7 +34,33 @@ pub struct MixWork {
     pub peak_mixed_input_bytes: u128,
 }
 
+/// Logical mixer-source payload for replaying a parallel training pass.
+///
+/// Save one feature delta and one gate weight per active gated layer and valid
+/// position. Reuse the ordinary forward's block inputs and recompute the blend and
+/// extra projection. For the fixed mean, replay needs only the ordinary inputs.
+/// These are shape counts for this policy, independent of backend allocations,
+/// ordinary activations and the rest of the backward graph.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TrainingSourceRetention {
+    /// Saved feature deltas across all gated positions and logical layers, in bytes.
+    pub saved_delta_bytes: u128,
+    /// Saved gate weights, in bytes. These are also reported as gate trace payload.
+    pub saved_gate_bytes: u128,
+}
+
 impl MixWork {
+    pub(super) fn training_sources(
+        self,
+        width: usize,
+        item_bytes: usize,
+    ) -> TrainingSourceRetention {
+        TrainingSourceRetention {
+            saved_delta_bytes: self.gate_sigmoids * width as u128 * item_bytes as u128,
+            saved_gate_bytes: self.gate_trace_bytes,
+        }
+    }
+
     /// Adds work from disjoint inputs and keeps the maximum payload of either run.
     pub(super) fn append(&mut self, other: Self) {
         self.extra_qkv_rows += other.extra_qkv_rows;

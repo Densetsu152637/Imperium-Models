@@ -5,7 +5,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use serde::Deserialize;
 
 use super::super::{LoopError, LoopLm, SequenceLayout, WorkLedger};
-use super::{DepthMix, MixMode, MixToken, MixWork};
+use super::{DepthMix, MixMode, MixToken, MixWork, TrainingSourceRetention};
 
 /// One fixed-depth comparison on common token and target IDs.
 #[derive(Clone, Debug, Deserialize)]
@@ -21,8 +21,8 @@ pub struct PairSpec {
     pub targets: Vec<usize>,
     /// Nonzero prefill chunk lengths, leaving at least one decode token.
     pub prefill_chunks: Vec<usize>,
-    /// Maximum permitted carried source tensor payload, in bytes.
-    pub source_budget_bytes: u128,
+    /// Maximum permitted payload of one carried parallel source tensor, in bytes.
+    pub source_carry_budget_bytes: u128,
 }
 
 /// A rejected pair or a failed reference execution.
@@ -37,7 +37,7 @@ pub enum PairError {
     Input,
     /// The source payload would exceed the caller's bound.
     #[error("carried source payload {required} bytes exceeds budget {budget} bytes")]
-    SourceBudget {
+    SourceCarryBudget {
         /// Payload predicted for the parallel pass.
         required: u128,
         /// Maximum admitted payload.
@@ -84,6 +84,8 @@ pub struct TrainingRecord {
     pub mixer: MixWork,
     /// Shape-based MACs for backward through the extra QKV linear and rotation.
     pub extra_backward_matrix_macs: u128,
+    /// Logical mixer-source payload across all active training layers.
+    pub source_retention: TrainingSourceRetention,
 }
 
 /// Token-ordered work for one phase, excluding timing.
@@ -132,8 +134,8 @@ pub fn compare_initialized(model: &LoopLm, spec: &PairSpec) -> Result<PairRecord
     }
     let item_bytes = model.embedding_weight().dtype().size();
     let required = spec.tokens.len() as u128 * config.width as u128 * item_bytes as u128;
-    if required > spec.source_budget_bytes {
-        return Err(PairError::SourceBudget { required, budget: spec.source_budget_bytes });
+    if required > spec.source_carry_budget_bytes {
+        return Err(PairError::SourceCarryBudget { required, budget: spec.source_carry_budget_bytes });
     }
     let schedules = vec![config.full_schedule(); spec.tokens.len()];
     let training = config.work(&schedules, SequenceLayout::Uncached, item_bytes)?;
@@ -184,6 +186,7 @@ fn run(
         dense: dense.training,
         mixer: parallel.mix,
         extra_backward_matrix_macs: 2 * parallel.mix.extra_qkv_macs + parallel.mix.extra_rope_macs,
+        source_retention: parallel.training_sources,
     };
     let mut state = arm.new_state(0, spec.tokens.len())?;
     let mut streamed = Vec::with_capacity(spec.tokens.len());

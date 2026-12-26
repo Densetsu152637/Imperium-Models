@@ -1,9 +1,9 @@
 use burn::tensor::{Device, Tensor, TensorData};
-use ncm_model::looped::depth_mix::{DepthMix, MixMode, MixSequence, MixWork};
+use ncm_model::looped::depth_mix::{DepthMix, MixMode, MixSequence, MixWork, TrainingSourceRetention};
 use ncm_model::looped::{LoopError, LoopLm, SequenceOutput};
 
 use super::fixture::{
-    GRADIENT, IDS, close, config, different, gradients, init, tensor_close, values,
+    GRADIENT, IDS, close, comparison_bound, config, different, gradients, init, tensor_close, values,
 };
 use super::oracle::{Reference, Routing};
 
@@ -17,6 +17,7 @@ fn disabled_and_identity_match_ordinary_attention() {
         let actual = arm.forward(&IDS).unwrap();
         assert_outputs(&actual.output, &expected);
         assert_eq!(actual.mix, MixWork::default());
+        assert_eq!(actual.training_sources, TrainingSourceRetention::default());
         assert!(actual.inputs.iter().enumerate().all(|(i, input)| {
             input.available == i + 1 && input.selected == (i..=i) && input.current_weight.is_none()
         }));
@@ -53,6 +54,9 @@ fn both_active_routes_match_explicit_separate_projections() {
         assert_outputs(&actual.output, &reference.forward(&IDS, &cfg, &device, routing));
         assert!(different(&actual.output.logits, &plain.logits));
         assert!(actual.inputs[0].current_weight.is_none());
+        if mode == MixMode::PreviousAndCurrent {
+            assert_eq!(actual.training_sources, TrainingSourceRetention::default());
+        }
         for (index, input) in actual.inputs.iter().enumerate() {
             assert_eq!(input.available, index + 1);
             assert_eq!(input.selected, index.saturating_sub(1)..=index);
@@ -95,24 +99,34 @@ fn future_and_padding_perturbations_preserve_each_valid_depth_and_position() {
     let future = arm.forward(&alternate).unwrap();
     let unpadded = arm.forward(&IDS[..3]).unwrap();
     let padded = arm.forward_padded(&IDS, 3).unwrap();
-    let other_padding = arm.forward_padded(&alternate, 3).unwrap();
-    let other_prefix = arm.forward_padded(&[1, 4, 7, 13, 3], 3).unwrap();
-    for candidate in [&full, &future, &padded, &other_padding] {
+    let other_padding = arm.forward_padded(&[2, 11, 5, usize::MAX, 23, 9, 77], 3).unwrap();
+    for candidate in [&full, &future] {
         assert_output_prefix(&candidate.output, &unpadded.output, 3);
         assert_input_prefix(candidate, &unpadded, 3, 5);
     }
-    assert_eq!(padded.valid, 3);
-    assert!(different(
-        &padded.output.logits.clone().narrow(1, 3, 2),
-        &other_padding.output.logits.narrow(1, 3, 2),
-    ));
-    tensor_close(
-        &padded.output.logits.narrow(1, 3, 2),
-        &other_prefix.output.logits.narrow(1, 3, 2),
-    );
+    for candidate in [&padded, &other_padding] {
+        assert_outputs(&candidate.output, &unpadded.output);
+        assert_input_prefix(candidate, &unpadded, 3, 5);
+        assert_eq!(candidate.valid, 3);
+        assert_eq!(candidate.output.hidden.dims()[1], 3);
+        assert!(candidate.output.activations.iter().all(|tensor| tensor.dims()[1] == 3));
+        for (key, value) in &candidate.output.rows {
+            assert_eq!(key.dims()[2], 3);
+            assert_eq!(value.dims()[2], 3);
+        }
+        for input in &candidate.inputs[1..] {
+            assert_eq!(input.current_weight.as_ref().unwrap().dims(), [1, 3, 1]);
+        }
+        assert_eq!(candidate.mix, unpadded.mix);
+        assert_eq!(candidate.mix.extra_qkv_rows, 12);
+        assert_eq!(candidate.mix.peak_carried_source_bytes, 96);
+        assert_eq!(candidate.training_sources, unpadded.training_sources);
+        assert_eq!(candidate.training_sources.saved_delta_bytes, 384);
+        assert_eq!(candidate.training_sources.saved_gate_bytes, 48);
+    }
     assert!(matches!(arm.forward_padded(&IDS, 0), Err(LoopError::Bounds)));
     assert!(matches!(arm.forward_padded(&IDS, 6), Err(LoopError::Bounds)));
-    assert!(matches!(arm.forward_padded(&[2, 17], 1), Err(LoopError::Token(17))));
+    assert!(matches!(arm.forward_padded(&[17, 2], 1), Err(LoopError::Token(17))));
 }
 
 #[test]
@@ -128,13 +142,12 @@ fn gate_gradients_match_explicit_unroll_streaming_and_masked_padding() {
     tensor_close(&actual.output.logits, &explicit.logits);
     tensor_close(&explicit.logits, &detached.logits);
 
-    let expected = gradients(&reference, &loss(explicit.logits).backward());
-    let actual = gradients(&model, &loss(actual.output.logits).backward());
-    let detached = gradients(&reference, &loss(detached.logits).backward());
-    let streamed = stream_logits(&arm);
-    let streaming = gradients(&model, &loss(streamed).backward());
-    let padded = arm.forward_padded(&[2, 11, 5, 13, 3, 7, 12], IDS.len()).unwrap();
-    let padded = gradients(&model, &loss(padded.output.logits.narrow(1, 0, IDS.len())).backward());
+    let expected = gradients(&reference, &sequence_loss(explicit).backward());
+    let actual = gradients(&model, &sequence_loss(actual.output).backward());
+    let detached = gradients(&reference, &sequence_loss(detached).backward());
+    let streaming = gradients(&model, &stream_loss(&arm).backward());
+    let padded = arm.forward_padded(&[2, 11, 5, 13, 3, usize::MAX, 19], IDS.len()).unwrap();
+    let padded = gradients(&model, &sequence_loss(padded.output).backward());
 
     let mut gate_gradient_seen = false;
     assert_eq!(actual.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
@@ -142,28 +155,38 @@ fn gate_gradients_match_explicit_unroll_streaming_and_masked_padding() {
         close(grad, &expected[name], GRADIENT, name);
         close(&streaming[name], &expected[name], GRADIENT, name);
         close(&padded[name], &expected[name], GRADIENT, name);
-        gate_gradient_seen |= expected[name]
-            .iter()
-            .zip(&detached[name])
-            .any(|(live, stopped)| (live - stopped).abs() > 1e-6);
+        for (&live, &stopped) in expected[name].iter().zip(&detached[name]) {
+            assert!(stopped.is_finite(), "detached {name} gradient");
+            gate_gradient_seen |= (live - stopped).abs() > comparison_bound(live, GRADIENT);
+        }
     }
-    assert!(gate_gradient_seen, "detaching the router must change a parameter gradient");
+    assert!(gate_gradient_seen, "detaching the router must fail the gradient tolerance");
 }
 
-fn stream_logits(arm: &DepthMix<'_>) -> Tensor<3> {
+fn sequence_loss(output: SequenceOutput) -> Tensor<1> {
+    let value = output.rows.last().unwrap().1.clone();
+    // Probe the projected V tensor as well as the final logits to test the K/V path directly.
+    weighted_sum(output.logits) + weighted_sum(value)
+}
+
+fn stream_loss(arm: &DepthMix<'_>) -> Tensor<1> {
     let mut state = arm.new_state(3, IDS.len()).unwrap();
     let mut traces = arm.prefill(&mut state, &IDS[..2]).unwrap();
     traces.extend(arm.prefill(&mut state, &IDS[2..4]).unwrap());
     traces.push(arm.step(&mut state, IDS[4]).unwrap());
-    Tensor::cat(traces.into_iter().map(|trace| trace.output.logits).collect(), 1)
+    let (logits, tail_values): (Vec<_>, Vec<_>) = traces
+        .into_iter()
+        .map(|trace| (trace.output.logits, trace.output.blocks.last().unwrap().row.value.clone()))
+        .unzip();
+    weighted_sum(Tensor::cat(logits, 1)) + weighted_sum(Tensor::cat(tail_values, 2))
 }
 
-fn loss(logits: Tensor<3>) -> Tensor<1> {
-    let shape = logits.dims();
+fn weighted_sum<const D: usize>(tensor: Tensor<D>) -> Tensor<1> {
+    let shape = tensor.dims();
     let count = shape.into_iter().product::<usize>();
     let weight: Vec<_> = (0..count).map(|i| ((i * 17 % 31) as f32 - 12.0) / 17.0).collect();
-    let weight = Tensor::from_data(TensorData::new(weight, shape), &logits.device());
-    (logits * weight).sum()
+    let weight = Tensor::<D>::from_data(TensorData::new(weight, shape), &tensor.device());
+    (tensor * weight).sum()
 }
 
 fn assert_outputs(actual: &SequenceOutput, expected: &SequenceOutput) {

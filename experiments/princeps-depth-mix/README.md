@@ -26,9 +26,9 @@ At decode, retain those projected rows by position and depth. The oldest retaine
 the current query's window is masked, as on the ordinary reference. Layer mixing never reads
 a prior position's raw residual or a later block input.
 
-`forward_padded` executes one right-padded lane. Each padding query attends only to its own
-key so its scores remain finite. Valid queries stay within their causal prefix and callers
-slice readout and loss to the supplied valid length. Padded IDs must be in vocabulary.
+`forward_padded` runs only the valid prefix of one right-padded lane. Only the prefix IDs
+are validated. Suffix placeholders may be any value. Logits, activations, K/V, gates and
+the reported work and payload counts have the valid input extent.
 `prefill` checks every token and available capacity before committing a chunk. A snapshot
 restores K/V after rollover only in its original arm and request lineage. A reset invalidates
 earlier snapshots even if callers reuse the request label.
@@ -43,20 +43,27 @@ and rotation MACs, scalar blend arithmetic, gate reduction and sigmoid counts se
 The parallel training ledger estimates the extra matrix backward work from operand shapes.
 It excludes elementwise backward, optimizer arithmetic and the memory retained by autodiff.
 
-The driver bounds the carried source tensor payload before running either arm. In the
-fixture it is at most 160 bytes in parallel and 32 bytes per streamed token. Mixed input
-payload and gate trace payload are tracked separately. Logical tensor payloads exclude
-allocator overhead, temporary projection and rotation buffers, and backing-storage aliasing.
-The streaming state retains zero raw source bytes. Its K/V payload is measured from the
-retained row shapes and dtype. The driver reports training, prefill and decode work separately,
+The driver bounds the payload of the single carried source before running either arm. In
+the fixture it is at most 160 bytes in parallel and 32 bytes per streamed token. Mixed input
+and gate trace payloads have separate fields. Logical training retention uses a save-and-recompute
+policy. Save the feature delta and gate at each active logical layer and position, reuse the
+ordinary saved block inputs, and recompute the mixed input and its projection during replay.
+With three middle passes this needs four 160-byte deltas and four 20-byte gate vectors.
+With one middle pass it needs two deltas and two gate vectors. The saved gate vectors are also
+reported as gate trace payload, so count each only once. The fixed mean can be replayed from the
+ordinary inputs alone. These estimates exclude allocator overhead, physical graph storage,
+ordinary saved activations and transient projection and rotation buffers. The streaming state
+retains zero raw source bytes. Its K/V payload is measured from the retained row shapes and dtype. The driver reports training, prefill and decode work separately,
 with persistent cache payload and initialized target NLL in separate fields. Elapsed time,
 device peak memory and trained quality are unmeasured. The initialized NLL checks scoring and
 execution parity. It supplies no evidence of a quality improvement.
 
 Hosted NCM workspace CI runs `cargo test --workspace --locked` from `models/ncm`.
-The `depth_mix` integration target uses a separate explicit Q/K/V projection oracle and
-autodiff replay, exercises source poisoning and padding, and verifies the initialized pair
-and rejection cases.
+The `depth_mix` integration target uses separate explicit Q/K/V projections and checks
+autodiff replay, including a detached-gate control beyond the gradient parity tolerance.
+It exercises source poisoning, right padding and shared-middle cached replay on a short
+window. It checks both arms' initialized NLL with an independent f64 scorer and tests
+rejections for malformed or mismatched pairs.
 
 ## Full WhiteMatter decision
 

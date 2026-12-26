@@ -4,5 +4,5 @@
   "tokens": [2, 11, 5, 13, 3],
   "targets": [11, 5, 13, 3, 6],
   "prefill_chunks": [2, 2],
-  "source_budget_bytes": 160
+  "source_carry_budget_bytes": 160
 }

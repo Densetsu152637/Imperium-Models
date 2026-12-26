@@ -34,10 +34,14 @@ pub fn values<const D: usize>(tensor: &Tensor<D>) -> Vec<f32> {
     tensor.clone().into_data().try_into_vec::<f32>().unwrap()
 }
 
-pub fn close(got: &[f32], want: &[f32], (absolute, relative): (f32, f32), label: &str) {
+pub fn comparison_bound(expected: f32, (absolute, relative): (f32, f32)) -> f32 {
+    absolute + relative * expected.abs()
+}
+
+pub fn close(got: &[f32], want: &[f32], tolerance: (f32, f32), label: &str) {
     assert_eq!(got.len(), want.len(), "{label}");
     for (index, (&actual, &expected)) in got.iter().zip(want).enumerate() {
-        let bound = absolute + relative * expected.abs();
+        let bound = comparison_bound(expected, tolerance);
         assert!(
             actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= bound,
             "{label}[{index}] = {actual}, expected {expected} within {bound}",

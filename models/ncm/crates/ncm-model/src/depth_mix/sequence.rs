@@ -1,22 +1,22 @@
-use burn::tensor::{Bool, Device, Tensor, TensorData};
-
 use crate::cache::build_mask;
 
 use super::super::{LoopError, SequenceOutput};
 use super::mixer::InputMixer;
-use super::{DepthMix, InputUse, MixWork};
+use super::{DepthMix, InputUse, MixWork, TrainingSourceRetention};
 
 /// One parallel forward pass with per-layer input provenance.
 #[derive(Debug)]
 pub struct MixSequence {
-    /// Logits, residuals and projected K/V in physical position order.
+    /// Logits, residuals and projected K/V for the valid prefix, in position order.
     pub output: SequenceOutput,
-    /// Number of unpadded positions eligible for readout or loss.
+    /// Number of valid positions executed and returned.
     pub valid: usize,
     /// Selected and available layer inputs, ordered from lead to tail.
     pub inputs: Vec<InputUse>,
-    /// Extra projection, rotation and source payload attributable to mixing.
+    /// Extra projection, rotation and transient source payload attributable to mixing.
     pub mix: MixWork,
+    /// Logical mixer-source payload under the training replay policy.
+    pub training_sources: TrainingSourceRetention,
 }
 
 impl DepthMix<'_> {
@@ -24,24 +24,18 @@ impl DepthMix<'_> {
     ///
     /// This path is differentiable on an autodiff device.
     pub fn forward(&self, tokens: &[usize]) -> Result<MixSequence, LoopError> {
-        self.forward_padded(tokens, tokens.len())
-    }
-
-    /// Runs one right-padded lane with `valid` nonempty prefix positions.
-    ///
-    /// All IDs, including padding, must be in vocabulary. Each padding query
-    /// attends only to itself, and no prefix query can see a padding key.
-    /// Callers must restrict readout and loss to the first `valid` positions.
-    pub fn forward_padded(&self, tokens: &[usize], valid: usize) -> Result<MixSequence, LoopError> {
-        if valid == 0 || valid > tokens.len() || tokens.len() > i32::MAX as usize {
+        let valid = tokens.len();
+        if valid == 0 || valid > i32::MAX as usize {
             return Err(LoopError::Bounds);
         }
         self.check_tokens(tokens)?;
         let config = self.model.config();
         let device = self.model.embedding_weight().device();
-        let mask = sequence_mask(&device, tokens.len(), valid, config.window);
-        let rope = self.model.rope(0, tokens.len(), &device);
+        let positions: Vec<_> = (0..valid as i32).collect();
+        let mask = build_mask(&device, &positions, &positions, config.window);
+        let rope = self.model.rope(0, valid, &device);
         let mut residual = self.model.embed(tokens, &device);
+        let item_bytes = residual.dtype().size();
         let blocks = config.middle_passes + 2;
         let mut mixer = InputMixer::new(self.mode, blocks);
         let mut activations = Vec::with_capacity(blocks);
@@ -55,32 +49,17 @@ impl DepthMix<'_> {
         }
         let (hidden, logits) = self.model.readout(residual);
         let (inputs, mix) = mixer.finish();
+        let training_sources = mix.training_sources(config.width, item_bytes);
         let output = SequenceOutput { activations, rows, hidden, logits };
-        Ok(MixSequence { output, valid, inputs, mix })
+        Ok(MixSequence { output, valid, inputs, mix, training_sources })
     }
-}
 
-fn sequence_mask(
-    device: &Device,
-    len: usize,
-    valid: usize,
-    window: Option<usize>,
-) -> Tensor<2, Bool> {
-    if len == valid {
-        let positions: Vec<_> = (0..len as i32).collect();
-        return build_mask(device, &positions, &positions, window);
+    /// Runs only the first `valid` positions of one right-padded lane.
+    ///
+    /// The prefix must be nonempty, in bounds and in vocabulary. Suffix entries are
+    /// padding placeholders and may contain any ID. All tensors, work and payload
+    /// counts cover only the prefix.
+    pub fn forward_padded(&self, tokens: &[usize], valid: usize) -> Result<MixSequence, LoopError> {
+        self.forward(tokens.get(..valid).ok_or(LoopError::Bounds)?)
     }
-    let window = window.unwrap_or(len);
-    let bits: Vec<_> = (0..len)
-        .flat_map(|query| {
-            (0..len).map(move |key| {
-                if query >= valid {
-                    key != query
-                } else {
-                    key > query || query - key >= window
-                }
-            })
-        })
-        .collect();
-    Tensor::from_data(TensorData::new(bits, [len, len]), device)
 }

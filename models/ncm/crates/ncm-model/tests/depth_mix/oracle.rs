@@ -5,7 +5,7 @@ use burn::nn::{Embedding, EmbeddingConfig, Linear, RmsNorm};
 use burn::tensor::activation::sigmoid;
 use burn::tensor::{Bool, Device, Tensor, TensorData};
 use ncm_model::layers::{Mlp, Rope, apply_rope, attend, dense_linear, rms_norm};
-use ncm_model::looped::{LoopConfig, SequenceOutput};
+use ncm_model::looped::{LoopConfig, MiddleWeights, SequenceOutput};
 
 use super::fixture::token_ids;
 
@@ -89,10 +89,14 @@ pub struct Reference {
 
 impl Reference {
     pub fn new(config: &LoopConfig, device: &Device) -> Self {
+        let stored_middle = match config.middle_weights {
+            MiddleWeights::Shared => 1,
+            MiddleWeights::Untied => config.middle_passes,
+        };
         Self {
             emb: EmbeddingConfig::new(config.vocab, config.width).init(device),
             lead: ReferenceBlock::new(config, device),
-            middle: (0..config.middle_passes)
+            middle: (0..stored_middle)
                 .map(|_| ReferenceBlock::new(config, device))
                 .collect(),
             tail: ReferenceBlock::new(config, device),
@@ -120,7 +124,8 @@ impl Reference {
         let mut inputs = vec![embed];
         let mut activations = vec![lead];
         let mut rows = vec![lead_kv];
-        for block in self.middle.iter().chain(std::iter::once(&self.tail)) {
+        let middle = self.middle.iter().cycle().take(config.middle_passes);
+        for block in middle.chain(std::iter::once(&self.tail)) {
             let current = activations.last().unwrap().clone();
             let earlier = inputs.last().unwrap().clone();
             let kv_input = blend(current.clone(), earlier, routing);

@@ -1,17 +1,34 @@
 use burn::tensor::Device;
 use ncm_model::looped::depth_mix::{DepthMix, MixMode, MixSequence, MixToken};
-use ncm_model::looped::{Depth, LoopError, LoopLm, RowTag};
+use ncm_model::looped::{Depth, LoopError, LoopLm, MiddleWeights, RowTag};
 
 use super::fixture::{IDS, config, different, init, tensor_close};
+use super::oracle::{Reference, Routing};
 
 #[test]
 fn fixed_depth_sequence_serial_and_chunked_cache_use_the_same_sources() {
     let device = Device::flex();
-    for (passes, window) in [(1, None), (2, Some(1)), (3, Some(3))] {
-        let model = init(LoopLm::new(config(passes, window), &device).unwrap(), &device, None);
+    for (passes, window, storage) in [
+        (1, None, MiddleWeights::Untied),
+        (2, Some(1), MiddleWeights::Untied),
+        (3, Some(3), MiddleWeights::Untied),
+        (3, Some(2), MiddleWeights::Shared),
+    ] {
+        let mut cfg = config(passes, window);
+        cfg.middle_weights = storage;
+        let model = init(LoopLm::new(cfg.clone(), &device).unwrap(), &device, None);
         let arm = DepthMix::new(&model, MixMode::Gated);
         let request = 7;
         let parallel = arm.forward(&IDS).unwrap();
+        if storage == MiddleWeights::Shared {
+            assert_eq!(cfg.weights().unwrap().stored_blocks, 3);
+            let reference = init(Reference::new(&cfg, &device), &device, None);
+            let explicit = reference.forward(&IDS, &cfg, &device, Routing::Gate);
+            tensor_close(&parallel.output.logits, &explicit.logits);
+            assert_eq!(parallel.inputs[1].selected, 0..=1);
+            assert_eq!(parallel.inputs[2].selected, 1..=2);
+            assert!(different(&parallel.output.rows[1].1, &parallel.output.rows[2].1));
+        }
         let mut serial = arm.new_state(request, IDS.len()).unwrap();
         let mut chunked = arm.new_state(request, IDS.len()).unwrap();
         let mut traces = arm.prefill(&mut chunked, &IDS[..2]).unwrap();
