@@ -48,9 +48,8 @@ impl TokenWork {
         scored_width: usize,
     ) -> Self {
         let block_tokens = trace.blocks.len();
-        let score_shape = |block: &BlockTrace| {
-            block.score_shape.iter().map(|&dim| dim as u128).product::<u128>()
-        };
+        let score_shape =
+            |block: &BlockTrace| block.score_shape.iter().map(|&dim| dim as u128).product::<u128>();
         let score_slots = trace.blocks.iter().map(score_shape).sum();
         let visible_pairs = trace
             .blocks

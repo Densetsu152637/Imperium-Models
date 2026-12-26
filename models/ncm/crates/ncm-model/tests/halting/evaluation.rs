@@ -5,7 +5,9 @@ use ncm_model::halting::{
     AdaptivePolicy, Decision, DecisionRule, GainEstimator, HaltingArm, HaltingMode, PredictedGains,
     Route,
 };
-use ncm_model::looped::{Depth, LoopError, LoopLm, LoopState, Schedule, SequenceLayout, TokenTrace};
+use ncm_model::looped::{
+    Depth, LoopError, LoopLm, LoopState, Schedule, SequenceLayout, TokenTrace,
+};
 
 use super::fixture::{
     BOUNDS, D, DEEP, H, RETAINED, RULE, SHALLOW, head, model, policy, prediction, same_row,
@@ -341,9 +343,8 @@ fn check_policy_arm(
     let arm = HaltingArm::new(model, mode).unwrap();
     let routed =
         CASES.map(|(id, _)| arm.step(&mut arm.new_state(REQUEST, 8).unwrap(), id).unwrap().route);
-    let expected_routes = expected_mask.map(|runs| {
-        Route::Adaptive(if runs { Decision::Continue } else { Decision::Stop })
-    });
+    let expected_routes = expected_mask
+        .map(|runs| Route::Adaptive(if runs { Decision::Continue } else { Decision::Stop }));
     assert_eq!(routed, expected_routes);
     let (mask, mean) = score_policy(samples, rule);
     assert_eq!(mask, expected_mask);

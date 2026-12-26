@@ -29,10 +29,8 @@ fn equal_matrix_work_and_equal_quality_select_different_fixed_controls() {
         // Use the same fixture multiplicities for matrix MACs and correct answers.
         let cases = got.iter().map(|lane| &lane[0]).zip([2, 0]).zip([11, 15]);
         for (index, ((trace, target), copies)) in cases.enumerate() {
-            let backbone = model
-                .config()
-                .work(&[trace.token.schedule], SequenceLayout::Streaming, 4)
-                .unwrap();
+            let backbone =
+                model.config().work(&[trace.token.schedule], SequenceLayout::Streaming, 4).unwrap();
             assert_eq!(trace.work.block_tokens as u128, backbone.block_tokens);
             let gate = trace.work.gate_affine_macs;
             lane_macs[index] = backbone.forward_macs() + gate;
@@ -82,8 +80,7 @@ fn masking_an_already_computed_lane_preserves_its_full_work_charge() {
     assert_eq!(&values(&masked_output)[..2], &[0.0, 0.0]);
     assert_eq!(dense.rows.len(), H + 2);
     let config = model.config();
-    let actual =
-        config.work(&[config.full_schedule(); 2], SequenceLayout::Uncached, 4).unwrap();
+    let actual = config.work(&[config.full_schedule(); 2], SequenceLayout::Uncached, 4).unwrap();
     assert_eq!(actual.block_tokens, (dense.rows.len() * 2) as u128);
     assert_eq!(actual.inactive_middle, 0);
 

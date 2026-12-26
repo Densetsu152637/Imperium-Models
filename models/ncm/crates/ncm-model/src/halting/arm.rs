@@ -161,8 +161,10 @@ impl<'a> HaltingArm<'a> {
         tokens: &[usize],
     ) -> Result<(HaltingState, Vec<HaltTrace>), HaltingError> {
         let mut branch = state.fork();
-        let traces =
-            tokens.iter().map(|&id| self.step_admitted(&mut branch, id)).collect::<Result<_, _>>()?;
+        let traces = tokens
+            .iter()
+            .map(|&id| self.step_admitted(&mut branch, id))
+            .collect::<Result<_, _>>()?;
         Ok((branch, traces))
     }
 

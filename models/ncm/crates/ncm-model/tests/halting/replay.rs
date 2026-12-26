@@ -231,10 +231,8 @@ fn invalid_admission_and_batch_inputs_leave_all_requests_intact() {
         HaltingArm::new(&model, HaltingMode::Adaptive(bad_width)),
         Err(HaltingError::InvalidPolicy)
     ));
-    let untied_config = ncm_model::looped::LoopConfig {
-        middle_weights: MiddleWeights::Untied,
-        ..config(None)
-    };
+    let untied_config =
+        ncm_model::looped::LoopConfig { middle_weights: MiddleWeights::Untied, ..config(None) };
     let untied = LoopLm::new(untied_config, &device).unwrap();
     assert!(matches!(
         HaltingArm::new(&untied, HaltingMode::Adaptive(policy(head([0.0; 2], 0.0)))),
