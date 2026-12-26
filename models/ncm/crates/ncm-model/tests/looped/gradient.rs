@@ -106,7 +106,7 @@ fn repeated_middle_gradients_sum_and_one_sgd_update_round_trips() {
     let tied = inventory(&shared, Some(&shared_grads));
     let independent = inventory(&oracle, Some(&oracle_grads));
     let sums = summed_gradients(&tied, &independent);
-    let expected: BTreeMap<_, _> = weights
+    let expected: BTreeMap<_, Vec<f32>> = weights
         .iter()
         .map(|(name, values)| {
             let gradients = &sums[name];
