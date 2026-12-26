@@ -27,7 +27,7 @@ pub enum GainEstimator {
 pub struct DecisionRule {
     /// Current-token estimate to use.
     pub estimator: GainEstimator,
-    /// Nonnegative multiplier on the predicted mean later-token accuracy change.
+    /// Nonnegative multiplier on the predicted mean suffix target-probability change.
     pub state_weight: f64,
     /// Nonnegative price per additional middle pass in accuracy units.
     pub price_per_pass: f64,
@@ -55,7 +55,7 @@ pub struct PredictedGains {
     pub repair: f64,
     /// Probability that continuation breaks a correct shallow prediction.
     pub damage: f64,
-    /// Mean change in correctness over the frozen suffix horizon, in [-1, 1].
+    /// Mean change in target probability over the frozen suffix horizon, in [-1, 1].
     pub later: f64,
 }
 
@@ -137,9 +137,11 @@ impl AffineScore {
     }
 
     fn project(&self, features: &ProbeFeatures) -> f64 {
-        features.residual.iter().zip(&self.weights).fold(self.bias, |sum, (&value, &weight)| {
-            sum + f64::from(value) * weight
-        })
+        features
+            .residual
+            .iter()
+            .zip(&self.weights)
+            .fold(self.bias, |sum, (&value, &weight)| sum + f64::from(value) * weight)
     }
 }
 
@@ -155,7 +157,7 @@ pub struct FrozenScorer {
     pub repair: AffineScore,
     /// Damage event logit projection.
     pub damage: AffineScore,
-    /// Later accuracy gain projection.
+    /// Later target-probability gain projection.
     pub later: AffineScore,
 }
 
@@ -193,6 +195,10 @@ pub(super) struct ProbeFeatures {
 }
 
 impl ProbeFeatures {
+    pub(super) fn width(&self) -> usize {
+        self.residual.len()
+    }
+
     pub(super) fn read(fork: &DepthFork) -> Option<Self> {
         let activation = &fork.traces().last()?.activation;
         let residual = activation.clone().into_data().convert::<f32>().try_into_vec().ok()?;

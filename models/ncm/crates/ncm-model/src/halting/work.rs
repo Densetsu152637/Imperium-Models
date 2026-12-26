@@ -1,8 +1,9 @@
+use std::mem::size_of;
 use std::time::Duration;
 
 use burn::tensor::Tensor;
 
-use crate::looped::{CachedToken, TokenTrace};
+use crate::looped::{BlockTrace, CachedToken, KvRow, TokenTrace};
 
 /// Per-token accounting from the executed block traces and resulting cache.
 ///
@@ -44,9 +45,10 @@ impl TokenWork {
         retained: impl Iterator<Item = &'a CachedToken>,
         max_middle: usize,
         probed: bool,
+        scored_width: usize,
     ) -> Self {
         let block_tokens = trace.blocks.len();
-        let score_shape = |block: &crate::looped::BlockTrace| {
+        let score_shape = |block: &BlockTrace| {
             block.score_shape.iter().map(|&dim| dim as u128).product::<u128>()
         };
         let score_slots = trace.blocks.iter().map(score_shape).sum();
@@ -59,10 +61,12 @@ impl TokenWork {
                 batch as u128 * kv as u128 * groups as u128 * keys as u128
             })
             .sum();
-        let kv_bytes = |row: &crate::looped::KvRow| bytes(&row.key) + bytes(&row.value);
+        let kv_bytes = |row: &KvRow| bytes(&row.key) + bytes(&row.value);
         let written_kv_bytes = trace.blocks.iter().map(|block| kv_bytes(&block.row)).sum();
         let retained_kv_bytes = retained
-            .flat_map(|token| std::iter::once(&token.lead).chain(&token.middle).chain([&token.tail]))
+            .flat_map(|token| {
+                std::iter::once(&token.lead).chain(&token.middle).chain([&token.tail])
+            })
             .map(kv_bytes)
             .sum();
         let score_scratch_bytes = trace
@@ -77,8 +81,8 @@ impl TokenWork {
             .map(|block| block.sources.iter().map(kv_bytes).sum::<u128>())
             .max()
             .unwrap_or_default();
-        let trace_activation_bytes = trace.blocks.iter().map(|block| bytes(&block.activation)).sum();
-        let gate_width = trace.hidden.dims()[2] as u128 * u128::from(probed);
+        let trace_activation_bytes =
+            trace.blocks.iter().map(|block| bytes(&block.activation)).sum();
         Self {
             block_tokens,
             inactive_middle: max_middle + 2 - block_tokens,
@@ -90,13 +94,14 @@ impl TokenWork {
             kv_scratch_bytes,
             trace_activation_bytes,
             gate_evaluations: usize::from(probed),
-            gate_feature_bytes: gate_width * size_of::<f32>() as u128,
-            gate_affine_macs: gate_width * 4,
+            gate_feature_bytes: scored_width as u128 * size_of::<f32>() as u128,
+            gate_affine_macs: scored_width as u128 * 4,
             elapsed: None,
         }
     }
 }
 
 fn bytes<const D: usize>(tensor: &Tensor<D>) -> u128 {
-    tensor.dims().into_iter().map(|dim| dim as u128).product::<u128>() * tensor.dtype().size() as u128
+    let elements = tensor.dims().into_iter().map(|dim| dim as u128).product::<u128>();
+    elements * tensor.dtype().size() as u128
 }

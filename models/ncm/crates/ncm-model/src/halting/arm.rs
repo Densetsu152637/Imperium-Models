@@ -172,25 +172,31 @@ impl<'a> HaltingArm<'a> {
         token: usize,
     ) -> Result<HaltTrace, HaltingError> {
         let max = self.model.config().middle_passes;
-        let (trace, route, predictions, probed) = match &self.mode {
+        let (trace, route, predictions, scored_width) = match &self.mode {
             HaltingMode::Disabled => {
                 let trace = self.fixed(&mut state.cache, token, max)?;
-                (trace, Route::Disabled, None, false)
+                (trace, Route::Disabled, None, 0)
             }
             HaltingMode::Fixed(depth) => {
                 let trace = self.fixed(&mut state.cache, token, *depth)?;
-                (trace, Route::Fixed, None, false)
+                (trace, Route::Fixed, None, 0)
             }
             HaltingMode::Adaptive(policy) if policy.bounds.probe == policy.bounds.continuation => {
                 let trace = self.fixed(&mut state.cache, token, policy.bounds.continuation)?;
-                (trace, Route::Adaptive(Decision::AtLimit), None, false)
+                (trace, Route::Adaptive(Decision::AtLimit), None, 0)
             }
             HaltingMode::Adaptive(policy) => {
-                let (trace, decision, predictions) = self.probe(&mut state.cache, token, policy)?;
-                (trace, Route::Adaptive(decision), predictions, true)
+                let (trace, decision, predictions, width) =
+                    self.probe(&mut state.cache, token, policy)?;
+                (trace, Route::Adaptive(decision), predictions, width)
             }
         };
-        let work = TokenWork::observe(&trace, state.cache.tokens().iter(), max, probed);
+        let probed = matches!(
+            route,
+            Route::Adaptive(Decision::Stop | Decision::Continue | Decision::Fallback)
+        );
+        let work =
+            TokenWork::observe(&trace, state.cache.tokens().iter(), max, probed, scored_width);
         Ok(HaltTrace { token: trace, route, predictions, work })
     }
 
@@ -208,20 +214,22 @@ impl<'a> HaltingArm<'a> {
         cache: &mut LoopState,
         token: usize,
         policy: &AdaptivePolicy,
-    ) -> Result<(TokenTrace, Decision, Option<PredictedGains>), HaltingError> {
+    ) -> Result<(TokenTrace, Decision, Option<PredictedGains>, usize), HaltingError> {
         let bounds = policy.bounds;
         let staged = self.model.stage(cache, token, bounds.probe)?;
         let features = ProbeFeatures::read(&staged);
         let predictions = features.as_ref().and_then(|features| policy.scorer.score(features));
+        let scored_width = features.as_ref().map_or(0, ProbeFeatures::width);
         let decision = policy.rule.decide(bounds, predictions)?;
         let depth = match decision {
             Decision::Stop => bounds.probe,
             Decision::Continue | Decision::AtLimit => bounds.continuation,
             Decision::Fallback => bounds.fallback,
         };
-        let branch = if depth == bounds.probe { staged } else { self.model.advance(&staged, depth)? };
+        let branch =
+            if depth == bounds.probe { staged } else { self.model.advance(&staged, depth)? };
         let (committed, trace) = self.model.finish(branch, depth)?;
         *cache = committed;
-        Ok((trace, decision, predictions))
+        Ok((trace, decision, predictions, scored_width))
     }
 }
