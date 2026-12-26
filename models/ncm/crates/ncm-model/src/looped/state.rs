@@ -67,13 +67,29 @@ impl StateSnapshot {
     }
 
     /// Complete retained rows in chronological order, if present.
+    ///
+    /// The captured payload can only be borrowed immutably.
+    ///
+    /// ```compile_fail
+    /// use ncm_model::looped::{KvRow, StateSnapshot};
+    /// fn substitute(snapshot: &mut StateSnapshot, replacement: KvRow) {
+    ///     snapshot.tokens().unwrap()[0].middle[0].value = replacement.value;
+    /// }
+    /// ```
     pub fn tokens(&self) -> Option<&VecDeque<CachedToken>> {
         self.tokens.as_ref()
     }
 
-    /// Exposes the snapshot payload for transport or inspection. Restore validates edits.
-    pub fn tokens_mut(&mut self) -> Option<&mut VecDeque<CachedToken>> {
-        self.tokens.as_mut()
+    /// Borrows the depth marker for one captured middle row, identified by position and
+    /// its one-based pass index. Restore validates this marker against the row's slot.
+    pub fn middle_depth_tag_mut(&mut self, position: usize, pass: usize) -> Option<&mut Depth> {
+        self.tokens
+            .as_mut()?
+            .iter_mut()
+            .find(|token| token.lead.tag.position == position)?
+            .middle
+            .get_mut(pass.checked_sub(1)?)
+            .map(|row| &mut row.tag.depth)
     }
 
     /// Preserves the position for reporting while discarding the rows needed for restore.
@@ -242,6 +258,10 @@ impl LoopState {
         self.position += 1;
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;
 
 impl CachedToken {
     pub(super) fn source(&self, depth: Depth) -> &KvRow {

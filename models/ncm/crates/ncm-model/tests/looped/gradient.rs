@@ -8,20 +8,11 @@ use ncm_model::{TokConfig, TokenLm};
 
 use super::fixture::{
     FORWARD, GRADIENT, IDS, assigned, close, config, initialized, inventory, tensor_close,
-    token_tensor,
+    token_baseline_inventory, token_tensor,
 };
-use super::oracle::{Oracle, Unroll};
+use super::oracle::{Oracle, assert_unroll};
 
 const LR: f32 = 0.025;
-
-fn assert_unroll(got: &SequenceOutput, expected: &Unroll) {
-    assert_eq!(got.activations.len(), expected.activations.len());
-    for (actual, reference) in got.activations.iter().zip(&expected.activations) {
-        tensor_close(actual, reference);
-    }
-    tensor_close(&got.hidden, &expected.hidden);
-    tensor_close(&got.logits, &expected.logits);
-}
 
 #[test]
 fn one_pass_matches_existing_token_model() {
@@ -43,6 +34,13 @@ fn one_pass_matches_existing_token_model() {
     };
     let ordinary = initialized(TokenLm::new(&ordinary, &device), &device, false);
     let shared = initialized(LoopLm::new(cfg, &device).unwrap(), &device, false);
+    let canonical = inventory(&shared, None);
+    let baseline = token_baseline_inventory(&ordinary);
+    assert_eq!(canonical.len(), 20);
+    assert_eq!(baseline.keys().collect::<Vec<_>>(), canonical.keys().collect::<Vec<_>>());
+    for (name, weights) in canonical {
+        close(&baseline[&name], &weights, (0.0, 0.0), &name);
+    }
     let out = shared.forward(&IDS).unwrap();
     tensor_close(&out.hidden, &ordinary.hidden(token_tensor(&IDS, &device), None));
     tensor_close(&out.logits, &ordinary.forward(token_tensor(&IDS, &device), None));

@@ -5,10 +5,11 @@ use ncm_model::looped::{
     RowTag, Schedule, TokenTrace,
 };
 
-use super::fixture::{IDS, config, initialized, tensor_close, values};
+use super::fixture::{IDS, config, distinguishable, initialized, tensor_close, values};
 use super::oracle::{Kv, Oracle};
 
-const REQUEST: u64 = 7;
+pub(super) const REQUEST: u64 = 7;
+const NEXT: usize = 16;
 const LIMIT: usize = 12;
 const SHALLOW: Schedule = Schedule { readout: 1, executed: 1 };
 const DEEP: Schedule = Schedule { readout: 3, executed: 3 };
@@ -17,6 +18,7 @@ const DEEP_SHALLOW: Schedule = Schedule { readout: 1, executed: 3 };
 struct RefToken {
     rows: Vec<Kv>,
     schedule: Schedule,
+    activations: Vec<Tensor<3>>,
     logits: Tensor<3>,
 }
 
@@ -55,8 +57,9 @@ fn explicit(
         let (tail, row) =
             oracle.tail.token(activations[schedule.readout].clone(), &rope, &past_tail, cfg);
         rows.push(row);
-        let (_, logits) = oracle.readout(tail);
-        history.push(RefToken { rows, schedule, logits });
+        let (_, logits) = oracle.readout(tail.clone());
+        activations.push(tail);
+        history.push(RefToken { rows, schedule, activations, logits });
     }
     history
 }
@@ -76,6 +79,7 @@ fn trace_matches(trace: &TokenTrace, history: &[RefToken], position: usize, cfg:
     tensor_close(&trace.logits, &expected.logits);
     for (index, block) in trace.blocks.iter().enumerate() {
         let tail = index == expected.rows.len() - 1;
+        tensor_close(&block.activation, &expected.activations[index]);
         assert_eq!(block.sources.len(), position + 1 - start);
         assert_eq!(block.visible.len(), block.sources.len());
         assert_eq!(
@@ -98,6 +102,27 @@ fn trace_matches(trace: &TokenTrace, history: &[RefToken], position: usize, cfg:
         }
         compare_row(&block.row, block.sources.last().unwrap());
     }
+}
+
+pub fn assert_untied_stream(
+    oracle: &Oracle,
+    reused_first: &Oracle,
+    ids: &[usize],
+    traces: &[TokenTrace],
+    cfg: &LoopConfig,
+    device: &Device,
+) {
+    let schedules = vec![cfg.full_schedule(); ids.len()];
+    let expected = explicit(oracle, cfg, ids, &schedules, device);
+    let reused = explicit(reused_first, cfg, ids, &schedules, device);
+    assert_eq!(traces.len(), expected.len());
+    for (position, trace) in traces.iter().enumerate() {
+        trace_matches(trace, &expected, position, cfg);
+    }
+    assert!(
+        expected.iter().zip(&reused).any(|(a, b)| distinguishable(&a.logits, &b.logits)),
+        "untied streaming fixture must detect reuse of the first middle block"
+    );
 }
 
 fn compare_row(left: &KvRow, right: &KvRow) {
@@ -204,7 +229,14 @@ fn suffix(
     (shallow, deep)
 }
 
-fn assert_bad_restores(model: &LoopLm, branch: &mut LoopState, position: usize) {
+fn assert_bad_restores(
+    model: &LoopLm,
+    branch: &mut LoopState,
+    cfg: &LoopConfig,
+    oracle: &Oracle,
+    device: &Device,
+) {
+    let position = branch.position();
     let original = branch.fork();
     let snapshot = branch.snapshot();
     let mut foreign = model.new_state(REQUEST, LIMIT).unwrap();
@@ -222,20 +254,20 @@ fn assert_bad_restores(model: &LoopLm, branch: &mut LoopState, position: usize) 
         Err(LoopError::ForeignState)
     ));
 
-    let mut wrong_depth = snapshot.clone();
-    wrong_depth.tokens_mut().unwrap()[0].middle[0].tag.depth = Depth::Middle(2);
-    assert!(matches!(branch.restore(&wrong_depth), Err(LoopError::CacheRows(_))));
-    let mut future = snapshot.clone();
-    future.tokens_mut().unwrap()[0].middle[0].tag.position = position;
-    assert!(matches!(branch.restore(&future), Err(LoopError::CacheRows(_))));
-    let mut missing = snapshot.clone();
-    missing.tokens_mut().unwrap()[0].middle.clear();
-    assert!(matches!(branch.restore(&missing), Err(LoopError::CacheRows(_))));
-    let mut wrong_shape = snapshot;
-    let row = &mut wrong_shape.tokens_mut().unwrap()[0].middle[0];
-    row.key = Tensor::zeros([1, 1, 2, 4], &row.key.device());
-    assert!(matches!(branch.restore(&wrong_shape), Err(LoopError::CacheRows(_))));
+    let mut wrong_depth = snapshot;
+    let first = wrong_depth.tokens().unwrap()[0].lead.tag.position;
+    *wrong_depth.middle_depth_tag_mut(first, 1).unwrap() = Depth::Middle(2);
+    assert!(matches!(branch.restore(&wrong_depth), Err(LoopError::CacheRows(at)) if at == first));
     compare_state(branch, &original);
+    compare_state(&foreign, &foreign_before);
+
+    let input = [IDS[0], IDS[1], IDS[2], IDS[3], IDS[4], NEXT];
+    let mixed = [SHALLOW, SHALLOW, DEEP_SHALLOW, SHALLOW, DEEP, DEEP];
+    for (mut target, schedules) in [(branch.fork(), mixed), (foreign, [DEEP; 6])] {
+        let reference = explicit(oracle, cfg, &input, &schedules, device);
+        let trace = model.step(&mut target, NEXT, DEEP).unwrap();
+        trace_matches(&trace, &reference, position, cfg);
+    }
 }
 
 #[test]
@@ -279,7 +311,7 @@ fn intermediate_forks_and_complete_restores_match_explicit_growing_and_wrapped_r
             suffix(&model, &mut extended, &cfg, &oracle, DEEP_SHALLOW, &device);
         compare_trace(&shallow_first, &extended_first);
         compare_deep_sources(window, &shallow_next, &extended_next);
-        assert_bad_restores(&model, &mut extended, 5);
+        assert_bad_restores(&model, &mut extended, &cfg, &oracle, &device);
         let untouched_extended = extended.fork();
 
         let mut restored = deep.0.fork();

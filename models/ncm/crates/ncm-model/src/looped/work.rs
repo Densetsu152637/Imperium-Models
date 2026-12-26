@@ -11,9 +11,11 @@ pub enum SequenceLayout {
 
 /// Exact counts by shape for batch-one dense attention. Memory fields count tensor payloads.
 ///
-/// Matrix arithmetic counts one multiply-accumulate (MAC) as one unit. Backward counts
-/// the two input derivatives of each matrix product. Elementwise operations, allocator
-/// overhead, optimizer arithmetic, activation retention and wall time are outside these counts.
+/// Matrix arithmetic counts one multiply-accumulate (MAC) as one unit and follows the
+/// CPU reference path. Backward counts both input derivatives of matrix products
+/// with two tracked operands and the single input derivative of the fixed RoPE
+/// rotation. Elementwise operations, allocator overhead, optimizer arithmetic,
+/// activation retention and wall time are outside these counts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WorkLedger {
     /// Input positions, each exposing one token and producing one readout.
@@ -36,6 +38,8 @@ pub struct WorkLedger {
     pub score_slots: u128,
     /// QKV, attention output and SwiGLU matrix MACs.
     pub projection_macs: u128,
+    /// MACs for the reference query and key rotation by the fixed RoPE matrix.
+    pub rotation_macs: u128,
     /// Score and attention/value matrix MACs, including masked entries of the tensors.
     pub attention_macs: u128,
     /// Matrix MACs for the tied vocabulary head.
@@ -50,6 +54,13 @@ pub struct WorkLedger {
     pub score_scratch_bytes: u128,
     /// Maximum concatenated K/V input payload for a single application.
     pub kv_scratch_bytes: u128,
+}
+
+impl WorkLedger {
+    /// Total forward matrix MACs in the CPU reference, including the fixed rotation.
+    pub fn forward_macs(&self) -> u128 {
+        self.projection_macs + self.rotation_macs + self.attention_macs + self.readout_macs
+    }
 }
 
 impl LoopConfig {
@@ -100,11 +111,13 @@ impl LoopConfig {
         ledger.embedding_lookup_values = tokens as u128 * width;
         ledger.readout_weight_applications = tokens as u128 * weights.embedding as u128;
         ledger.projection_macs = ledger.block_tokens * (weights.block as u128 - 2 * width);
+        let rotated_heads = (self.heads + self.kv_heads) as u128;
+        ledger.rotation_macs = ledger.block_tokens * rotated_heads * (self.head_dim as u128).pow(2);
         ledger.attention_macs = ledger.score_slots * 2 * self.head_dim as u128;
         ledger.readout_macs = ledger.readout_weight_applications;
         if layout == SequenceLayout::Uncached {
-            ledger.backward_macs =
-                Some(2 * (ledger.projection_macs + ledger.attention_macs + ledger.readout_macs));
+            let two_input_macs = ledger.forward_macs() - ledger.rotation_macs;
+            ledger.backward_macs = Some(2 * two_input_macs + ledger.rotation_macs);
             let extra_passes = match self.middle_weights {
                 MiddleWeights::Shared => self.middle_passes - 1,
                 MiddleWeights::Untied => 0,

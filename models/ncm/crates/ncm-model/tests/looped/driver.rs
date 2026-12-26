@@ -8,7 +8,9 @@ use ncm_model::looped::{
 use ncm_model::{TokenLm, tok_250m};
 use serde::Deserialize;
 
-use super::fixture::{IDS, config, initialized, inventory};
+use super::fixture::{IDS, config, distinguishable, initialized, inventory};
+use super::oracle::{Oracle, assert_unroll};
+use super::replay::{REQUEST, assert_untied_stream};
 
 const SOURCE: &str = include_str!("../../../../../../experiments/princeps-loop/pair-v1.json");
 
@@ -134,8 +136,9 @@ fn versioned_pair_runs_distinct_weight_and_work_controls() {
     assert_eq!(shared_ledger.0.tokens, weights_ledger.0.tokens);
     assert_eq!((shared_ledger.0.block_tokens, weights_ledger.0.block_tokens), (25, 15));
     let forward_bound = u128::from(pair.bounds.forward_mac_delta);
-    assert!(forward_macs(shared_ledger.0).abs_diff(forward_macs(work_ledger.0)) <= forward_bound);
-    assert!(forward_macs(shared_ledger.0).abs_diff(forward_macs(weights_ledger.0)) > forward_bound);
+    let shared_forward = shared_ledger.0.forward_macs();
+    assert!(shared_forward.abs_diff(work_ledger.0.forward_macs()) <= forward_bound);
+    assert!(shared_forward.abs_diff(weights_ledger.0.forward_macs()) > forward_bound);
     let backward = |ledger: WorkLedger| ledger.backward_macs.unwrap();
     let backward_bound = u128::from(pair.bounds.backward_mac_delta);
     assert!(backward(shared_ledger.0).abs_diff(backward(work_ledger.0)) <= backward_bound);
@@ -148,13 +151,18 @@ fn versioned_pair_runs_distinct_weight_and_work_controls() {
     assert_eq!(shared_ledger.1.score_scratch_bytes, 32);
     assert_eq!(shared_ledger.1.kv_scratch_bytes, 128);
     assert_eq!(shared_ledger.0.projection_macs, 12_000);
+    assert_eq!(shared_ledger.0.rotation_macs, 1_200);
+    assert_eq!(shared_ledger.1.rotation_macs, 1_200);
+    assert_eq!(weights_ledger.0.rotation_macs, 720);
+    assert_eq!(weights_ledger.1.rotation_macs, 720);
     assert_eq!(shared_ledger.0.attention_macs, 2_000);
     assert_eq!(shared_ledger.0.readout_macs, 680);
-    assert_eq!(shared_ledger.0.backward_macs, Some(29_360));
-}
-
-fn forward_macs(work: WorkLedger) -> u128 {
-    work.projection_macs + work.attention_macs + work.readout_macs
+    assert_eq!(shared_forward, 15_880);
+    assert_eq!(weights_ledger.0.forward_macs(), 9_800);
+    assert_eq!(shared_ledger.1.forward_macs(), 15_000);
+    assert_eq!(weights_ledger.1.forward_macs(), 9_272);
+    assert_eq!(shared_ledger.0.backward_macs, Some(30_560));
+    assert_eq!(weights_ledger.0.backward_macs, Some(18_880));
 }
 
 fn exercise(cfg: &LoopConfig, input: &Input) -> (WorkLedger, WorkLedger) {
@@ -168,13 +176,25 @@ fn exercise(cfg: &LoopConfig, input: &Input) -> (WorkLedger, WorkLedger) {
     let sequence = model.forward(&input.tokens).unwrap();
     assert_eq!(sequence.logits.dims(), [1, input.targets.len(), cfg.vocab]);
     let schedule = cfg.full_schedule();
-    let mut state = model.new_state(0, input.tokens.len()).unwrap();
+    let mut state = model.new_state(REQUEST, input.tokens.len()).unwrap();
     let mut traces = Vec::new();
     let mut start = 0;
     for &chunk in &input.chunks {
         let end = start + chunk;
         traces.extend(model.prefill(&mut state, &input.tokens[start..end], schedule).unwrap());
         start = end;
+    }
+    if cfg.middle_weights == MiddleWeights::Untied && cfg.middle_passes > 1 {
+        let oracle = initialized(Oracle::new(cfg, &device), &device, false);
+        let reuse = initialized(Oracle::new(cfg, &device), &device, true);
+        let explicit = oracle.full(&input.tokens, cfg, &device);
+        let repeated = reuse.full(&input.tokens, cfg, &device);
+        assert_unroll(&sequence, &explicit);
+        assert!(
+            distinguishable(&repeated.logits, &explicit.logits),
+            "untied sequence fixture must detect reuse of the first middle block"
+        );
+        assert_untied_stream(&oracle, &reuse, &input.tokens, &traces, cfg, &device);
     }
     let schedules: Vec<_> = traces.iter().map(|trace| trace.schedule).collect();
     let streaming = cfg.work(&schedules, SequenceLayout::Streaming, 4).unwrap();
@@ -245,9 +265,14 @@ fn anchor_and_schedule_accounting_are_exact() {
     assert_eq!(work.block_weight_applications, 1_088_102_400);
     assert_eq!((work.legal_pairs, work.score_slots), (4_800, 8_000));
     assert_eq!(work.projection_macs, 1_087_897_600);
+    assert_eq!(work.rotation_macs, 8_192_000);
     assert_eq!(work.attention_macs, 1_024_000);
     assert_eq!(work.readout_macs, 163_840_000);
-    assert_eq!(work.backward_macs, Some(2_505_523_200));
+    assert_eq!(work.forward_macs(), 1_260_953_600);
+    assert_eq!(work.backward_macs, Some(2_513_715_200));
+    let streamed = anchor.work(&[schedule; 5], SequenceLayout::Streaming, 4).unwrap();
+    assert_eq!(streamed.rotation_macs, work.rotation_macs);
+    assert_eq!(streamed.forward_macs(), 1_260_544_000);
 }
 
 #[test]
@@ -291,13 +316,18 @@ fn illustrative_shared_anchor_and_untied_controls_need_no_model_allocation() {
     assert_eq!([share_work.block_tokens, weights_work.block_tokens], [25, 15]);
     assert_eq!([share_work.legal_pairs, weights_work.legal_pairs], [2_700, 1_620]);
     assert_eq!([share_work.score_slots, weights_work.score_slots], [4_500, 2_700]);
-    let forward = [share_work, weights_work].map(forward_macs);
-    assert_eq!(forward, [1_840_089_600, 1_251_509_760]);
-    assert_eq!(share_work.backward_macs, Some(3_680_179_200));
-    assert_eq!(weights_work.backward_macs, Some(2_503_019_520));
+    let forward = [share_work, weights_work].map(|arm| arm.forward_macs());
+    assert_eq!(forward, [1_844_697_600, 1_254_274_560]);
+    assert_eq!([share_work.rotation_macs, weights_work.rotation_macs], [4_608_000, 2_764_800]);
+    assert_eq!(share_work.backward_macs, Some(3_684_787_200));
+    assert_eq!(weights_work.backward_macs, Some(2_505_784_320));
     let [shared_stream, weight_stream, work_stream] = [&shared, &weight, &work]
         .map(|cfg| cfg.work(&[cfg.full_schedule(); 5], SequenceLayout::Streaming, 4).unwrap());
     assert_eq!(shared_stream, work_stream);
+    assert_eq!(shared_stream.rotation_macs, share_work.rotation_macs);
+    assert_eq!(weight_stream.rotation_macs, weights_work.rotation_macs);
+    assert_eq!(shared_stream.forward_macs(), 1_844_467_200);
+    assert_eq!(weight_stream.forward_macs(), 1_254_136_320);
     assert_eq!(shared_stream.retained_kv_bytes, 115_200);
     assert_eq!(weight_stream.retained_kv_bytes, 69_120);
 }

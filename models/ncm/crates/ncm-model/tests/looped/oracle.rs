@@ -5,9 +5,9 @@ use burn::nn::{Embedding, EmbeddingConfig, RmsNorm};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
 use ncm_model::cache::KvCache;
 use ncm_model::layers::{Attention, Mlp, Rope, rms_norm};
-use ncm_model::looped::LoopConfig;
+use ncm_model::looped::{LoopConfig, SequenceOutput};
 
-use super::fixture::token_tensor;
+use super::fixture::{tensor_close, token_tensor};
 
 pub type Kv = (Tensor<4>, Tensor<4>);
 
@@ -83,6 +83,15 @@ pub struct Unroll {
     pub activations: Vec<Tensor<3>>,
     pub hidden: Tensor<3>,
     pub logits: Tensor<3>,
+}
+
+pub fn assert_unroll(got: &SequenceOutput, expected: &Unroll) {
+    assert_eq!(got.activations.len(), expected.activations.len());
+    for (actual, reference) in got.activations.iter().zip(&expected.activations) {
+        tensor_close(actual, reference);
+    }
+    tensor_close(&got.hidden, &expected.hidden);
+    tensor_close(&got.logits, &expected.logits);
 }
 
 impl Oracle {

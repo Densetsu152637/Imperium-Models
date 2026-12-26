@@ -51,22 +51,34 @@ pub fn tensor_close<const D: usize>(got: &Tensor<D>, want: &Tensor<D>) {
     close(&values(got), &values(want), FORWARD, "tensor");
 }
 
+pub fn distinguishable(left: &Tensor<3>, right: &Tensor<3>) -> bool {
+    let (absolute, relative) = FORWARD;
+    values(left).into_iter().zip(values(right)).any(|(a, b)| {
+        a.is_finite() && b.is_finite() && (a - b).abs() > absolute + relative * b.abs()
+    })
+}
+
+fn ordinary_name(name: &str) -> String {
+    let block = name.strip_prefix("stack.blocks.").and_then(|suffix| suffix.split_once('.'));
+    if let Some((index, field)) = block {
+        let destination = match index {
+            "0" => "lead",
+            "1" => "middle.0",
+            "2" => "tail",
+            _ => panic!("unexpected block {index} in the three-block baseline"),
+        };
+        return match field.strip_prefix("attn.Attention.") {
+            Some(projection) => format!("{destination}.attn.{projection}"),
+            None => format!("{destination}.{field}"),
+        };
+    }
+    name.strip_prefix("stack.").unwrap_or(name).to_owned()
+}
+
 fn parameter_name(path: &[String], tie_middle: bool) -> String {
-    let name = path.join(".");
-    if let Some(name) = name.strip_prefix("stack.blocks.0.") {
-        return format!("lead.{name}");
-    }
-    if let Some(name) = name.strip_prefix("stack.blocks.1.") {
-        return format!("middle.0.{name}");
-    }
-    if let Some(name) = name.strip_prefix("stack.blocks.2.") {
-        return format!("tail.{name}");
-    }
-    if let Some(name) = name.strip_prefix("stack.") {
-        return name.to_owned();
-    }
-    let middle_suffix = name.strip_prefix("middle.").and_then(|rest| rest.split_once('.'));
-    if tie_middle && let Some((_, suffix)) = middle_suffix {
+    let name = ordinary_name(&path.join("."));
+    let middle = name.strip_prefix("middle.").and_then(|rest| rest.split_once('.'));
+    if tie_middle && let Some((_, suffix)) = middle {
         return format!("middle.0.{suffix}");
     }
     name
@@ -162,6 +174,14 @@ impl ModuleVisitor for Inventory<'_> {
 }
 
 pub type Parameters = BTreeMap<String, Vec<f32>>;
+
+pub fn token_baseline_inventory(module: &ncm_model::TokenLm) -> Parameters {
+    let mut canonical = Parameters::new();
+    for (path, values) in inventory(module, None) {
+        assert!(canonical.insert(ordinary_name(&path), values).is_none(), "{path}");
+    }
+    canonical
+}
 
 pub fn inventory(module: &impl Module, gradients: Option<&Gradients>) -> Parameters {
     let mut visitor = Inventory { gradients, ..Inventory::default() };
