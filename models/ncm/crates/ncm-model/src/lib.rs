@@ -20,6 +20,7 @@ pub(crate) mod inplace;
 #[cfg(feature = "cuda")]
 pub mod kernels;
 pub mod layers;
+pub mod looped;
 #[cfg(feature = "cuda")]
 pub mod mlp_fused;
 pub mod nan_picks;

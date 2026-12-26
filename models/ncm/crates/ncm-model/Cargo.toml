@@ -28,5 +28,5 @@ cubecl-cuda = { version = "=0.11.4", default-features = false, features = ["pers
 cubecl-runtime = { version = "=0.11.4", optional = true }
 
 [dev-dependencies]
-burn = { workspace = true, features = ["flex"] }
+burn = { workspace = true, features = ["autodiff", "flex"] }
 tempfile = "3"
