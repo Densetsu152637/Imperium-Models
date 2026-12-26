@@ -69,7 +69,12 @@ impl TokenWork {
             + self.feedback_macs
     }
 
-    pub(super) fn observe_block(&mut self, cfg: &LoopConfig, block: &BlockTrace, provisional: bool) {
+    pub(super) fn observe_block(
+        &mut self,
+        cfg: &LoopConfig,
+        block: &BlockTrace,
+        provisional: bool,
+    ) {
         self.scalar_bytes = block.row.key.dtype().size() as u128;
         let width = cfg.width as u128;
         let kv_width = cfg.kv_heads as u128 * cfg.head_dim as u128;
@@ -110,8 +115,11 @@ impl TokenWork {
     pub(super) fn finish(&mut self, cfg: &LoopConfig, previous: usize, final_blocks: usize) {
         self.readouts = 1;
         self.readout_macs = cfg.width as u128 * cfg.vocab as u128;
-        self.cache_write_bytes =
-            final_blocks as u128 * 2 * cfg.kv_heads as u128 * cfg.head_dim as u128 * self.scalar_bytes;
+        self.cache_write_bytes = final_blocks as u128
+            * 2
+            * cfg.kv_heads as u128
+            * cfg.head_dim as u128
+            * self.scalar_bytes;
         let retained = (previous + 1).min(cfg.window.unwrap_or(usize::MAX));
         self.retained_kv_bytes = retained as u128 * self.cache_write_bytes;
     }

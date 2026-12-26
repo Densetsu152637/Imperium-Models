@@ -141,12 +141,8 @@ fn check_unroll(arm: Arm, chunks: &[&[usize]]) {
     }
     for (output, reference) in got.iter().zip(&want) {
         assert_tensor(&output.trace.logits, &reference.logits);
-        for ((actual, wanted), (key, value)) in output
-            .trace
-            .blocks
-            .iter()
-            .zip(&reference.activations)
-            .zip(&reference.rows)
+        for ((actual, wanted), (key, value)) in
+            output.trace.blocks.iter().zip(&reference.activations).zip(&reference.rows)
         {
             assert_tensor(&actual.activation, wanted);
             assert_tensor(&actual.row.key, key);

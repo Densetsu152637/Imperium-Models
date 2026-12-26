@@ -32,8 +32,10 @@ fn block<'a>(
 ) -> (Tensor<3>, Kv) {
     let projection = module.project(&input, rope);
     let own = (projection.key.clone(), projection.value.clone());
-    let (keys, values): (Vec<_>, Vec<_>) = past.cloned().chain(std::iter::once(own.clone())).unzip();
-    let output = module.apply(input, projection, Tensor::cat(keys, 2), Tensor::cat(values, 2), None);
+    let (keys, values): (Vec<_>, Vec<_>) =
+        past.cloned().chain(std::iter::once(own.clone())).unzip();
+    let output =
+        module.apply(input, projection, Tensor::cat(keys, 2), Tensor::cat(values, 2), None);
     (output, own)
 }
 

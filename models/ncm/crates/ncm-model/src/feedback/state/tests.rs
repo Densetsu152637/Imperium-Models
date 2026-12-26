@@ -45,7 +45,10 @@ fn feedback_overflow_leaves_committed_state_and_revision_intact() {
     // Keep the tag and shape legal while forcing a finite-input expansion overflow.
     state.summary.as_mut().unwrap().value = Tensor::full([1, 1, 6], f32::MAX, &device);
     assert!(matches!(feedback.stage(&state, 2), Err(FeedbackError::NonFiniteProjection)));
-    assert!(matches!(feedback.prefill(&mut state, &[2, 3]), Err(FeedbackError::NonFiniteProjection)));
+    assert!(matches!(
+        feedback.prefill(&mut state, &[2, 3]),
+        Err(FeedbackError::NonFiniteProjection)
+    ));
     assert_eq!(state.position(), 1);
     assert_eq!(state.tokens().back().unwrap().lead.tag.position, 0);
     state.summary = saved.summary;

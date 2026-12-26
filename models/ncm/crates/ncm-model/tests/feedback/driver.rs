@@ -316,8 +316,11 @@ fn matched_work_driver() {
         let shared = baseline::run(&pair, comparison.config.config(&pair, MiddleWeights::Shared));
         assert_eq!(shared.work, ordinary.work);
         assert_ne!(shared.target_nll, ordinary.target_nll);
-        let (weights, middle_adds, retained, historical) =
-            if arm == Arm::Delayed { (1_344, 5_600, 480, 1_440) } else { (1_704, 12_480, 672, 2_016) };
+        let (weights, middle_adds, retained, historical) = if arm == Arm::Delayed {
+            (1_344, 5_600, 480, 1_440)
+        } else {
+            (1_704, 12_480, 672, 2_016)
+        };
         assert_eq!(shared.weights, weights);
         assert_eq!(shared.middle_gradient_adds, middle_adds);
         assert_eq!(shared.work.last().unwrap().retained_kv_bytes, retained);

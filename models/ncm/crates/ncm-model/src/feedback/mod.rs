@@ -225,10 +225,8 @@ impl<'model> Feedback<'model> {
             return Ok(Vec::new());
         }
         let mut branch = state.fork();
-        let output = tokens
-            .iter()
-            .map(|&token| self.step(&mut branch, token))
-            .collect::<Result<_, _>>()?;
+        let output =
+            tokens.iter().map(|&token| self.step(&mut branch, token)).collect::<Result<_, _>>()?;
         *state = branch;
         Ok(output)
     }

@@ -58,9 +58,8 @@ fn account(cfg: &LoopConfig, traces: &[TokenTrace]) -> Vec<TokenWork> {
         .iter()
         .enumerate()
         .map(|(t, token)| {
-            let cumulative = cfg
-                .work(&schedules[..=t], SequenceLayout::Streaming, ITEM_BYTES)
-                .unwrap();
+            let cumulative =
+                cfg.work(&schedules[..=t], SequenceLayout::Streaming, ITEM_BYTES).unwrap();
             let slots = |block: &ncm_model::looped::BlockTrace| {
                 block.score_shape.into_iter().map(|size| size as u128).product::<u128>()
             };
