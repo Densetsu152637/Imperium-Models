@@ -5,6 +5,7 @@ use ncm_model::looped::{Depth, LoopError, LoopLm, MiddleWeights, Schedule, Seque
 
 use super::fixture::{
     BOUNDS, D, DEEP, H, SHALLOW, close, config, head, model, policy, same_tensor, same_trace,
+    values, within,
 };
 use super::oracle;
 
@@ -156,6 +157,37 @@ fn disabled_maximum_early_late_and_invalid_scores_charge_actual_execution() {
     assert!(got.predictions.is_none());
     assert_accounting(&got, H, 0, false);
     same_tensor(&got.token.logits, &full.logits.narrow(1, 0, 1));
+}
+
+#[test]
+fn second_pass_probe_scores_the_second_activation() {
+    let model = model(None, &Device::flex());
+    let run = |mode| {
+        let arm = HaltingArm::new(&model, mode).unwrap();
+        arm.step(&mut arm.new_state(7, 1).unwrap(), 0).unwrap()
+    };
+    let mut candidate = policy(head([1.0, 0.0], 0.0));
+    let first_pass = run(HaltingMode::Adaptive(candidate.clone()));
+    candidate.bounds.probe = 2;
+    candidate.bounds.fallback = 2;
+    let second_pass = run(HaltingMode::Adaptive(candidate));
+    let fixed = run(HaltingMode::Fixed(2));
+
+    assert_eq!(first_pass.route, Route::Adaptive(Decision::Continue));
+    assert_eq!(second_pass.route, Route::Adaptive(Decision::Stop));
+    let first_score = first_pass.predictions.unwrap().signed;
+    let second_score = second_pass.predictions.unwrap().signed;
+    assert!(first_score > 0.0 && second_score < 0.0);
+    let projected = |trace: &HaltTrace, pass: usize| {
+        f64::from(values(&trace.token.blocks[pass].activation)[0]).tanh()
+    };
+    assert!(within(first_score, projected(&first_pass, 1), 1e-12));
+    assert!(within(second_score, projected(&fixed, 2), 1e-12));
+
+    same_trace(&second_pass.token, &fixed.token);
+    assert_accounting(&first_pass, H, 0, true);
+    assert_accounting(&second_pass, 2, 0, true);
+    assert_accounting(&fixed, 2, 0, false);
 }
 
 fn assert_accounting(trace: &HaltTrace, depth: usize, pos: usize, probe: bool) {
