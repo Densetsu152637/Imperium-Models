@@ -60,13 +60,17 @@ pub fn model(config: LoopConfig, device: &Device) -> LoopLm {
 }
 
 pub fn weights(device: &Device, zero: bool) -> FeedbackWeights {
-    let down: Vec<_> = (0..48).map(|i| ((i * 11 % 23) as f32 - 11.0) / 31.0).collect();
-    let up: Vec<_> = (0..48)
+    weights_with_bottleneck(device, 6, zero)
+}
+
+pub fn weights_with_bottleneck(device: &Device, bottleneck: usize, zero: bool) -> FeedbackWeights {
+    let down: Vec<_> = (0..8 * bottleneck).map(|i| ((i * 11 % 23) as f32 - 11.0) / 31.0).collect();
+    let up: Vec<_> = (0..8 * bottleneck)
         .map(|i| if zero { 0.0 } else { ((i * 7 % 29) as f32 - 14.0) / 29.0 })
         .collect();
     FeedbackWeights {
-        down: Tensor::from_data(TensorData::new(down, [8, 6]), device),
-        up: Tensor::from_data(TensorData::new(up, [6, 8]), device),
+        down: Tensor::from_data(TensorData::new(down, [8, bottleneck]), device),
+        up: Tensor::from_data(TensorData::new(up, [bottleneck, 8]), device),
     }
 }
 

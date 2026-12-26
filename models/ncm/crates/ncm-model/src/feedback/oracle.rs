@@ -53,19 +53,19 @@ pub(super) fn unroll(
     model: &LoopLm,
     draft_model: Option<&LoopLm>,
     arm: Arm,
-    weights: &FeedbackWeights,
+    weights: &[FeedbackWeights],
     ids: &[usize],
 ) -> Vec<Frame> {
     let cfg = model.config();
     assert_eq!(cfg.middle_passes, 2);
-    let device = weights.down.device();
-    let width = cfg.width;
-    let size = weights.up.dims()[0];
-    let down = weights.down.clone().reshape([1, width, size]);
-    let up = weights.up.clone().reshape([1, size, width]);
+    assert_eq!(weights.len(), ids.len());
+    let device = model.embedding_weight().device();
     let mut frames: Vec<Frame> = Vec::new();
     let mut carry: Option<Tensor<3>> = None;
-    for (t, &id) in ids.iter().enumerate() {
+    for (t, (&id, projection)) in ids.iter().zip(weights).enumerate() {
+        let size = projection.up.dims()[0];
+        let down = projection.down.clone().reshape([1, cfg.width, size]);
+        let up = projection.up.clone().reshape([1, size, cfg.width]);
         let legal_start = (t + 1).saturating_sub(cfg.window.unwrap_or(ids.len()));
         let history = &frames[legal_start..t];
         let rope = Rope::new(t, 1, cfg.head_dim, cfg.rope_base, cfg.rope_scale, &device);

@@ -37,6 +37,13 @@
     "middle_passes": 2,
     "ff": 13
   },
+  "shared_weight_control": {
+    "config": {
+      "middle_passes": 2,
+      "ff": 20
+    },
+    "bottleneck": 5
+  },
   "delayed_work": {
     "config": {
       "middle_passes": 3,

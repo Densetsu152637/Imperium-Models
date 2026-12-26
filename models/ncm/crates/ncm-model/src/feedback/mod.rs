@@ -132,8 +132,8 @@ pub enum FeedbackError {
     /// The staged output no longer extends the branch revision that issued it.
     #[error("feedback stage does not extend the current branch revision")]
     StaleStage,
-    /// A cache row came from the wrong pass or slot.
-    #[error("feedback cache row is from the wrong pass or slot at position {0}")]
+    /// A cache row does not belong to the recorded final application in its slot.
+    #[error("feedback cache row has invalid final provenance at position {0}")]
     RowOrigin(usize),
 }
 

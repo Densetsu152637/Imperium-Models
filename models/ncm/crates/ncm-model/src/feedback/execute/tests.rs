@@ -5,7 +5,7 @@ use super::{Feedback, FeedbackError, FeedbackMode, Pass, TokenWork};
 use crate::looped::Depth;
 
 #[test]
-fn rejects_a_provisional_key_with_the_same_row_tag() {
+fn rejects_stale_key_and_value_payloads_under_final_metadata() {
     let device = Device::flex();
     let model = model(config(Some(2)), &device);
     let feedback =
@@ -18,20 +18,46 @@ fn rejects_a_provisional_key_with_the_same_row_tag() {
     let lead = model.stream_block(&model.lead, Depth::Lead, input, prefix, &rope);
     let mut work = TokenWork::default();
 
-    let mut first =
+    let original = prefix.tokens().back().unwrap().clone();
+    let provisional =
         feedback.suffix(prefix, &rope, lead.activation.clone(), Pass::Provisional, &mut work);
-    let mut final_pass =
-        feedback.suffix(prefix, &rope, lead.activation.clone() + 0.25, Pass::Final, &mut work);
-    let stale = first.middle.remove(0).candidate;
-    let final_row = &final_pass.middle[0].candidate.row;
-    assert_eq!(stale.row.tag, final_row.tag);
-    assert_ne!(values(&stale.row.key), values(&final_row.key));
-    assert_tensor(&final_pass.middle[0].trace.row.key, &final_row.key);
-
-    final_pass.middle[0].candidate = stale;
-    assert!(matches!(final_pass.prepare(prefix, lead), Err(FeedbackError::RowOrigin(1))));
+    for depth in [Depth::Middle(1), Depth::Tail { readout: 2 }] {
+        for corrupt_key in [true, false] {
+            let corrected = lead.activation.clone() + 0.25;
+            let mut final_pass = feedback.suffix(prefix, &rope, corrected, Pass::Final, &mut work);
+            let (stale, target) = match depth {
+                Depth::Middle(_) => (&provisional.middle[0], &mut final_pass.middle[0]),
+                Depth::Tail { .. } => (&provisional.tail, &mut final_pass.tail),
+                Depth::Lead => unreachable!(),
+            };
+            let before = target.trace().row.clone();
+            assert_eq!(before.tag, stale.trace().row.tag);
+            target.substitute_payload(stale, corrupt_key);
+            let replacement = &target.trace().row;
+            assert_eq!(replacement.tag, before.tag);
+            if corrupt_key {
+                assert_tensor(&replacement.key, &stale.trace().row.key);
+                assert_ne!(values(&replacement.key), values(&before.key));
+                assert_tensor(&replacement.value, &before.value);
+            } else {
+                assert_tensor(&replacement.value, &stale.trace().row.value);
+                assert_ne!(values(&replacement.value), values(&before.value));
+                assert_tensor(&replacement.key, &before.key);
+            }
+            assert!(matches!(
+                final_pass.prepare(prefix, lead.clone()),
+                Err(FeedbackError::RowOrigin(1))
+            ));
+        }
+    }
     assert_eq!(state.position(), 1);
-    assert_eq!(state.tokens().back().unwrap().lead.tag.position, 0);
+    let retained = state.tokens().back().unwrap();
+    assert_eq!(retained.middle[0].tag, original.middle[0].tag);
+    assert_tensor(&retained.middle[0].key, &original.middle[0].key);
+    assert_tensor(&retained.middle[0].value, &original.middle[0].value);
+    assert_eq!(retained.tail.tag, original.tail.tag);
+    assert_tensor(&retained.tail.key, &original.tail.key);
+    assert_tensor(&retained.tail.value, &original.tail.value);
 }
 
 #[test]

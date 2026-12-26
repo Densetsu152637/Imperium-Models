@@ -4,44 +4,14 @@ use burn::tensor::Tensor;
 
 use crate::layers::Rope;
 
-use super::super::{BlockTrace, CachedToken, Depth, KvRow, LoopState, RowTag, TokenTrace};
+use super::super::{BlockTrace, CachedToken, Depth, LoopState, Schedule, TokenTrace};
 use super::state::DelayedSummary;
 use super::work::TokenWork;
 use super::{Feedback, FeedbackError, FeedbackMode, FeedbackOutput, FeedbackState, StagedToken};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
-    Provisional,
-    Final,
-}
+mod application;
 
-// The pass label travels with the row. Both passes produce the same public RowTag.
-struct CandidateRow {
-    pass: Pass,
-    row: KvRow,
-}
-
-impl CandidateRow {
-    fn final_row(self, prefix: &LoopState, depth: Depth) -> Result<KvRow, FeedbackError> {
-        let expected = RowTag { request: prefix.request(), position: prefix.position(), depth };
-        if self.pass != Pass::Final || self.row.tag != expected {
-            return Err(FeedbackError::RowOrigin(prefix.position()));
-        }
-        Ok(self.row)
-    }
-}
-
-struct Application {
-    trace: BlockTrace,
-    candidate: CandidateRow,
-}
-
-impl Application {
-    fn new(trace: BlockTrace, pass: Pass) -> Self {
-        let candidate = CandidateRow { pass, row: trace.row.clone() };
-        Self { trace, candidate }
-    }
-}
+use application::{Application, Pass};
 
 struct Suffix {
     middle: Vec<Application>,
@@ -55,20 +25,22 @@ impl Suffix {
         lead: BlockTrace,
     ) -> Result<(CachedToken, Vec<BlockTrace>), FeedbackError> {
         let readout = self.middle.len();
-        let schedule = super::super::Schedule { readout, executed: readout };
+        let schedule = Schedule { readout, executed: readout };
+        let tail = self.tail.into_final(prefix, Depth::Tail { readout })?;
         let mut cached = CachedToken {
             schedule,
             lead: lead.row.clone(),
             middle: Vec::with_capacity(readout),
-            tail: self.tail.candidate.final_row(prefix, Depth::Tail { readout })?,
+            tail: tail.row.clone(),
         };
         let mut blocks = Vec::with_capacity(readout + 2);
         blocks.push(lead);
         for (index, application) in self.middle.into_iter().enumerate() {
-            cached.middle.push(application.candidate.final_row(prefix, Depth::Middle(index + 1))?);
-            blocks.push(application.trace);
+            let block = application.into_final(prefix, Depth::Middle(index + 1))?;
+            cached.middle.push(block.row.clone());
+            blocks.push(block);
         }
-        blocks.push(self.tail.trace);
+        blocks.push(tail);
         Ok((cached, blocks))
     }
 }
@@ -99,7 +71,7 @@ impl Feedback<'_> {
                 .transpose()?,
             FeedbackMode::SingleCorrection(weights) => {
                 let draft = self.suffix(prefix, &rope, stem.clone(), Pass::Provisional, &mut work);
-                let summary = weights.compress(&draft.tail.trace.activation)?;
+                let summary = weights.compress(&draft.tail.trace().activation)?;
                 work.observe_compression(cfg.width, weights.bottleneck());
                 work.observe_expansion(cfg.width, weights.bottleneck());
                 Some(weights.expand(summary)?)
@@ -110,7 +82,7 @@ impl Feedback<'_> {
             None => stem,
         };
         let final_pass = self.suffix(prefix, &rope, input, Pass::Final, &mut work);
-        let tail = &final_pass.tail.trace;
+        let tail = final_pass.tail.trace();
         let summary = match &self.mode {
             FeedbackMode::Delayed(weights) => {
                 work.sidecar_write_bytes = work.scalar_bytes * weights.bottleneck() as u128;
@@ -145,12 +117,12 @@ impl Feedback<'_> {
             let trace = self.model.stream_block(block, Depth::Middle(depth), input, prefix, rope);
             work.observe_block(cfg, &trace, provisional);
             input = trace.activation.clone();
-            middle.push(Application::new(trace, pass));
+            middle.push(Application::record(trace, pass));
         }
         let trace =
             self.model.stream_block(&self.model.tail, Depth::Tail { readout }, input, prefix, rope);
         work.observe_block(cfg, &trace, provisional);
-        Suffix { middle, tail: Application::new(trace, pass) }
+        Suffix { middle, tail: Application::record(trace, pass) }
     }
 }
 

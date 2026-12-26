@@ -8,6 +8,8 @@ use super::oracle::{Arm, unroll};
 use super::{Feedback, FeedbackMode, FeedbackWeights};
 
 const IDS: [usize; 3] = [2, 11, 5];
+const ABS: f32 = 2e-5;
+const REL: f32 = 2e-3;
 
 fn tracked(device: &Device) -> FeedbackWeights {
     let weights = weights(device, false);
@@ -57,13 +59,69 @@ fn gradient(tensor: &Tensor<2>, grads: &Gradients) -> Vec<f32> {
     values(&tensor.grad(grads).expect("projection gradient"))
 }
 
+fn distinguishes(sum: f32, omitted: f32) -> bool {
+    (sum - omitted).abs() > ABS + REL * sum.abs()
+}
+
+fn check_projection_sum<'a>(
+    actual: &Tensor<2>,
+    actual_grads: &Gradients,
+    uses: impl Iterator<Item = (&'a Tensor<2>, bool)>,
+    oracle_grads: &Gradients,
+    label: &str,
+) {
+    let got = gradient(actual, actual_grads);
+    let mut sum = vec![0.0; got.len()];
+    let mut terms = Vec::new();
+    for (position, (matrix, should_contribute)) in uses.enumerate() {
+        let gradient = matrix.grad(oracle_grads);
+        assert_eq!(gradient.is_some(), should_contribute, "{label} at position {position}");
+        if let Some(gradient) = gradient {
+            let term = values(&gradient);
+            assert_eq!(term.len(), sum.len());
+            for (sum, part) in sum.iter_mut().zip(&term) {
+                *sum += part;
+            }
+            terms.push(term);
+        }
+    }
+    close(&got, &sum, ABS, REL, label);
+    for (position, term) in terms.iter().enumerate() {
+        assert!(
+            sum.iter().zip(term).any(|(&total, &part)| distinguishes(total, total - part)),
+            "{label}: used contribution {position} falls inside the sum tolerance"
+        );
+    }
+    assert!(
+        sum.iter().enumerate().any(|(index, &total)| {
+            terms.iter().filter(|term| distinguishes(total, total - term[index])).count() >= 2
+        }),
+        "{label}: no element requires at least two independent contributions"
+    );
+}
+
+fn check_feedback_gradients(
+    arm: Arm,
+    actual: &FeedbackWeights,
+    actual_grads: &Gradients,
+    uses: &[FeedbackWeights],
+    oracle_grads: &Gradients,
+) {
+    let corrected = matches!(arm, Arm::Correction);
+    let last = uses.len() - 1;
+    let down = uses.iter().enumerate().map(|(t, weights)| (&weights.down, corrected || t < last));
+    let up = uses.iter().enumerate().map(|(t, weights)| (&weights.up, corrected || t > 0));
+    check_projection_sum(&actual.down, actual_grads, down, oracle_grads, "compression gradient");
+    check_projection_sum(&actual.up, actual_grads, up, oracle_grads, "expansion gradient");
+}
+
 fn check_unroll(arm: Arm) {
     let device = Device::flex().autodiff();
     let cfg = config(Some(2));
     let actual = model(cfg.clone(), &device);
     let expected = model(cfg.clone(), &device);
     let draft = matches!(arm, Arm::Correction).then(|| model(cfg, &device));
-    let expected_weights = tracked(&device);
+    let expected_weights: Vec<_> = IDS.iter().map(|_| tracked(&device)).collect();
     let actual_weights = tracked(&device);
     let weights =
         FeedbackWeights { down: actual_weights.down.clone(), up: actual_weights.up.clone() };
@@ -75,6 +133,10 @@ fn check_unroll(arm: Arm) {
     let mut state = feedback.new_state(1, IDS.len()).unwrap();
     let got = feedback.prefill(&mut state, &IDS).unwrap();
     let want = unroll(&expected, draft.as_ref(), arm, &expected_weights, &IDS);
+    if matches!(arm, Arm::Delayed) {
+        assert_eq!(got.first().unwrap().work.expansions, 0);
+        assert_eq!(got.last().unwrap().work.compressions, 1);
+    }
     for (output, reference) in got.iter().zip(&want) {
         assert_tensor(&output.trace.logits, &reference.logits);
         for ((actual, wanted), (key, value)) in output
@@ -93,15 +155,13 @@ fn check_unroll(arm: Arm) {
     let expected_loss = weighted_loss(want.into_iter().map(|out| out.logits).collect());
     let actual_grads = actual_loss.backward();
     let expected_grads = expected_loss.backward();
-    for (got, want) in [
-        (&actual_weights.down, &expected_weights.down),
-        (&actual_weights.up, &expected_weights.up),
-    ] {
-        let actual_grad = gradient(got, &actual_grads);
-        let expected_grad = gradient(want, &expected_grads);
-        assert!(expected_grad.iter().any(|value| value.abs() > 2e-5));
-        close(&actual_grad, &expected_grad, 2e-5, 2e-3, "feedback gradient");
-    }
+    check_feedback_gradients(
+        arm,
+        &actual_weights,
+        &actual_grads,
+        &expected_weights,
+        &expected_grads,
+    );
     let final_grads = inventory(&expected, &expected_grads);
     let draft_grads = draft.map_or_else(BTreeMap::new, |m| inventory(&m, &expected_grads));
     let run_grads = inventory(&actual, &actual_grads);
@@ -115,11 +175,13 @@ fn check_unroll(arm: Arm) {
         let mut sum = final_grads[&name].clone();
         if let Some(early) = draft_grads.get(&name) {
             for (final_term, &provisional_term) in sum.iter_mut().zip(early) {
-                both_passes |= final_term.abs() > 2e-5 && provisional_term.abs() > 2e-5;
-                *final_term += provisional_term;
+                let total = *final_term + provisional_term;
+                both_passes |=
+                    distinguishes(total, *final_term) && distinguishes(total, provisional_term);
+                *final_term = total;
             }
         }
-        close(&got, &sum, 2e-5, 2e-3, &name);
+        close(&got, &sum, ABS, REL, &name);
     }
     assert_eq!(both_passes, matches!(arm, Arm::Correction));
 }
@@ -160,6 +222,11 @@ fn delayed_gradients_cross_commits_and_stop_at_a_segment_reset() {
     let connected = delayed_embedding_gradient(false);
     let reset = delayed_embedding_gradient(true);
     let prior_id = IDS[0] * 8..(IDS[0] + 1) * 8;
-    assert!(connected[prior_id.clone()].iter().any(|value| value.abs() > 2e-5));
+    assert!(
+        connected[prior_id.clone()]
+            .iter()
+            .zip(&reset[prior_id.clone()])
+            .any(|(&connected, &reset)| distinguishes(connected, reset))
+    );
     close(&reset[prior_id], &[0.0; 8], 0.0, 0.0, "reset upstream boundary");
 }

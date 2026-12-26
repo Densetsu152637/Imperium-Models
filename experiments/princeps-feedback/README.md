@@ -35,10 +35,12 @@ At every block, attention reads the ordered same-depth rows of retained earlier 
 the newly projected current row. The ordinary streaming mask enforces causality and the
 configured window. It can mask the oldest retained row on a rollover while that row still
 occupies a score slot. Neither arm chooses a route using future tokens. Correction uses
-fixed layers, one fixed tap and one injection point. The cache candidate carries its pass
-provenance separate from the ordinary request, position and depth tag. A provisional
-candidate and its final replacement share a tag, but only a final candidate can supply a
-committed suffix row.
+fixed layers, one fixed tap and one injection point. Each suffix application records one
+immutable trace and a receipt binding its identity to the pass. The validated final trace
+supplies both the staged cache row and the returned block trace. Receipt checks compare
+host identities and preserve the tracked tensors. The fault test substitutes only a key
+or value from the provisional application, while retaining the same final pass marker,
+request, position and depth. Both middle and tail substitutions are rejected.
 
 For position `t`, all historical sources are committed final rows from positions below `t`.
 Delay adds exactly one incoming dependency from position `t - 1`. Correction adds one edge
@@ -76,8 +78,15 @@ for subsequent positions by beginning a fresh segment. A restored or forked pref
 the graph of its selected history. The correction path accumulates parameter gradients
 from the provisional and final suffixes into the same backbone blocks. The CPU oracle
 explicitly unrolls the two middle blocks for three tokens and selects legal historical rows
-directly. It uses independently initialized copies of the two correction passes to check
-the sum of their gradients against the gradient of the reused parameters. The scalar check
+directly. It tracks identical copies of the compression and expansion matrices as independent
+leaves at each position. It then sums their gradients and checks for at least two contributions
+to each projection sum above the comparison tolerance. The first delayed expansion has no
+input, and the final delayed compression executes without a downstream loss. The oracle
+checks that neither receives a gradient. The correction oracle also tracks independent
+provisional and final backbone weights and compares their summed gradients against the
+shared-weight implementation. Every gradient comparison uses an absolute tolerance of
+two parts in one hundred thousand plus two parts in one thousand of the expected magnitude.
+The scalar check
 uses gain one quarter and weight two. The two-position delayed output is one with derivative
 one. The corrected output is three with derivative two. The CPU tests also compare real
 feedback projection gradients, final logits and cache rows. The tests perform no optimizer step.
@@ -89,48 +98,71 @@ contains only the request's K/V rows and the delayed arm's most recent compact s
 
 ## Paired CPU drivers
 
-[pair-v1.json](pair-v1.json) fixes the two-middle-block backbone, width eight, bottleneck six,
-window three, input and target IDs, prompt chunks and work tolerances. The first three input
+[pair-v1.json](pair-v1.json) fixes the two-middle-block backbone, width eight, window
+three, input and target IDs, prompt chunks and work tolerances. The first three input
 positions are prefill, in chunks of two and one. The remaining two use fixed-ID decode.
-The drivers expose separate `matched_weight_driver` and `matched_work_driver` tests in
-the `feedback` integration target. Each uses the same input IDs, target IDs, prompt chunks,
-fixed decode IDs, and vocabulary and attention dimensions for both arms. The weight
-control has the same total number of unique parameters, with wider SwiGLU layers.
-Both work controls have independently selected middle depth and SwiGLU width. Each uses
-ordinary untied attention. The work tolerances come from the discrete comparison widths and
-depths in this fixture and are frozen independently of the synthetic target scores.
+The feedback and baseline runs share these input positions and scoring targets.
+Baseline runs call the ordinary `LoopLm` streaming entry points directly and check
+streamed losses against the uncached path. Untied controls store an independent block
+at each middle depth. The shared-loop controls call a single stored middle block
+repeatedly at their fixed depth.
 
-| Initialized arm | Unique parameters | Executed block tokens | Forward matrix MACs | Estimated backward matrix MACs | Retained K/V bytes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Delayed | 2,224 | 20 | 12,568 | 24,080 | 384 |
-| Single correction | 2,224 | 35 | 21,208 | 40,736 | 384 |
-| Weight-matched ordinary | 2,224 | 20 | 12,616 | 24,272 | 384 |
-| Work-matched ordinary for delay | 2,144 | 25 | 12,600 | 24,000 | 480 |
-| Work-matched ordinary for correction | 3,784 | 35 | 21,568 | 41,456 | 672 |
+The `matched_weight_driver` uses a six-wide bottleneck for the exact ordinary parameter
+contrast and a five-wide bottleneck for the exact shared-loop parameter contrast.
+The shared-loop weight control fixes two middle applications and SwiGLU width 20.
+Both weight matches count active stored parameters. The `matched_work_driver` fixes the
+feedback bottleneck at six. Both control types use three middle applications and SwiGLU
+width eight for the delayed comparison, or five applications and SwiGLU width 13 for the
+correction comparison. Within each work comparison the two controls run the same logical
+depth and shapes. They differ in middle weight storage. The weight and matrix-work
+budgets are fixed independently of the synthetic scores.
 
-For delay the paired absolute work bounds are 32 forward and 80 backward MACs. For
-correction the bounds are 360 forward and 720 backward MACs. The counts match one
-multiply-accumulate as one unit. The forward ledger uses executed block and projection
-counts and includes score slots occupied by the mask. The backward estimate counts both
+| Initialized arm | Bottleneck | Unique weights | Block tokens | Forward matrix MACs | Estimated backward matrix MACs | Retained K/V bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Delayed for ordinary weight and work pairs | 6 | 2,224 | 20 | 12,568 | 24,080 | 384 |
+| Correction for ordinary weight and work pairs | 6 | 2,224 | 35 | 21,208 | 40,736 | 384 |
+| Weight-matched ordinary | — | 2,224 | 20 | 12,616 | 24,272 | 384 |
+| Delayed for shared-loop weight pair | 5 | 2,208 | 20 | 12,496 | 23,952 | 384 |
+| Correction for shared-loop weight pair | 5 | 2,208 | 35 | 21,128 | 40,576 | 384 |
+| Weight-matched shared loop | — | 2,208 | 20 | 15,976 | 30,992 | 384 |
+| Ordinary work control for delay | — | 2,144 | 25 | 12,600 | 24,000 | 480 |
+| Shared-loop work control for delay | — | 1,344 | 25 | 12,600 | 24,000 | 480 |
+| Ordinary work control for correction | — | 3,784 | 35 | 21,568 | 41,456 | 672 |
+| Shared-loop work control for correction | — | 1,704 | 35 | 21,568 | 41,456 | 672 |
+
+For delay the absolute work tolerances are 32 forward and 80 backward MACs. For correction
+the tolerances are 360 forward and 720 backward MACs. These bounds apply to both types of
+work control. One multiply-accumulate is one unit. The forward ledger uses executed block
+and projection counts and includes masked score slots. The backward estimate counts both
 input derivatives for tracked matrix products and one for the fixed rotation. It excludes
-the final delayed compression because no subsequent loss consumes it in this fixture.
-Matrix work excludes the scalar finite checks, elementwise operations, optimizer work and
-parameter gradient accumulation. Each driver prints per-token prompt and decode work,
-ordered training forward work and estimated backward work, initialized target NLL and
-separate delay-edge and correction-replay counts for prompt and decode.
+the final delayed compression because no subsequent loss consumes it. The report counts
+one estimated scalar addition for each additional dense middle gradient contribution to
+a stored middle parameter. For the shared-loop runs these estimates are 6,192 for the
+weight control, 5,600 for the delayed work control and 12,480 for the correction work
+control. This accumulation count stays separate from matrix work.
 
-The five delayed tokens spend 432 feedback MACs in five compressions and four expansions.
-They read 96 bytes of carry and write 120, retaining 24 bytes at the end. The five corrections
-spend 480 feedback MACs in ten projections. Each correction materializes 96 bytes of
-provisional K/V and 96 bytes of provisional residuals, plus a 24-byte compact projection
-and a 32-byte injection. Each attachment uses f32 fixture shapes. Both arms write 640
-bytes of final K/V across the five decisions. Delay supplies 1,152 bytes of historical K/V
-to attention, and correction supplies 2,016 bytes. Replaying a block charges the historical
-row traffic again. A delayed training or prompt stream must finish the preceding token
-before consuming its carry. A correction must finish its provisional suffix before it can
-begin the final suffix. The drivers leave allocator use, framework overhead, backward
-activation retention, device traffic, timing, peak memory and trained quality unmeasured.
-Stored depth and these synthetic scores establish no timing or quality gain.
+Each driver prints per-token prefill and decode work, ordered training forward work,
+estimated backward matrix work, initialized target NLL and per-target differences for each
+pair. Delay edges and correction replays are counted by prefill and decode phase.
+Matrix work excludes the scalar finite checks, elementwise operations and optimizer work.
+
+At bottleneck six, the five delayed tokens spend 432 feedback MACs in five compressions
+and four expansions. They read 96 bytes of carry and write 120, retaining 24 bytes at
+the end. The five corrections spend 480 feedback MACs in ten projections. Each
+correction materializes 96 bytes of provisional K/V and 96 bytes of provisional
+residuals, plus a 24-byte compact projection and a 32-byte injection. At bottleneck
+five, the corresponding feedback MAC counts are 360 and 400. One compact projection
+has 20 bytes in either arm. Both arms write 640 bytes of final K/V across the five
+decisions. Delay supplies 1,152 bytes of historical K/V to attention. Correction supplies
+2,016 bytes because the repeated suffix reads historical rows again. The shared-loop
+weight control reads 1,152 historical K/V bytes and retains 384. The delayed and corrected
+shared-loop work controls read 1,440 and 2,016, retaining 480 and 672, respectively.
+
+A delayed stream must finish the preceding token before consuming its carry. A correction
+must finish its provisional suffix before it can begin the final suffix. The drivers
+leave allocator use, framework overhead, backward activation retention, device traffic,
+timing, peak memory and trained quality unmeasured. The fixture tests architecture and
+budget controls using initialized synthetic examples.
 
 The existing hosted NCM job runs `cargo test --workspace --locked` from `models/ncm`.
 For focused hosted runs use `cargo test --locked -p ncm-model --lib looped::feedback`
