@@ -134,5 +134,6 @@ impl InputMixer {
 }
 
 pub(super) fn payload_bytes<const D: usize>(tensor: &Tensor<D>) -> u128 {
-    tensor.dims().into_iter().map(|dim| dim as u128).product::<u128>() * tensor.dtype().size() as u128
+    let elements = tensor.dims().into_iter().map(|dim| dim as u128).product::<u128>();
+    elements * tensor.dtype().size() as u128
 }

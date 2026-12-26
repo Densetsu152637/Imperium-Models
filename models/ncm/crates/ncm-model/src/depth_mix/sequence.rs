@@ -60,7 +60,12 @@ impl DepthMix<'_> {
     }
 }
 
-fn sequence_mask(device: &Device, len: usize, valid: usize, window: Option<usize>) -> Tensor<2, Bool> {
+fn sequence_mask(
+    device: &Device,
+    len: usize,
+    valid: usize,
+    window: Option<usize>,
+) -> Tensor<2, Bool> {
     if len == valid {
         let positions: Vec<_> = (0..len as i32).collect();
         return build_mask(device, &positions, &positions, window);

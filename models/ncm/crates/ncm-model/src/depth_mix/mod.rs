@@ -5,6 +5,7 @@
 //! captured before block `j - 1` at the same position. Earlier positions contribute
 //! only their projected rows at the corresponding block. Each arm owns its caches.
 
+pub mod comparison;
 mod mixer;
 mod sequence;
 mod stream;
@@ -61,7 +62,7 @@ impl<'a> DepthMix<'a> {
 
     fn blocks(&self) -> impl Iterator<Item = (Depth, &DenseBlock)> {
         let passes = self.model.config().middle_passes;
-        let middle = (1..=passes).map(|pass| (Depth::Middle(pass), self.model.middle(pass)));
+        let middle = (1..=passes).map(move |pass| (Depth::Middle(pass), self.model.middle(pass)));
         std::iter::once((Depth::Lead, &self.model.lead))
             .chain(middle)
             .chain(std::iter::once((Depth::Tail { readout: passes }, &self.model.tail)))

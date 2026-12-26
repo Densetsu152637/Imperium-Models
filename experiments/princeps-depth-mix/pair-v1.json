@@ -1,0 +1,8 @@
+{
+  "ordinary_depth": 3,
+  "mixed_depth": 3,
+  "tokens": [2, 11, 5, 13, 3],
+  "targets": [11, 5, 13, 3, 6],
+  "prefill_chunks": [2, 2],
+  "source_budget_bytes": 160
+}

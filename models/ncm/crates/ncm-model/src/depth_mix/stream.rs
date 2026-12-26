@@ -47,7 +47,9 @@ impl MixState {
             .tokens()
             .iter()
             .flat_map(|token| {
-                std::iter::once(&token.lead).chain(&token.middle).chain(std::iter::once(&token.tail))
+                std::iter::once(&token.lead)
+                    .chain(&token.middle)
+                    .chain(std::iter::once(&token.tail))
             })
             .map(|row| payload_bytes(&row.key) + payload_bytes(&row.value))
             .sum()
@@ -91,7 +93,11 @@ impl DepthMix<'_> {
     }
 
     /// Runs a token-ordered chunk, validating the whole chunk before any writes.
-    pub fn prefill(&self, state: &mut MixState, tokens: &[usize]) -> Result<Vec<MixToken>, LoopError> {
+    pub fn prefill(
+        &self,
+        state: &mut MixState,
+        tokens: &[usize],
+    ) -> Result<Vec<MixToken>, LoopError> {
         self.prefill_bounds(state, tokens)?;
         Ok(tokens.iter().map(|&token| self.commit_token(state, token)).collect())
     }
@@ -114,7 +120,7 @@ impl DepthMix<'_> {
         let mut mixer = InputMixer::new(self.mode, count);
         let mut blocks = Vec::with_capacity(count);
         for (depth, block) in self.blocks() {
-            let trace = self.stream_block(block, depth, residual, prefix, (&rope, &mut mixer));
+            let trace = self.stream_block(block, depth, residual, prefix, &rope, &mut mixer);
             residual = trace.activation.clone();
             blocks.push(trace);
         }
@@ -136,7 +142,8 @@ impl DepthMix<'_> {
         depth: Depth,
         input: Tensor<3>,
         prefix: &LoopState,
-        (rope, mixer): (&Rope, &mut InputMixer),
+        rope: &Rope,
+        mixer: &mut InputMixer,
     ) -> BlockTrace {
         let config = self.model.config();
         let (query, key, value) = mixer.project(block, &input, rope, config);
