@@ -115,7 +115,7 @@ fn check_feedback_gradients(
     check_projection_sum(&actual.up, actual_grads, up, oracle_grads, "expansion gradient");
 }
 
-fn check_unroll(arm: Arm) {
+fn check_unroll(arm: Arm, chunks: &[&[usize]]) {
     let device = Device::flex().autodiff();
     let cfg = config(Some(2));
     let actual = model(cfg.clone(), &device);
@@ -131,7 +131,9 @@ fn check_unroll(arm: Arm) {
     };
     let feedback = Feedback::new(&actual, mode).unwrap();
     let mut state = feedback.new_state(1, IDS.len()).unwrap();
-    let got = feedback.prefill(&mut state, &IDS).unwrap();
+    let got: Vec<_> =
+        chunks.iter().flat_map(|ids| feedback.prefill(&mut state, ids).unwrap()).collect();
+    assert_eq!(state.position(), IDS.len());
     let want = unroll(&expected, draft.as_ref(), arm, &expected_weights, &IDS);
     if matches!(arm, Arm::Delayed) {
         assert_eq!(got.first().unwrap().work.expansions, 0);
@@ -188,12 +190,22 @@ fn check_unroll(arm: Arm) {
 
 #[test]
 fn delayed_gradients_match_explicit_time_unroll() {
-    check_unroll(Arm::Delayed);
+    check_unroll(Arm::Delayed, &[&IDS]);
 }
 
 #[test]
 fn correction_gradients_equal_the_sum_of_independent_pass_gradients() {
-    check_unroll(Arm::Correction);
+    check_unroll(Arm::Correction, &[&IDS]);
+}
+
+#[test]
+fn delayed_projection_gradients_sum_across_prefill_chunks() {
+    check_unroll(Arm::Delayed, &[&IDS[..1], &IDS[1..]]);
+}
+
+#[test]
+fn correction_projection_gradients_sum_across_prefill_chunks() {
+    check_unroll(Arm::Correction, &[&IDS[..1], &IDS[1..]]);
 }
 
 fn delayed_embedding_gradient(reset: bool) -> Vec<f32> {
