@@ -153,8 +153,8 @@ impl LoopLm {
     fn extend(&self, fork: &mut DepthFork, depth: usize, rope: &Rope) {
         for pass in fork.depth() + 1..=depth {
             let input = fork.middle.last().unwrap_or(&fork.lead).activation.clone();
-            let trace =
-                self.stream_block(self.middle(pass), Depth::Middle(pass), input, &fork.prefix, rope);
+            let block = self.middle(pass);
+            let trace = self.stream_block(block, Depth::Middle(pass), input, &fork.prefix, rope);
             fork.middle.push(trace);
         }
     }

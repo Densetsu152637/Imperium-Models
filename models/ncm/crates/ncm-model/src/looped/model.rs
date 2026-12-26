@@ -7,6 +7,7 @@ use burn::tensor::{Bool, Device, Tensor, TensorData};
 use crate::cache::build_mask;
 use crate::fused::linear_transposed;
 use crate::layers::{Rope, init_normal, rms_norm};
+use crate::quant;
 
 use super::block::DenseBlock;
 use super::{LoopConfig, LoopError, MiddleWeights};
@@ -42,7 +43,7 @@ impl LoopLm {
     /// Initializes the exact dense architecture described by `config`.
     pub fn new(config: LoopConfig, device: &Device) -> Result<Self, LoopError> {
         let weights = config.weights()?;
-        Ok(Self {
+        Ok(quant::build(None, || Self {
             emb: EmbeddingConfig::new(config.vocab, config.width)
                 .with_initializer(init_normal())
                 .init(device),
@@ -54,7 +55,7 @@ impl LoopLm {
             norm: rms_norm(config.width, config.norm_eps, device),
             config,
             identity: Arc::new(()),
-        })
+        }))
     }
 
     /// Validated model dimensions and depth schedule.

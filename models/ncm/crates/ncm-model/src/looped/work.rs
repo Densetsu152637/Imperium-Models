@@ -1,4 +1,4 @@
-use super::{LoopConfig, LoopError, Schedule};
+use super::{LoopConfig, LoopError, MiddleWeights, Schedule};
 
 /// Tensor layout used for accounting the same causal input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +42,8 @@ pub struct WorkLedger {
     pub readout_macs: u128,
     /// Matrix MACs for both input derivatives in the full uncached backward pass.
     pub backward_macs: Option<u128>,
+    /// Scalar additions implied by summing independent middle-pass parameter gradients.
+    pub backward_shared_parameter_adds: Option<u128>,
     /// Persistent K/V row payload after a streaming run, including every retained depth.
     pub retained_kv_bytes: u128,
     /// Maximum score tensor payload for a single application.
@@ -103,10 +105,17 @@ impl LoopConfig {
         if layout == SequenceLayout::Uncached {
             ledger.backward_macs =
                 Some(2 * (ledger.projection_macs + ledger.attention_macs + ledger.readout_macs));
+            let extra_passes = match self.middle_weights {
+                MiddleWeights::Shared => self.middle_passes - 1,
+                MiddleWeights::Untied => 0,
+            };
+            ledger.backward_shared_parameter_adds =
+                Some(extra_passes as u128 * weights.block as u128);
         }
         ledger.retained_kv_bytes = retained_rows * 2 * kv_width * bytes;
         let queries = if layout == SequenceLayout::Uncached { tokens } else { 1 };
-        ledger.score_scratch_bytes = queries as u128 * self.heads as u128 * max_keys as u128 * bytes;
+        let score_items = queries as u128 * self.heads as u128 * max_keys as u128;
+        ledger.score_scratch_bytes = score_items * bytes;
         ledger.kv_scratch_bytes = max_keys as u128 * 2 * kv_width * bytes;
         Ok(ledger)
     }
