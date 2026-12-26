@@ -79,14 +79,20 @@ contrast. Labels are applied after rollout. Repair and damage estimates and
 observations share the denominator of all candidate pairs. The CPU fixture
 compares direct and event-decomposed gain both with and without predicted later
 benefit. It fixes the three-token horizon, state weights 0 and 0.5, and prices
-0.125 and 0.5 per additional pass.
+0.125 and 0.5 per additional pass. For each labelled pair an independent
+target-relative softmax checks both signed suffix contrasts. The fixture
+checks the continuation mask and net benefit of each price and state arm
+against the same four positions, including the positions that stop.
 
-A separate two-request fixture uses hand-set weights and next-token targets for
-the fixed comparator rules. It compares exact backbone matrix MACs at equal
-work, and compares the cheapest fixed depth at equal next-token accuracy.
-The fixture expects depth 2 to match the adaptive backbone work, with depth 3
-to match its accuracy. It records gate overhead separately. Exact operational
-budget matches and quality measurements belong to the pilot.
+A separate two-request fixture uses hand-set weights and fixed next-token
+targets. It weights the two observed case records by 11 and 15 for both
+matrix MACs and correct answers. The adaptive arm charges 276 and 172
+matrix MACs per case, including its gate projections. Fixed depth 2
+charges 216 per case, so both arms total 5,616 matrix MACs under these
+multiplicities. Omitting the gate breaks the equality. Fixed depth 3
+matches the adaptive accuracy of 11 correct out of 26 weighted cases
+and activates more matrix work. These are exact counts for the initialized
+fixture.
 
 ## Accounting and hosted checks
 
@@ -96,6 +102,11 @@ entries. It records the gate's f32 input bytes and four affine MACs per feature
 when scored. Bias and nonlinear operations are outside the gate MAC count.
 The K/V ledger separates bytes written at the position, the retained lane cache,
 and the largest single application score and concatenated K/V payload.
+The window-three fixture checks that a query still scores four slots per
+block at rollover, with three slots visible. At positions 3 and 4, its
+heterogeneous three-token window holds 176 K/V bytes. Single-application
+score and K/V scratch payloads are 16 and 64 bytes respectively. Both
+outer blocks contribute to the written and retained bytes.
 The trace's activation payload includes every executed pass. A branch with
 shallow readout that executes through `H` pays for those passes and their
 retained tensors. Masking output after a full-depth computation leaves the

@@ -91,16 +91,31 @@ pub(super) fn policy(signed: AffineScore) -> AdaptivePolicy {
 }
 
 pub(super) fn values<const RANK: usize>(tensor: &Tensor<RANK>) -> Vec<f32> {
-    tensor.clone().into_data().try_into_vec().unwrap()
+    let values: Vec<f32> = tensor.clone().into_data().try_into_vec().unwrap();
+    assert!(values.iter().all(|value| value.is_finite()));
+    values
+}
+
+pub(super) fn within(actual: f64, expected: f64, tolerance: f64) -> bool {
+    actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= tolerance
 }
 
 pub(super) fn close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (&got, &want) in actual.iter().zip(expected) {
         assert!(
-            got.is_finite() && (got - want).abs() <= 2e-4 + 1e-3 * want.abs(),
+            within(f64::from(got), f64::from(want), 2e-4 + 1e-3 * f64::from(want).abs()),
             "got {got}, expected {want}"
         );
+    }
+}
+
+#[test]
+fn comparisons_reject_nonfinite_values_in_either_operand() {
+    close(&[1.0], &[1.0001]);
+    for nonfinite in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert!(std::panic::catch_unwind(|| close(&[1.0], &[nonfinite])).is_err());
+        assert!(std::panic::catch_unwind(|| close(&[nonfinite], &[1.0])).is_err());
     }
 }
 

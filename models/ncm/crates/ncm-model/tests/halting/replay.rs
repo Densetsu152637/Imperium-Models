@@ -1,6 +1,6 @@
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::tensor::{Device, Gradients, Tensor};
-use ncm_model::halting::{Decision, HaltingArm, HaltingError, HaltingMode, Route};
+use ncm_model::halting::{Decision, HaltTrace, HaltingArm, HaltingError, HaltingMode, Route};
 use ncm_model::looped::{Depth, LoopError, LoopLm, MiddleWeights, Schedule, SequenceLayout};
 
 use super::fixture::{
@@ -21,6 +21,7 @@ fn ragged_training_replay_chunked_prefill_and_incremental_agree() {
     assert_eq!(traces[1][0].route, Route::Adaptive(Decision::Stop));
     assert!(traces[2].is_empty());
     assert_eq!(batch[2].position(), 0);
+    assert_rolling_window_work(&traces[0]);
 
     let expected_lanes = [(&first[..], 11, &traces[0]), (&second[..], 12, &traces[1])];
     for (input, request, batch_traces) in expected_lanes {
@@ -48,6 +49,32 @@ fn ragged_training_replay_chunked_prefill_and_incremental_agree() {
     assert_eq!(source.tag.depth, Depth::Middle(D));
     assert!(deep.blocks[H].visible[0]);
     assert_eq!(source.tag, lane.tokens()[0].middle[0].tag);
+}
+
+fn assert_rolling_window_work(traces: &[HaltTrace]) {
+    // The first lane executes H,d,d,H,d. The newest three committed tokens at each
+    // checked position therefore hold eleven rows, including one lead and tail per token.
+    let depths = [H, D, D, H, D];
+    assert_eq!(traces.len(), depths.len());
+    for (position, &depth) in depths.iter().enumerate() {
+        assert_eq!(traces[position].token.schedule, Schedule { readout: depth, executed: depth });
+    }
+    let expected = [(3, 20, 15, 0, 80, 40), (4, 12, 9, 2, 48, 24)];
+    for (position, scored, visible, skipped, written, activations) in expected {
+        let trace = &traces[position];
+        let work = trace.work;
+        assert_eq!(trace.token.blocks[0].row.tag.depth, Depth::Lead);
+        assert_eq!(
+            trace.token.blocks.last().unwrap().row.tag.depth,
+            Depth::Tail { readout: depths[position] }
+        );
+        assert_eq!(work.block_tokens, depths[position] + 2);
+        assert_eq!(work.inactive_middle, skipped);
+        assert_eq!((work.score_slots, work.visible_pairs), (scored, visible));
+        assert_eq!((work.score_scratch_bytes, work.kv_scratch_bytes), (16, 64));
+        assert_eq!((work.written_kv_bytes, work.retained_kv_bytes), (written, 176));
+        assert_eq!(work.trace_activation_bytes, activations);
+    }
 }
 
 #[test]
@@ -100,7 +127,8 @@ fn disabled_maximum_early_late_and_invalid_scores_charge_actual_execution() {
             assert_accounting(trace, depth, position, probe);
         }
         let work = model.config().work(&[schedule; 3], SequenceLayout::Streaming, 4).unwrap();
-        let actual_blocks = traces.iter().map(|trace| trace.work.block_tokens as u128).sum::<u128>();
+        let actual_blocks =
+            traces.iter().map(|trace| trace.work.block_tokens as u128).sum::<u128>();
         let score_slots = traces.iter().map(|trace| trace.work.score_slots).sum::<u128>();
         assert_eq!(work.block_tokens, actual_blocks);
         assert_eq!(work.score_slots, score_slots);
@@ -115,7 +143,8 @@ fn disabled_maximum_early_late_and_invalid_scores_charge_actual_execution() {
     assert_accounting(&got, BOUNDS.fallback, 0, true);
     let mut fixed = model.new_state(7, 1).unwrap();
     let depth = BOUNDS.fallback;
-    let fixed_trace = model.step(&mut fixed, 0, Schedule { readout: depth, executed: depth }).unwrap();
+    let schedule = Schedule { readout: depth, executed: depth };
+    let fixed_trace = model.step(&mut fixed, 0, schedule).unwrap();
     same_trace(&got.token, &fixed_trace);
 
     let mut at_limit = invalid;
@@ -129,7 +158,7 @@ fn disabled_maximum_early_late_and_invalid_scores_charge_actual_execution() {
     same_tensor(&got.token.logits, &full.logits.narrow(1, 0, 1));
 }
 
-fn assert_accounting(trace: &ncm_model::halting::HaltTrace, depth: usize, pos: usize, probe: bool) {
+fn assert_accounting(trace: &HaltTrace, depth: usize, pos: usize, probe: bool) {
     let work = trace.work;
     let blocks = depth + 2;
     let keys = pos as u128 + 1;
