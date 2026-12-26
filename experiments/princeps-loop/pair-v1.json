@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "shared_config": {
+    "vocab": 17,
+    "width": 8,
+    "heads": 2,
+    "kv_heads": 1,
+    "head_dim": 4,
+    "ff": 12,
+    "middle_passes": 3,
+    "middle_weights": "shared",
+    "window": 3,
+    "rope_base": 10000.0,
+    "rope_scale": 1.0,
+    "norm_eps": 0.000001
+  },
+  "shared": {
+    "tokens": [2, 11, 5, 13, 3],
+    "targets": [11, 5, 13, 3, 6],
+    "chunks": [2, 2, 1]
+  },
+  "weight_matched": {
+    "tokens": [2, 11, 5, 13, 3],
+    "targets": [11, 5, 13, 3, 6],
+    "chunks": [2, 2, 1]
+  },
+  "work_matched": {
+    "tokens": [2, 11, 5, 13, 3],
+    "targets": [11, 5, 13, 3, 6],
+    "chunks": [2, 2, 1]
+  },
+  "bounds": {
+    "max_tokens": 5,
+    "unique_weight_delta": 0,
+    "forward_mac_delta": 0,
+    "backward_mac_delta": 0
+  },
+  "record": {
+    "kind": "initialized",
+    "timing": "unmeasured",
+    "peak_memory": "unmeasured"
+  }
+}
