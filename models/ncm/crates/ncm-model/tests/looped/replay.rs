@@ -120,7 +120,7 @@ pub fn assert_untied_stream(
         trace_matches(trace, &expected, position, cfg);
     }
     assert!(
-        expected.iter().zip(&reused).any(|(a, b)| distinguishable(&a.logits, &b.logits)),
+        reused.iter().zip(&expected).any(|(a, b)| distinguishable(&a.logits, &b.logits)),
         "untied streaming fixture must detect reuse of the first middle block"
     );
 }

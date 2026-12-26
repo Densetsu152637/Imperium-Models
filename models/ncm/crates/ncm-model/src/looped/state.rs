@@ -76,6 +76,13 @@ impl StateSnapshot {
     ///     snapshot.tokens().unwrap()[0].middle[0].value = replacement.value;
     /// }
     /// ```
+    ///
+    /// ```compile_fail
+    /// use ncm_model::looped::{KvRow, StateSnapshot};
+    /// fn substitute(snapshot: &mut StateSnapshot, replacement: KvRow) {
+    ///     snapshot.tokens_mut().unwrap()[0].middle[0].value = replacement.value;
+    /// }
+    /// ```
     pub fn tokens(&self) -> Option<&VecDeque<CachedToken>> {
         self.tokens.as_ref()
     }

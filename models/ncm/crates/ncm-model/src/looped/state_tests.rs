@@ -1,8 +1,29 @@
-use burn::tensor::Tensor;
+use burn::module::{Module, ModuleMapper, Param};
+use burn::tensor::{Tensor, TensorData};
 
 use crate::looped::{MiddleWeights, Schedule};
 
 use super::{CachedToken, Device, KvRow, LoopConfig, LoopError, LoopLm};
+
+struct FixedWeights<'a> {
+    device: &'a Device,
+    offset: usize,
+}
+
+impl ModuleMapper for FixedWeights<'_> {
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+        let shape = param.shape().dims::<D>();
+        let start = self.offset;
+        self.offset += shape.into_iter().product::<usize>();
+        let data: Vec<_> = (start..self.offset)
+            .map(|index| {
+                let sample = (index * 17 % 41) as f32 / 100.0;
+                if D == 1 { 0.8 + sample } else { sample - 0.2 }
+            })
+            .collect();
+        Param::initialized(param.id, Tensor::from_data(TensorData::new(data, shape), self.device))
+    }
+}
 
 fn corrupt_position(token: &mut CachedToken) {
     token.middle[0].tag.position += 5;
@@ -45,7 +66,9 @@ fn malformed_internal_snapshot_rows_leave_both_layouts_unchanged() {
             rope_scale: 1.0,
             norm_eps: 1e-6,
         };
-        let model = LoopLm::new(cfg, &device).unwrap();
+        let model = LoopLm::new(cfg, &device)
+            .unwrap()
+            .map(&mut FixedWeights { device: &device, offset: 0 });
         let schedule = Schedule { readout: 1, executed: 2 };
         let mut original = model.new_state(4, 8).unwrap();
         model.prefill(&mut original, &[1, 2, 3, 4, 5], schedule).unwrap();
