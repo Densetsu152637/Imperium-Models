@@ -77,16 +77,20 @@ fn every_chunk_boundary_and_eviction_matches_the_reference() {
 
 #[test]
 fn rotations_stay_distinct_around_one_million_positions() {
-    // The tables the decoder builds, in f32, at the pinned rule for a million-token window.
+    // The slowest pair of the decoder's f32 tables. Faster pairs separate neighbours at any
+    // base, so only this one shows whether the window wraps.
     let device = Device::flex();
-    let tables =
-        |position| Rope::new(position, 1, RULE.head_dim, RULE.base, RULE.scale, &device).to_vecs();
-    let positions = [0, 1, 47_117, 999_999, 1_000_000, 1_000_001, 1_032_767];
-    for (i, &left) in positions.iter().enumerate() {
-        for &right in &positions[i + 1..] {
-            assert_ne!(tables(left), tables(right), "positions {left} and {right}");
-        }
-    }
+    let increasing = |base| {
+        let phases = [0, 1, 47_117, 999_999, 1_000_000, 1_000_001, 1_032_767].map(|position| {
+            let (cos, sin) =
+                Rope::new(position, 1, RULE.head_dim, base, RULE.scale, &device).to_vecs();
+            let slow = RULE.head_dim / 2 - 1;
+            f64::from(sin[slow]).atan2(f64::from(cos[slow]))
+        });
+        phases.windows(2).all(|pair| pair[0] < pair[1])
+    };
+    assert!(increasing(RULE.base));
+    assert!(!increasing(10_000.0));
 }
 
 #[test]

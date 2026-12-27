@@ -114,6 +114,26 @@ fn the_digest_is_the_one_the_text_harness_pins() {
 }
 
 #[test]
+fn only_the_native_positional_rule_is_accepted() {
+    let new =
+        |rule| NativeContract::new(TokenizerPin { sha256: DIGEST.into() }, rule, 1_000_000, ANSWER);
+    // Rescaled positions cover the window and are still refused.
+    for base in [10_000.0, RULE.base] {
+        let rescaled = new(PositionRule { base, scale: 200.0, ..RULE });
+        assert!(matches!(rescaled, Err(ContextError::Contract("positional rule"))), "{rescaled:?}");
+    }
+    let larger = new(PositionRule { base: 2e7, ..RULE });
+    assert!(matches!(larger, Err(ContextError::Contract("positional rule"))), "{larger:?}");
+    for rule in [
+        PositionRule { scale: f64::INFINITY, ..RULE },
+        PositionRule { scale: f64::NAN, ..RULE },
+        PositionRule { base: f64::INFINITY, ..RULE },
+    ] {
+        assert!(matches!(new(rule), Err(ContextError::PositionAlias { covered: 0, .. })));
+    }
+}
+
+#[test]
 fn position_rules_that_wrap_inside_the_window_are_refused() {
     let pin = TokenizerPin { sha256: DIGEST.into() };
     let common = PositionRule { base: 10_000.0, ..RULE };

@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PINS_SHA256 = "bd2b849980a98fc96b60408f09470700d53fa153b8078511d11a18f64f97d1aa"
+PINS_SHA256 = "e67bd94451bbb457702ea41c557d644a0421341facd9ed36c83cd8ec7f909455"
 DEVELOPMENT_SEED = "princeps-context/development"
 VARIANTS = ("main", "evidence_adjacent", "evidence_removed")
 # Where the planted items sit, as fractions of the context. Spread over both ends and the middle.
@@ -49,7 +49,8 @@ def _tag(rng: random.Random) -> str:
 def _multi_recall(rng):
     tags, codes = [_tag(rng) for _ in PLACES], _codes(rng, len(PLACES))
     items = [f"Vault {t} opens with code {c}." for t, c in zip(tags, codes)]
-    question = f"List the codes of vaults {', '.join(tags)} in that order, separated by spaces."
+    question = (f"List the codes of vaults {', '.join(tags)} in that order, separated by spaces, "
+                f"with {UNKNOWN} in place of any code the text does not give.")
     return items, question, " ".join(map(str, codes))
 
 
@@ -78,20 +79,21 @@ def _late_correction(rng):
     items = [f"Order {t} ships {c} units." for t, c in zip(tags, codes[:3])]
     items += [f"Correction: order {t} ships {c} units, not the earlier figure."
               for t, c in zip(tags[:2], codes[3:])]
-    question = f"How many units do orders {', '.join(tags)} ship now? Answer in that order."
+    question = (f"How many units do orders {', '.join(tags)} ship now? Answer in that order, "
+                f"with {UNKNOWN} in place of any order the text does not mention.")
     return items, question, f"{codes[3]} {codes[4]} {codes[2]}"
 
 
 def _code_edit(rng):
     name = "limit_" + _tag(rng).lower()
-    old, new, extra = _codes(rng, 3)
+    old, new, extra, factor = _codes(rng, 4)
     items = [
-        f"def {name}(value):\n    return min(value, {old})",
+        f"def {name}(value):\n    return min(value * {factor}, {old})",
         f"Review note: the cap used by {name} must change to {new}.",
         f"Review note: {name} must also never return less than {extra % 100}.",
     ]
     question = f"Write the new return line of {name}, applying both review notes."
-    return items, question, f"return max(min(value, {new}), {extra % 100})"
+    return items, question, f"return max(min(value * {factor}, {new}), {extra % 100})"
 
 
 def _exact_retention(rng):
@@ -119,6 +121,24 @@ def _places(family: str, count: int) -> list[float]:
     return [PLACES[round(i * step)] for i in range(count)]
 
 
+def _remove_evidence(family: str, planted: list, expected: str) -> tuple[list, str]:
+    """Drop the lines that carry one needed fact and give the truthful answer for the rest."""
+    lost, answer = [len(planted) - 1], UNKNOWN
+    if family == "multi_recall":
+        answer = " ".join([*expected.split()[:-1], UNKNOWN])
+    elif family == "similar_distractors":
+        lost = [i for i, item in enumerate(planted) if f" {expected}." in item["text"]]
+    elif family == "late_correction":
+        # The second order's first figure and its correction.
+        lost = [1, 4]
+        values = expected.split()
+        answer = " ".join([values[0], UNKNOWN, values[2]])
+    elif family == "code_edit":
+        # Without the definition the factor in the returned line is unknown.
+        lost = [0]
+    return [item for i, item in enumerate(planted) if i not in lost], answer
+
+
 def recipe(seed: str, family: str, source: int, stratum: str, variant: str, pins: dict) -> dict:
     """One case. Strata and variants of a source share its items, so they pair."""
     if variant not in VARIANTS:
@@ -130,12 +150,7 @@ def recipe(seed: str, family: str, source: int, stratum: str, variant: str, pins
         places = [1.0] * len(items)
     planted = [{"at": at, "text": text} for at, text in zip(places, items)]
     if variant == "evidence_removed":
-        # The last item is needed by every family: drop it, or the queried one for distractors.
-        lost = len(planted) - 1
-        if family == "similar_distractors":
-            lost = next(i for i, item in enumerate(items) if f" {expected}." in item)
-        del planted[lost]
-        expected = UNKNOWN
+        planted, expected = _remove_evidence(family, planted, expected)
     return {
         "case_id": f"{family}-{source:02d}-{stratum}-{variant}",
         "source": f"{family}-{source:02d}",
@@ -148,6 +163,7 @@ def recipe(seed: str, family: str, source: int, stratum: str, variant: str, pins
         "planted": planted,
         "question": f"{question} If the text does not say, answer {UNKNOWN}.",
         "expected": expected,
+        "tokenizer_sha256": pins["tokenizer_sha256"],
     }
 
 
@@ -161,11 +177,16 @@ def recipes(seed: str, pins: dict) -> list[dict]:
     ]
 
 
-def materialise(case: dict, count: Callable[[str], int]) -> tuple[str, int]:
+def materialise(
+    case: dict, count: Callable[[str], int], tokenizer_sha256: str
+) -> tuple[str, int]:
     """Build the context, at least `minimum_tokens` long by `count`, question last.
 
-    `count` must count the pinned tokenizer and be additive over lines.
+    `tokenizer_sha256` names the tokenizer `count` counts, which must be the case's. The
+    filler length follows per-line counts; the returned length is `count` of the final text.
     """
+    if tokenizer_sha256 != case["tokenizer_sha256"]:
+        raise ValueError("the counter's tokenizer is not the pinned one")
     rng = random.Random(case["filler_seed"])
     target = case["minimum_tokens"]
     fixed = sum(count(item["text"] + "\n") for item in case["planted"]) + count(case["question"])
@@ -182,7 +203,11 @@ def materialise(case: dict, count: Callable[[str], int]) -> tuple[str, int]:
         serial += 1
     lines += [item["text"] for item in pending]
     lines.append(case["question"])
-    return "\n".join(lines), fixed + filler
+    text = "\n".join(lines)
+    total = count(text)
+    if total < target:
+        raise ValueError(f"the context counts {total} tokens, below {target}")
+    return text, total
 
 
 def score(case: dict, answer: str) -> bool:

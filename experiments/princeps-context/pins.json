@@ -1,6 +1,7 @@
 {
   "version": "princeps-context/1",
   "status": "provisional: the floors and ceilings below need the owner's confirmation before any selection",
+  "tokenizer_sha256": "d8485cd00d5b8d9c5f57d8b1b586be77b7c4b67cc393feeba87de76e3b391cc8",
   "native_minimum_input_tokens": 1000000,
   "answer_allowance_tokens": 32768,
   "strata": {
@@ -47,9 +48,9 @@
   "paired_controls": {
     "short_context": "The same planted items and question in a short stratum.",
     "evidence_adjacent": "The same length with every planted item moved next to the question.",
-    "evidence_removed": "The same length without one needed item; the only correct answer is UNKNOWN.",
+    "evidence_removed": "The same length without the lines that carry one needed fact; the correct answer is the truthful one for the reduced text, with UNKNOWN in place of what it no longer says.",
     "dense_baseline": "The same checkpoint with full dense attention wherever it fits, for any sparse, compressed or recurrent candidate."
   },
   "final_seed_commitment_sha256": null,
-  "development_export_sha256": "5786d1f38587506447898791c7e1f642bb1efacfe21b8c679db1561cb9afaa97"
+  "development_export_sha256": "366996d10546c34109229f9b469cea50d0a5f95b4649a4c6a53c43e257e3ccde"
 }

@@ -56,8 +56,8 @@ impl DepthState {
         }
     }
 
-    fn keeps_evicted(&self) -> bool {
-        self.window.is_none()
+    fn keeps_evicted(&self, positions: u64) -> bool {
+        self.window.is_none_or(|window| window >= positions)
             || self.latent_bytes > 0
             || self.recurrent_bytes > 0
             || self.summary.is_some_and(|summary| summary.bytes > 0)
@@ -73,7 +73,8 @@ pub struct StateLayout {
     pub feedback_bytes: u64,
     /// Output head scratch per request (one logit row).
     pub head_bytes: u64,
-    /// Each tensor's allocation is rounded up to a multiple of this.
+    /// Each ledger line is rounded up to a multiple of this. Allocators that round every
+    /// stored tensor need more, which this layout does not model.
     pub alignment: u64,
 }
 
@@ -131,9 +132,10 @@ impl StateLayout {
         }
     }
 
-    /// State of one request after `positions` positions, plus `private_positions` rows that
-    /// its branch snapshots hold apart from the shared prefix.
-    pub fn lines(&self, request: usize, positions: u64, private_positions: u64) -> Vec<Line> {
+    /// State of one request after `positions` positions, plus its branches. Each entry of
+    /// `branches` is the number of rows that branch holds apart from the shared prefix; a
+    /// branch with none still has its own recurrent and fed-back state.
+    pub fn lines(&self, request: usize, positions: u64, branches: &[u64]) -> Vec<Line> {
         let align = self.alignment.max(1);
         let mut lines = Vec::new();
         let mut push = |item, depth, bytes: u64| {
@@ -154,25 +156,31 @@ impl StateLayout {
             }
             push(Item::Latents, depth, (positions - rows).saturating_mul(state.latent_bytes));
             push(Item::Recurrent, depth, state.recurrent_bytes);
-            // A branch copies the rows it writes and the fixed recurrent state.
+            // A branch copies the rows it writes, summaries over them and the recurrent state.
             let row = [state.key_bytes, state.value_bytes, state.scale_bytes, state.index_bytes]
                 .into_iter()
                 .fold(state.latent_bytes, u64::saturating_add);
-            if private_positions > 0 {
-                let copied = private_positions.saturating_mul(row);
+            for &private in branches {
+                let summaries = state.summary.map_or(0, |Summary { span, bytes }| {
+                    private.div_ceil(span.max(1)).saturating_mul(bytes)
+                });
+                let copied = private.saturating_mul(row).saturating_add(summaries);
                 push(Item::Branches, depth, copied.saturating_add(state.recurrent_bytes));
             }
         }
         push(Item::Feedback, None, self.feedback_bytes);
+        for _ in branches {
+            push(Item::Branches, None, self.feedback_bytes);
+        }
         push(Item::Head, None, self.head_bytes);
         lines
     }
 
-    fn check(&self) -> Result<(), ContextError> {
+    fn check(&self, positions: u64) -> Result<(), ContextError> {
         if self.depths.iter().any(|state| state.summary.is_some_and(|summary| summary.span == 0)) {
             return Err(ContextError::Contract("empty summary span"));
         }
-        if !self.depths.iter().any(DepthState::keeps_evicted) {
+        if !self.depths.iter().any(|state| state.keeps_evicted(positions)) {
             return Err(ContextError::Uncovered);
         }
         Ok(())
@@ -227,12 +235,12 @@ pub struct Offload {
 }
 
 /// One of the requests resident at the same time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestShape {
     /// The admitted input and answer allowance.
     pub coverage: Coverage,
-    /// Rows held by branch snapshots apart from the shared prefix, summed over branches.
-    pub branch_positions: u64,
+    /// One entry per branch snapshot: the rows it holds apart from the shared prefix.
+    pub branches: Vec<u64>,
 }
 
 /// A layout that fits, priced at the end of every answer.
@@ -264,7 +272,10 @@ impl Admission {
         requests: &[RequestShape],
         offloads: &[Offload],
     ) -> Result<Self, ContextError> {
-        layout.check()?;
+        let longest = requests.iter().map(|request| {
+            request.coverage.input_tokens().saturating_add(request.coverage.answer_tokens())
+        });
+        layout.check(longest.max().unwrap_or(0))?;
         if requests.is_empty() {
             return Err(ContextError::Contract("no request"));
         }
@@ -311,7 +322,7 @@ fn price(layout: &StateLayout, card: Card, requests: &[RequestShape], generated:
         let coverage = request.coverage;
         let answer = generated.min(coverage.answer_tokens());
         let positions = coverage.input_tokens().saturating_add(answer);
-        lines.extend(layout.lines(index, positions, request.branch_positions));
+        lines.extend(layout.lines(index, positions, &request.branches));
     }
     lines
 }

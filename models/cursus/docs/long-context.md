@@ -5,7 +5,7 @@ One request must take at least 1,000,000 input tokens plus a separate, nonzero a
 ## Window accounting
 
 - **Tokenizer.** A contract accepts only the SHA-256 of the 32k byte BPE artifact (`NATIVE_TOKENIZER_SHA256`), the `file_sha256` recorded in [the text harness pin](../../../experiments/princeps-text/pin.json). Every span carries the digest it was counted with, and another digest is refused. The artifact file is not in Git, and accounting trusts the caller's counts.
-- **Positions.** RoPE over absolute integers from zero, never wrapped or rescaled within a request. Framing and special tokens take positions.
+- **Positions.** RoPE over absolute integers from zero, never wrapped or rescaled within a request. Framing and special tokens take positions. A contract accepts only the native base with no rescaling.
 - **Aliasing.** The slowest rotation must not complete a turn within input capacity plus allowance: `2π · scale · base^((head_dim − 2) / head_dim)` positions. With 64 values per head, the decoder's usual base of 10,000 covers 47,117 positions and is refused at this length; a base of 1e7 covers about 38 million. This rule is stricter than exact collision of the whole rotation.
 - **Base.** The owner decided on 27 December 2026 to raise the native base from 10,000 to 1e7 (`NATIVE_ROPE_BASE`, `PositionRule::native`). `configs/loop-tiny.toml` and the tiny comparison fixtures keep 10,000: they are test models far below 1,000,000 positions and `NativeSession` checks them against their own length.
 - **Coverage.** Spans are contiguous from zero. Only `Native` spans count toward the minimum, and their sum must equal the source's full token count. Retrieval, harness summaries, other calls' output and padding cost state and never count. Gaps, reuse, cuts, a short source and input over capacity are refused.
@@ -14,7 +14,7 @@ One request must take at least 1,000,000 input tokens plus a separate, nonzero a
 
 ## Budget
 
-`Admission::new` prices every request at its full answer length and adds the card's use: driver, reserve, weights, active and staged experts, workspace and staging buffers. Per request and per logical depth it charges keys, values, scales, sparse index, summaries, latents for evicted positions, recurrent state and branch copies, then fed-back state and head scratch. Each allocation is rounded to the layout's alignment.
+`Admission::new` prices every request at its full answer length and adds the card's use: driver, reserve, weights, active and staged experts, workspace and staging buffers. Per request and per logical depth it charges keys, values, scales, sparse index, summaries, latents for evicted positions, recurrent state and branch copies, then fed-back state and head scratch. Every branch, with or without private rows, is charged its own recurrent and fed-back state plus its rows and their summaries. Each ledger line is rounded to the layout's alignment; rounding of each stored tensor is not modelled.
 
 - Depths with tied weights are priced separately and share nothing.
 - Simultaneous requests are priced separately.

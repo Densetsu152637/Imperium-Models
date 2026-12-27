@@ -14,7 +14,7 @@ fn request(input: u64) -> RequestShape {
     let coverage = contract(input)
         .cover(&manifest(&[(cursus_model::long_context::Origin::Native, input)]))
         .unwrap();
-    RequestShape { coverage, branch_positions: 0 }
+    RequestShape { coverage, branches: Vec::new() }
 }
 
 /// An illustrative dense-pilot shape for sizing. It is not a frozen pilot shape.
@@ -65,7 +65,7 @@ fn counts_the_rows_the_decoder_actually_stores() {
             .map(|tensor| tensor.dims().iter().product::<usize>() * tensor.dtype().size())
             .sum();
         let priced: u64 = StateLayout::dense(&config, 4)
-            .lines(0, 7, 0)
+            .lines(0, 7, &[])
             .iter()
             .filter(|line| matches!(line.item, Item::Keys | Item::Values))
             .map(|line| line.bytes)
@@ -93,9 +93,9 @@ fn dense_pilot_target_budget() {
     assert!(one.measured && one.fully_resident);
 
     // Each simultaneous request is charged its own cache and head.
-    let two = Admission::new(&layout, card(), &[request(1_000_000); 2], &[]).unwrap();
+    let two = Admission::new(&layout, card(), &vec![request(1_000_000); 2], &[]).unwrap();
     assert_eq!(two.required_bytes, one.required_bytes + cache + 64_000);
-    let three = Admission::new(&layout, card(), &[request(1_000_000); 3], &[]);
+    let three = Admission::new(&layout, card(), &vec![request(1_000_000); 3], &[]);
     assert!(matches!(three, Err(ContextError::NoFit { .. })), "{three:?}");
 }
 
@@ -142,8 +142,9 @@ fn every_kind_of_state_and_card_use_is_a_line() {
         alignment: 256,
     };
     let full = Card { active_expert_bytes: 11, staged_expert_bytes: 13, ..card() };
-    let shape = RequestShape { branch_positions: 4, ..request(1_000_000) };
-    let admission = Admission::new(&layout, full, &[shape, shape], &[]).unwrap();
+    // Two branches that have written nothing and two that have.
+    let shape = RequestShape { branches: vec![0, 0, 4, 100], ..request(1_000_000) };
+    let admission = Admission::new(&layout, full, &[shape.clone(), shape], &[]).unwrap();
     let positions = 1_000_000 + ANSWER;
     let aligned = |bytes: u64| bytes.div_ceil(256) * 256;
     let of = |item, index| {
@@ -161,7 +162,17 @@ fn every_kind_of_state_and_card_use_is_a_line() {
         assert_eq!(of(Item::Summaries, index), Some(aligned(positions.div_ceil(64) * 1000)));
         assert_eq!(of(Item::Latents, index), Some(aligned(5 * (positions - 100))));
         assert_eq!(of(Item::Recurrent, index), Some(256));
-        assert_eq!(of(Item::Branches, index), Some(aligned(4 * 40 + 70)));
+        let branches: Vec<_> = admission
+            .lines
+            .iter()
+            .filter(|line| line.item == Item::Branches && line.request == index)
+            .map(|line| (line.depth.is_some(), line.bytes))
+            .collect();
+        // Rows of 10 + 20 + 2 + 3 + 5 bytes, one summary per 64 private rows, 70 recurrent.
+        let state = [70, 70, 4 * 40 + 1000 + 70, 100 * 40 + 2000 + 70];
+        let mut want: Vec<_> = state.map(|bytes| (true, aligned(bytes))).to_vec();
+        want.extend([(false, aligned(40)); 4]);
+        assert_eq!(branches, want);
         assert_eq!(of(Item::Feedback, index), Some(256));
         assert_eq!(of(Item::Head, index), Some(256));
     }
@@ -181,6 +192,14 @@ fn only_cold_experts_leave_the_card() {
     let state = Offload { kind: OffloadKind::NativeState, bytes: 1 };
     let refused = Admission::new(&layout, card(), &requests, &[cold, state]);
     assert!(matches!(refused, Err(ContextError::OffDeviceState)), "{refused:?}");
+}
+
+#[test]
+fn a_window_over_the_whole_request_forgets_nothing() {
+    let mut config = pilot(MiddleWeights::Shared);
+    config.window = Some(1_000_000 + ANSWER as usize);
+    let layout = StateLayout::dense(&config, 2);
+    assert!(Admission::new(&layout, card(), &[request(1_000_000)], &[]).is_ok());
 }
 
 #[test]

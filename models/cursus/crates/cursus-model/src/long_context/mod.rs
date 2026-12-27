@@ -29,7 +29,7 @@ pub const NOMINAL_DEVICE_BYTES: u64 = 16_000_000_000;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ContextError {
-    /// Zero allowance, short capacity, or a another tokenizer's digest.
+    /// Zero allowance, short capacity, another tokenizer or positional rule.
     #[error("invalid native context contract: {0}")]
     Contract(&'static str),
     /// Two positions within the capacity would not be told apart.

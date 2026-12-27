@@ -46,7 +46,12 @@ impl PositionRule {
     /// Positions before the slowest rotation completes a turn, at most `i32::MAX` (the
     /// decoder's position type). Within this range no two positions share that rotation.
     pub fn distinct_positions(&self) -> u64 {
-        if self.head_dim < 2 || !self.head_dim.is_multiple_of(2) {
+        let usable = |value: f64| value.is_finite() && value > 0.0;
+        if self.head_dim < 2
+            || !self.head_dim.is_multiple_of(2)
+            || !usable(self.base)
+            || !usable(self.scale)
+        {
             return 0;
         }
         let exponent = (self.head_dim - 2) as f64 / self.head_dim as f64;
@@ -140,7 +145,8 @@ pub struct NativeContract {
 
 impl NativeContract {
     /// Declares a contract. `max_input` must reach the native minimum, the answer allowance
-    /// is separate and nonzero, and the positional rule must cover both together.
+    /// is separate and nonzero, and the positional rule must cover both together and be
+    /// [`PositionRule::native`]: the native base over unscaled positions.
     pub fn new(
         tokenizer: TokenizerPin,
         positions: PositionRule,
@@ -159,6 +165,9 @@ impl NativeContract {
         let supported =
             max_input.checked_add(answer).ok_or(ContextError::Contract("capacity overflow"))?;
         positions.check(supported)?;
+        if positions != PositionRule::native(positions.head_dim) {
+            return Err(ContextError::Contract("positional rule"));
+        }
         Ok(Self { tokenizer, positions, max_input, answer })
     }
 
