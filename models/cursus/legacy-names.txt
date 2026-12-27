@@ -9,7 +9,6 @@ experiments/princeps-depth-mix/README.md
 experiments/princeps-feedback/README.md
 experiments/princeps-halting/README.md
 experiments/princeps-loop/README.md
-models/cursus/server/PREFIX_COMPARISON.md
 
 # The retired design.
 models/cursus/crates/cursus-model/src/legacy/
@@ -20,5 +19,6 @@ models/cursus/configs/legacy/
 models/cursus/crates/cursus-sft/src/split.rs:const SALT: &str = "ncm-sft-split-v1:";
 
 # The test that pre-rename environment variables are still read.
+models/cursus/server/tests/prefix_quality.rs:            command.env_remove(name.replacen("CURSUS_", "NCM_", 1));
 models/cursus/crates/cursus-guard/src/training.rs:        assert_eq!(cfg(&[("NCM_CHECK_EVERY", "7")], true).check_every, 7);
 models/cursus/crates/cursus-guard/src/training.rs:        let both = [("NCM_CHECK_EVERY", "7"), ("CURSUS_CHECK_EVERY", "9")];

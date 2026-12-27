@@ -138,6 +138,7 @@ fn run_isolated(arm: Arm, timeout: Duration, with_artifacts: bool) -> Result<Wor
     if !with_artifacts {
         for name in ARTIFACT_ENV {
             command.env_remove(name);
+            command.env_remove(name.replacen("CURSUS_", "NCM_", 1));
         }
     }
     run(&mut command, timeout).map_err(|error| format!("{} worker: {error}", arm.name()))?;

@@ -2,7 +2,7 @@
 
 ## Cache hits
 
-In the NCM CI job, open **Project checks** and search for
+In the cursus CI job, open **Project checks** and search for
 `packing | cache hits | requests`. After the workspace tests, the
 [check script](../scripts/check.sh) reruns just this fixture with
 `--show-output` so a successful run prints its table.
@@ -12,8 +12,8 @@ The capture procedure is unverified until the test runs.
 
 ```sh
 git rev-parse HEAD
-cd models/ncm
-cargo test --locked -p ncm-server --test prefix_comparison -- --show-output
+cd models/cursus
+cargo test --locked -p cursus-server --test prefix_comparison -- --show-output
 ```
 
 Keep the revision, printed table and test verdict together.
@@ -52,10 +52,10 @@ Set these environment variables to local filenames.
 
 | Variable | Local file |
 | --- | --- |
-| `NCM_PREFIX_WEIGHTS` | The approved trained checkpoint |
-| `NCM_PREFIX_TOKENIZER` | The corresponding tokenizer JSON |
-| `NCM_PREFIX_CONFIG` | The corresponding model config TOML |
-| `NCM_PREFIX_MANIFEST` | A JSON manifest with the fields below |
+| `CURSUS_PREFIX_WEIGHTS` | The approved trained checkpoint |
+| `CURSUS_PREFIX_TOKENIZER` | The corresponding tokenizer JSON |
+| `CURSUS_PREFIX_CONFIG` | The corresponding model config TOML |
+| `CURSUS_PREFIX_MANIFEST` | A JSON manifest with the fields below |
 
 | Manifest field | Value |
 | --- | --- |
@@ -69,10 +69,10 @@ Use Git and already cached Cargo dependencies. The runner checks that the
 manifest revision equals the observed clean checkout HEAD immediately before
 and after each arm. The source revision identifies the comparison code. The
 positive training step and artifact pins come from the checkpoint's independent
-training record. Run from the NCM workspace.
+training record. Run from the Cursus workspace.
 
 ```sh
-cargo test --offline --locked --release -p ncm-server --test prefix_quality trained_prefix_quality -- --ignored --exact --nocapture
+cargo test --offline --locked --release -p cursus-server --test prefix_quality trained_prefix_quality -- --ignored --exact --nocapture
 ```
 
 ### Controls and scoring
