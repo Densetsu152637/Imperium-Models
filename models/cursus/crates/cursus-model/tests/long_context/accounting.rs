@@ -6,7 +6,7 @@ use cursus_model::long_context::{
 
 pub const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 pub const ANSWER: u64 = 32_768;
-pub const RULE: PositionRule = PositionRule { base: 1e7, scale: 1.0, head_dim: 64 };
+pub const RULE: PositionRule = PositionRule::native(64);
 
 pub fn contract(max_input: u64) -> NativeContract {
     NativeContract::new(TokenizerPin { sha256: DIGEST.into() }, RULE, max_input, ANSWER).unwrap()

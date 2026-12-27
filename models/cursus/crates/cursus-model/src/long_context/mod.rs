@@ -9,7 +9,8 @@ mod ledger;
 mod session;
 
 pub use contract::{
-    Coverage, InputManifest, NativeContract, Origin, PositionRule, Span, TokenizerPin,
+    Coverage, InputManifest, NATIVE_ROPE_BASE, NativeContract, Origin, PositionRule, Span,
+    TokenizerPin,
 };
 pub use ledger::{
     Admission, Card, DepthState, Item, Line, Offload, OffloadKind, RequestShape, StateLayout,

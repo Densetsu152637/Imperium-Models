@@ -4,6 +4,10 @@ use crate::looped::LoopConfig;
 
 use super::{ContextError, NATIVE_MIN_INPUT_TOKENS};
 
+/// RoPE frequency base of a native million-token model (owner decision, 27 December 2026). The
+/// decoder's usual 10,000 wraps inside the window.
+pub const NATIVE_ROPE_BASE: f64 = 1e7;
+
 /// The tokenizer every input length is counted in.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenizerPin {
@@ -31,6 +35,11 @@ pub struct PositionRule {
 }
 
 impl PositionRule {
+    /// The native rule: [`NATIVE_ROPE_BASE`] over unscaled positions.
+    pub const fn native(head_dim: usize) -> Self {
+        Self { base: NATIVE_ROPE_BASE, scale: 1.0, head_dim }
+    }
+
     /// The rule a dense decoder config applies.
     pub fn of(config: &LoopConfig) -> Self {
         Self { base: config.rope_base, scale: config.rope_scale, head_dim: config.head_dim }

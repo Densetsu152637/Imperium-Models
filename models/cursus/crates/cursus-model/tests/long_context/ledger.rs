@@ -2,8 +2,8 @@
 
 use burn::tensor::Device;
 use cursus_model::long_context::{
-    Admission, Card, ContextError, DepthState, Item, NOMINAL_DEVICE_BYTES, NativeSession, Offload,
-    OffloadKind, RequestShape, StateLayout, Summary,
+    Admission, Card, ContextError, DepthState, Item, NATIVE_ROPE_BASE, NOMINAL_DEVICE_BYTES,
+    NativeSession, Offload, OffloadKind, RequestShape, StateLayout, Summary,
 };
 use cursus_model::looped::{Depth, LoopConfig, LoopLm, MiddleWeights};
 
@@ -29,7 +29,7 @@ fn pilot(middle_weights: MiddleWeights) -> LoopConfig {
         middle_passes: 10,
         middle_weights,
         window: None,
-        rope_base: 1e7,
+        rope_base: NATIVE_ROPE_BASE,
         rope_scale: 1.0,
         norm_eps: 1e-6,
     }
