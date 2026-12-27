@@ -33,6 +33,7 @@ Hugging Face under Apache-2.0.
 | [`experiments/guided-harness-pilot`](experiments/guided-harness-pilot) | Pilot measuring a small model with and without Imperium's agent loop |
 | [`experiments/h1c-delegation`](experiments/h1c-delegation) | A deterministic multi-step delegation task set |
 | [`experiments/models-eot`](experiments/models-eot) | Retired FisherGate end-of-thought experiment; CI runs its synthetic tests |
+| [`experiments/princeps-evidence`](experiments/princeps-evidence) | Synthetic Princeps sealed-case, collision and trajectory-scoring instrument; CI runs its tests |
 | [`archive`](archive) | Notes on cached data from the earlier model generation (the data itself is local only) |
 | [`.github/workflows/checks.yml`](.github/workflows/checks.yml) | CI |
 
