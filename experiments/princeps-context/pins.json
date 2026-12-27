@@ -1,0 +1,55 @@
+{
+  "version": "princeps-context/1",
+  "status": "provisional: the floors and ceilings below need the owner's confirmation before any selection",
+  "native_minimum_input_tokens": 1000000,
+  "answer_allowance_tokens": 32768,
+  "strata": {
+    "short_2k": 2048,
+    "short_16k": 16384,
+    "long_128k": 131072,
+    "native_1m": 1000000
+  },
+  "short_strata": [
+    "short_2k",
+    "short_16k"
+  ],
+  "sources_per_cell": 30,
+  "paired_seeds": [
+    1234,
+    1235,
+    1236
+  ],
+  "minimum_exact_accuracy": {
+    "multi_recall": 0.8,
+    "distant_reasoning": 0.6,
+    "similar_distractors": 0.7,
+    "late_correction": 0.8,
+    "code_edit": 0.6,
+    "exact_retention": 0.9
+  },
+  "protected_short_regression_points": 2,
+  "latency": {
+    "prefill_seconds_maximum": {
+      "short_2k": 5,
+      "short_16k": 30,
+      "long_128k": 240,
+      "native_1m": 1800
+    },
+    "decode_tokens_per_second_minimum": 5,
+    "measured_separately": true
+  },
+  "stop_rules": [
+    "A skipped, truncated or aliased position, a state mismatch with the reference, a permission violation or a hard cap overrun stops the arm.",
+    "Every assigned attempt counts; a missing, failed or timed-out attempt is a wrong answer.",
+    "A cell with fewer than sources_per_cell independent sources or an unfinished seed set is inconclusive.",
+    "Stop before selection if any short stratum loses more than protected_short_regression_points against the paired baseline."
+  ],
+  "paired_controls": {
+    "short_context": "The same planted items and question in a short stratum.",
+    "evidence_adjacent": "The same length with every planted item moved next to the question.",
+    "evidence_removed": "The same length without one needed item; the only correct answer is UNKNOWN.",
+    "dense_baseline": "The same checkpoint with full dense attention wherever it fits, for any sparse, compressed or recurrent candidate."
+  },
+  "final_seed_commitment_sha256": null,
+  "development_export_sha256": "5786d1f38587506447898791c7e1f642bb1efacfe21b8c679db1561cb9afaa97"
+}
