@@ -1,6 +1,6 @@
 [package]
 name = "cursus-server"
-description = "OpenAI-compatible HTTP server for the NCM and the token baseline, launched like llama-server"
+description = "OpenAI-compatible HTTP server of the Cursus runtime, launched like llama-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

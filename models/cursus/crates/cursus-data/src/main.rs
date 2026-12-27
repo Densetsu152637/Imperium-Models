@@ -13,7 +13,7 @@ use cursus_data::sample::{self, SampleOptions};
 use cursus_data::{model_vocab_size, parse_count, shards, stats, tokenize, tokenizer, workspace_root};
 
 #[derive(Parser)]
-#[command(name = "cursus-data", about = "NCM stage 2 data pipeline", version)]
+#[command(name = "cursus-data", about = "Cursus stage 2 data pipeline", version)]
 struct Cli {
     /// Source manifest (default: configs/data-mix.toml).
     #[arg(long, global = true)]

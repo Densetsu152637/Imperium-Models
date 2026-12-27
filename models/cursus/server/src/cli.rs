@@ -1,5 +1,5 @@
 //! Command line: the llama-server flags Imperium passes, plus `--arch`, `--random-weights` and
-//! a few NCM options.
+//! a few Cursus options.
 //!
 //! Imperium starts `llama-server` as
 //! `--model <path> --host 127.0.0.1 --ctx-size <n> --parallel <slots> --n-gpu-layers <n>
@@ -55,7 +55,7 @@ pub enum DtypeArg {
 #[command(
     name = "cursus-server",
     version,
-    about = "OpenAI-compatible server for the NCM and the token baseline, started like llama-server.",
+    about = "The Cursus runtime: an OpenAI-compatible server, started like llama-server.",
     after_help = "Weights: a safetensors file written by cursus_model::weights (the config is in its header)."
 )]
 pub struct Cli {

@@ -16,7 +16,7 @@ is queued. A running request keeps its slot until it finishes or is cancelled.
 Closing the HTTP response cancels generation at the next prefill chunk or
 decode step.
 
-An OpenAI-compatible HTTP server over the NCM and the token baseline (`cursus-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It works today with random weights and loads trained weights once they exist.
+The Cursus runtime's OpenAI-compatible HTTP server, over the retired NCM design and its token baseline (`cursus-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It works today with random weights and loads trained weights once they exist.
 
 ```bash
 # CPU (what CI builds)

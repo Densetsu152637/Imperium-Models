@@ -1,6 +1,8 @@
-# NCM: Next Concept Modelling models for Imperium
+# Cursus: Imperium's own model runtime
 
-Training code, configs and the inference runtime for Princeps, integrated into Ratio. Emperor, Consul, Aedile, Apparitor, and Quaestor are evolving programs; evaluation also holds out a composition for transfer. No fixed two-program coupling is assumed. The 250M Next Concept Modelling (NCM) model here is Princeps-Lite; the same-size token baseline is what it is compared with. Written in Rust on Burn 0.22. No model training has been performed.
+Cursus carries the retired Next Concept Modelling (NCM) design, kept for the record in `crates/cursus-model/src/legacy/` with its configs in `configs/legacy/`.
+
+Training code, configs and the inference server for Princeps, integrated into Ratio. Emperor, Consul, Aedile, Apparitor, and Quaestor are evolving programs; evaluation also holds out a composition for transfer. No fixed two-program coupling is assumed. The 250M Next Concept Modelling (NCM) model here is Princeps-Lite; the same-size token baseline is what it is compared with. Written in Rust on Burn 0.22. No model training has been performed.
 
 Design notes are maintained privately. This folder holds code and data only.
 
@@ -9,12 +11,12 @@ Design notes are maintained privately. This folder holds code and data only.
 | Path | Contents |
 |---|---|
 | `Cargo.toml` | Rust workspace. CPU is the default backend; CUDA is the `cuda` feature |
-| `crates/cursus-model/` | Configs, layers, caches, the token baseline and the NCM, each in two attention designs (`attention = "v2"` or `"fallback"`, see `docs/attention.md`). Device-agnostic: Burn picks CUDA, CPU or wgpu from the `Device` |
+| `crates/cursus-model/` | Configs, layers, caches, and, under `src/legacy/`, the retired token baseline and NCM, each in two attention designs (`attention = "v2"` or `"fallback"`, see `docs/attention.md`). Device-agnostic: Burn picks CUDA, CPU or wgpu from the `Device` |
 | `crates/cursus-bench/` | `cursus-bench`, the batch-1 decode-speed benchmark |
 | `crates/cursus-guard/` | Safeguards of the CUDA programs: clocks and memory before the start, lost devices, the training guard (`docs/gpu-safety.md`) |
 | `crates/cursus-data/` | `cursus-data`, the data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
 | `crates/cursus-sft/` | `cursus-sft`, the fine-tuning dataset builders (`cursus-sft build`) |
-| `configs/` | Model configs (TOML), embedded into `cursus-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
+| `configs/` | `legacy/`: the retired designs' model configs (TOML), embedded into `cursus-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
 | `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `gpu-safety.md` (clock and memory limits, lost devices), `chat-format.md`, `vision.md` (opt-in image observation and limits) |
 | `server/` | `cursus-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `server/README.md`). A training crate (Burn autodiff) will also build on `cursus-model` |
 | `scripts/check.sh` | CI checks: `cargo fmt --check`, `clippy`, `test` on the CPU backend, and a tiny benchmark run |

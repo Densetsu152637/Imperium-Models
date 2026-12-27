@@ -1,6 +1,6 @@
 # Vision inputs and labels
 
-This guide is for operators wiring image evidence into the NCM server and Ratio. It describes the current opt-in pixel and local-expert paths. NCM has no trained native vision capability: the image is converted to bounded observations before it reaches a text chat, and semantic labelling requires a separately configured compatible local model.
+This guide is for operators wiring image evidence into the Cursus server and Ratio. It describes the current opt-in pixel and local-expert paths. NCM has no trained native vision capability: the image is converted to bounded observations before it reaches a text chat, and semantic labelling requires a separately configured compatible local model.
 
 ## Choose one opt-in mode
 

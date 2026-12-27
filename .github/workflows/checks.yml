@@ -33,6 +33,8 @@ jobs:
         run: bash .github/scripts/docs-only-test.sh
       - name: Test the affected-models script
         run: bash .github/scripts/affected-test.sh
+      - name: No stray pre-rename runtime names
+        run: bash .github/scripts/ncm-names.sh
       - name: Documentation only, on a green base?
         id: decide
         env:
@@ -117,11 +119,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: ${{ fromJSON(needs.changes.outputs.models || '["emperor","consul","ncm","diffusion"]') }}
+        model: ${{ fromJSON(needs.changes.outputs.models || '["emperor","consul","cursus","diffusion"]') }}
     name: checks (${{ matrix.model }})
     runs-on: ubuntu-latest
-    # The ncm job also builds Burn and runs the Rust checks.
-    timeout-minutes: ${{ matrix.model == 'ncm' && 25 || 10 }}
+    # The cursus job also builds Burn and runs the Rust checks.
+    timeout-minutes: ${{ matrix.model == 'cursus' && 25 || 10 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,13 +137,13 @@ jobs:
       # check.sh already turns incremental compilation off.
       - name: Install sccache
         id: sccache
-        if: matrix.model == 'ncm'
+        if: matrix.model == 'cursus'
         continue-on-error: true
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.10.0
       - name: Use sccache
-        if: matrix.model == 'ncm' && steps.sccache.outcome == 'success'
+        if: matrix.model == 'cursus' && steps.sccache.outcome == 'success'
         shell: bash
         run: |
           {
@@ -158,7 +160,7 @@ jobs:
         shell: bash
         run: bash models/${{ matrix.model }}/scripts/check.sh
       - name: Compiler cache statistics
-        if: always() && matrix.model == 'ncm' && steps.sccache.outcome == 'success'
+        if: always() && matrix.model == 'cursus' && steps.sccache.outcome == 'success'
         shell: bash
         run: sccache --show-stats || true
 

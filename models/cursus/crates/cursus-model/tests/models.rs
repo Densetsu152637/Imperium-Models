@@ -200,7 +200,7 @@ fn ncm_conditioning_excludes_the_concept_being_written() {
 
 /// Parameter counts of the PyTorch build (`uv run cursus-bench --json`).
 const TORCH_TOK_PARAMS: usize = 250_389_504;
-const TORCH_NCM_PARAMS: usize = 240_298_496;
+const TORCH_CONCEPT_PARAMS: usize = 240_298_496;
 
 #[test]
 fn full_config_param_counts() {
@@ -211,7 +211,7 @@ fn full_config_param_counts() {
     // The PyTorch build had no draft head.
     let ncm_torch_parts = ncm.total() - ncm.draft;
     for (name, total, torch) in
-        [("tok", tok.total(), TORCH_TOK_PARAMS), ("ncm", ncm_torch_parts, TORCH_NCM_PARAMS)]
+        [("tok", tok.total(), TORCH_TOK_PARAMS), ("ncm", ncm_torch_parts, TORCH_CONCEPT_PARAMS)]
     {
         assert!((225_000_000..=265_000_000).contains(&total), "{name}: {total}");
         let off = (total as f64 - torch as f64).abs() / torch as f64;

@@ -1,4 +1,4 @@
-# NCM chat format
+# Cursus chat format
 
 The text format of every fine-tuning sample for the NCM models (Princeps, serving the Emperor and Consul Ratio profiles). The tokenizer reserves each tag below as a single special token, so no tag may appear inside message content. One renderer, `cursus_model::chat` (`crates/cursus-model/src/chat.rs`), produces it for every crate: `cursus-sft` renders the token-era teacher data and refuses records whose content already holds a reserved tag, `cursus-data` renders the pretraining chat and reasoning sources and defuses reserved tags in them (a space after the first character, `< |im_end|>`), and the runtime renders prompts.
 
