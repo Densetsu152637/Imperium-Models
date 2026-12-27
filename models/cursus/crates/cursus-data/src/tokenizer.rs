@@ -138,6 +138,17 @@ impl RawText {
         if tok.get_normalizer().is_some() {
             return Err(Error::Tokenizer("a normalizer would change the source bytes".into()));
         }
+        // The setting below covers only special tokens, so any other added token would still be
+        // matched in literal text.
+        for (id, added) in tok.get_added_tokens_decoder() {
+            let reserved = SPECIAL_TOKENS.get(id as usize) == Some(&added.content.as_str());
+            if !(reserved && added.special) {
+                return Err(Error::Tokenizer(format!(
+                    "unexpected added token {:?}",
+                    added.content
+                )));
+            }
+        }
         let mut tok = tok.clone();
         tok.set_encode_special_tokens(true);
         Ok(Self(tok))
@@ -223,6 +234,15 @@ mod tests {
             let text = case["text"].as_str().unwrap();
             let want: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
             assert_eq!(raw.encode(text).unwrap(), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_added_token_beyond_the_reserved_ones_is_refused() {
+        for special in [false, true] {
+            let mut tok = load(&fixture("tokenizer.json")).unwrap();
+            tok.add_tokens([AddedToken::from("zzz", special)]).unwrap();
+            assert!(RawText::new(&tok).is_err(), "special: {special}");
         }
     }
 

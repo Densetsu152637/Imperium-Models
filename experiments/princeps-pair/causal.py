@@ -40,6 +40,20 @@ class SpanState:
                 for i in range(0, len(self.ids) - pairs.SPAN + 1, pairs.SPAN)]
 
 
+class CommittedText:
+    """A text stream whose IDs reach the span state only when its buffered bytes are sealed."""
+
+    def __init__(self, stream):
+        """`stream` buffers bytes (`feed`) and encodes them at a real boundary (`finish`)."""
+        self.stream, self.state = stream, SpanState()
+
+    def feed(self, chunk):
+        self.stream.feed(chunk)
+
+    def commit(self):
+        self.state.commit(self.stream.finish())
+
+
 class Model:
     def __init__(self, table, vocab_size, seed):
         rng = np.random.default_rng(seed)

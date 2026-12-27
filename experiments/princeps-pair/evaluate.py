@@ -1,6 +1,6 @@
 """Offline comparison on completed spans of fixture text (checks 1, 3 and 5).
 
-    python3 evaluate.py [--dim 256 --codes 4096 --blocks 32 --seeds 1234 1235 1236]
+    python3 evaluate.py [--dim 256 --codes 4096 --blocks 32 --seeds 1234 1235 1236] [--out TABLE]
 
 Reconstruction numbers on seeded, untrained vectors. Only N-PILOT-RUN measures learned effects.
 """
@@ -168,7 +168,8 @@ def decide(report, max_total_increase=0.0):
     return reasons
 
 
-def evaluate(*, dim, codes, blocks, seeds, max_total_increase=0.0):
+def evaluate(*, dim, codes, blocks, seeds, max_total_increase=0.0, out=None):
+    """`out` receives the last seed's disabled signed table, only for a candidate."""
     taken, runs, reasons, table = set(), [], [], None
     for seed in seeds:
         spans = development_blocks(seed, blocks, taken)
@@ -183,6 +184,8 @@ def evaluate(*, dim, codes, blocks, seeds, max_total_increase=0.0):
                      "cues": compare_cues(spans, embed)})
         table = PairTable("signed", dictionary)
     negative = bool(reasons) or not runs
+    if out and not negative:
+        Path(out).write_bytes(table.to_bytes())
     return {
         "evidence": "cpu-fixture",
         "shape": {"span": pairs.SPAN, "dim": dim, "codes": codes},
@@ -200,8 +203,12 @@ def scaling_claim(admitted, deployment):
     """A scaling claim needs the promising result repeated at a larger, deployment shape."""
     if admitted["disposition"] == "negative":
         raise Disposition("nothing promising to scale")
-    if not deployment or deployment["shape"] == admitted["shape"]:
+    if not deployment:
         raise Disposition("repeat at the deployment shape first")
+    small, large = admitted["shape"], deployment["shape"]
+    keys = ("dim", "codes")
+    if any(large[k] < small[k] for k in keys) or all(large[k] == small[k] for k in keys):
+        raise Disposition("the deployment shape must be larger and nowhere smaller")
     if deployment["disposition"] == "negative":
         raise Disposition("the result did not repeat at the deployment shape")
     return {"admitted": admitted["shape"], "deployment": deployment["shape"]}
@@ -213,6 +220,7 @@ def main(argv=None):
     parser.add_argument("--codes", type=int, default=ADMITTED["codes"])
     parser.add_argument("--blocks", type=int, default=32)
     parser.add_argument("--seeds", type=int, nargs="+", default=[1234, 1235, 1236])
+    parser.add_argument("--out", type=Path, help="write a candidate's disabled table here")
     args = parser.parse_args(argv)
     print(json.dumps(evaluate(**vars(args)), indent=2))
 

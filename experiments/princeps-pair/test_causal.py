@@ -1,7 +1,9 @@
 """Order, collisions, total error, causality and the text round trip (checks 1, 2, 3 and 5)."""
 
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -80,12 +82,18 @@ class Offline(unittest.TestCase):
             self.assertTrue(evaluate.decide(bad), key)
 
     def test_disposition_emits_a_disabled_table_or_none(self):
-        result = evaluate.evaluate(**SHAPE, blocks=4, seeds=[1234, 1235])
-        negative = result["disposition"] == "negative"
-        self.assertEqual(result["table_sha256"] is None, negative)
-        self.assertEqual(bool(result["reasons"]), negative)
-        refused = evaluate.evaluate(**SHAPE, blocks=4, seeds=[1234], max_total_increase=-0.9)
-        self.assertEqual((refused["disposition"], refused["table_sha256"]), ("negative", None))
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "signed.table"
+            refused = evaluate.evaluate(
+                **SHAPE, blocks=4, seeds=[1234], max_total_increase=-0.9, out=out)
+            self.assertEqual((refused["disposition"], refused["table_sha256"]), ("negative", None))
+            self.assertTrue(refused["reasons"])
+            self.assertFalse(out.exists())
+            result = evaluate.evaluate(**SHAPE, blocks=4, seeds=[1234, 1235], out=out)
+            self.assertEqual(result["disposition"], "candidate, disabled until N-PILOT-RUN")
+            self.assertEqual(result["reasons"], [])
+            table = PairTable.from_bytes(out.read_bytes(), kind="signed", **SHAPE)
+            self.assertEqual(table.digest, result["table_sha256"])
 
 
 class Development(unittest.TestCase):
@@ -101,10 +109,15 @@ class Development(unittest.TestCase):
         self.assertEqual(result["shape"], evaluate.ADMITTED)
 
     def test_a_scaling_claim_needs_the_deployment_shape(self):
-        admitted = {"disposition": "candidate", "shape": {"dim": 256}}
-        larger = {"disposition": "candidate", "shape": {"dim": 512}}
-        self.assertEqual(evaluate.scaling_claim(admitted, larger)["deployment"], {"dim": 512})
+        def at(dim, codes):
+            return {"disposition": "candidate", "shape": {"dim": dim, "codes": codes}}
+
+        admitted, larger = at(256, 4096), at(512, 4096)
+        claim = evaluate.scaling_claim(admitted, larger)
+        self.assertEqual(claim["deployment"], larger["shape"])
+        evaluate.scaling_claim(admitted, at(256, 8192))
         for first, second in ((admitted, None), (admitted, admitted),
+                              (admitted, at(128, 4096)), (admitted, at(512, 2048)),
                               (admitted, {**larger, "disposition": "negative"}),
                               ({**admitted, "disposition": "negative"}, larger)):
             with self.assertRaises(evaluate.Disposition):
@@ -146,12 +159,23 @@ class Causal(unittest.TestCase):
                              self.run_one(causal.SpanState(changed)), position)
 
     def test_uncommitted_bytes_are_invisible(self):
-        stream = candidates.StreamEncoder(evaluate.tokenizer())
-        state = causal.SpanState(ids(33))
-        before = self.run_one(state)
-        stream.feed(b"the river ")
-        stream.feed(b"\xc3")
-        self.assert_same(before, self.run_one(state))
+        def session(tail):
+            encoder = evaluate.tokenizer()
+            model_ids = causal.CommittedText(candidates.StreamEncoder(encoder))
+            model_ids.feed(b"the river is under the field again. " * 2)
+            model_ids.commit()
+            model_ids.feed(tail)
+            return model_ids
+
+        self.model = causal.Model(model().table, evaluate.tokenizer().vocab_size, seed=4)
+        first, second = session(b"left node 1234 " * 3), session(b"right total 98 " * 5)
+        self.assertGreater(len(first.state.ids), pairs.SPAN)
+        self.assertEqual(first.state.ids, second.state.ids)
+        self.assert_same(self.run_one(first.state), self.run_one(second.state))
+        # The same tails do matter once committed, so the comparison above can fail.
+        first.commit()
+        second.commit()
+        self.assertNotEqual(first.state.ids, second.state.ids)
 
     def test_rejected_drafts_edits_resets_and_restores(self):
         state = causal.SpanState(ids(31))

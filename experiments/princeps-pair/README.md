@@ -25,7 +25,8 @@ checked against the expected kind, shape and scale on load, and saved disabled.
 disjoint blocks each) reports signed pairs as a **candidate, disabled**: swap error and total error
 are below the matched mean, and every unequal swap changes a code.
 
-That is weak. The vectors and dictionary are seeded independent noise, which gives the difference
+That is weak. The verdict depends on the fixture's dictionary scale (`DICTIONARY_STD = 0.4` in
+`evaluate.py`): at 1.0 the same rule goes negative at seed 1234. The vectors and dictionary are seeded independent noise, which gives the difference
 modes more energy than real neighbouring embeddings need have. The recorded initialized-model
 measurement (historical, not re-run) has signed pairs **raising** total error by 0.67 to 0.95 percent
 against means while lowering swap error by 3.82 to 4.37 percent. Under this directory's own rule
@@ -46,7 +47,7 @@ not part of this pilot.
 
 ```sh
 python3 -m unittest discover -s experiments/princeps-pair -p 'test_*.py'   # needs numpy
-python3 experiments/princeps-pair/evaluate.py
+python3 experiments/princeps-pair/evaluate.py [--out signed.table]   # written only for a candidate
 ```
 
 The tests take token IDs from the byte-level BPE in [`princeps-text`](../princeps-text), on its
