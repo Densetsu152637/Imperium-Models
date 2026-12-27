@@ -1,0 +1,207 @@
+{
+  "version": 1,
+  "origin": "synthetic",
+  "record_sets": {
+    "baseline": [
+      {
+        "case": "identifier",
+        "output": "Copy the key.\nkey=user_id_v2\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 4,
+          "end": 14
+        }
+      },
+      {
+        "case": "near-cue",
+        "output": "max_len=128\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 8,
+          "end": 11
+        }
+      },
+      {
+        "case": "whitespace",
+        "output": "indent=\t  x\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 7,
+          "end": 11
+        }
+      },
+      {
+        "case": "number",
+        "output": "total=1_000\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 6,
+          "end": 11
+        }
+      },
+      {
+        "case": "multilingual",
+        "output": "名前=Zoë 東京\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 7,
+          "end": 18
+        }
+      },
+      {
+        "case": "last-assignment",
+        "output": "x=7| ok",
+        "claim": {
+          "source": "s1",
+          "start": 6,
+          "end": 7
+        }
+      },
+      {
+        "case": "port",
+        "output": "port=80\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 5,
+          "end": 7
+        }
+      },
+      {
+        "case": "port-updated",
+        "output": "port=8080\n ok\n",
+        "claim": {
+          "source": "s2",
+          "start": 5,
+          "end": 9
+        }
+      },
+      {
+        "case": "color-conflict",
+        "output": "color=\n ok\n"
+      },
+      {
+        "case": "weight-missing",
+        "output": "weight=\n ok\n"
+      }
+    ],
+    "edited": [
+      {
+        "case": "identifier",
+        "output": "Copy the key.\nkey=user_id_v2\n done\n",
+        "claim": {
+          "source": "s1",
+          "start": 4,
+          "end": 14
+        }
+      },
+      {
+        "case": "near-cue",
+        "output": "max_len=64\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 19,
+          "end": 21
+        }
+      },
+      {
+        "case": "whitespace",
+        "output": "indent=    x\n ok\n"
+      },
+      {
+        "case": "number",
+        "output": "total=1_000\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 6,
+          "end": 11
+        }
+      },
+      {
+        "case": "multilingual",
+        "output": "名前=Zoë 東京\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 7,
+          "end": 18
+        }
+      },
+      {
+        "case": "last-assignment",
+        "output": "x=7| ok",
+        "claim": {
+          "source": "s1",
+          "start": 2,
+          "end": 3
+        }
+      },
+      {
+        "case": "port",
+        "output": "port=80\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 5,
+          "end": 7
+        }
+      },
+      {
+        "case": "port-updated",
+        "output": "port=80\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 5,
+          "end": 7
+        }
+      },
+      {
+        "case": "color-conflict",
+        "output": "color=red\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 6,
+          "end": 9
+        }
+      },
+      {
+        "case": "weight-missing",
+        "output": "weight=4\n ok\n",
+        "claim": {
+          "source": "s1",
+          "start": 5,
+          "end": 6
+        }
+      }
+    ]
+  },
+  "runs": [
+    {
+      "shape": "dense-250m",
+      "kind": "generated",
+      "role": "control",
+      "records": "baseline"
+    },
+    {
+      "shape": "dense-250m",
+      "kind": "generated",
+      "role": "candidate",
+      "records": "edited"
+    },
+    {
+      "shape": "dense-250m",
+      "kind": "teacher",
+      "role": "control",
+      "records": "baseline"
+    },
+    {
+      "shape": "dense-250m",
+      "kind": "teacher",
+      "role": "candidate",
+      "records": "baseline"
+    },
+    {
+      "shape": "sparse-small",
+      "kind": "generated",
+      "role": "candidate",
+      "records": "edited"
+    }
+  ]
+}

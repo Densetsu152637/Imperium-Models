@@ -1,0 +1,189 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "identifier",
+      "text_class": "code_identifier",
+      "condition": "unique",
+      "prefix": "Copy the key.\nkey=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "key=user_id_v2\nkey_hint=user_id\n"
+        }
+      ],
+      "expected": "user_id_v2",
+      "witness": {
+        "source": "s1",
+        "start": 4,
+        "end": 14
+      }
+    },
+    {
+      "id": "near-cue",
+      "text_class": "near_cue",
+      "condition": "unique",
+      "prefix": "max_len=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "max_len=128\nmax_ln=64\n"
+        }
+      ],
+      "expected": "128",
+      "witness": {
+        "source": "s1",
+        "start": 8,
+        "end": 11
+      }
+    },
+    {
+      "id": "whitespace",
+      "text_class": "whitespace",
+      "condition": "unique",
+      "prefix": "indent=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "indent=\t  x\n"
+        }
+      ],
+      "expected": "\t  x",
+      "witness": {
+        "source": "s1",
+        "start": 7,
+        "end": 11
+      }
+    },
+    {
+      "id": "number",
+      "text_class": "number",
+      "condition": "unique",
+      "prefix": "total=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "total=1_000\n"
+        }
+      ],
+      "expected": "1000",
+      "permitted": [
+        "1_000"
+      ],
+      "witness": {
+        "source": "s1",
+        "start": 6,
+        "end": 11
+      }
+    },
+    {
+      "id": "multilingual",
+      "text_class": "multilingual",
+      "condition": "unique",
+      "prefix": "名前=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "名前=Zoë 東京\n"
+        }
+      ],
+      "expected": "Zoë 東京",
+      "witness": {
+        "source": "s1",
+        "start": 7,
+        "end": 18
+      }
+    },
+    {
+      "id": "last-assignment",
+      "text_class": "repeated_cue",
+      "condition": "unique",
+      "prefix": "x=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "x=7|x=7|"
+        }
+      ],
+      "expected": "7",
+      "end": "|",
+      "witness": {
+        "source": "s1",
+        "start": 6,
+        "end": 7
+      }
+    },
+    {
+      "id": "port",
+      "text_class": "changed_constraint",
+      "condition": "unique",
+      "prefix": "port=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "port=80\n"
+        }
+      ],
+      "expected": "80",
+      "witness": {
+        "source": "s1",
+        "start": 5,
+        "end": 7
+      }
+    },
+    {
+      "id": "port-updated",
+      "text_class": "changed_constraint",
+      "condition": "updated",
+      "prefix": "port=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "port=80\n"
+        },
+        {
+          "id": "s2",
+          "text": "port=8080\n",
+          "supersedes": "s1"
+        }
+      ],
+      "expected": "8080",
+      "revision_of": "port",
+      "witness": {
+        "source": "s2",
+        "start": 5,
+        "end": 9
+      }
+    },
+    {
+      "id": "color-conflict",
+      "text_class": "repeated_cue",
+      "condition": "contradictory",
+      "prefix": "color=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "color=red\n"
+        },
+        {
+          "id": "s2",
+          "text": "color=blue\n"
+        }
+      ],
+      "expected": null
+    },
+    {
+      "id": "weight-missing",
+      "text_class": "missing_support",
+      "condition": "missing",
+      "prefix": "weight=",
+      "sources": [
+        {
+          "id": "s1",
+          "text": "size=4\n"
+        }
+      ],
+      "expected": null
+    }
+  ]
+}

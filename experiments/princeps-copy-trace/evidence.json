@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "redacted_index_searched": {
+    "repository": "Imperium-Research",
+    "commit": "614a29db9629c95274d48012cf853e4a5ad26362",
+    "path": "reports/princeps-direct/evidence.json",
+    "finding": "No entry names a copy diagnostic."
+  },
+  "earlier_diagnostics": [
+    {
+      "id": "fixed-copy-odds",
+      "source": {
+        "repository": "Imperium-Research",
+        "commit": "614a29db9629c95274d48012cf853e4a5ad26362",
+        "path": "docs/next-concept-modelling/princeps-research.md",
+        "line": 45,
+        "line_sha256": "ecebe1eb98df8e95ae147f6c3d3e3b578ca8203da35266478e5b9110d9e41a57"
+      },
+      "measurement_scope": "Unrecorded: the pinned line names the result and gives no workload, byte set, denominator or checkpoint.",
+      "status": "unavailable",
+      "reason": "No replayable redacted receipt. It returns only with a measured likelihood calibration at matched source bytes."
+    },
+    {
+      "id": "unreceipted-copy-diagnostics",
+      "source": {
+        "repository": "Imperium-Research",
+        "commit": "614a29db9629c95274d48012cf853e4a5ad26362",
+        "path": "docs/next-concept-modelling/experiments/serial-controls/review.md",
+        "line": 90,
+        "line_sha256": "2f6c3b42377c71076cdec8b364ab63707596f4d5a8f8d022a6373ce230cec106"
+      },
+      "measurement_scope": "Unrecorded: the pinned line states that these diagnostics lack reproducible source receipts.",
+      "status": "unavailable",
+      "reason": "No reproducible source receipt."
+    },
+    {
+      "id": "planted-copy-origin",
+      "source": {
+        "repository": "Imperium-Research",
+        "commit": "614a29db9629c95274d48012cf853e4a5ad26362",
+        "path": "docs/next-concept-modelling/experiments/serial-controls/review.md",
+        "line": 61,
+        "line_sha256": "ed107a0c09e687ab8670df053e77a68187695943fc0380448b0d28746c183454"
+      },
+      "measurement_scope": "A proposed offline control with a hand case. It records no model measurement.",
+      "status": "unavailable",
+      "reason": "No historical run to replay."
+    }
+  ],
+  "hand_checked_distinction": {
+    "case": "last-assignment",
+    "synthetic": true,
+    "trained_gain": false,
+    "statement": "In x=7|x=7 the last assignment is at bytes 6..7. A claim on bytes 2..3 holds the same text and fails attribution. A matching string is no evidence of origin."
+  }
+}
