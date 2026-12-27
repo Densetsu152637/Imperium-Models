@@ -68,7 +68,20 @@ python3 -m unittest discover -s experiments/princeps-pack -p 'test_*.py' -v
 ```
 
 CI runs both on every pull request. The check rejects an index entry that is anything but a CPU
-count or a theoretical bound, or that carries a speed claim. It also reads tracked Markdown: a
-paragraph or table with one of the large counts must call it a CPU count or theoretical bound and
-must use no performance or hardware wording. This is a wording check: it does not catch a number
-that is rounded, respelled in words or claimed outside Markdown.
+count or a theoretical bound, or that carries a speed claim. It also reads tracked Markdown. A
+paragraph or table is checked, together with the headings above it, when it has one of the large
+counts, an index or block size written with its unit, or any size in bits or bytes under this
+directory or beside the name of this result. It must then be called a CPU count or theoretical
+bound and use none of the check's performance or hardware words.
+
+This is a wording check, and these pass it:
+
+- a claim worded without the listed words, such as one about production use or a run time;
+- a claim in a neighbouring paragraph rather than in the same block or a heading above it;
+- a number that is rounded or written in words;
+- outside this directory, a bound that neither carries its unit as above nor stands beside the
+  result's name, including a table size, and the count of strict orders;
+- headings underlined or written in HTML, and anything outside tracked Markdown.
+
+It can also reject unrelated text that happens to repeat one of the large counts beside those
+words. It does not verify the counts themselves: that needs the unpublished archive.

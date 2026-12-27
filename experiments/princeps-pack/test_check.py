@@ -23,6 +23,10 @@ def repository(number: dict, markdown: str) -> list[str]:
         return check.check(root, pack)
 
 
+def scan(markdown: str, in_pack: bool = False) -> list[str]:
+    return check.check_markdown(markdown, INDEX["numbers"], in_pack, "x.md")
+
+
 class CheckTest(unittest.TestCase):
     def test_correct_entry_passes(self):
         self.assertEqual(repository(CORRECT, "CPU count: 5,483,520 mask queries.\n"), [])
@@ -41,9 +45,27 @@ class CheckTest(unittest.TestCase):
                 self.assertTrue(repository(CORRECT, claim + "\n"))
 
     def test_bound_inside_the_pack_needs_a_label(self):
-        values = [n["value"] for n in INDEX["numbers"]]
-        self.assertTrue(check.check_markdown("Latency fell with 16 bits.", values, True, "x"))
-        self.assertEqual(check.check_markdown("Theoretical bound: 16 bits.", values, True, "x"), [])
+        self.assertTrue(scan("Latency fell with 16 bits.", in_pack=True))
+        self.assertEqual(scan("Theoretical bound: 16 bits.", in_pack=True), [])
+
+    def test_claim_in_a_heading_covers_what_stands_under_it(self):
+        table = "| CPU count | Value |\n| --- | ---: |\n| Queries | 5,483,520 |\n"
+        for head in ("## Measured deployment results\n\n", "## Measured deployment results\n",
+                     "# GPU\n\n## Coverage\n\nIntroduction.\n\n"):
+            with self.subTest(head=head):
+                self.assertTrue(scan(head + table))
+        self.assertEqual(scan("# GPU\n\nSetup.\n\n# Coverage\n\n" + table), [])
+
+    def test_bound_outside_the_pack(self):
+        for claim in ("Measured on GPU: 64 bytes per 32 rows, 16 bits per row.",
+                      "## Score packing throughput\n\nEach choice takes 16 bits."):
+            with self.subTest(claim=claim):
+                self.assertTrue(scan(claim))
+        for correct in ("Theoretical bound: 64 bytes per 32 rows, 16 bits per row.",
+                        "## Score packing\n\nTheoretical bound: each choice takes 16 bits.",
+                        "Measured on GPU: 16 bits per weight and 64 bytes per header."):
+            with self.subTest(correct=correct):
+                self.assertEqual(scan(correct), [])
 
     def test_repository_passes(self):
         self.assertEqual(check.check(), [])
