@@ -24,6 +24,9 @@ pub enum ArchArg {
     /// The retired Next Concept Model.
     #[value(name = "legacy-ncm", alias = "ncm")]
     Ncm,
+    /// The looped decoder.
+    #[value(name = "looped")]
+    Looped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -67,12 +70,20 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub tokenizer: Option<PathBuf>,
     /// Model config TOML. Defaults to the one in the weight file's header, then `config.toml`
-    /// beside it, then the 250M config of `--arch`.
+    /// beside it, then the 250M config of a legacy `--arch` (`loop-tiny` for random looped
+    /// weights).
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
-    /// Architecture; read from the config when there is one.
+    /// Architecture; read from the config when there is one, else looped.
     #[arg(long, value_enum)]
     pub arch: Option<ArchArg>,
+    /// Looped models: middle passes every token runs. Defaults to all of them, the only depth
+    /// untied weights allow.
+    #[arg(long, value_name = "N")]
+    pub depth: Option<usize>,
+    /// Looped models: the middle pass the output block reads, at most `--depth` (its default).
+    #[arg(long, value_name = "N")]
+    pub readout: Option<usize>,
     /// Serve randomly initialised weights (for tests and speed runs); `--model` is not needed.
     #[arg(long)]
     pub random_weights: bool,
@@ -95,7 +106,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 1)]
     pub parallel: usize,
     /// Serves one more model beside `--model`: `ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]`, where
-    /// SOURCE is a weight file or `random:tok` / `random:ncm`. Repeat for several. A request picks a model
+    /// SOURCE is a weight file or `random:loop-tiny` / `random:tok` / `random:ncm`. Repeat for several. A request picks a model
     /// by its `model` field (the main model's `--alias` or file name, or an added alias).
     #[arg(long = "add-model", value_name = "SPEC")]
     pub add_models: Vec<ModelSpec>,

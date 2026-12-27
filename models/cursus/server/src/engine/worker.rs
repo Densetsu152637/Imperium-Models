@@ -68,6 +68,15 @@ impl Engine {
         guard: DeviceGuard,
     ) -> Result<Self, EngineError> {
         let slots = options.slots.max(1);
+        Self::spawn(slots, vocab, move |vocab| Core::build(options, vocab, guard))
+    }
+
+    /// Starts the worker thread and builds the model there with `build`.
+    pub(super) fn spawn(
+        slots: usize,
+        vocab: Arc<Vocab>,
+        build: impl FnOnce(Arc<Vocab>) -> Result<Core, EngineError> + Send + 'static,
+    ) -> Result<Self, EngineError> {
         let report =
             (slots > 1).then(|| Arc::new(Mutex::new(crate::batch::SlotsReport::default())));
         let worker_report = report.clone();
@@ -83,8 +92,7 @@ impl Engine {
         std::thread::Builder::new()
             .name("cursus-engine".into())
             .spawn(move || {
-                let built =
-                    catch_unwind(AssertUnwindSafe(|| Core::build(options, worker_vocab, guard)));
+                let built = catch_unwind(AssertUnwindSafe(|| build(worker_vocab)));
                 let core = match built {
                     Ok(Ok(core)) => {
                         ready.send(Ok(core.info.clone())).ok();
@@ -296,6 +304,7 @@ impl Core {
             State::Tok { model, caches, kept, graphs } => {
                 self.generate_tok(model, caches, kept, graphs, &request.prompt, &mut run)
             }
+            State::Looped(looped) => self.generate_looped(looped, &request.prompt, &mut run),
             State::Ncm { model, cache, kept, graphs } => {
                 self.generate_ncm(model, cache, kept, graphs, &request.prompt, &mut run)
             }

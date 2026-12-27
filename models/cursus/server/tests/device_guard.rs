@@ -156,6 +156,7 @@ impl ModuleMapper for Poison {
 fn nan_weights(config: &Config, dir: &std::path::Path) -> std::path::PathBuf {
     let device = Device::flex();
     let path = dir.join("nan.safetensors");
+    let _build = common::build_lock();
     match config {
         Config::Tok(c) => cursus_model::weights::save_weights(
             &TokenLm::new(c, &device).map(&mut Poison),

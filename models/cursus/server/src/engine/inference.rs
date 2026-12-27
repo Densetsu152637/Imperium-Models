@@ -106,7 +106,11 @@ impl Core {
 
     /// The kept state a prompt `ids` can start from: the longest one whose tokens `ids`
     /// extends (with its stored output when `ids` is exactly its tokens), as (index, whole).
-    fn pick_kept<S, O>(&self, ids: &[i32], kept: &[Kept<S, O>]) -> Option<(usize, bool)> {
+    pub(super) fn pick_kept<S, O>(
+        &self,
+        ids: &[i32],
+        kept: &[Kept<S, O>],
+    ) -> Option<(usize, bool)> {
         if !self.prefix_reuse {
             return None;
         }

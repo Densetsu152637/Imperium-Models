@@ -13,14 +13,20 @@ use burn::tensor::FloatDType;
 use cursus_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
 use cursus_guard::probe::{BurnProbe, DeviceProbe};
 use cursus_guard::start::{GpuReader, Load, Start, check_start, system_reader};
+use cursus_model::looped::{LoopLm, Schedule};
 use cursus_model::weights;
 use cursus_model::{Config, ncm_250m, tok_250m};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::cli::{ArchArg, Cli, DeviceArg, DtypeArg};
-use crate::engine::{DeviceChoice, DeviceGuard, Engine, EngineError, EngineOptions, make_device};
-use crate::registry::{ModelEntry, ModelSpec, SpecSource, admit, estimate_bytes};
+use crate::cli::{ArchArg, Cli, DeviceArg, DtypeArg, QuantArg};
+use crate::engine::{
+    DeviceChoice, DeviceGuard, Engine, EngineError, EngineOptions, LoopedOptions, make_device,
+};
+use crate::model_config::ModelConfig;
+use crate::registry::{
+    ModelEntry, ModelSpec, SpecSource, admit, estimate_bytes, estimate_loop_bytes,
+};
 use crate::sampling::SamplingParams;
 use crate::server::{AppState, serve};
 use crate::testing::byte_tokenizer;
@@ -30,7 +36,7 @@ use crate::vocab::Vocab;
 /// Everything `load_engine` needs, resolved from the command line.
 #[derive(Debug)]
 pub struct Plan {
-    pub config: Config,
+    pub config: ModelConfig,
     pub weights: Option<PathBuf>,
     pub tokenizer: Option<PathBuf>,
     pub device: DeviceChoice,
@@ -38,50 +44,83 @@ pub struct Plan {
     /// Context tokens per request.
     pub ctx: usize,
     pub alias: String,
-    /// Requests the model is configured for at once (`--parallel`).
+    /// Requests the model is configured for at once (`--parallel`; 1 for a looped model).
     pub slots: usize,
+    /// What the launch changed, for the log.
+    pub notes: Vec<String>,
 }
 
-fn arch_of(config: &Config) -> ArchArg {
-    match config {
-        Config::Tok(_) => ArchArg::Tok,
-        Config::Ncm(_) => ArchArg::Ncm,
-    }
-}
-
-fn check_arch(config: Config, wanted: Option<ArchArg>, source: &str) -> Result<Config, String> {
+fn check_arch(
+    config: ModelConfig,
+    wanted: Option<ArchArg>,
+    source: &str,
+) -> Result<ModelConfig, String> {
     match wanted {
-        Some(arch) if arch != arch_of(&config) => {
-            Err(format!("{source} is a {:?} model but --arch is {arch:?}", arch_of(&config)))
+        Some(arch) if arch != config.arch() => {
+            Err(format!("{source} is a {:?} model but --arch is {arch:?}", config.arch()))
         }
         _ => Ok(config),
     }
 }
 
 /// The model config: `--config`, else the weight file's header, else `config.toml` beside the
-/// weights, else the 250M config of `--arch`.
-fn resolve_config(cli: &Cli) -> Result<Config, String> {
+/// weights, else the 250M config of a legacy `--arch`. Otherwise the model is looped, and only
+/// random weights have a default for it (`loop-tiny`).
+fn resolve_config(cli: &Cli) -> Result<ModelConfig, String> {
     if let Some(path) = &cli.config {
-        let config = Config::load(path).map_err(|e| e.to_string())?;
+        let config = ModelConfig::load(path)?;
         return check_arch(config, cli.arch, &path.display().to_string());
     }
     if let Some(model) = cli.model.as_deref().filter(|_| !cli.random_weights) {
+        let shown = model.display().to_string();
+        if let Some(config) =
+            LoopLm::read_checkpoint_config(model).map_err(|e| format!("{shown}: {e}"))?
+        {
+            return check_arch(ModelConfig::looped(config), cli.arch, &shown);
+        }
         if let Some(config) = weights::read_config(model).map_err(|e| e.to_string())? {
-            return check_arch(config, cli.arch, &model.display().to_string());
+            return check_arch(ModelConfig::Legacy(config), cli.arch, &shown);
         }
         let beside = model.with_file_name("config.toml");
         if beside.is_file() {
-            let config = Config::load(&beside).map_err(|e| e.to_string())?;
+            let config = ModelConfig::load(&beside)?;
             return check_arch(config, cli.arch, &beside.display().to_string());
         }
     }
     match cli.arch {
-        Some(ArchArg::Tok) => Ok(Config::Tok(tok_250m())),
-        Some(ArchArg::Ncm) => Ok(Config::Ncm(ncm_250m())),
-        None => Err("cannot tell the architecture: pass --arch legacy-tok|legacy-ncm or --config, or a weight \
-                     file with a config in its header"
+        Some(ArchArg::Tok) => Ok(ModelConfig::Legacy(Config::Tok(tok_250m()))),
+        Some(ArchArg::Ncm) => Ok(ModelConfig::Legacy(Config::Ncm(ncm_250m()))),
+        Some(ArchArg::Looped) | None if cli.random_weights => Ok(ModelConfig::loop_tiny()),
+        Some(ArchArg::Looped) | None => Err("cannot tell the model's configuration: the weight \
+                     file has no looped or legacy config in its header; pass --config, or --arch \
+                     legacy-tok|legacy-ncm for a legacy file"
             .into()),
     }
+}
+
+/// Applies `--depth` and `--readout` to a looped config, and refuses what a looped model cannot
+/// do.
+fn check_looped(cli: &Cli, config: &mut ModelConfig) -> Result<(), String> {
+    let ModelConfig::Looped { config, schedule } = config else {
+        if cli.depth.is_some() || cli.readout.is_some() {
+            return Err("--depth and --readout apply to looped models only".into());
+        }
+        return Ok(());
+    };
+    if cli.quant != QuantArg::None {
+        return Err("--quant is not supported for looped models".into());
+    }
+    if cli.speculate {
+        return Err("--speculate is not supported for looped models".into());
+    }
+    let executed = cli.depth.unwrap_or(config.middle_passes);
+    *schedule = Schedule { readout: cli.readout.unwrap_or(executed), executed };
+    config.check_schedule(*schedule).map_err(|e| {
+        format!(
+            "--depth {executed} with {} middle passes ({:?} weights): {e}",
+            config.middle_passes, config.middle_weights
+        )
+    })
 }
 
 fn first_existing(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -93,7 +132,8 @@ pub fn plan(cli: &Cli) -> Result<Plan, String> {
     if let Some(path) = cli.model.as_ref().filter(|p| !cli.random_weights && !p.is_file()) {
         return Err(format!("model file {} not found", path.display()));
     }
-    let config = resolve_config(cli)?;
+    let mut config = resolve_config(cli)?;
+    check_looped(cli, &mut config)?;
     let weights_path = match (&cli.model, cli.random_weights) {
         (_, true) => None,
         (Some(path), false) => Some(path.clone()),
@@ -110,7 +150,21 @@ pub fn plan(cli: &Cli) -> Result<Plan, String> {
     if cli.parallel == 0 {
         return Err("--parallel must be at least 1".into());
     }
-    let ctx = cli.ctx_size / cli.parallel;
+    let mut notes = Vec::new();
+    let slots = match config {
+        ModelConfig::Legacy(_) => cli.parallel,
+        ModelConfig::Looped { .. } => {
+            if cli.parallel > 1 {
+                notes.push(format!(
+                    "--parallel {}: a looped model has one slot; requests run one at a time in \
+                     priority order, each with the whole context",
+                    cli.parallel
+                ));
+            }
+            1
+        }
+    };
+    let ctx = cli.ctx_size / slots;
     if ctx == 0 {
         return Err("--ctx-size is smaller than --parallel".into());
     }
@@ -131,16 +185,7 @@ pub fn plan(cli: &Cli) -> Result<Plan, String> {
             .and_then(Path::file_stem)
             .map_or_else(|| "cursus-random".to_owned(), |s| s.to_string_lossy().into_owned())
     });
-    Ok(Plan {
-        config,
-        weights: weights_path,
-        tokenizer,
-        device,
-        dtype,
-        ctx,
-        alias,
-        slots: cli.parallel,
-    })
+    Ok(Plan { config, weights: weights_path, tokenizer, device, dtype, ctx, alias, slots, notes })
 }
 
 /// Why a model did not load.
@@ -156,6 +201,7 @@ pub enum LoadError {
 /// `guard`. Slow for big models.
 pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine, LoadError> {
     let vocab_size = plan.config.vocab_size();
+    let quant = cli.quant_spec().map_err(LoadError::Setup)?;
     let vocab = match &plan.tokenizer {
         Some(path) => Vocab::from_file(path, vocab_size),
         None => Vocab::new(byte_tokenizer(), vocab_size),
@@ -172,19 +218,38 @@ pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine,
     // The first use of the device: CubeCL panics where the driver refuses.
     let device =
         catch_device_loss(|| make_device(plan.device, plan.dtype)).map_err(EngineError::from)??;
+    let device_name = format!("{:?}", plan.device).to_lowercase();
+    let config = match &plan.config {
+        ModelConfig::Legacy(config) => config.clone(),
+        ModelConfig::Looped { config, schedule } => {
+            let options = LoopedOptions {
+                config: config.clone(),
+                schedule: *schedule,
+                ctx: plan.ctx,
+                device,
+                device_name,
+                dtype: plan.dtype,
+                weights: plan.weights.clone(),
+                seed: cli.weights_seed,
+                prefix_reuse: !cli.no_prefix_reuse,
+            };
+            return Ok(Engine::looped(options, Arc::new(vocab), guard)?);
+        }
+    };
+    let prefill_chunk = cli.prefill_chunk.unwrap_or(match config.design() {
+        cursus_model::Design::V2 => crate::engine::DEFAULT_PREFILL_CHUNK_V2,
+        cursus_model::Design::Fallback => crate::engine::DEFAULT_PREFILL_CHUNK,
+    });
     let options = EngineOptions {
-        config: plan.config.clone(),
+        config,
         ctx: plan.ctx,
         device,
-        device_name: format!("{:?}", plan.device).to_lowercase(),
+        device_name,
         dtype: plan.dtype,
         weights: plan.weights.clone(),
         seed: cli.weights_seed,
-        prefill_chunk: cli.prefill_chunk.unwrap_or(match plan.config.design() {
-            cursus_model::Design::V2 => crate::engine::DEFAULT_PREFILL_CHUNK_V2,
-            cursus_model::Design::Fallback => crate::engine::DEFAULT_PREFILL_CHUNK,
-        }),
-        quant: cli.quant_spec().map_err(LoadError::Setup)?,
+        prefill_chunk,
+        quant,
         speculate: cli.speculate,
         prefix_reuse: !cli.no_prefix_reuse,
         warmup: !cli.no_warmup,
@@ -261,6 +326,13 @@ fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
         SpecSource::File(path) => {
             sub.model = Some(path.clone());
             sub.random_weights = false;
+            // The main model's `--arch` says nothing about a file of the other family.
+            let unpinned = Cli { arch: None, ..sub.clone() };
+            if let Ok(found) = resolve_config(&unpinned)
+                && sub.arch.is_some_and(|arch| is_looped(arch) != is_looped(found.arch()))
+            {
+                sub.arch = None;
+            }
         }
         SpecSource::Random(arch) => {
             sub.model = None;
@@ -268,7 +340,38 @@ fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
             sub.random_weights = true;
         }
     }
-    plan(&sub).map_err(|e| format!("--add-model {}: {e}", spec.alias))
+    let failed = |e: String| format!("--add-model {}: {e}", spec.alias);
+    // The main command line's flags of the other family are not this model's.
+    let mut ignored = Vec::new();
+    // A config that does not resolve is reported by `plan`, after its file checks.
+    if matches!(resolve_config(&sub), Ok(ModelConfig::Looped { .. })) {
+        if std::mem::replace(&mut sub.quant, QuantArg::None) != QuantArg::None {
+            ignored.push("--quant");
+        }
+        if std::mem::take(&mut sub.speculate) {
+            ignored.push("--speculate");
+        }
+    } else {
+        if sub.depth.take().is_some() {
+            ignored.push("--depth");
+        }
+        if sub.readout.take().is_some() {
+            ignored.push("--readout");
+        }
+    }
+    let mut plan = plan(&sub).map_err(failed)?;
+    if !ignored.is_empty() {
+        plan.notes.push(format!(
+            "--add-model {}: {} do not apply to this model and are ignored for it",
+            spec.alias,
+            ignored.join(", ")
+        ));
+    }
+    Ok(plan)
+}
+
+fn is_looped(arch: ArchArg) -> bool {
+    arch == ArchArg::Looped
 }
 
 /// Every model to serve, main first, each with its estimated device bytes, checked together
@@ -282,13 +385,19 @@ fn plan_all(cli: &Cli) -> Result<Vec<(Plan, usize)>, String> {
     if let Some(dup) = plans.iter().find(|p| !seen.insert(p.alias.clone())) {
         return Err(format!("two models are named `{}`", dup.alias));
     }
-    let sized: Vec<(Plan, usize)> = plans
+    let sized = plans
         .into_iter()
         .map(|p| {
-            let bytes = estimate_bytes(&p.config, p.ctx, p.slots, p.dtype);
-            (p, bytes)
+            let bytes = match &p.config {
+                ModelConfig::Legacy(config) => estimate_bytes(config, p.ctx, p.slots, p.dtype),
+                ModelConfig::Looped { config, schedule } => {
+                    estimate_loop_bytes(config, *schedule, p.ctx, p.dtype)
+                        .map_err(|e| format!("model `{}`: {e}", p.alias))?
+                }
+            };
+            Ok((p, bytes))
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     admit(&reservations(&sized), cli.vram_budget_mib.map(|mib| mib << 20))
         .map_err(|e| e.to_string())?;
     Ok(sized)
@@ -401,7 +510,8 @@ pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
     let plans = plan_all(&cli)?;
     let Start { cap, warnings } = check_gpu(&plans, &cli, machine.reader.as_ref())?;
     let guard = DeviceGuard { probe: machine.probe.clone(), cap };
-    for note in cli.warnings().into_iter().chain(warnings) {
+    let notes = plans.iter().flat_map(|(p, _)| p.notes.clone());
+    for note in cli.warnings().into_iter().chain(warnings).chain(notes) {
         eprintln!("cursus-server: {note}");
     }
     let listener = tokio::net::TcpListener::bind((cli.host.as_str(), cli.port))
@@ -460,6 +570,54 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    fn added(args: &[&str]) -> Plan {
+        let cli = Cli::try_parse_from(["cursus-server"].iter().chain(args)).expect("arguments");
+        plan(&cli).expect("the main model");
+        plan_added(&cli, &cli.add_models[0]).expect("the added model")
+    }
+
+    #[test]
+    fn an_added_model_takes_only_the_flags_of_its_family() {
+        let looped = added(&[
+            "--random-weights",
+            "--arch",
+            "legacy-ncm",
+            "--quant",
+            "q8",
+            "--speculate",
+            "--add-model",
+            "l=random:loop-tiny",
+        ]);
+        assert!(matches!(looped.config, ModelConfig::Looped { .. }));
+        assert!(looped.notes.iter().any(|n| n.contains("--quant, --speculate")));
+
+        let legacy = added(&[
+            "--random-weights",
+            "--depth",
+            "2",
+            "--readout",
+            "1",
+            "--add-model",
+            "n=random:ncm",
+        ]);
+        assert!(matches!(legacy.config, ModelConfig::Legacy(_)));
+        assert!(legacy.notes.iter().any(|n| n.contains("--depth, --readout")));
+
+        // A file of the other family keeps its own architecture under the main `--arch`.
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("legacy.safetensors");
+        std::fs::write(
+            &weights,
+            2u64.to_le_bytes().iter().chain(b"{}").copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("config.toml"), Config::Ncm(ncm_250m()).to_toml()).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+        let spec = format!("f={}", weights.display());
+        let file = added(&["--random-weights", "--arch", "looped", "--add-model", &spec]);
+        assert!(matches!(file.config, ModelConfig::Legacy(_)));
+    }
 
     #[tokio::test]
     async fn start_rejects_invalid_vision_options_before_model_planning() {

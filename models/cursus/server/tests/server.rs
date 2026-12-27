@@ -694,3 +694,59 @@ async fn a_single_model_server_serves_any_model_name_and_counts_the_mismatch() {
         assert_eq!(server.state.model_mismatches(), mismatches, "{name}");
     }
 }
+
+/// A prefill that never yields a token: it ends when the request is cancelled.
+struct Prefilling {
+    model: Scripted,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl cursus_server::engine::Backend for Prefilling {
+    fn info(&self) -> &cursus_server::engine::ModelInfo {
+        self.model.info()
+    }
+
+    fn vocab(&self) -> &Arc<cursus_server::vocab::Vocab> {
+        self.model.vocab()
+    }
+
+    fn check_prompt(&self, tokens: usize) -> Result<(), cursus_server::engine::EngineError> {
+        self.model.check_prompt(tokens)
+    }
+
+    fn generate(
+        &self,
+        request: cursus_server::engine::GenRequest,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<cursus_server::engine::GenStats, cursus_server::engine::EngineError> {
+        use std::sync::atomic::Ordering;
+        // Bounded, so that a server that never cancels fails the test instead of hanging it.
+        for _ in 0..3000 {
+            if request.cancel.load(Ordering::Relaxed) {
+                self.cancelled.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.model.generate(request, on_token)
+    }
+}
+
+#[tokio::test]
+async fn a_streaming_client_that_leaves_during_the_prefill_cancels_the_request() {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backend =
+        Prefilling { model: Scripted::new("Hi.<|im_end|>", 4096), cancelled: cancelled.clone() };
+    let state = Arc::new(AppState::ready(Arc::new(backend), "m", SamplingParams::GREEDY));
+    let server = TestServer::start(state).await;
+    let mut response =
+        post(&server, "/v1/chat/completions", &chat_body(json!({"stream": true}))).await;
+    // The role chunk: the reply is under way and waits for its first token.
+    assert!(response.chunk().await.unwrap().is_some());
+    drop(response);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        assert!(std::time::Instant::now() < deadline, "the abandoned request was not cancelled");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
