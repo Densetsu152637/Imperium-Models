@@ -13,7 +13,7 @@ DEVICE_LOST_EXIT_CODE = 88  # the same code as the NCM's Rust programs
 DEVICE_LOST = "device_lost"  # the `reason` of a phase that ended this way
 LOG_TAIL_BYTES = 256 * 1024
 
-# What CUDA (through PyTorch, ncm-server or llama.cpp), Vulkan and nvidia-smi say. An
+# What CUDA (through PyTorch, cursus-server or llama.cpp), Vulkan and nvidia-smi say. An
 # out-of-memory error is not among them: the device works on after it.
 _LOST = re.compile(
     r"device(?: is| was)? (?:lost|poisoned)|device_?lost|GPU is lost"

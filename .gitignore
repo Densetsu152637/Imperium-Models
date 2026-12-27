@@ -15,7 +15,7 @@ build/
 *.gguf
 *.safetensors
 /models/*/tools/
-# Token-era training data cached for the NCM research; only the READMEs are tracked.
+# Token-era training data cached for the Cursus research; only the READMEs are tracked.
 /archive/**
 !/archive/**/
 !/archive/**/README.md

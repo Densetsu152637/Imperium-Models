@@ -13,7 +13,7 @@ Hugging Face under Apache-2.0.
 ## Direction
 
 - **One model family, Princeps.** A 250M "Princeps-Lite" comes first, and a larger final model
-  follows. The Next Concept Modelling (NCM) code in [`models/ncm`](models/ncm) is its home.
+  follows. [`models/cursus`](models/cursus), the home of the Cursus runtime, holds its code.
 - **Emperor and Consul are Ratio profiles, not separate models.** Emperor is the root profile
   and Consul the critic profile, both running over the one local model. The profiles live in the
   [Imperium-App](https://github.com/Densetsu152637/Imperium-App/tree/experimental/harnesses)
@@ -26,7 +26,7 @@ Hugging Face under Apache-2.0.
 
 | Path | Contents |
 | --- | --- |
-| [`models/ncm`](models/ncm) | Rust workspace on Burn: the NCM and a same-size token baseline (`ncm-model`), a decode-speed benchmark (`ncm-bench`), the pretraining data pipeline (`ncm-data`), fine-tuning dataset builders (`ncm-sft`) and `ncm-server`, an OpenAI-compatible inference server |
+| [`models/cursus`](models/cursus) | Cursus, a Rust workspace on Burn: the retired NCM design and a same-size token baseline (`cursus-model`), a decode-speed benchmark (`cursus-bench`), the pretraining data pipeline (`cursus-data`), fine-tuning dataset builders (`cursus-sft`) and `cursus-server`, an OpenAI-compatible inference server |
 | [`models/emperor`](models/emperor) | Python project: the retired Qwen LoRA pipeline for Emperor (data, training, GGUF export, eval harness, release). Its eval harness is still used by the other projects |
 | [`models/consul`](models/consul) | Python project: the retired Qwen LoRA pipeline for Consul, a critic scored on seeded-defect plans, diffs and reports. Builds on the `emperor` package |
 | [`models/diffusion`](models/diffusion) | Local loopback image-generation service for Imperium, with offline validation of Stable Diffusion and Stable Diffusion XL artifacts |
@@ -36,16 +36,19 @@ Hugging Face under Apache-2.0.
 | [`archive`](archive) | Notes on cached data from the earlier model generation (the data itself is local only) |
 | [`.github/workflows/checks.yml`](.github/workflows/checks.yml) | CI |
 
-## The NCM
+## Cursus
 
-The NCM in [`models/ncm`](models/ncm) is a local encoder that groups tokens into concepts of `k`
+[`models/cursus`](models/cursus) is our own runtime. It currently carries the retired Next Concept
+Modelling (NCM) design, kept for the record under
+[`cursus-model/src/legacy`](models/cursus/crates/cursus-model/src/legacy) with its configs in
+[`configs/legacy`](models/cursus/configs/legacy). The NCM is a local encoder that groups tokens into concepts of `k`
 tokens, a global backbone over the concepts, and a local decoder that produces the tokens. The
-250M config is [`ncm-250m.toml`](models/ncm/configs/ncm-250m.toml), next to
-[`tok-250m.toml`](models/ncm/configs/tok-250m.toml) for the token baseline it is compared with.
+250M config is [`ncm-250m.toml`](models/cursus/configs/legacy/ncm-250m.toml), next to
+[`tok-250m.toml`](models/cursus/configs/legacy/tok-250m.toml) for the token baseline it is compared with.
 
-`ncm-server` is launched the way Imperium launches `llama-server` and serves
+`cursus-server` is launched the way Imperium launches `llama-server` and serves
 `/v1/chat/completions`. It runs with random weights today and loads trained weights once they
-exist. See [`models/ncm/runtime/README.md`](models/ncm/runtime/README.md) for the endpoints and
+exist. See [`models/cursus/server/README.md`](models/cursus/server/README.md) for the endpoints and
 the options that are not implemented.
 
 ## Build and run
@@ -54,7 +57,7 @@ Each model folder has its own toolchain. CI runs a `scripts/check.sh` in each, e
 `models/diffusion`, whose tests it runs directly:
 
 ```sh
-bash models/ncm/scripts/check.sh        # Rust: fmt, clippy, tests, tiny benchmark (CPU)
+bash models/cursus/scripts/check.sh        # Rust: fmt, clippy, tests, tiny benchmark (CPU)
 bash models/emperor/scripts/check.sh    # Python (uv): ruff, pytest, CLI smoke tests
 bash models/consul/scripts/check.sh
 (cd models/diffusion && python3 -S -m unittest discover -s tests -v)
@@ -64,8 +67,8 @@ A change that only edits documentation takes a fast path in CI. The `changes` jo
 `.github/scripts/docs-only.sh` (on a pull request, the copy at the base revision, so a pull
 request cannot change its own classification). The model checks are skipped only when every
 changed file is an added or modified file on its allow-list (this `README.md`,
-`archive/README.md`, `experiments/**/*.md`, `models/*/docs/**/*.md`, `models/ncm/README.md` and
-`models/ncm/runtime/README.md`, which no build or test reads) and `checks.yml` passed on the base
+`archive/README.md`, `experiments/**/*.md`, `models/*/docs/**/*.md`, `models/cursus/README.md` and
+`models/cursus/server/README.md`, which no build or test reads) and `checks.yml` passed on the base
 commit (the pull request's merge base, or the commit before a push). A base run that finished with
 any other result, cancellation aside, means every check runs. Only when no run on the base has
 finished, or every finished one was cancelled, do the checks of the pull request merged as the
@@ -79,19 +82,19 @@ packages it.
 To try the server with random weights (CPU):
 
 ```sh
-cd models/ncm
-cargo run --release -p ncm-server -- --arch ncm --random-weights -c 4096 --port 8080
+cd models/cursus
+cargo run --release -p cursus-server -- --arch legacy-ncm --random-weights -c 4096 --port 8080
 ```
 
 The data pipeline, the benchmark and CUDA builds are covered in
-[`models/ncm/README.md`](models/ncm/README.md), and the Python pipelines in
+[`models/cursus/README.md`](models/cursus/README.md), and the Python pipelines in
 [`models/emperor/docs/runbook.md`](models/emperor/docs/runbook.md).
 
 ## Data and evaluation
 
 - Pretraining sources are pinned in
-  [`models/ncm/configs/data-mix.toml`](models/ncm/configs/data-mix.toml). They need no gated
-  access and carry licences that allow training and redistribution; the rules are in the NCM
+  [`models/cursus/configs/data-mix.toml`](models/cursus/configs/data-mix.toml). They need no gated
+  access and carry licences that allow training and redistribution; the rules are in the Cursus
   README.
 - Evaluation sets in `experiments/` and the Python eval harnesses are evaluation data, not
   training data, and are scored deterministically.
@@ -101,7 +104,7 @@ The data pipeline, the benchmark and CUDA builds are covered in
 - **Affected models only on a pull request.** The `changes` job also runs
   `.github/scripts/affected.sh` (again the copy at the base revision) and passes the result to the
   check matrix: `models/emperor/**` runs Emperor and Consul (Consul depends on the Emperor
-  package), `models/consul/**` runs Consul, `models/ncm/**` runs the NCM, `models/diffusion/**` runs
+  package), `models/consul/**` runs Consul, `models/cursus/**` runs Cursus, `models/diffusion/**` runs
   diffusion, and `experiments/**`, `archive/**`, `README.md` and `LICENSE` run no model (the
   `changes` job still runs the `experiments/models-eot` tests when that folder changes). Any other path (`.github/`, a root file, a
   new model folder), a push, a manual run or any error runs every model. The `checks (<model>)` jobs of unaffected models are absent from the run, not failed, and the
@@ -110,11 +113,11 @@ The data pipeline, the benchmark and CUDA builds are covered in
 - **Full run on the release train.** Nothing runs on a push. The script's default takes every
   model, and so does a pull request from `release/<version>` into `main`; the train's run is the
   merge evidence for the pull requests it carries.
-- **Caches.** The Python checks use the `uv` cache (`setup-uv`, keyed by the lockfile); the NCM
+- **Caches.** The Python checks use the `uv` cache (`setup-uv`, keyed by the lockfile); the Cursus
   check compiles through `sccache` on the GitHub cache backend and prints its statistics at the
   end of the job.
 - **Runners.** All jobs run on GitHub-hosted runners. Routing owner pull requests to local
-  self-hosted runners is not set up: the longest job (NCM, up to 25 minutes cold) is cached and
+  self-hosted runners is not set up: the longest job (Cursus, up to 25 minutes cold) is cached and
   the rest finish within minutes. If local runners are registered for this repository later, add
   the guarded owner-pull-request routing from Imperium-App's `docs/11-ci-cd.md` (with its
   `vars.IMPERIUM_LOCAL_RUNNERS != 'off'` kill switch and allow-list guard) rather than a bare

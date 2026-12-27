@@ -33,8 +33,8 @@ ALLOW=(
   '^archive/README\.md$'
   '^experiments/.+\.md$'
   '^models/[^/]+/docs/.+\.md$'
-  '^models/ncm/README\.md$'
-  '^models/ncm/runtime/README\.md$'
+  '^models/cursus/README\.md$'
+  '^models/cursus/server/README\.md$'
 )
 
 out="${GITHUB_OUTPUT:-/dev/stdout}"
