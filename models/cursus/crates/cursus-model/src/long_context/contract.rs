@@ -8,18 +8,16 @@ use super::{ContextError, NATIVE_MIN_INPUT_TOKENS};
 /// decoder's usual 10,000 wraps inside the window.
 pub const NATIVE_ROPE_BASE: f64 = 1e7;
 
+/// SHA-256 of the 32k byte BPE artifact, `identity.file_sha256` of
+/// `experiments/princeps-text/pin.json`. The artifact itself is not in Git.
+pub const NATIVE_TOKENIZER_SHA256: &str =
+    "d8485cd00d5b8d9c5f57d8b1b586be77b7c4b67cc393feeba87de76e3b391cc8";
+
 /// The tokenizer every input length is counted in.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenizerPin {
-    /// SHA-256 of the merge artifact, as 64 lowercase hex digits.
+    /// SHA-256 of the artifact file. A contract accepts only [`NATIVE_TOKENIZER_SHA256`].
     pub sha256: String,
-}
-
-impl TokenizerPin {
-    fn valid(&self) -> bool {
-        self.sha256.len() == 64
-            && self.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    }
 }
 
 /// RoPE over absolute integer positions, counted from zero and never wrapped or rescaled
@@ -149,7 +147,7 @@ impl NativeContract {
         max_input: u64,
         answer: u64,
     ) -> Result<Self, ContextError> {
-        if !tokenizer.valid() {
+        if tokenizer.sha256 != NATIVE_TOKENIZER_SHA256 {
             return Err(ContextError::Contract("tokenizer digest"));
         }
         if max_input < NATIVE_MIN_INPUT_TOKENS {

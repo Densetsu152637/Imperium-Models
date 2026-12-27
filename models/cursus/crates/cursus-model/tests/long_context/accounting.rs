@@ -1,10 +1,12 @@
 //! Window accounting on synthetic counters. No tokens exist, only their counts.
 
 use cursus_model::long_context::{
-    ContextError, InputManifest, NativeContract, Origin, PositionRule, Span, TokenizerPin,
+    ContextError, InputManifest, NATIVE_TOKENIZER_SHA256, NativeContract, Origin, PositionRule,
+    Span, TokenizerPin,
 };
 
-pub const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+pub const DIGEST: &str = NATIVE_TOKENIZER_SHA256;
+const FOREIGN: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 pub const ANSWER: u64 = 32_768;
 pub const RULE: PositionRule = PositionRule::native(64);
 
@@ -83,7 +85,7 @@ fn truncation_gaps_reuse_and_foreign_tokenizers() {
     assert!(matches!(contract.cover(&reuse), Err(ContextError::Aliased { .. })));
 
     let mut foreign = base;
-    foreign.spans[1].tokenizer = DIGEST.replace('1', "2");
+    foreign.spans[1].tokenizer = FOREIGN.into();
     assert!(matches!(contract.cover(&foreign), Err(ContextError::ForeignTokenizer)));
 }
 
@@ -94,6 +96,21 @@ fn contract_needs_an_answer_capacity_and_digest() {
     assert!(NativeContract::new(pin(), RULE, 1_000_000, 0).is_err());
     let unpinned = TokenizerPin { sha256: "pending".into() };
     assert!(NativeContract::new(unpinned, RULE, 1_000_000, ANSWER).is_err());
+}
+
+#[test]
+fn a_contract_with_another_tokenizer_digest_is_refused() {
+    let wrong = TokenizerPin { sha256: FOREIGN.into() };
+    let refused = NativeContract::new(wrong, RULE, 1_000_000, ANSWER);
+    assert!(matches!(refused, Err(ContextError::Contract("tokenizer digest"))), "{refused:?}");
+}
+
+#[test]
+fn the_digest_is_the_one_the_text_harness_pins() {
+    let pin = include_str!("../../../../../../experiments/princeps-text/pin.json");
+    let pin: serde_json::Value = serde_json::from_str(pin).unwrap();
+    assert_eq!(pin["identity"]["file_sha256"], NATIVE_TOKENIZER_SHA256);
+    assert_eq!(pin["identity"]["vocab_size"], 32_000);
 }
 
 #[test]
