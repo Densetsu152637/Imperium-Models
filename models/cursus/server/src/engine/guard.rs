@@ -124,6 +124,7 @@ impl Core {
         match &mut *self.state.lock().unwrap_or_else(|p| p.into_inner()) {
             State::Tok { kept, .. } => kept.clear(),
             State::Ncm { kept, .. } => kept.clear(),
+            State::Looped(looped) => looped.kept.clear(),
             State::Empty => {}
         }
         if let Some(hybrid) = &self.hybrid {

@@ -53,6 +53,8 @@ pub enum EngineError {
     Weights(#[from] WeightsError),
     #[error(transparent)]
     Quant(#[from] QuantError),
+    #[error(transparent)]
+    Looped(#[from] cursus_model::looped::LoopError),
     #[error("the weight file is quantised as {file}, but {asked} was asked for")]
     QuantMismatch { file: String, asked: String },
     #[error("device: {0}")]
@@ -344,6 +346,7 @@ pub(crate) enum State {
         kept: Vec<NcmKept>,
         graphs: NcmGraphs,
     },
+    Looped(Box<Looped>),
     /// Moved into the continuous batcher ([`crate::batch::Batcher`]).
     Empty,
 }
@@ -642,7 +645,7 @@ impl Core {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             match &*state {
                 State::Ncm { model, .. } => model.warm_up(shapes, self.chunk, &self.device),
-                State::Empty => {}
+                State::Empty | State::Looped(_) => {}
                 State::Tok { model, .. } => {
                     // A throwaway cache: a prefill of `shapes` tokens, then one step.
                     let mut caches = model.make_cache(shapes + 1, 1, &self.device);
@@ -684,7 +687,7 @@ impl Core {
                 cache.reset();
                 kept.clear();
             }
-            State::Empty => {}
+            State::Empty | State::Looped(_) => {}
         }
         Ok(())
     }
@@ -779,10 +782,13 @@ enum Emit {
 mod guard;
 mod hook;
 mod inference;
+mod looped;
 mod worker;
 
 pub use guard::DeviceGuard;
 pub(crate) use guard::Stopped;
 pub(crate) use hook::with_hooks;
+use looped::Looped;
+pub use looped::{LoopedOptions, loop_ledger};
 pub use worker::Engine;
 pub(crate) use worker::{Event, Job, NAN_CHECK_TOKENS};

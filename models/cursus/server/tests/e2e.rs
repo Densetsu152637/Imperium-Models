@@ -222,7 +222,9 @@ async fn launch_mistakes_are_explained_before_anything_starts() {
         let cli = cli(args);
         async move { within("start", start(cli)).await.err().expect("a refused launch") }
     };
-    assert!(message(&["--random-weights"]).await.contains("--arch"));
+    // No weights, no config and no --arch: nothing says which model to serve. (With
+    // --random-weights it is `loop-tiny`, see `looped.rs`.)
+    assert!(message(&[]).await.contains("--arch"));
     assert!(message(&["--arch", "tok"]).await.contains("--model is required"));
     assert!(
         message(&["--arch", "tok", "--model", "/nope/m.safetensors"]).await.contains("not found")

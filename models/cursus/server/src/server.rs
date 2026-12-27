@@ -735,7 +735,14 @@ fn stream_response(
         let mut calls = 0usize;
         let mut stats = None;
         let mut failure = None;
-        while let Some(message) = rx.recv().await {
+        loop {
+            // A client that leaves during the prefill sends no token to fail on: watch for it,
+            // and drop `rx` below to stop the generation.
+            let message = tokio::select! {
+                message = rx.recv() => message,
+                () = out.closed() => return,
+            };
+            let Some(message) = message else { break };
             let events = match message {
                 Message::Token(token) => parser.push(token),
                 Message::Done(result) => {

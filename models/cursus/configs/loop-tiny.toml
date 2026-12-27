@@ -1,0 +1,14 @@
+# A tiny looped decoder for tests and `--random-weights`. Its vocabulary is the byte tokenizer's
+# 272 ids.
+model = "looped"
+vocab = 272
+width = 32
+heads = 4
+kv_heads = 2
+head_dim = 8
+ff = 64
+middle_passes = 3
+middle_weights = "shared"
+rope_base = 10000.0
+rope_scale = 1.0
+norm_eps = 0.000001
