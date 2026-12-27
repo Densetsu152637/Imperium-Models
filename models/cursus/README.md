@@ -17,7 +17,7 @@ Design notes are maintained privately. This folder holds code and data only.
 | `crates/cursus-data/` | `cursus-data`, the data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
 | `crates/cursus-sft/` | `cursus-sft`, the fine-tuning dataset builders (`cursus-sft build`) |
 | `configs/` | `legacy/`: the retired designs' model configs (TOML), embedded into `cursus-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
-| `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `gpu-safety.md` (clock and memory limits, lost devices), `chat-format.md`, `vision.md` (opt-in image observation and limits) |
+| `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `gpu-safety.md` (clock and memory limits, lost devices), `chat-format.md`, `vision.md` (opt-in image observation and limits), `long-context.md` (native million-token accounting and CPU reference) |
 | `server/` | `cursus-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `server/README.md`). A training crate (Burn autodiff) will also build on `cursus-model` |
 | `scripts/check.sh` | CI checks: `cargo fmt --check`, `clippy`, `test` on the CPU backend, and a tiny benchmark run |
 | `data/`, `runs/`, `outputs/`, `weights/` | Local only, ignored by Git |

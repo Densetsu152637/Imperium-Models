@@ -1,0 +1,1 @@
+- Specify native million-token accounting in `cursus_model::long_context` (tokenizer and position pins, source coverage, per-depth device budget, checked session) with CPU reference fixtures, and add length-stratified synthetic cases, pinned floors and gates in `experiments/princeps-context/`. No million-token run is executed and no quality is claimed.

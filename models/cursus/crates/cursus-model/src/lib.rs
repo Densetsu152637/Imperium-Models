@@ -22,6 +22,7 @@ pub(crate) mod inplace;
 pub mod kernels;
 pub mod layers;
 pub mod legacy;
+pub mod long_context;
 pub mod looped;
 #[cfg(feature = "cuda")]
 pub mod mlp_fused;
