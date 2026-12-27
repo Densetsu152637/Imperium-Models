@@ -106,6 +106,12 @@ impl LoopConfig {
         Ok(())
     }
 
+    /// Whether these dimensions can run at `schedule`: untied weights run only the full depth.
+    pub fn check_schedule(&self, schedule: Schedule) -> Result<(), LoopError> {
+        self.validate()?;
+        schedule.validate(self)
+    }
+
     /// The full-depth schedule used by the uncached sequence path.
     pub fn full_schedule(&self) -> Schedule {
         Schedule { readout: self.middle_passes, executed: self.middle_passes }
