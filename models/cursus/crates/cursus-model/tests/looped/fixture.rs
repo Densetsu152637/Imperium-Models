@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::tensor::{Device, Gradients, Int, Tensor, TensorData};
-use ncm_model::looped::{LoopConfig, MiddleWeights};
+use cursus_model::looped::{LoopConfig, MiddleWeights};
 
 pub const IDS: [usize; 5] = [2, 11, 5, 13, 3];
 pub const FORWARD: (f32, f32) = (2e-4, 1e-3);
@@ -175,7 +175,7 @@ impl ModuleVisitor for Inventory<'_> {
 
 pub type Parameters = BTreeMap<String, Vec<f32>>;
 
-pub fn token_baseline_inventory(module: &ncm_model::TokenLm) -> Parameters {
+pub fn token_baseline_inventory(module: &cursus_model::TokenLm) -> Parameters {
     let mut canonical = Parameters::new();
     for (path, values) in inventory(module, None) {
         assert!(canonical.insert(ordinary_name(&path), values).is_none(), "{path}");

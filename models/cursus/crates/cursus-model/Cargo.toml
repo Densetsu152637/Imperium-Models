@@ -1,5 +1,5 @@
 [package]
-name = "ncm-model"
+name = "cursus-model"
 description = "Next Concept Model and token baseline, generic over Burn backends"
 version.workspace = true
 edition.workspace = true

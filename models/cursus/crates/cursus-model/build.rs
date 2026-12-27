@@ -25,5 +25,5 @@ fn main() {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     visit(Path::new("src"), &mut hash);
     println!("cargo:rerun-if-changed=src");
-    println!("cargo:rustc-env=NCM_SOURCE_HASH={hash:016x}");
+    println!("cargo:rustc-env=CURSUS_SOURCE_HASH={hash:016x}");
 }

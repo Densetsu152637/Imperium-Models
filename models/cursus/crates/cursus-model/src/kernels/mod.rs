@@ -4,6 +4,8 @@
 //! ([`crate::quant::QLinear`]: dense and quantised matrix-vector products) and is exposed to the
 //! layers through a Burn backend extension routed to the cubecl backend. The layers call them only
 //! where [`crate::fused::active`] says so; everything else runs the reference tensor code.
+//!
+//! The v2 (DeltaNet and retrieval) kernels serve only the retired designs in [`crate::legacy`].
 
 mod argmax;
 mod assign;
@@ -1606,7 +1608,7 @@ pub fn qmatmul(
 /// hash of this crate's sources (cached kernels are keyed by name and launch settings, not by
 /// their code, so another build's cache must never be read).
 pub fn kernel_cache_version() -> String {
-    format!("ncm-{}-cubecl-0.11.4-{}", env!("CARGO_PKG_VERSION"), env!("NCM_SOURCE_HASH"))
+    format!("ncm-{}-cubecl-0.11.4-{}", env!("CARGO_PKG_VERSION"), env!("CURSUS_SOURCE_HASH"))
 }
 
 /// The default root of the on-disk kernel cache: the user's cache directory (`LOCALAPPDATA` on

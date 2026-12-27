@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use ncm_guard::loss::{DEVICE_LOST, DeviceLost};
+use cursus_guard::loss::{DEVICE_LOST, DeviceLost};
 use serde_json::{Value, json};
 
 use crate::chat::{Message, Reply, Role, ToolCall, ToolDef};
@@ -465,7 +465,7 @@ pub fn completion_json(
         "object": "chat.completion",
         "created": created,
         "model": model,
-        "system_fingerprint": concat!("ncm-server-", env!("CARGO_PKG_VERSION")),
+        "system_fingerprint": concat!("cursus-server-", env!("CARGO_PKG_VERSION")),
         "choices": [{
             "index": 0,
             "message": message,

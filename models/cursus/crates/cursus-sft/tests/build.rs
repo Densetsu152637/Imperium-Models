@@ -1,7 +1,7 @@
 //! End to end on a tiny archive written to a temporary directory. The real archive is never
 //! needed by tests or CI.
 
-use ncm_sft::pipeline::{Model, build, policy_for};
+use cursus_sft::pipeline::{Model, build, policy_for};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

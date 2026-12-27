@@ -1,8 +1,8 @@
 //! Token picks from NaN logits: a valid index, and a note that the runtime turns into an error.
 
 use burn::tensor::{Device, Tensor, TensorData};
-use ncm_model::fused::argmax_last;
-use ncm_model::nan_picks;
+use cursus_model::fused::argmax_last;
+use cursus_model::nan_picks;
 
 fn pick(rows: &[[f32; 3]]) -> Vec<i64> {
     let data = TensorData::new(rows.concat(), [rows.len(), 3]);

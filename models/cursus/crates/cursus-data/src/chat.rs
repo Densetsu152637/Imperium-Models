@@ -2,7 +2,7 @@
 //!
 //! This module only maps source rows (Nemotron tool sets, OpenThoughts-style reasoning
 //! traces, ...) to structured [`Message`]s; the text itself comes from the one shared renderer,
-//! `ncm_model::chat`, and every piece of source text goes through its one defusing rule.
+//! `cursus_model::chat`, and every piece of source text goes through its one defusing rule.
 
 use std::borrow::Cow;
 
@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ncm_model::chat::{self, Message, Role, ToolCall, ToolDef};
+use cursus_model::chat::{self, Message, Role, ToolCall, ToolDef};
 
-/// Chat and trace records dropped by the no-refusals rule ([`ncm_model::refusal`]) since the
+/// Chat and trace records dropped by the no-refusals rule ([`cursus_model::refusal`]) since the
 /// last [`take_refusals_dropped`]. Sources are tokenized one at a time, so this is per source.
 static REFUSALS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -62,7 +62,7 @@ pub fn close_refusal_layer() -> std::io::Result<BTreeMap<String, u64>> {
 /// open, written there with its class. Princeps's base data learns no refusals, in
 /// pretraining as in fine-tuning.
 fn refuses(messages: &[Message], tools: &[ToolDef]) -> bool {
-    let Some(found) = ncm_model::refusal::classify(messages) else {
+    let Some(found) = cursus_model::refusal::classify(messages) else {
         return false;
     };
     REFUSALS_DROPPED.fetch_add(1, Ordering::SeqCst);

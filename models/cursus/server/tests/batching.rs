@@ -11,8 +11,8 @@ use common::{
     engine as sequential, engine_with_slots, request, tiny_ncm_config, tiny_ncm_v2_config,
     tiny_tok_config, tiny_tok_v2_config, vocab,
 };
-use ncm_server::engine::{Backend, DecodePath, Engine, GenStats};
-use ncm_server::sampling::SamplingParams;
+use cursus_server::engine::{Backend, DecodePath, Engine, GenStats};
+use cursus_server::sampling::SamplingParams;
 
 fn prompt(text: &str) -> Vec<u32> {
     vocab().encode(text).unwrap()
@@ -113,7 +113,7 @@ fn a_slot_reuses_its_kept_prefix() {
 
 #[test]
 fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
-    use ncm_server::chat::{Message, Role, ToolDef, encode_aligned_prefix};
+    use cursus_server::chat::{Message, Role, ToolDef, encode_aligned_prefix};
 
     let aligned = engine_with_slots(tiny_ncm_config(), 512, 2);
     let standard = engine_with_slots(tiny_ncm_config(), 512, 2);
@@ -125,7 +125,7 @@ fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
         description: "Search".into(),
         parameters: serde_json::json!({"type": "object"}),
     }];
-    let prefix = ncm_server::chat::render(std::slice::from_ref(&system), &tools, false);
+    let prefix = cursus_server::chat::render(std::slice::from_ref(&system), &tools, false);
     let eoc_at = vocab.encode(&prefix).unwrap().len();
     let prefix_end = (eoc_at + 1).div_ceil(unit) * unit;
     let mut expected = None;
@@ -145,7 +145,7 @@ fn aligned_chat_prefix_is_stable_and_reused_across_fifty_suffixes() {
         job.stable_prefix = stable_prefix;
         let stats = aligned.generate(job, &mut |_| true).unwrap();
         aligned_hits += usize::from(stats.cached_tokens > 0);
-        let plain = ncm_server::chat::render(&messages, &tools, true);
+        let plain = cursus_server::chat::render(&messages, &tools, true);
         let (_, plain_stats) = run(&standard, &plain, 1, SamplingParams::GREEDY);
         standard_hits += usize::from(plain_stats.cached_tokens > 0);
         if length > 1 {
@@ -187,7 +187,7 @@ fn cancelling_a_running_request_releases_the_slot() {
     cancel.store(true, Ordering::Relaxed);
     resume.send(()).unwrap();
     let cancelled = released.recv_timeout(deadline).expect("slot released").unwrap();
-    assert_eq!(cancelled.finish, ncm_server::engine::Finish::Stop);
+    assert_eq!(cancelled.finish, cursus_server::engine::Finish::Stop);
     let (completed, next) = mpsc::sync_channel(1);
     thread::spawn(move || {
         completed.send(run(&engine, "a new request", 1, SamplingParams::GREEDY).1).unwrap();
@@ -199,7 +199,7 @@ fn cancelling_a_running_request_releases_the_slot() {
 fn timings_report_the_batch() {
     let batched = engine_with_slots(tiny_tok_config(), 256, 2);
     let (_, stats) = run(&batched, "timings", 4, SamplingParams::GREEDY);
-    let timings = ncm_server::api::timings_json(&stats, 0);
+    let timings = cursus_server::api::timings_json(&stats, 0);
     assert_eq!(timings["decode_path"], "batched");
     assert!(timings["queue_ms"].as_f64().is_some());
     assert_eq!(timings["mean_batch"].as_f64(), Some(1.0));

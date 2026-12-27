@@ -2,8 +2,8 @@
 
 mod common;
 
-use ncm_data::manifest::{Category, Kind, Mix, Phase};
-use ncm_data::{model_vocab_size, workspace_root};
+use cursus_data::manifest::{Category, Kind, Mix, Phase};
+use cursus_data::{model_vocab_size, workspace_root};
 
 fn real_mix() -> Mix {
     Mix::load(&workspace_root().join("configs").join("data-mix.toml")).unwrap()

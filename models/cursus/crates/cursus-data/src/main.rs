@@ -1,19 +1,19 @@
-//! `ncm-data`: the pretraining data pipeline. See `models/ncm/README.md` for the full flow.
+//! `cursus-data`: the pretraining data pipeline. See `models/cursus/README.md` for the full flow.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use ncm_data::error::{Error, IoContext, Result};
-use ncm_data::hub::{self, Hub, Task};
-use ncm_data::lock::Lock;
-use ncm_data::manifest::{Mix, Source};
-use ncm_data::sample::{self, SampleOptions};
-use ncm_data::{model_vocab_size, parse_count, shards, stats, tokenize, tokenizer, workspace_root};
+use cursus_data::error::{Error, IoContext, Result};
+use cursus_data::hub::{self, Hub, Task};
+use cursus_data::lock::Lock;
+use cursus_data::manifest::{Mix, Source};
+use cursus_data::sample::{self, SampleOptions};
+use cursus_data::{model_vocab_size, parse_count, shards, stats, tokenize, tokenizer, workspace_root};
 
 #[derive(Parser)]
-#[command(name = "ncm-data", about = "NCM stage 2 data pipeline", version)]
+#[command(name = "cursus-data", about = "NCM stage 2 data pipeline", version)]
 struct Cli {
     /// Source manifest (default: configs/data-mix.toml).
     #[arg(long, global = true)]

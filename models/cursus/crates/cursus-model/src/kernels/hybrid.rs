@@ -1,7 +1,7 @@
 //! The hybrid generator's level tail in one launch (cargo feature `cuda`): from a level's codes
 //! to its contribution added to the reconstruction.
 //!
-//! The reference ([`crate::hybrid::vq::BlockTokenizer::contribution_with`]) gathers the codebook
+//! The reference ([`crate::legacy::hybrid::vq::BlockTokenizer::contribution_with`]) gathers the codebook
 //! entries, upsamples them linearly to L positions (a matmul), runs the φ convolution (kernel
 //! 3, padding 1) and blends `(1 - r) h + r conv(h)`, then the caller adds it to ẑ: about eight
 //! launches per level. Here one cube per output position j builds the three upsampled rows j - 1,

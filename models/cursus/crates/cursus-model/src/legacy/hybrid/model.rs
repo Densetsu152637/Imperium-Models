@@ -25,7 +25,7 @@ use super::vq::BlockTokenizer;
 use crate::cache::build_mask;
 use crate::config::{HybridConfig, NcmConfig};
 use crate::layers::{Attention, Mlp, Rope, Stack, init_normal, linear, rms_norm};
-use crate::ncm::ncm_specs;
+use crate::legacy::ncm::ncm_specs;
 use crate::quant::QLinear as Linear;
 
 /// Attention pooling of a block's states: per head, one learned query scores the block's L

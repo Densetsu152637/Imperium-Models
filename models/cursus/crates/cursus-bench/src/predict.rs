@@ -1,4 +1,4 @@
-//! `ncm-bench predict`: the decode-speed model of the research plan (architecture.md, "Expected
+//! `cursus-bench predict`: the decode-speed model of the research plan (architecture.md, "Expected
 //! decode speed"), pure arithmetic, so the speed gate's predictions sit next to its
 //! measurements.
 //!
@@ -22,12 +22,12 @@
 //! 0.5 plus one 2-byte scale per 64 inputs.
 
 use clap::Parser;
-use ncm_model::hybrid::HybridLm;
-use ncm_model::{NcmConfig, NcmLm, TokConfig, TokenLm};
+use cursus_model::legacy::hybrid::HybridLm;
+use cursus_model::{NcmConfig, NcmLm, TokConfig, TokenLm};
 use serde_json::{Value, json};
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "ncm-bench predict", about = "Decode-speed predictions of the latency model.")]
+#[command(name = "cursus-bench predict", about = "Decode-speed predictions of the latency model.")]
 pub struct PredictCli {
     /// Latency per layer pass, µs.
     #[arg(long, default_value_t = 41.0)]
@@ -195,8 +195,8 @@ pub fn run(cli: &PredictCli) -> Value {
         cli.c_us, cli.bandwidth_gbs
     );
     let sizes: Vec<(&str, TokConfig, NcmConfig, NcmConfig)> = [
-        ("250m", ncm_model::tok_250m_v2(), ncm_model::ncm_250m_v2(), ncm_model::ncm_250m_hybrid()),
-        ("1b", ncm_model::tok_1b(), ncm_model::ncm_1b(), ncm_model::ncm_hybrid_1b()),
+        ("250m", cursus_model::tok_250m_v2(), cursus_model::ncm_250m_v2(), cursus_model::ncm_250m_hybrid()),
+        ("1b", cursus_model::tok_1b(), cursus_model::ncm_1b(), cursus_model::ncm_hybrid_1b()),
     ]
     .into_iter()
     .filter(|(s, ..)| cli.size == "both" || cli.size == *s)

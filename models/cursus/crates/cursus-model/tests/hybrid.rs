@@ -5,10 +5,10 @@
 use burn::module::Module;
 use burn::tensor::Device;
 
-use ncm_model::config::NCM_250M_HYBRID_TOML;
-use ncm_model::layers::{Block, LayerKind};
-use ncm_model::ncm::ncm_specs;
-use ncm_model::{Config, ncm_250m_hybrid};
+use cursus_model::config::CONCEPT_250M_HYBRID_TOML;
+use cursus_model::layers::{Block, LayerKind};
+use cursus_model::legacy::ncm::ncm_specs;
+use cursus_model::{Config, ncm_250m_hybrid};
 
 fn device() -> Device {
     Device::flex()
@@ -32,7 +32,7 @@ fn assert_near(what: &str, got: usize, want: f64, rel: f64) {
 #[test]
 fn hybrid_config_parses_and_round_trips() {
     let _serial = serial();
-    let cfg = Config::parse(NCM_250M_HYBRID_TOML).expect("the hybrid config parses");
+    let cfg = Config::parse(CONCEPT_250M_HYBRID_TOML).expect("the hybrid config parses");
     let Config::Ncm(ncm) = &cfg else { panic!("an NCM config") };
     let hybrid = ncm.hybrid.as_ref().expect("a [hybrid] table");
     hybrid.check();
@@ -42,7 +42,7 @@ fn hybrid_config_parses_and_round_trips() {
     assert_eq!(cfg.unit(), 32);
     assert_eq!(Config::parse(&cfg.to_toml()).expect("round trip"), cfg);
     // The k = 4 config has no hybrid table and keeps its unit.
-    let v2 = Config::parse(ncm_model::config::NCM_250M_V2_TOML).expect("v2 parses");
+    let v2 = Config::parse(cursus_model::config::CONCEPT_250M_V2_TOML).expect("v2 parses");
     assert_eq!(v2.unit(), 4);
 }
 
@@ -69,9 +69,9 @@ fn hybrid_backbone_layers_match_the_budget() {
 // ----------------------------------------------------------------------------- block tokenizer
 
 use burn::tensor::{Int, Tensor, TensorData};
-use ncm_model::hybrid::vq::{area_matrix, linear_matrix, phi_index};
-use ncm_model::hybrid::{BlockTokenizer, Ema, sample_keep};
-use ncm_model::{HybridConfig, tiny_hybrid, tiny_v2};
+use cursus_model::legacy::hybrid::vq::{area_matrix, linear_matrix, phi_index};
+use cursus_model::legacy::hybrid::{BlockTokenizer, Ema, sample_keep};
+use cursus_model::{HybridConfig, tiny_hybrid, tiny_v2};
 
 fn tokens(device: &Device, vocab: usize, b: usize, n: usize, seed: u64) -> Tensor<2, Int> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
@@ -106,7 +106,7 @@ fn assert_close(got: &[f32], want: &[f32], atol: f32, rtol: f32) {
 fn fast_copy_preserves_uncopied_log_probability_below_exp_range() {
     let _guard = serial();
     let device = device();
-    let head = ncm_model::hybrid::memory::CopyHead::new(2, 2, &device);
+    let head = cursus_model::legacy::hybrid::memory::CopyHead::new(2, 2, &device);
     let h = Tensor::zeros([1, 1, 2], &device);
     let logits = Tensor::from_data([[[0.0f32, -1000.0, -1000.0]]], &device);
     let plain = head.mix_biased(h.clone(), logits.clone(), None, None);
@@ -122,7 +122,7 @@ fn fast_copy_preserves_uncopied_log_probability_below_exp_range() {
     assert_close(&values(mixed), &[keep, 0.25f32.ln(), -1000.0 + keep], 1e-4, 0.0);
 }
 
-fn tiny_cfg() -> (ncm_model::NcmConfig, HybridConfig) {
+fn tiny_cfg() -> (cursus_model::NcmConfig, HybridConfig) {
     let cfg = tiny_hybrid(tiny_v2(2, 2, 4));
     let hybrid = cfg.hybrid.clone().expect("hybrid");
     (cfg, hybrid)
@@ -243,14 +243,14 @@ fn tokenizer_trains_through_the_straight_through_path() {
     let blocks = tokens(&device, cfg.vocab_size, 2, h.block, 5);
     let out = tok.forward_train(blocks.clone(), Some(&[2, h.depth()]), emb);
     assert_eq!(out.logits.dims(), [2, h.block, cfg.vocab_size]);
-    let loss = ncm_model::hybrid::tokenizer_loss(&out, blocks);
+    let loss = cursus_model::legacy::hybrid::tokenizer_loss(&out, blocks);
     assert!(values(loss)[0].is_finite());
 }
 
 // ----------------------------------------------------------------------------- model, training
 
-use ncm_model::hybrid::{HybridLm, TrainPlan};
-use ncm_model::{TokenLm, tok_250m_v2};
+use cursus_model::legacy::hybrid::{HybridLm, TrainPlan};
+use cursus_model::{TokenLm, tok_250m_v2};
 
 /// Exact counts of the 250M hybrid against the design's budget table (hand counts, about 1%
 /// high in total): every row within its tolerance, the inference total within 2% of the
@@ -293,7 +293,7 @@ fn hybrid_parameter_counts_match_the_budget() {
     );
 }
 
-fn tiny_model(seed: u64) -> (HybridLm, ncm_model::NcmConfig, HybridConfig, Device) {
+fn tiny_model(seed: u64) -> (HybridLm, cursus_model::NcmConfig, HybridConfig, Device) {
     let device = device();
     device.seed(seed);
     let (cfg, h) = tiny_cfg();
@@ -369,7 +369,7 @@ fn training_forward_is_causal_across_blocks() {
         }
         // The visible entries only: hidden ones (the known prefix past its length, padding)
         // may hold anything, the attention masks them.
-        let mem = |m: &ncm_model::hybrid::Memory| {
+        let mem = |m: &cursus_model::legacy::hybrid::Memory| {
             let extra = m.extra.clone().narrow(1, blk, 1);
             let hidden = m.extra_hidden.clone().narrow(1, blk, 1).unsqueeze_dim::<4>(3);
             let shown = extra.clone().mask_fill(hidden.expand(extra.dims()), 0.0);
@@ -378,7 +378,7 @@ fn training_forward_is_causal_across_blocks() {
         assert_eq!(mem(&base.memory), mem(&other.memory), "block {blk} memory entries");
         let (lo, hi) = base.memory.windows[blk];
         if hi > lo {
-            let seq = |m: &ncm_model::hybrid::Memory| {
+            let seq = |m: &cursus_model::legacy::hybrid::Memory| {
                 values(m.seq.clone().unwrap().narrow(1, lo, hi - lo))
             };
             assert_eq!(seq(&base.memory), seq(&other.memory), "block {blk} token states");
@@ -391,7 +391,7 @@ fn training_forward_is_causal_across_blocks() {
 
 // ----------------------------------------------------------------------------- decoding
 
-use ncm_model::hybrid::{DecodeOptions, Hooks, HybridSession, hybrid_cache_bytes};
+use cursus_model::legacy::hybrid::{DecodeOptions, Hooks, HybridSession, hybrid_cache_bytes};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -468,7 +468,7 @@ fn incremental_autoregressive_path_matches_training_forward() {
         let (memory, _) = session.block_memories(&model, &block[..known]);
         let train = out.memory.block(blk);
         assert_eq!(memory.extra_pos, train.extra_pos);
-        let flags = |m: &ncm_model::hybrid::Memory| values(m.extra_hidden.clone().int().float());
+        let flags = |m: &cursus_model::legacy::hybrid::Memory| values(m.extra_hidden.clone().int().float());
         assert_eq!(flags(&memory), flags(&train));
         // Hidden entries may differ (padding); compare the visible ones.
         let d = cfg.local_dim;
@@ -671,7 +671,7 @@ fn hybrid_cache_at_1m_matches_the_design() {
 
 // ----------------------------------------------------------------------------- fast path
 
-use ncm_model::hybrid::FastSession;
+use cursus_model::legacy::hybrid::FastSession;
 
 /// The fast path (memory rings, fixed-buffer passes, acceptance on the device) decodes what
 /// the reference loop decodes at temperature 0, in verified and in parallel mode, from prompts
@@ -700,7 +700,7 @@ fn fast_path_matches_the_reference_loop() {
             assert!(fast.serves(&opts));
             let (got, got_stats) = fast.generate_reply(&model, 3 * l, &opts, &mut Hooks::default());
             assert_eq!(got, want, "offset {offset}, {opts:?}");
-            let first = |s: &[ncm_model::hybrid::BlockStats]| {
+            let first = |s: &[cursus_model::legacy::hybrid::BlockStats]| {
                 s.iter().map(|b| (b.known, b.first_accepted, b.redecoded)).collect::<Vec<_>>()
             };
             assert_eq!(first(&got_stats), first(&want_stats), "offset {offset}, {opts:?}");
@@ -854,7 +854,7 @@ fn chunked_memory_and_target_logprobs_match_the_reference() {
     let mut outs = Vec::new();
     for chunk in [0usize, 1, 2, 3, 7] {
         device.seed(50);
-        let cfg = ncm_model::NcmConfig {
+        let cfg = cursus_model::NcmConfig {
             hybrid: Some(HybridConfig { memory_chunk: chunk, ..h.clone() }),
             ..base.clone()
         };
@@ -900,9 +900,9 @@ fn chunked_memory_and_target_logprobs_match_the_reference() {
 #[test]
 fn one_b_configs_have_their_parameter_counts() {
     let _serial = serial();
-    use ncm_model::config::{NCM_1B_TOML, NCM_HYBRID_1B_TOML, TOK_1B_TOML};
-    use ncm_model::{NcmLm, ncm_1b, ncm_hybrid_1b, tok_1b};
-    for text in [TOK_1B_TOML, NCM_1B_TOML, NCM_HYBRID_1B_TOML] {
+    use cursus_model::config::{CONCEPT_1B_TOML, CONCEPT_HYBRID_1B_TOML, TOK_1B_TOML};
+    use cursus_model::{NcmLm, ncm_1b, ncm_hybrid_1b, tok_1b};
+    for text in [TOK_1B_TOML, CONCEPT_1B_TOML, CONCEPT_HYBRID_1B_TOML] {
         let cfg = Config::parse(text).expect("parses");
         assert_eq!(Config::parse(&cfg.to_toml()).expect("round trip"), cfg);
     }
@@ -929,7 +929,7 @@ fn lockstep(
     opts: &DecodeOptions,
     blocks: usize,
 ) -> Vec<Vec<i32>> {
-    use ncm_model::hybrid::{BlockPhase, PassGraphs, ar_pass_slots, block_pass_slots};
+    use cursus_model::legacy::hybrid::{BlockPhase, PassGraphs, ar_pass_slots, block_pass_slots};
     let l = model.config().block;
     let mut graphs = PassGraphs::default();
     let mut out = vec![Vec::new(); sessions.len()];
@@ -1042,7 +1042,7 @@ fn batched_hybrid_prefill_matches_single() {
 /// flag alone.
 #[test]
 fn train_plan_flags_and_clamps_stray_codes() {
-    use ncm_model::hybrid::take_stray_codes;
+    use cursus_model::legacy::hybrid::take_stray_codes;
     let _serial = serial();
     let device = device();
     let (_, h) = tiny_cfg();

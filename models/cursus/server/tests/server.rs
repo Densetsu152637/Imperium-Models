@@ -6,8 +6,8 @@ mod common;
 use std::sync::Arc;
 
 use common::{Scripted, TestServer, sse_payloads};
-use ncm_server::sampling::SamplingParams;
-use ncm_server::server::AppState;
+use cursus_server::sampling::SamplingParams;
+use cursus_server::server::AppState;
 use serde_json::{Value, json};
 
 const TOOL_REPLY: &str = "<think>\nneed the time\n</think>\nChecking.\n\
@@ -96,24 +96,24 @@ async fn models_and_props_describe_the_model() {
 /// to emit the less likely token, but its reported probability must still be 1/4.
 struct Weighted(Scripted);
 
-impl ncm_server::engine::Backend for Weighted {
-    fn info(&self) -> &ncm_server::engine::ModelInfo {
+impl cursus_server::engine::Backend for Weighted {
+    fn info(&self) -> &cursus_server::engine::ModelInfo {
         self.0.info()
     }
 
-    fn vocab(&self) -> &Arc<ncm_server::vocab::Vocab> {
+    fn vocab(&self) -> &Arc<cursus_server::vocab::Vocab> {
         self.0.vocab()
     }
 
-    fn check_prompt(&self, tokens: usize) -> Result<(), ncm_server::engine::EngineError> {
+    fn check_prompt(&self, tokens: usize) -> Result<(), cursus_server::engine::EngineError> {
         self.0.check_prompt(tokens)
     }
 
     fn generate(
         &self,
-        mut request: ncm_server::engine::GenRequest,
+        mut request: cursus_server::engine::GenRequest,
         on_token: &mut dyn FnMut(u32) -> bool,
-    ) -> Result<ncm_server::engine::GenStats, ncm_server::engine::EngineError> {
+    ) -> Result<cursus_server::engine::GenStats, cursus_server::engine::EngineError> {
         let ids = self.vocab().encode("AB{}").unwrap();
         let mut row = vec![-100.0; self.info().vocab_size];
         row[ids[0] as usize] = 3.0_f32.ln();
@@ -121,7 +121,7 @@ impl ncm_server::engine::Backend for Weighted {
         // A distant fallback if a JSON constraint masks both letters.
         row[ids[2] as usize] = -50.0;
         row[ids[3] as usize] = -50.0;
-        let mut sampler = ncm_server::sampling::Sampler::new(request.sampling);
+        let mut sampler = cursus_server::sampling::Sampler::new(request.sampling);
         let mut constraint = request.constraint.take();
         self.0.generate(request, &mut |_| {
             let token = sampler.pick(&row, constraint.as_deref()).unwrap();
@@ -568,7 +568,7 @@ async fn a_prompt_longer_than_the_context_is_refused_like_llama_server() {
 
 #[tokio::test]
 async fn request_sampling_fields_reach_the_model() {
-    use ncm_server::api::parse_chat_request;
+    use cursus_server::api::parse_chat_request;
     let defaults = SamplingParams::default();
     let body = chat_body(
         json!({"temperature": 0.0, "top_p": 0.5, "top_k": 7, "seed": 9, "max_completion_tokens": 33}),
@@ -617,24 +617,24 @@ async fn concurrent_requests_all_complete() {
 /// A backend whose generation panics.
 struct Panicking(Scripted);
 
-impl ncm_server::engine::Backend for Panicking {
-    fn info(&self) -> &ncm_server::engine::ModelInfo {
+impl cursus_server::engine::Backend for Panicking {
+    fn info(&self) -> &cursus_server::engine::ModelInfo {
         self.0.info()
     }
 
-    fn vocab(&self) -> &Arc<ncm_server::vocab::Vocab> {
+    fn vocab(&self) -> &Arc<cursus_server::vocab::Vocab> {
         self.0.vocab()
     }
 
     fn generate(
         &self,
-        _request: ncm_server::engine::GenRequest,
+        _request: cursus_server::engine::GenRequest,
         _on_token: &mut dyn FnMut(u32) -> bool,
-    ) -> Result<ncm_server::engine::GenStats, ncm_server::engine::EngineError> {
+    ) -> Result<cursus_server::engine::GenStats, cursus_server::engine::EngineError> {
         panic!("a scripted failure")
     }
 
-    fn check_prompt(&self, tokens: usize) -> Result<(), ncm_server::engine::EngineError> {
+    fn check_prompt(&self, tokens: usize) -> Result<(), cursus_server::engine::EngineError> {
         self.0.check_prompt(tokens)
     }
 }
@@ -663,7 +663,7 @@ async fn a_panic_in_generation_fails_the_request_and_health() {
 #[tokio::test]
 async fn a_panic_in_the_engine_worker_breaks_the_server() {
     let engine = Arc::new(common::engine(common::tiny_tok_config(), 256));
-    let backend: Arc<dyn ncm_server::engine::Backend> = engine.clone();
+    let backend: Arc<dyn cursus_server::engine::Backend> = engine.clone();
     let state = Arc::new(AppState::ready(backend, "m", SamplingParams::GREEDY));
     let server = TestServer::start(state).await;
     engine.panic_next_request_after(std::time::Duration::from_millis(300));

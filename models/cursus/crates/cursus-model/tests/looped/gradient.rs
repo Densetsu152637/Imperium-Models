@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use burn::module::Module;
 use burn::optim::{GradientsParams, SgdConfig};
 use burn::tensor::{Device, Tensor, TensorData};
-use ncm_model::looped::{LoopError, LoopLm, LoopWeights, MiddleWeights, SequenceOutput};
-use ncm_model::{TokConfig, TokenLm};
+use cursus_model::looped::{LoopError, LoopLm, LoopWeights, MiddleWeights, SequenceOutput};
+use cursus_model::{TokConfig, TokenLm};
 
 use super::fixture::{
     FORWARD, GRADIENT, IDS, assigned, close, config, initialized, inventory, tensor_close,

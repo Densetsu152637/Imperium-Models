@@ -1,5 +1,5 @@
 [package]
-name = "ncm-server"
+name = "cursus-server"
 description = "OpenAI-compatible HTTP server for the NCM and the token baseline, launched like llama-server"
 version.workspace = true
 edition.workspace = true
@@ -8,19 +8,19 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-name = "ncm_server"
+name = "cursus_server"
 
 [[bin]]
-name = "ncm-server"
+name = "cursus-server"
 path = "src/main.rs"
 
 [features]
 # The CPU backend is always built; CUDA is opt-in (CI has no GPU).
-cuda = ["burn/cuda", "ncm-model/cuda", "ncm-guard/cuda"]
+cuda = ["burn/cuda", "cursus-model/cuda", "cursus-guard/cuda"]
 
 [dependencies]
-ncm-guard = { path = "../crates/ncm-guard" }
-ncm-model = { path = "../crates/ncm-model" }
+cursus-guard = { path = "../crates/cursus-guard" }
+cursus-model = { path = "../crates/cursus-model" }
 burn = { workspace = true, features = ["flex"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

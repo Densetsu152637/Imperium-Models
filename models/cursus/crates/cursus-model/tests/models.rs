@@ -1,8 +1,8 @@
 //! Incremental decode equals a full forward pass; NCM causality; sizes. CPU backend, tiny
 //! configs. Mirrors `tests/test_models.py` of the PyTorch reference.
 
-use ncm_model::config::{NCM_250M_TOML, TOK_250M_TOML};
-use ncm_model::{
+use cursus_model::config::{CONCEPT_250M_TOML, TOK_250M_TOML};
+use cursus_model::{
     Config, LayerCache, NcmConfig, NcmLm, TokenLm, cache_bytes, ncm_250m, tiny_ncm, tiny_tok,
     tok_250m,
 };
@@ -198,7 +198,7 @@ fn ncm_conditioning_excludes_the_concept_being_written() {
 
 // ----------------------------------------------------------------------------- sizes
 
-/// Parameter counts of the PyTorch build (`uv run ncm-bench --json`).
+/// Parameter counts of the PyTorch build (`uv run cursus-bench --json`).
 const TORCH_TOK_PARAMS: usize = 250_389_504;
 const TORCH_NCM_PARAMS: usize = 240_298_496;
 
@@ -262,7 +262,7 @@ fn cache_bytes_match_allocation() {
 #[test]
 fn shipped_configs_parse() {
     assert!(matches!(Config::parse(TOK_250M_TOML), Ok(Config::Tok(_))));
-    assert!(matches!(Config::parse(NCM_250M_TOML), Ok(Config::Ncm(_))));
+    assert!(matches!(Config::parse(CONCEPT_250M_TOML), Ok(Config::Ncm(_))));
 }
 
 #[test]
@@ -277,8 +277,8 @@ fn config_rejects_unknown_keys_and_kinds() {
 #[test]
 fn ncm_warm_up_leaves_the_model_usable() {
     let device = Device::flex();
-    let cfg = ncm_model::tiny_ncm_v2(8, ncm_model::tiny_v2(2, 2, 4));
-    let model = ncm_model::NcmLm::new(&cfg, &device);
+    let cfg = cursus_model::tiny_ncm_v2(8, cursus_model::tiny_v2(2, 2, 4));
+    let model = cursus_model::NcmLm::new(&cfg, &device);
     model.warm_up(37, 16, &device);
     model.warm_up(1, 16, &device);
 }
@@ -288,8 +288,8 @@ fn ncm_warm_up_leaves_the_model_usable() {
 #[test]
 fn packed_prefill_equals_single_prefill() {
     let device = device();
-    let v2 = ncm_model::tiny_v2(2, 2, 4);
-    for cfg in [tiny_tok(8), ncm_model::tiny_tok_v2(ncm_model::tiny_v2(4, 2, 8))] {
+    let v2 = cursus_model::tiny_v2(2, 2, 4);
+    for cfg in [tiny_tok(8), cursus_model::tiny_tok_v2(cursus_model::tiny_v2(4, 2, 8))] {
         let model = TokenLm::new(&cfg, &device);
         let heads = [tokens(&device, cfg.vocab_size, 5, 1), tokens(&device, cfg.vocab_size, 11, 2)];
         let lens = [7usize, 2];
@@ -315,7 +315,7 @@ fn packed_prefill_equals_single_prefill() {
         let got = values(model.prefill_packed(packed, &lens, &mut rows));
         assert_close(&got, &want, 1e-4, 1e-4);
     }
-    for cfg in [tiny_ncm(8, 4), ncm_model::tiny_ncm_v2(8, v2)] {
+    for cfg in [tiny_ncm(8, 4), cursus_model::tiny_ncm_v2(8, v2)] {
         let model = NcmLm::new(&cfg, &device);
         let k = cfg.k;
         let heads =
@@ -338,7 +338,7 @@ fn packed_prefill_equals_single_prefill() {
             want.extend(values(model.append_tokens(piece, &mut single[i])));
             at += len;
         }
-        let mut rows: Vec<&mut ncm_model::NcmCache> = batched.iter_mut().collect();
+        let mut rows: Vec<&mut cursus_model::NcmCache> = batched.iter_mut().collect();
         let got = values(model.append_packed(packed, &lens, &mut rows));
         assert_close(&got, &want, 1e-4, 1e-4);
     }
@@ -349,8 +349,8 @@ fn packed_prefill_equals_single_prefill() {
 #[test]
 fn slot_prefill_equals_single_prefill() {
     let device = device();
-    let v2 = ncm_model::tiny_v2(2, 2, 4);
-    for cfg in [tiny_tok(8), ncm_model::tiny_tok_v2(ncm_model::tiny_v2(4, 2, 8))] {
+    let v2 = cursus_model::tiny_v2(2, 2, 4);
+    for cfg in [tiny_tok(8), cursus_model::tiny_tok_v2(cursus_model::tiny_v2(4, 2, 8))] {
         let model = TokenLm::new(&cfg, &device);
         let heads = [tokens(&device, cfg.vocab_size, 5, 1), tokens(&device, cfg.vocab_size, 11, 2)];
         let piece = tokens(&device, cfg.vocab_size, 12, 3).reshape([2, 6]);
@@ -373,7 +373,7 @@ fn slot_prefill_equals_single_prefill() {
         let got = values(model.prefill_slots(piece, &mut rows, 4));
         assert_close(&got, &want, 1e-4, 1e-4);
     }
-    for cfg in [tiny_ncm(8, 4), ncm_model::tiny_ncm_v2(8, v2)] {
+    for cfg in [tiny_ncm(8, 4), cursus_model::tiny_ncm_v2(8, v2)] {
         let model = NcmLm::new(&cfg, &device);
         let k = cfg.k;
         let heads =
@@ -393,7 +393,7 @@ fn slot_prefill_equals_single_prefill() {
                 values(model.prefill(piece.clone().narrow(0, i, 1), &mut single[i], 2 * k))
             })
             .collect();
-        let mut rows: Vec<&mut ncm_model::NcmCache> = batched.iter_mut().collect();
+        let mut rows: Vec<&mut cursus_model::NcmCache> = batched.iter_mut().collect();
         let got = values(model.prefill_slots(piece, &mut rows, 2 * k));
         assert_close(&got, &want, 1e-4, 1e-4);
     }
@@ -404,8 +404,8 @@ fn slot_prefill_equals_single_prefill() {
 #[test]
 fn slot_steps_equal_single_steps() {
     let device = device();
-    let v2 = ncm_model::tiny_v2(2, 2, 4);
-    for cfg in [tiny_tok(8), ncm_model::tiny_tok_v2(ncm_model::tiny_v2(4, 2, 8))] {
+    let v2 = cursus_model::tiny_v2(2, 2, 4);
+    for cfg in [tiny_tok(8), cursus_model::tiny_tok_v2(cursus_model::tiny_v2(4, 2, 8))] {
         let model = TokenLm::new(&cfg, &device);
         let prompts =
             [tokens(&device, cfg.vocab_size, 9, 1), tokens(&device, cfg.vocab_size, 14, 2)];
@@ -427,7 +427,7 @@ fn slot_steps_equal_single_steps() {
         let got = values(model.step_slots(next, &mut rows));
         assert_close(&got, &want, 1e-4, 1e-4);
     }
-    for cfg in [tiny_ncm(8, 4), ncm_model::tiny_ncm_v2(8, v2)] {
+    for cfg in [tiny_ncm(8, 4), cursus_model::tiny_ncm_v2(8, v2)] {
         let model = NcmLm::new(&cfg, &device);
         let k = cfg.k;
         let prompts =
@@ -447,7 +447,7 @@ fn slot_steps_equal_single_steps() {
                 values(model.append_tokens(concept.clone().narrow(0, i, 1), &mut single[i]))
             })
             .collect();
-        let mut rows: Vec<&mut ncm_model::NcmCache> = batched.iter_mut().collect();
+        let mut rows: Vec<&mut cursus_model::NcmCache> = batched.iter_mut().collect();
         let cond = model.append_slots(concept, &mut rows);
         assert_close(&values(cond.clone()), &want, 1e-4, 1e-4);
         // Greedy decoding of the next concept, batched against row by row.

@@ -2,10 +2,10 @@
 
 mod common;
 
-use ncm_data::docs::{Interleave, read_documents};
+use cursus_data::docs::{Interleave, read_documents};
 use serde_json::json;
 
-fn texts(it: ncm_data::docs::Documents) -> Vec<String> {
+fn texts(it: cursus_data::docs::Documents) -> Vec<String> {
     it.map(|d| d.unwrap()).collect()
 }
 

@@ -29,7 +29,7 @@ pub fn fused_mlp_active(device: &Device) -> bool {
 }
 
 /// Allow (the default) or forbid replaying decode steps as captured CUDA graphs
-/// ([`crate::ncm::GraphedDecoder`], [`crate::layers::GraphedStack`]); without them the same
+/// ([`crate::legacy::ncm::GraphedDecoder`], [`crate::layers::GraphedStack`]); without them the same
 /// fused kernels run eagerly. Process-wide; a graph already captured keeps replaying.
 pub fn set_cuda_graphs(on: bool) {
     CUDA_GRAPHS.store(on, Ordering::Relaxed);

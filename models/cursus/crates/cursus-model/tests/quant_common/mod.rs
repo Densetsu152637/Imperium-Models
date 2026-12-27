@@ -5,8 +5,8 @@
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Device, Int, Tensor, TensorData};
-use ncm_model::quant::{self, QuantSpec};
-use ncm_model::{Config, NcmLm, TokenLm, tiny_ncm, tiny_ncm_v2, tiny_tok, tiny_tok_v2, tiny_v2};
+use cursus_model::quant::{self, QuantSpec};
+use cursus_model::{Config, NcmLm, TokenLm, tiny_ncm, tiny_ncm_v2, tiny_tok, tiny_tok_v2, tiny_v2};
 
 pub fn tokens(device: &Device, vocab: usize, n: usize, seed: u64) -> Tensor<2, Int> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);

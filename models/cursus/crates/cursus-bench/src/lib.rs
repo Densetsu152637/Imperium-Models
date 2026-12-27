@@ -2,13 +2,13 @@
 //! both attention designs.
 //!
 //! ```text
-//! ncm-bench --model both --design both --context 2048 16384 --new-tokens 256 --device cuda
+//! cursus-bench --model both --design both --context 2048 16384 --new-tokens 256 --device cuda
 //! ```
 //!
 //! Both models share the token vocabulary, so decode tokens per second are directly comparable.
 //! Decode tok/s counts output tokens (the NCM emits `k` tokens per decoder pass).
 //!
-//! `--speculate on` also decodes the NCM by self-speculation (`ncm_model::speculative`): the
+//! `--speculate on` also decodes the NCM by self-speculation (`cursus_model::legacy::speculative`): the
 //! draft head proposes each concept in one pass and the decoder verifies it in one parallel
 //! pass. Random weights almost never accept a draft, so `--assume-accept` adds synthetic runs
 //! that force a given acceptance rate: they estimate the speed of a trained model, not its
@@ -18,8 +18,8 @@
 //! autoregressive path alone and synthetic per-token agreement rates `--hybrid-p` (step 6 of the
 //! local test plan), against the k = 4 NCM of the v2 design when that runs too.
 //!
-//! `ncm-bench train-memory` prints a training-memory estimate instead ([`train_memory`]), and
-//! `ncm-bench predict` the latency model's decode-speed predictions ([`predict`]).
+//! `cursus-bench train-memory` prints a training-memory estimate instead ([`train_memory`]), and
+//! `cursus-bench predict` the latency model's decode-speed predictions ([`predict`]).
 
 pub mod hybrid;
 pub mod predict;
@@ -33,11 +33,11 @@ use std::time::Instant;
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 use clap::{Parser, ValueEnum};
 #[cfg(not(feature = "cuda"))]
-use ncm_model::fused::argmax_last;
-use ncm_model::fused::{kernels_built, set_cuda_graphs, set_fused_kernels};
-use ncm_model::layers::set_fused_attention;
-use ncm_model::quant::{self, QuantSpec};
-use ncm_model::{
+use cursus_model::fused::argmax_last;
+use cursus_model::fused::{kernels_built, set_cuda_graphs, set_fused_kernels};
+use cursus_model::layers::set_fused_attention;
+use cursus_model::quant::{self, QuantSpec};
+use cursus_model::{
     Acceptance, Config, Design, NcmLm, SpecStats, Speculator, TokenLm, cache_bytes,
     cache_bytes_with, ncm_250m_of, tiny_ncm, tiny_ncm_v2, tiny_tok, tiny_tok_v2, tiny_v2,
     tok_250m_of,
@@ -116,7 +116,7 @@ pub enum DtypeChoice {
     F32,
 }
 
-/// Weight-only quantisation of the linear layers (see `ncm_model::quant`).
+/// Weight-only quantisation of the linear layers (see `cursus_model::quant`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum QuantChoice {
     /// Dense weights at the run dtype.
@@ -129,7 +129,7 @@ pub enum QuantChoice {
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "ncm-bench",
+    name = "cursus-bench",
     version,
     about = "Batch-1 decode speed of the NCM against the token baseline (random weights)."
 )]
@@ -139,7 +139,7 @@ pub struct Cli {
     /// Attention design(s) to run.
     #[arg(long, value_enum, default_value = "both")]
     pub design: DesignChoice,
-    /// Model size: `250m` (configs/*-250m*.toml) or `1b` (configs/*-1b.toml, the v2 design
+    /// Model size: `250m` (configs/legacy/*-250m*.toml) or `1b` (configs/legacy/*-1b.toml, the v2 design
     /// only; `--design both` then runs v2).
     #[arg(long, value_enum, default_value = "250m")]
     pub size: SizeChoice,
@@ -151,7 +151,7 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "cuda")]
     pub device: DeviceChoice,
     #[command(flatten)]
-    pub gpu: ncm_guard::start::GpuArgs,
+    pub gpu: cursus_guard::start::GpuArgs,
     /// Defaults to bf16 on cuda and f32 elsewhere.
     #[arg(long, value_enum)]
     pub dtype: Option<DtypeChoice>,
@@ -344,7 +344,7 @@ fn run_once(
                     // next one (captured once the cross-attention ring is full).
                     let (mut tokens, _) = m.decode_concept(cond, &mut cache, None, false);
                     #[cfg(feature = "cuda")]
-                    let mut graphed = ncm_model::ncm::GraphedStep::default();
+                    let mut graphed = cursus_model::legacy::ncm::GraphedStep::default();
                     #[cfg(feature = "cuda")]
                     graphed.prepare(m, &tokens, &mut cache);
                     sync(device);
@@ -364,7 +364,7 @@ fn run_once(
                     }
                     #[cfg(feature = "cuda")]
                     if let Some(why) = graphed.failure() {
-                        eprintln!("ncm-bench: concept step not captured, eager: {why}");
+                        eprintln!("cursus-bench: concept step not captured, eager: {why}");
                     }
                     (started, prefilled, from, (concepts - 1) * k)
                 }
@@ -374,7 +374,7 @@ fn run_once(
                     let mut speculator = Speculator::new(acceptance);
                     let mut tokens = speculator.decode(m, cond, &cache);
                     #[cfg(feature = "cuda")]
-                    let mut append = ncm_model::ncm::GraphedAppend::default();
+                    let mut append = cursus_model::legacy::ncm::GraphedAppend::default();
                     #[cfg(feature = "cuda")]
                     append.prepare(m, &tokens, &mut cache);
                     sync(device);
@@ -390,7 +390,7 @@ fn run_once(
                     }
                     #[cfg(feature = "cuda")]
                     if let Some(why) = speculator.failure().or(append.failure()) {
-                        eprintln!("ncm-bench: speculative graphs not captured, eager: {why}");
+                        eprintln!("cursus-bench: speculative graphs not captured, eager: {why}");
                     }
                     spec = Some(speculator.stats());
                     (started, prefilled, from, (concepts - 1) * k)
@@ -412,7 +412,7 @@ fn run_once(
             // On CUDA with the fused kernels on, every step is one captured graph replay
             // (embedding, stack, logits, argmax), as the NCM's concept steps are.
             #[cfg(feature = "cuda")]
-            let mut graphed = ncm_model::tok::GraphedTok::default();
+            let mut graphed = cursus_model::legacy::tok::GraphedTok::default();
             #[cfg(feature = "cuda")]
             graphed.prepare(m, &token, &mut caches);
             sync(device);
@@ -431,7 +431,7 @@ fn run_once(
             }
             #[cfg(feature = "cuda")]
             if let Some(why) = graphed.failure() {
-                eprintln!("ncm-bench: token step not captured, eager: {why}");
+                eprintln!("cursus-bench: token step not captured, eager: {why}");
             }
             (started, prefilled, from, new_tokens)
         }
@@ -659,8 +659,8 @@ fn bench_speculative(
 fn config_for(kind: &str, design: Design, tiny: bool, size: SizeChoice) -> Config {
     if size == SizeChoice::B1 && !tiny {
         return match kind {
-            "tok" => Config::Tok(ncm_model::tok_1b()),
-            _ => Config::Ncm(ncm_model::ncm_1b()),
+            "tok" => Config::Tok(cursus_model::tok_1b()),
+            _ => Config::Ncm(cursus_model::ncm_1b()),
         };
     }
     match (kind, design, tiny) {
@@ -690,7 +690,7 @@ pub fn run(cli: &Cli) -> Result<Value, String> {
     // Before the device is first used: CubeCL reads its configuration once per process.
     #[cfg(feature = "cuda")]
     if cli.device == DeviceChoice::Cuda && !cli.no_kernel_cache {
-        ncm_model::kernels::enable_kernel_cache(cli.kernel_cache_dir.clone());
+        cursus_model::kernels::enable_kernel_cache(cli.kernel_cache_dir.clone());
     }
     let mut device = make_device(cli.device)?;
     let dtype = cli.dtype.unwrap_or(match cli.device {

@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 use burn::tensor::Device;
 use clap::Parser;
 use common::{tiny_ncm_config, tiny_tok_config};
-use ncm_model::weights::save_weights;
-use ncm_model::{Config, NcmLm, TokenLm};
-use ncm_server::app::{Running, start};
-use ncm_server::cli::{Cli, normalize_args};
-use ncm_server::testing::byte_tokenizer_json;
+use cursus_model::weights::save_weights;
+use cursus_model::{Config, NcmLm, TokenLm};
+use cursus_server::app::{Running, start};
+use cursus_server::cli::{Cli, normalize_args};
+use cursus_server::testing::byte_tokenizer_json;
 use serde_json::{Value, json};
 
 /// Model construction seeds a process-wide generator, so tests that build models take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn cli(args: &[&str]) -> Cli {
-    let args = ["ncm-server"].into_iter().chain(args.iter().copied()).map(str::to_owned);
+    let args = ["cursus-server"].into_iter().chain(args.iter().copied()).map(str::to_owned);
     Cli::try_parse_from(normalize_args(args)).unwrap()
 }
 

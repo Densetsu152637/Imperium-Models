@@ -4,15 +4,15 @@
 //! Imperium starts `llama-server` as
 //! `--model <path> --host 127.0.0.1 --ctx-size <n> --parallel <slots> --n-gpu-layers <n>
 //! --cache-type-k <t> --cache-type-v <t> --jinja [--mmproj <path>] <extra args> --port <port>`.
-//! `ncm-server` takes all of those. Flags that only make sense for llama.cpp (cache types, thread
+//! `cursus-server` takes all of those. Flags that only make sense for llama.cpp (cache types, thread
 //! counts, `--jinja`) are accepted and ignored, with a note on stderr when they ask for
 //! something this runtime does not do.
 
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use ncm_guard::start::GpuArgs;
-use ncm_model::quant::QuantSpec;
+use cursus_guard::start::GpuArgs;
+use cursus_model::quant::QuantSpec;
 
 use crate::registry::ModelSpec;
 
@@ -31,7 +31,7 @@ pub enum DeviceArg {
     Cuda,
 }
 
-/// Weight-only quantisation of the linear layers (see `ncm_model::quant`).
+/// Weight-only quantisation of the linear layers (see `cursus_model::quant`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum QuantArg {
     /// Dense weights at the run dtype.
@@ -51,13 +51,13 @@ pub enum DtypeArg {
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "ncm-server",
+    name = "cursus-server",
     version,
     about = "OpenAI-compatible server for the NCM and the token baseline, started like llama-server.",
-    after_help = "Weights: a safetensors file written by ncm_model::weights (the config is in its header)."
+    after_help = "Weights: a safetensors file written by cursus_model::weights (the config is in its header)."
 )]
 pub struct Cli {
-    /// Weight file (safetensors, as `ncm_model::weights::save_weights` writes).
+    /// Weight file (safetensors, as `cursus_model::weights::save_weights` writes).
     #[arg(short = 'm', long, value_name = "PATH")]
     pub model: Option<PathBuf>,
     /// Hugging Face tokenizer.json. Defaults to `tokenizer.json` next to the model; with

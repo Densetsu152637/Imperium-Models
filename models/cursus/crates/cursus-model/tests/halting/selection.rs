@@ -1,8 +1,8 @@
 //! Deterministic fixture for the two distinct comparator matches.
 
 use burn::tensor::{Bool, Device, Tensor, TensorData};
-use ncm_model::halting::{Decision, DecisionRule, HaltingArm, HaltingMode, PredictedGains, Route};
-use ncm_model::looped::{LoopError, Schedule, SequenceLayout};
+use cursus_model::halting::{Decision, DecisionRule, HaltingArm, HaltingMode, PredictedGains, Route};
+use cursus_model::looped::{LoopError, Schedule, SequenceLayout};
 
 use super::fixture::{BOUNDS, D, H, RULE, head, model, policy, prediction, values};
 

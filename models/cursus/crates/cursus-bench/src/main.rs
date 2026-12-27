@@ -1,18 +1,18 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use ncm_bench::train_step::{self, TrainStepCli};
-use ncm_bench::{Cli, DeviceChoice, run};
-use ncm_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
-use ncm_guard::start::{GpuArgs, Load, check_start, system_reader};
-use ncm_guard::training::{GuardConfig, GuardError};
+use cursus_bench::train_step::{self, TrainStepCli};
+use cursus_bench::{Cli, DeviceChoice, run};
+use cursus_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
+use cursus_guard::start::{GpuArgs, Load, check_start, system_reader};
+use cursus_guard::training::{GuardConfig, GuardError};
 
 /// Checks the card before it is touched ([`check_start`]) and prints what is worth knowing;
 /// returns the pool's cap, at most `limit`. Both measurements load the card fully.
 fn start_gpu(args: &GpuArgs, limit: Option<u64>) -> Result<Option<u64>, String> {
     let start = check_start(system_reader().as_ref(), args, Load::Full, limit)?;
     for warning in &start.warnings {
-        eprintln!("ncm-bench: {warning}");
+        eprintln!("cursus-bench: {warning}");
     }
     Ok(start.cap)
 }
@@ -29,14 +29,14 @@ fn train_step(cli: &TrainStepCli) -> Result<serde_json::Value, GuardError> {
 /// Ends the process after a lost device without waiting for its threads or freeing what is still
 /// held. A run that returned or unwound with the loss has already dropped its model.
 fn exit_lost(lost: DeviceLost) -> ! {
-    eprintln!("ncm-bench: {lost}");
+    eprintln!("cursus-bench: {lost}");
     std::process::exit(DEVICE_LOST_EXIT.into())
 }
 
 fn main() -> ExitCode {
-    // `ncm-bench train-memory [flags]`: the training-memory estimate (no GPU).
+    // `cursus-bench train-memory [flags]`: the training-memory estimate (no GPU).
     let args: Vec<String> = std::env::args().collect();
-    // `ncm-bench train-step [flags]`: the hybrid's measured training step time.
+    // `cursus-bench train-step [flags]`: the hybrid's measured training step time.
     if args.get(1).map(String::as_str) == Some("train-step") {
         let rest = std::iter::once(args[0].clone()).chain(args[2..].iter().cloned());
         let cli = TrainStepCli::parse_from(rest);
@@ -44,14 +44,14 @@ fn main() -> ExitCode {
             Ok(payload) => payload,
             Err(GuardError::Lost(lost)) => exit_lost(lost),
             Err(stopped) => {
-                eprintln!("ncm-bench: {stopped}");
+                eprintln!("cursus-bench: {stopped}");
                 return ExitCode::FAILURE;
             }
         };
         if let Some(path) = &cli.json {
             let text = serde_json::to_string_pretty(&payload).expect("serialisable");
             if let Err(e) = std::fs::write(path, text) {
-                eprintln!("ncm-bench: cannot write {}: {e}", path.display());
+                eprintln!("cursus-bench: cannot write {}: {e}", path.display());
                 return ExitCode::FAILURE;
             }
         }
@@ -59,26 +59,26 @@ fn main() -> ExitCode {
     }
     if args.get(1).map(String::as_str) == Some("train-memory") {
         let rest = std::iter::once(args[0].clone()).chain(args[2..].iter().cloned());
-        let cli = ncm_bench::train_memory::TrainMemoryCli::parse_from(rest);
-        let payload = ncm_bench::train_memory::run(&cli);
+        let cli = cursus_bench::train_memory::TrainMemoryCli::parse_from(rest);
+        let payload = cursus_bench::train_memory::run(&cli);
         if let Some(path) = &cli.json {
             let text = serde_json::to_string_pretty(&payload).expect("serialisable");
             if let Err(e) = std::fs::write(path, text) {
-                eprintln!("ncm-bench: cannot write {}: {e}", path.display());
+                eprintln!("cursus-bench: cannot write {}: {e}", path.display());
                 return ExitCode::FAILURE;
             }
         }
         return ExitCode::SUCCESS;
     }
-    // `ncm-bench predict [flags]`: the latency model's decode-speed predictions (no GPU).
+    // `cursus-bench predict [flags]`: the latency model's decode-speed predictions (no GPU).
     if args.get(1).map(String::as_str) == Some("predict") {
         let rest = std::iter::once(args[0].clone()).chain(args[2..].iter().cloned());
-        let cli = ncm_bench::predict::PredictCli::parse_from(rest);
-        let payload = ncm_bench::predict::run(&cli);
+        let cli = cursus_bench::predict::PredictCli::parse_from(rest);
+        let payload = cursus_bench::predict::run(&cli);
         if let Some(path) = &cli.json {
             let text = serde_json::to_string_pretty(&payload).expect("serialisable");
             if let Err(e) = std::fs::write(path, text) {
-                eprintln!("ncm-bench: cannot write {}: {e}", path.display());
+                eprintln!("cursus-bench: cannot write {}: {e}", path.display());
                 return ExitCode::FAILURE;
             }
         }
@@ -89,7 +89,7 @@ fn main() -> ExitCode {
         && cli.device == DeviceChoice::Cuda
         && let Err(message) = start_gpu(&cli.gpu, None)
     {
-        eprintln!("ncm-bench: {message}");
+        eprintln!("cursus-bench: {message}");
         return ExitCode::FAILURE;
     }
     match catch_device_loss(|| run(&cli)).unwrap_or_else(|lost| exit_lost(lost)) {
@@ -97,14 +97,14 @@ fn main() -> ExitCode {
             if let Some(path) = &cli.json {
                 let text = serde_json::to_string_pretty(&payload).expect("serialisable");
                 if let Err(e) = std::fs::write(path, text) {
-                    eprintln!("ncm-bench: cannot write {}: {e}", path.display());
+                    eprintln!("cursus-bench: cannot write {}: {e}", path.display());
                     return ExitCode::FAILURE;
                 }
             }
             ExitCode::SUCCESS
         }
         Err(message) => {
-            eprintln!("ncm-bench: {message}");
+            eprintln!("cursus-bench: {message}");
             ExitCode::FAILURE
         }
     }

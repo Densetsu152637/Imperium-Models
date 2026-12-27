@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use burn::tensor::Device;
-use ncm_guard::loss::{DeviceLost, panic_message};
-use ncm_guard::memory::gib;
-use ncm_guard::probe::{BurnProbe, DeviceProbe};
+use cursus_guard::loss::{DeviceLost, panic_message};
+use cursus_guard::memory::gib;
+use cursus_guard::probe::{BurnProbe, DeviceProbe};
 
 use super::{Core, EngineError, State};
 
@@ -15,7 +15,7 @@ use super::{Core, EngineError, State};
 pub struct DeviceGuard {
     pub probe: Arc<dyn DeviceProbe>,
     /// Bytes the process's pool may hold: what other programs left free at the start
-    /// (`ncm_guard::start::check_start`).
+    /// (`cursus_guard::start::check_start`).
     pub cap: Option<u64>,
 }
 
@@ -115,7 +115,7 @@ impl Core {
 
     /// Whether a token was picked from logits with a NaN since the last call.
     pub(crate) fn picked_from_nan(&self) -> bool {
-        ncm_model::nan_picks::take(&self.device)
+        cursus_model::nan_picks::take(&self.device)
     }
 
     /// Drops the kept prompt states: to free memory, or after NaN logits, when they may hold NaN

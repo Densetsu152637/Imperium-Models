@@ -19,7 +19,7 @@ use crate::lock::LockEntry;
 use crate::manifest::Source;
 
 pub const ENDPOINT: &str = "https://huggingface.co";
-const USER_AGENT: &str = "ncm-data/0.0 (open dataset fetch)";
+const USER_AGENT: &str = "cursus-data/0.0 (open dataset fetch)";
 const ATTEMPTS: u32 = 4;
 
 #[derive(Debug, Clone)]

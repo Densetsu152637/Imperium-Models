@@ -6,6 +6,9 @@
 //! next absolute position (`length`), so callers never pass positions.
 //!
 //! Masks follow the Burn convention: `true` marks a key the query must not see.
+//!
+//! The DeltaNet state and MLA latent caches serve only the retired v2 designs in
+//! [`crate::legacy`].
 
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData, s};
 
@@ -186,7 +189,7 @@ impl KvCache {
 
     fn assign(&mut self, at: usize, k: Tensor<4>, v: Tensor<4>) {
         // On CUDA the write always lands in the cache's own buffers, which a captured decoder
-        // graph ([`crate::ncm::GraphedDecoder`]) keeps reading.
+        // graph ([`crate::legacy::ncm::GraphedDecoder`]) keeps reading.
         #[cfg(feature = "cuda")]
         if crate::fused::active(&self.device) {
             crate::kernels::assign_into(self.k.as_ref().expect("cache"), k, 2, at);

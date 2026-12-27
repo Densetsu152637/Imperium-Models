@@ -1,6 +1,6 @@
 //! Starting the server: resolving the model, tokenizer and device from the command line,
 //! listening at once, and loading the model in the background so `/health` can answer 503 while
-//! it loads (Imperium polls it). A CUDA start is checked first (`ncm_guard::start`), and a lost
+//! it loads (Imperium polls it). A CUDA start is checked first (`cursus_guard::start`), and a lost
 //! device ends the server ([`Running::wait_for_device_loss`]).
 
 use std::net::SocketAddr;
@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use burn::tensor::FloatDType;
-use ncm_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
-use ncm_guard::probe::{BurnProbe, DeviceProbe};
-use ncm_guard::start::{GpuReader, Load, Start, check_start, system_reader};
-use ncm_model::weights;
-use ncm_model::{Config, ncm_250m, tok_250m};
+use cursus_guard::loss::{DEVICE_LOST_EXIT, DeviceLost, catch_device_loss};
+use cursus_guard::probe::{BurnProbe, DeviceProbe};
+use cursus_guard::start::{GpuReader, Load, Start, check_start, system_reader};
+use cursus_model::weights;
+use cursus_model::{Config, ncm_250m, tok_250m};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -164,9 +164,9 @@ pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine,
     // Before the device is first used: CubeCL reads its configuration once per process.
     #[cfg(feature = "cuda")]
     if plan.device == DeviceChoice::Cuda && !cli.no_kernel_cache {
-        match ncm_model::kernels::enable_kernel_cache(cli.kernel_cache_dir.clone()) {
-            Some(dir) => eprintln!("ncm-server: kernel cache in {}", dir.display()),
-            None => eprintln!("ncm-server: kernel cache not enabled (no cache directory)"),
+        match cursus_model::kernels::enable_kernel_cache(cli.kernel_cache_dir.clone()) {
+            Some(dir) => eprintln!("cursus-server: kernel cache in {}", dir.display()),
+            None => eprintln!("cursus-server: kernel cache not enabled (no cache directory)"),
         }
     }
     // The first use of the device: CubeCL panics where the driver refuses.
@@ -181,8 +181,8 @@ pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine,
         weights: plan.weights.clone(),
         seed: cli.weights_seed,
         prefill_chunk: cli.prefill_chunk.unwrap_or(match plan.config.design() {
-            ncm_model::Design::V2 => crate::engine::DEFAULT_PREFILL_CHUNK_V2,
-            ncm_model::Design::Fallback => crate::engine::DEFAULT_PREFILL_CHUNK,
+            cursus_model::Design::V2 => crate::engine::DEFAULT_PREFILL_CHUNK_V2,
+            cursus_model::Design::Fallback => crate::engine::DEFAULT_PREFILL_CHUNK,
         }),
         quant: cli.quant_spec().map_err(LoadError::Setup)?,
         speculate: cli.speculate,
@@ -241,7 +241,7 @@ pub const DEVICE_LOST_GRACE: Duration = Duration::from_secs(5);
 pub async fn device_loss(state: Arc<AppState>, grace: Duration) -> DeviceLost {
     loop {
         if let Some(lost) = state.device_lost() {
-            eprintln!("ncm-server: {lost}");
+            eprintln!("cursus-server: {lost}");
             tokio::time::sleep(grace).await;
             return lost;
         }
@@ -324,7 +324,7 @@ fn load_all(
             Ok(engine) => {
                 let info = crate::engine::Backend::info(&engine).clone();
                 eprintln!(
-                    "ncm-server: `{}` ready in {:.1}s: {} model, {:.1}M parameters, {} on {}, context {} tokens, cache {:.1} MiB",
+                    "cursus-server: `{}` ready in {:.1}s: {} model, {:.1}M parameters, {} on {}, context {} tokens, cache {:.1} MiB",
                     plan.alias,
                     started.elapsed().as_secs_f64(),
                     info.arch,
@@ -369,7 +369,7 @@ impl Machine {
 /// process here with [`DEVICE_LOST_EXIT`].
 pub async fn run(cli: Cli, machine: &Machine) -> ExitCode {
     let failed = |message: String| {
-        eprintln!("ncm-server: {message}");
+        eprintln!("cursus-server: {message}");
         ExitCode::FAILURE
     };
     let running = match start_on(cli, machine).await {
@@ -402,7 +402,7 @@ pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
     let Start { cap, warnings } = check_gpu(&plans, &cli, machine.reader.as_ref())?;
     let guard = DeviceGuard { probe: machine.probe.clone(), cap };
     for note in cli.warnings().into_iter().chain(warnings) {
-        eprintln!("ncm-server: {note}");
+        eprintln!("cursus-server: {note}");
     }
     let listener = tokio::net::TcpListener::bind((cli.host.as_str(), cli.port))
         .await
@@ -420,7 +420,7 @@ pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
     let budget = cli.vram_budget_mib.map(|mib| mib << 20);
     let state = Arc::new(AppState::loading_many(entries, budget, defaults).with_vision(vision));
     let stop = Arc::new(Notify::new());
-    eprintln!("ncm-server: listening on http://{addr}, loading {} model(s)", plans.len());
+    eprintln!("cursus-server: listening on http://{addr}, loading {} model(s)", plans.len());
 
     let shutdown = {
         let stop = stop.clone();
@@ -442,7 +442,7 @@ pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
                 Err(join) => Some(format!("loading the models panicked: {join}")),
             };
             if let Some(message) = failed {
-                eprintln!("ncm-server: {message}");
+                eprintln!("cursus-server: {message}");
                 state.set_failure_if_none(message);
                 // After a lost device the server answers for a while longer (see
                 // `Running::wait_for_device_loss`).
@@ -476,7 +476,7 @@ mod tests {
             ],
         ];
         for flags in cases {
-            let cli = Cli::try_parse_from(["ncm-server"].into_iter().chain(flags.iter().copied()))
+            let cli = Cli::try_parse_from(["cursus-server"].into_iter().chain(flags.iter().copied()))
                 .expect("vision arguments parse");
             let error = start(cli).await.err().expect("invalid vision configuration");
             assert!(error.starts_with("invalid vision configuration:"), "{error}");

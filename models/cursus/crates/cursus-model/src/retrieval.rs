@@ -17,6 +17,8 @@
 //! Reference version in plain Burn tensor ops. One-token decode gathers the selected blocks
 //! from the cache; prefill and training compute the selection as a mask over the whole
 //! context, which is exact but costs as much as dense attention.
+//!
+//! This module is part of the v2 design and serves only the retired designs in [`crate::legacy`].
 
 use burn::module::Module;
 use burn::nn::{Linear as DenseLinear, RmsNorm};

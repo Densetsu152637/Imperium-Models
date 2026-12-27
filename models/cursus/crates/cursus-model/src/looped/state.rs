@@ -71,14 +71,14 @@ impl StateSnapshot {
     /// The captured payload can only be borrowed immutably.
     ///
     /// ```compile_fail
-    /// use ncm_model::looped::{KvRow, StateSnapshot};
+    /// use cursus_model::looped::{KvRow, StateSnapshot};
     /// fn substitute(snapshot: &mut StateSnapshot, replacement: KvRow) {
     ///     snapshot.tokens().unwrap()[0].middle[0].value = replacement.value;
     /// }
     /// ```
     ///
     /// ```compile_fail
-    /// use ncm_model::looped::{KvRow, StateSnapshot};
+    /// use cursus_model::looped::{KvRow, StateSnapshot};
     /// fn substitute(snapshot: &mut StateSnapshot, replacement: KvRow) {
     ///     snapshot.tokens_mut().unwrap()[0].middle[0].value = replacement.value;
     /// }

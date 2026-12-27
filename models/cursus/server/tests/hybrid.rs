@@ -6,18 +6,18 @@
 mod common;
 
 use common::{engine, engine_with_slots, request, vocab};
-use ncm_model::{Config, NcmConfig, tiny_hybrid, tiny_v2};
-use ncm_server::api::timings_json;
-use ncm_server::constrain::ToolCallGuard;
-use ncm_server::engine::{Backend, DecodePath, Engine, Finish, GenRequest};
-use ncm_server::sampling::SamplingParams;
-use ncm_server::testing::BYTE_TOKENIZER_SIZE;
+use cursus_model::{Config, NcmConfig, tiny_hybrid, tiny_v2};
+use cursus_server::api::timings_json;
+use cursus_server::constrain::ToolCallGuard;
+use cursus_server::engine::{Backend, DecodePath, Engine, Finish, GenRequest};
+use cursus_server::sampling::SamplingParams;
+use cursus_server::testing::BYTE_TOKENIZER_SIZE;
 
 fn hybrid_config() -> Config {
     Config::Ncm(NcmConfig { vocab_size: BYTE_TOKENIZER_SIZE, ..tiny_hybrid(tiny_v2(2, 2, 4)) })
 }
 
-fn run(engine: &Engine, request: GenRequest) -> (Vec<u32>, ncm_server::engine::GenStats) {
+fn run(engine: &Engine, request: GenRequest) -> (Vec<u32>, cursus_server::engine::GenStats) {
     let mut tokens = Vec::new();
     let stats = engine
         .generate(request, &mut |t| {
@@ -62,8 +62,8 @@ fn constrained_hybrid_requests_stay_in_the_grammar() {
     // Whatever the random weights propose, the guard's rules hold: every token was allowed.
     let mut guard = ToolCallGuard::new(vocab());
     for &t in &tokens {
-        assert!(ncm_server::constrain::Constraint::allows(&guard, t), "token {t}");
-        ncm_server::constrain::Constraint::advance(&mut guard, t);
+        assert!(cursus_server::constrain::Constraint::allows(&guard, t), "token {t}");
+        cursus_server::constrain::Constraint::advance(&mut guard, t);
     }
 }
 

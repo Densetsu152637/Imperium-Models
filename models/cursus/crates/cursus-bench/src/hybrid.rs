@@ -1,5 +1,5 @@
 //! The hybrid NCM's decode benchmark (local test plan step 6), on the fast decode path
-//! ([`ncm_model::hybrid::FastSession`]: memory rings, fixed-buffer block and autoregressive
+//! ([`cursus_model::legacy::hybrid::FastSession`]: memory rings, fixed-buffer block and autoregressive
 //! passes with acceptance on the device, replayed as CUDA graphs on CUDA with graphs on).
 //!
 //! Random weights accept almost no drafts, so every run but the autoregressive-path one decides
@@ -11,9 +11,9 @@
 use std::time::Instant;
 
 use burn::tensor::Device;
-use ncm_model::hybrid::{BlockStats, DecodeOptions, FastSession, Hooks, HybridLm};
-use ncm_model::quant::{self, QuantSpec};
-use ncm_model::{Config, ncm_250m_hybrid, tiny_hybrid, tiny_v2};
+use cursus_model::legacy::hybrid::{BlockStats, DecodeOptions, FastSession, Hooks, HybridLm};
+use cursus_model::quant::{self, QuantSpec};
+use cursus_model::{Config, ncm_250m_hybrid, tiny_hybrid, tiny_v2};
 use serde_json::{Value, json};
 
 use crate::Cli;
@@ -29,7 +29,7 @@ pub fn hybrid_config(tiny: bool, size: crate::SizeChoice) -> Config {
     Config::Ncm(match (tiny, size) {
         (true, _) => tiny_hybrid(tiny_v2(2, 2, 4)),
         (false, crate::SizeChoice::M250) => ncm_250m_hybrid(),
-        (false, crate::SizeChoice::B1) => ncm_model::ncm_hybrid_1b(),
+        (false, crate::SizeChoice::B1) => cursus_model::ncm_hybrid_1b(),
     })
 }
 
@@ -207,7 +207,7 @@ pub fn bench_hybrid(
         // A failed capture leaves the passes eager: say so, or the rates read as graphed.
         let graph_failure = session.failure();
         if let Some(why) = &graph_failure {
-            eprintln!("ncm-bench: hybrid graphs not captured, eager: {why}");
+            eprintln!("cursus-bench: hybrid graphs not captured, eager: {why}");
         }
         contexts.insert(
             context.to_string(),

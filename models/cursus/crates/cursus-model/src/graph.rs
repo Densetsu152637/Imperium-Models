@@ -1,5 +1,5 @@
 //! Pieces shared by the decode steps captured as CUDA graphs ([`crate::layers::GraphedStack`],
-//! [`crate::ncm::GraphedStep`], [`crate::tok::GraphedTok`]).
+//! [`crate::legacy::ncm::GraphedStep`], [`crate::legacy::tok::GraphedTok`]).
 //!
 //! A captured graph replays its launches with the buffers and scalar arguments of the capture,
 //! so whatever moves from step to step must sit in a device buffer that the host refreshes

@@ -18,13 +18,13 @@ use std::time::Instant;
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
-use ncm_guard::loss::DeviceLost;
-use ncm_model::cache::LayerSnapshot;
-use ncm_model::hybrid::{FastSession, HybridLm};
-use ncm_model::ncm::NcmSnapshot;
-use ncm_model::quant::{self, QuantError, QuantSpec};
-use ncm_model::weights::{self, WeightsError};
-use ncm_model::{Config, LayerCache, NcmCache, NcmLm, TokenLm, cache_bytes};
+use cursus_guard::loss::DeviceLost;
+use cursus_model::cache::LayerSnapshot;
+use cursus_model::legacy::hybrid::{FastSession, HybridLm};
+use cursus_model::legacy::ncm::NcmSnapshot;
+use cursus_model::quant::{self, QuantError, QuantSpec};
+use cursus_model::weights::{self, WeightsError};
+use cursus_model::{Config, LayerCache, NcmCache, NcmLm, TokenLm, cache_bytes};
 
 use crate::constrain::Constraint;
 use crate::sampling::{Sampler, SamplingParams};
@@ -129,7 +129,7 @@ pub enum DecodePath {
     /// Continuous batching (`--parallel` above 1, [`crate::batch`]): batched eager steps over
     /// the decoding slots.
     Batched,
-    /// The NCM hybrid's block decode loop (`ncm_model::hybrid::FastSession`), with what its
+    /// The NCM hybrid's block decode loop (`cursus_model::legacy::hybrid::FastSession`), with what its
     /// blocks did.
     Hybrid(HybridAcceptance),
 }
@@ -150,7 +150,7 @@ pub struct HybridAcceptance {
 }
 
 impl HybridAcceptance {
-    pub(crate) fn add(&mut self, stats: &ncm_model::hybrid::BlockStats) {
+    pub(crate) fn add(&mut self, stats: &cursus_model::legacy::hybrid::BlockStats) {
         self.blocks += 1;
         if let Some(a) = stats.first_accepted {
             self.first_accepted += a as u32;
@@ -311,7 +311,7 @@ pub struct EngineOptions {
     /// Seed for random weights.
     pub seed: u64,
     pub prefill_chunk: usize,
-    /// Quantise the linear layers' weights at load (see `ncm_model::quant`). A quantised weight
+    /// Quantise the linear layers' weights at load (see `cursus_model::quant`). A quantised weight
     /// file loads as it is; this must then be None or the file's own spec.
     pub quant: Option<QuantSpec>,
     /// Decode greedy, unconstrained NCM requests by self-speculation when the model has a draft
@@ -366,21 +366,21 @@ type NcmKept = Kept<NcmSnapshot, Tensor<3>>;
 #[derive(Default)]
 pub(crate) struct TokGraphs {
     #[cfg(feature = "cuda")]
-    greedy: ncm_model::tok::GraphedTok,
+    greedy: cursus_model::legacy::tok::GraphedTok,
     #[cfg(feature = "cuda")]
-    sampled: Option<ncm_model::tok::GraphedTok>,
+    sampled: Option<cursus_model::legacy::tok::GraphedTok>,
 }
 
 /// The NCM's decode graphs, kept across requests.
 pub(crate) struct NcmGraphs {
     #[cfg(feature = "cuda")]
-    greedy: ncm_model::ncm::GraphedStep,
+    greedy: cursus_model::legacy::ncm::GraphedStep,
     #[cfg(feature = "cuda")]
-    sampled: Option<ncm_model::ncm::GraphedStep>,
+    sampled: Option<cursus_model::legacy::ncm::GraphedStep>,
     #[cfg(feature = "cuda")]
-    append: ncm_model::ncm::GraphedAppend,
+    append: cursus_model::legacy::ncm::GraphedAppend,
     #[cfg(feature = "cuda")]
-    speculator: ncm_model::Speculator,
+    speculator: cursus_model::Speculator,
 }
 
 // Derivable only without CUDA, where the struct is empty.
@@ -395,7 +395,7 @@ impl Default for NcmGraphs {
             #[cfg(feature = "cuda")]
             append: Default::default(),
             #[cfg(feature = "cuda")]
-            speculator: ncm_model::Speculator::new(ncm_model::Acceptance::Verify),
+            speculator: cursus_model::Speculator::new(cursus_model::Acceptance::Verify),
         }
     }
 }
@@ -424,12 +424,12 @@ pub(crate) fn hybrid_options(
     params: SamplingParams,
     constraint: Option<&dyn Constraint>,
     ids: Specials,
-) -> ncm_model::hybrid::DecodeOptions {
+) -> cursus_model::legacy::hybrid::DecodeOptions {
     // CPU device sampling would fall back to a probability floor in the reference decoder.
     // Scored rows use the fast copy head and the host hook draws with the original params.
     let ar_only = constraint.is_some_and(Constraint::needs_logits);
     let device_draw = !ar_only && !params.is_greedy();
-    ncm_model::hybrid::DecodeOptions {
+    cursus_model::legacy::hybrid::DecodeOptions {
         temperature: if device_draw { f64::from(params.temperature) } else { 0.0 },
         top_p: f64::from(params.top_p),
         top_k: params.top_k,
@@ -460,7 +460,7 @@ struct HybridState {
     session: FastSession,
     /// Kept points of the session (prefix reuse): after the last prompt, and at the end of
     /// its reply; a prompt that extends one restores it and prefills only the rest.
-    kept: Vec<ncm_model::hybrid::HybridSnapshot>,
+    kept: Vec<cursus_model::legacy::hybrid::HybridSnapshot>,
 }
 
 /// Burn initialises parameters when first used, drawing from the device's generator then.
@@ -516,7 +516,7 @@ pub fn planned_cache_bytes(
 ) -> usize {
     let one = match config {
         Config::Ncm(c) if c.hybrid.is_some() => {
-            ncm_model::hybrid::hybrid_cache_bytes(c, capacity, itemsize(dtype), 1)
+            cursus_model::legacy::hybrid::hybrid_cache_bytes(c, capacity, itemsize(dtype), 1)
         }
         _ => cache_bytes(config, capacity, itemsize(dtype), 1),
     };
@@ -697,14 +697,14 @@ impl Core {
     /// graphs on.
     #[cfg(feature = "cuda")]
     fn graphs(&self) -> bool {
-        ncm_model::fused::graphs_active(&self.device)
+        cursus_model::fused::graphs_active(&self.device)
     }
 }
 
 /// The device sampler's settings for a sampled request.
 #[cfg(feature = "cuda")]
-pub(crate) fn device_sampling(params: SamplingParams) -> ncm_model::sample::SampleSettings {
-    ncm_model::sample::SampleSettings {
+pub(crate) fn device_sampling(params: SamplingParams) -> cursus_model::sample::SampleSettings {
+    cursus_model::sample::SampleSettings {
         temperature: params.temperature,
         top_k: params.top_k,
         top_p: params.top_p,
@@ -715,7 +715,7 @@ pub(crate) fn device_sampling(params: SamplingParams) -> ncm_model::sample::Samp
 
 pub(crate) fn read_logits(logits: &Tensor<3>) -> Vec<f32> {
     let values = logits.to_data_as::<f32>().try_into_vec::<f32>().expect("logits are floats");
-    ncm_model::nan_picks::note_host(&values);
+    cursus_model::nan_picks::note_host(&values);
     values
 }
 

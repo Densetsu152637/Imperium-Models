@@ -11,12 +11,12 @@ use burn::tensor::FloatDType;
 use common::{
     request, tiny_ncm_config, tiny_ncm_v2_config, tiny_tok_config, tiny_tok_v2_config, vocab,
 };
-use ncm_model::fused::set_cuda_graphs;
-use ncm_model::{Config, NcmConfig};
-use ncm_server::engine::{
+use cursus_model::fused::set_cuda_graphs;
+use cursus_model::{Config, NcmConfig};
+use cursus_server::engine::{
     Backend, DecodePath, DeviceChoice, Engine, EngineOptions, GenStats, make_device,
 };
-use ncm_server::sampling::SamplingParams;
+use cursus_server::sampling::SamplingParams;
 
 fn engine(config: Config, speculate: bool) -> Engine {
     engine_slots(config, speculate, 1)

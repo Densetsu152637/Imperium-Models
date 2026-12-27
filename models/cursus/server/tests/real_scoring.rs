@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{TestServer, engine_with_slots, tiny_ncm_config, tiny_tok_config};
-use ncm_server::sampling::SamplingParams;
-use ncm_server::server::AppState;
+use cursus_server::sampling::SamplingParams;
+use cursus_server::server::AppState;
 use serde_json::{Value, json};
 
 const REPLY: &str = "ABCD";

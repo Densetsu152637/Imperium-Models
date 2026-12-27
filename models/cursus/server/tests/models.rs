@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use common::{tiny_ncm_config, tiny_tok_config};
-use ncm_server::app::{Running, start};
-use ncm_server::cli::{Cli, normalize_args};
+use cursus_server::app::{Running, start};
+use cursus_server::cli::{Cli, normalize_args};
 use serde_json::{Value, json};
 
 /// Model construction seeds a process-wide generator, so tests that build models take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn cli(args: &[String]) -> Cli {
-    let args = ["ncm-server".to_owned()].into_iter().chain(args.iter().cloned());
+    let args = ["cursus-server".to_owned()].into_iter().chain(args.iter().cloned());
     Cli::try_parse_from(normalize_args(args)).unwrap()
 }
 
@@ -202,8 +202,8 @@ async fn id_slot_must_name_one_of_the_models_slots() {
 #[test]
 fn the_reservation_is_the_engines_own_allocation() {
     use burn::tensor::FloatDType;
-    use ncm_server::engine::{Backend, itemsize};
-    use ncm_server::registry::estimate_bytes;
+    use cursus_server::engine::{Backend, itemsize};
+    use cursus_server::registry::estimate_bytes;
     for config in [tiny_tok_config(), tiny_ncm_config()] {
         for ctx in [30, 64, 250] {
             let engine = common::engine(config.clone(), ctx);

@@ -12,8 +12,8 @@
 use std::sync::{Mutex, MutexGuard};
 
 use burn::tensor::{Device, FloatDType, Tensor, TensorData};
-use ncm_model::quant::format::{Format, quantize};
-use ncm_model::quant::{GEMV_ROWS, QLinear, QuantSpec, kernels_active, set_quant_kernels};
+use cursus_model::quant::format::{Format, quantize};
+use cursus_model::quant::{GEMV_ROWS, QLinear, QuantSpec, kernels_active, set_quant_kernels};
 
 use crate::quant_common::{agreement, fixed_dense, tiny_configs, values};
 
@@ -182,7 +182,7 @@ pub fn time_gemv(device: &Device, dtype: FloatDType) {
                     Some(f) => QLinear::from_packed(&quantize(w, d_out, d_in, f), device),
                 })
                 .collect();
-            let bytes = ncm_model::quant::weight_bytes(&layers[0]);
+            let bytes = cursus_model::quant::weight_bytes(&layers[0]);
             let us = time_graphed(device, |i| drop(layers[i % COPIES].forward(x.clone())));
             eprintln!(
                 "[{rows} x {d_in} -> {d_out}] {name:<7} {us:>7.2} us/call  {:>6.1} GB/s of weights",
@@ -199,7 +199,7 @@ pub fn time_gemv(device: &Device, dtype: FloatDType) {
         })
         .collect();
     let us = time_graphed(device, |i| {
-        drop(ncm_model::fused::linear_transposed(embs[i % 3].clone(), x.clone()))
+        drop(cursus_model::fused::linear_transposed(embs[i % 3].clone(), x.clone()))
     });
     let bytes = 32000 * 1024 * embs[0].dtype().size();
     eprintln!(

@@ -4,8 +4,8 @@ use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, RmsNorm};
 use burn::tensor::activation::sigmoid;
 use burn::tensor::{Bool, Device, Tensor, TensorData};
-use ncm_model::layers::{Mlp, Rope, apply_rope, attend, dense_linear, rms_norm};
-use ncm_model::looped::{LoopConfig, MiddleWeights, SequenceOutput};
+use cursus_model::layers::{Mlp, Rope, apply_rope, attend, dense_linear, rms_norm};
+use cursus_model::looped::{LoopConfig, MiddleWeights, SequenceOutput};
 
 use super::fixture::token_ids;
 

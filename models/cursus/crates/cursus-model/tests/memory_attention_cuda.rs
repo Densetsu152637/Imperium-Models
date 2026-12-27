@@ -1,4 +1,4 @@
-//! The memory-efficient training memory attention ([`ncm_model::kernels::memory_attention`])
+//! The memory-efficient training memory attention ([`cursus_model::kernels::memory_attention`])
 //! against dense reference maths on CUDA: the output and the gradients of the queries, the
 //! sequence keys and values, and the block entries' keys and values.
 #![cfg(all(feature = "cuda", feature = "train"))]
@@ -78,7 +78,7 @@ fn check(c: Case) {
     let win = Tensor::<1, Int>::from_data(TensorData::new(win, [2 * c.nb]), &device);
     let w = Tensor::<4>::random([c.b, c.kvh, rows, c.d], Distribution::Normal(0.0, 1.0), &device);
 
-    let got = ncm_model::kernels::memory_attention(
+    let got = cursus_model::kernels::memory_attention(
         q.clone(),
         sk.clone(),
         sv.clone(),
@@ -159,8 +159,8 @@ fn matches_dense_attention_narrow_heads() {
 /// reference tensor code.
 #[test]
 fn the_training_loss_matches_the_reference_path() {
-    use ncm_model::hybrid::{HybridLm, TrainPlan};
-    use ncm_model::{tiny_hybrid, tiny_v2};
+    use cursus_model::legacy::hybrid::{HybridLm, TrainPlan};
+    use cursus_model::{tiny_hybrid, tiny_v2};
     let device = Device::cuda(0).autodiff();
     let cfg = tiny_hybrid(tiny_v2(2, 2, 4));
     device.seed(3);
@@ -172,11 +172,11 @@ fn the_training_loss_matches_the_reference_path() {
     let codes = model.tokenizer().encode(toks.clone().reshape([b * n / l, l]));
     let plan = TrainPlan::exact(codes.clone());
     let loss = |fused: bool| {
-        ncm_model::fused::set_fused_kernels(fused);
+        cursus_model::fused::set_fused_kernels(fused);
         let out = model.forward_train_targets(toks.clone(), codes.clone(), &plan);
         let loss = model.loss_targets(&out, toks.clone(), codes.clone(), &plan);
         let total: f32 = (loss.code + loss.token).into_scalar();
-        ncm_model::fused::set_fused_kernels(true);
+        cursus_model::fused::set_fused_kernels(true);
         total
     };
     let (a, r) = (loss(true), loss(false));

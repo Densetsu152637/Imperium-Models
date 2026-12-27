@@ -4,6 +4,8 @@
 //! them comes from the architecture, not from a different attention path. A stack's layers
 //! each pick a sequence mixer ([`LayerKind`]): grouped-query attention for the fallback design,
 //! gated DeltaNet and sparse retrieval for v2.
+//!
+//! The v2 (DeltaNet and retrieval) parts serve only the retired designs in [`crate::legacy`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

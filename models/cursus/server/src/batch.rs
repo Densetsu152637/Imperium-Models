@@ -10,7 +10,7 @@
 //!    furthest (restored, then only the rest prefilled), else the least recently used one. A
 //!    request whose prompt equals one a slot is prefilling right now waits instead, and is
 //!    **forked** from that slot when its prefill ends: the caches are copied into the waiting
-//!    request's slot ([`ncm_model::NcmCache::copy_from`]), so identical prompts (the samples of
+//!    request's slot ([`cursus_model::NcmCache::copy_from`]), so identical prompts (the samples of
 //!    a self-consistency call) are prefilled once;
 //! 3. runs one prefill chunk of every prefilling slot (round robin from the next one, up to
 //!    [`PREFILL_BUDGET`] tokens in all): each slot's chunk as long as its prompt has left, up
@@ -25,20 +25,20 @@
 //!
 //! Tokens are chosen per slot with each request's own settings. On CUDA with graphs on, the
 //! token baseline's unconstrained rows replay one captured graph per set of decoding slots
-//! ([`ncm_model::tok::GraphedTokSlots`]: batched step and the device sampler with one settings
+//! ([`cursus_model::legacy::tok::GraphedTokSlots`]: batched step and the device sampler with one settings
 //! set and counter per row), the rest step eagerly with host samplers; the NCM steps eagerly,
 //! greedy unconstrained tokens picked on the device (TODO: NCM graphs per slot set); with
 //! `--speculate` and a draft head, all-greedy slot sets write their concepts by batched
-//! self-speculation instead ([`ncm_model::speculate_slots`]). With one
+//! self-speculation instead ([`cursus_model::speculate_slots`]). With one
 //! slot the engine runs [`crate::engine`]'s sequential loop.
 //!
 //! The NCM hybrid batches at block granularity: each decoding slot has an open block
-//! ([`ncm_model::hybrid::BlockRun`]); per iteration one batched block pass per pass mode runs
+//! ([`cursus_model::legacy::hybrid::BlockRun`]); per iteration one batched block pass per pass mode runs
 //! over the slots due one (first pass, re-decode or recheck: rows = slots × block, per-slot
 //! memory rings and known prefixes, acceptance per row on the device), then one batched fill
 //! pass over the slots on their autoregressive fill, both replayed from graphs per slot set on
-//! CUDA ([`ncm_model::hybrid::PassGraphs`]); prefill chunks batch through one encoder pass
-//! ([`ncm_model::hybrid::HybridSession::prefill_packed`]), and identical prompts fork.
+//! CUDA ([`cursus_model::legacy::hybrid::PassGraphs`]); prefill chunks batch through one encoder pass
+//! ([`cursus_model::legacy::hybrid::HybridSession::prefill_packed`]), and identical prompts fork.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -47,11 +47,11 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 use burn::tensor::{Device, Int, Tensor, TensorData};
-use ncm_model::hybrid::{
+use cursus_model::legacy::hybrid::{
     BlockPhase, BlockRun, DecodeOptions, DrawSettings, FastSession, HybridLm, HybridSession,
     HybridSnapshot, PassGraphs, PassMode, ar_pass_slots, block_pass_slots,
 };
-use ncm_model::{LayerCache, NcmCache, NcmLm, TokenLm};
+use cursus_model::{LayerCache, NcmCache, NcmLm, TokenLm};
 
 use crate::constrain::Constraint;
 use crate::engine::{
@@ -97,8 +97,8 @@ enum Caches {
 
 /// A kept prefix of one slot (see [`crate::engine`]): its snapshot restores only that slot.
 enum SlotKept {
-    Tok(Kept<Vec<ncm_model::cache::LayerSnapshot>, Tensor<3>>),
-    Ncm(Kept<ncm_model::ncm::NcmSnapshot, Tensor<3>>),
+    Tok(Kept<Vec<cursus_model::cache::LayerSnapshot>, Tensor<3>>),
+    Ncm(Kept<cursus_model::legacy::ncm::NcmSnapshot, Tensor<3>>),
     /// The hybrid's points need no output: decoding starts from the session.
     Hybrid(Box<HybridSnapshot>),
 }
@@ -178,7 +178,7 @@ struct Active {
     unappended: Option<Vec<i32>>,
     /// The device sampler's settings (greedy: top-k 1), counter advanced per draw.
     #[cfg(feature = "cuda")]
-    device: ncm_model::sample::SampleSettings,
+    device: cursus_model::sample::SampleSettings,
     /// The hybrid's block decode (None for the other models).
     hybrid: Option<HybridRequest>,
 }
@@ -212,10 +212,10 @@ pub(crate) struct Batcher {
     next_prefill: usize,
     /// The token baseline's batched step graphs, per slot set.
     #[cfg(feature = "cuda")]
-    tok_graphs: ncm_model::tok::GraphedTokSlots,
+    tok_graphs: cursus_model::legacy::tok::GraphedTokSlots,
     /// The NCM's batched concept-step graphs, per slot set.
     #[cfg(feature = "cuda")]
-    ncm_graphs: ncm_model::ncm::GraphedNcmSlots,
+    ncm_graphs: cursus_model::legacy::ncm::GraphedNcmSlots,
     /// The hybrid's batched block and fill passes' graphs, per slot set and mode.
     hybrid_graphs: PassGraphs,
     /// A token of this iteration was picked from NaN logits. The batch shares the note, so
@@ -600,7 +600,7 @@ impl Batcher {
         }
         #[cfg(feature = "cuda")]
         let device = if request.sampling.is_greedy() {
-            ncm_model::sample::SampleSettings::GREEDY
+            cursus_model::sample::SampleSettings::GREEDY
         } else {
             crate::engine::device_sampling(request.sampling)
         };
@@ -774,7 +774,7 @@ mod tests {
     use crate::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
     use crate::vocab::Vocab;
     use burn::tensor::FloatDType;
-    use ncm_model::{Config, TokConfig, tiny_tok};
+    use cursus_model::{Config, TokConfig, tiny_tok};
 
     fn waiting(prompt: Vec<u32>, background: bool) -> (Waiting, mpsc::Receiver<Event>) {
         let (events, receiver) = mpsc::sync_channel(8);
@@ -819,8 +819,8 @@ mod tests {
     #[derive(Default)]
     struct Pool(std::sync::atomic::AtomicU64);
 
-    impl ncm_guard::probe::DeviceProbe for Pool {
-        fn sync(&self, _: &Device) -> Result<(), ncm_guard::loss::DeviceLost> {
+    impl cursus_guard::probe::DeviceProbe for Pool {
+        fn sync(&self, _: &Device) -> Result<(), cursus_guard::loss::DeviceLost> {
             Ok(())
         }
 

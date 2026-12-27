@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::tensor::{Device, Gradients, Int, Tensor, TensorData};
-use ncm_model::looped::{LoopConfig, MiddleWeights};
+use cursus_model::looped::{LoopConfig, MiddleWeights};
 
 pub const IDS: [usize; 5] = [2, 11, 5, 13, 3];
 pub const GRADIENT: (f32, f32) = (1e-5, 1e-3);

@@ -5,9 +5,9 @@
 mod quant_common;
 
 use burn::tensor::{Device, FloatDType, Tensor, TensorData};
-use ncm_model::quant::format::{Format, quantize};
-use ncm_model::quant::{self, QLinear, QuantSpec};
-use ncm_model::{Config, NcmLm, TokenLm, tiny_tok, weights};
+use cursus_model::quant::format::{Format, quantize};
+use cursus_model::quant::{self, QLinear, QuantSpec};
+use cursus_model::{Config, NcmLm, TokenLm, tiny_tok, weights};
 use quant_common::*;
 
 fn device() -> Device {
@@ -190,7 +190,7 @@ fn quantised_and_dense_files_do_not_mix() {
 fn conversion_refuses_another_architecture() {
     let device = device();
     let small = TokenLm::new(&tiny_tok(8), &device);
-    let other = ncm_model::TokConfig { ff_dim: 96, ..tiny_tok(8) };
+    let other = cursus_model::TokConfig { ff_dim: 96, ..tiny_tok(8) };
     let err = quant::quantize_model(&small, spec(Format::q8(), false), &device, || {
         TokenLm::new(&other, &device)
     });

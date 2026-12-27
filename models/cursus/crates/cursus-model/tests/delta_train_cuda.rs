@@ -1,12 +1,12 @@
-//! The trainable chunk scan of the gated delta rule ([`ncm_model::kernels::delta_states`], used
-//! by [`ncm_model::delta::delta_chunk_scan`] on CUDA) against the eager per-chunk loop: the
+//! The trainable chunk scan of the gated delta rule ([`cursus_model::kernels::delta_states`], used
+//! by [`cursus_model::delta::delta_chunk_scan`] on CUDA) against the eager per-chunk loop: the
 //! outputs, the final state and the gradients of every input; and the whole
-//! [`ncm_model::delta::delta_rule_chunked`] on bf16 inputs against the f32 reference.
+//! [`cursus_model::delta::delta_rule_chunked`] on bf16 inputs against the f32 reference.
 #![cfg(all(feature = "cuda", feature = "train"))]
 
 use burn::tensor::activation::sigmoid;
 use burn::tensor::{Device, Distribution, FloatDType, Tensor};
-use ncm_model::delta::{delta_chunk_scan, delta_chunk_scan_eager, delta_rule_chunked};
+use cursus_model::delta::{delta_chunk_scan, delta_chunk_scan_eager, delta_rule_chunked};
 
 fn max_abs<const D: usize>(t: Tensor<D>) -> f32 {
     t.abs().max().into_scalar()
@@ -23,7 +23,7 @@ struct Serial(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for Serial {
     fn drop(&mut self) {
-        ncm_model::fused::set_fused_kernels(true);
+        cursus_model::fused::set_fused_kernels(true);
     }
 }
 
@@ -155,10 +155,10 @@ fn check_rule(b: usize, h: usize, t: usize, dk: usize, dv: usize, chunk: usize) 
     let (out, state) =
         delta_rule_chunked(bf(&q), bf(&k), bf(&v), bf3(&g), bf3(&beta), bf(&s0), chunk);
     assert_eq!(out.dims(), [b, h, t, dv]);
-    ncm_model::fused::set_fused_kernels(false);
+    cursus_model::fused::set_fused_kernels(false);
     let (want_out, want_state) =
         delta_rule_chunked(r4(&q), r4(&k), r4(&v), r3(&g), r3(&beta), r4(&s0), chunk);
-    ncm_model::fused::set_fused_kernels(true);
+    cursus_model::fused::set_fused_kernels(true);
     let (out, state) = (f(out), f(state));
     // One bf16 rounding of the results.
     assert_close("out", out.clone(), want_out.clone(), 1e-2);
@@ -224,9 +224,9 @@ fn gradients_reach_every_input() {
         let v = x.clone().mul_scalar(0.5);
         let g = x.clone().sum_dim(3).squeeze_dim::<3>(3).tanh().mul_scalar(0.5).sub_scalar(0.5);
         let beta = sigmoid(x.clone().mean_dim(3).squeeze_dim::<3>(3));
-        ncm_model::fused::set_fused_kernels(fused);
+        cursus_model::fused::set_fused_kernels(fused);
         let (o, s) = delta_rule_chunked(q, k, v, g, beta, s0.clone(), 16);
-        ncm_model::fused::set_fused_kernels(true);
+        cursus_model::fused::set_fused_kernels(true);
         let grads = (o.square().sum() + s.sum()).backward();
         x.grad(&grads).expect("the graph reaches the input")
     };

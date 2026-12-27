@@ -3,7 +3,7 @@ reset the driver and frozen the computer, where the same load at stock clocks ra
 
 The clocks are read when a training process starts and never kept: a tuning tool can change them
 between two runs. NVIDIA's management library (NVML) and the CUDA driver are only asked for facts;
-nothing runs on the card. The rules are those of the NCM's `ncm-guard`.
+nothing runs on the card. The rules are those of the NCM's `cursus-guard`.
 """
 
 import ctypes

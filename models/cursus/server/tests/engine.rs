@@ -9,15 +9,15 @@ use common::{
     engine as build, request, tiny_ncm_config, tiny_ncm_v2_config, tiny_tok_config,
     tiny_tok_v2_config, vocab,
 };
-use ncm_server::constrain::ToolCallGuard;
-use ncm_server::engine::{Backend, Engine, EngineError, Finish, GenRequest};
-use ncm_server::sampling::SamplingParams;
+use cursus_server::constrain::ToolCallGuard;
+use cursus_server::engine::{Backend, Engine, EngineError, Finish, GenRequest};
+use cursus_server::sampling::SamplingParams;
 
 fn prompt(text: &str) -> Vec<u32> {
     vocab().encode(text).unwrap()
 }
 
-fn run(engine: &Engine, request: GenRequest) -> (Vec<u32>, ncm_server::engine::GenStats) {
+fn run(engine: &Engine, request: GenRequest) -> (Vec<u32>, cursus_server::engine::GenStats) {
     let mut tokens = Vec::new();
     let stats = engine
         .generate(request, &mut |t| {
@@ -128,11 +128,11 @@ fn the_context_is_enforced() {
 
 #[test]
 fn contexts_too_small_for_the_model_are_refused() {
-    let options = |ctx| ncm_server::engine::EngineOptions {
+    let options = |ctx| cursus_server::engine::EngineOptions {
         config: tiny_ncm_config(),
         ctx,
-        device: ncm_server::engine::make_device(
-            ncm_server::engine::DeviceChoice::Cpu,
+        device: cursus_server::engine::make_device(
+            cursus_server::engine::DeviceChoice::Cpu,
             burn::tensor::FloatDType::F32,
         )
         .unwrap(),
@@ -209,7 +209,7 @@ fn constrained_decoding_writes_valid_json_inside_a_tool_call() {
                 assert!(value.is_object(), "{text:?}");
             } else {
                 // Still open: must be a prefix the JSON state machine accepts.
-                let mut state = ncm_server::constrain::JsonState::new();
+                let mut state = cursus_server::constrain::JsonState::new();
                 assert!(text.bytes().all(|b| state.step(b)), "seed {seed}: {text:?}");
             }
             assert!(
@@ -229,7 +229,7 @@ fn constrained_decoding_writes_valid_json_inside_a_tool_call() {
 /// switches it on.
 #[test]
 fn the_guard_is_free_until_a_tool_call_opens() {
-    use ncm_server::constrain::Constraint;
+    use cursus_server::constrain::Constraint;
     let vocab = vocab();
     let mut guard = ToolCallGuard::new(Arc::clone(&vocab));
     let word = vocab.encode("hello").unwrap();
@@ -255,10 +255,10 @@ fn the_guard_is_free_until_a_tool_call_opens() {
 #[test]
 fn quantised_engines_load_dense_and_quantised_weight_files() {
     use burn::tensor::FloatDType;
-    use ncm_model::quant::{self, Format, QuantSpec};
-    use ncm_model::weights::save_weights;
-    use ncm_model::{Config, NcmLm, TokenLm};
-    use ncm_server::engine::{DeviceChoice, EngineOptions, make_device};
+    use cursus_model::quant::{self, Format, QuantSpec};
+    use cursus_model::weights::save_weights;
+    use cursus_model::{Config, NcmLm, TokenLm};
+    use cursus_server::engine::{DeviceChoice, EngineOptions, make_device};
 
     let dir = tempfile::tempdir().unwrap();
     let device = make_device(DeviceChoice::Cpu, FloatDType::F32).unwrap();
@@ -312,12 +312,12 @@ fn quantised_engines_load_dense_and_quantised_weight_files() {
 }
 
 /// An engine of `config` that reuses prompt prefixes (`reuse`) or prefills every prompt anew.
-fn engine_with_reuse(config: ncm_model::Config, reuse: bool) -> Engine {
-    let options = ncm_server::engine::EngineOptions {
+fn engine_with_reuse(config: cursus_model::Config, reuse: bool) -> Engine {
+    let options = cursus_server::engine::EngineOptions {
         config,
         ctx: 256,
-        device: ncm_server::engine::make_device(
-            ncm_server::engine::DeviceChoice::Cpu,
+        device: cursus_server::engine::make_device(
+            cursus_server::engine::DeviceChoice::Cpu,
             burn::tensor::FloatDType::F32,
         )
         .unwrap(),
@@ -347,7 +347,7 @@ fn a_prompt_extending_the_last_one_reuses_its_prefix_and_decodes_the_same() {
     let greedy = SamplingParams::GREEDY;
     for config in configs {
         let engine = engine_with_reuse(config.clone(), true);
-        let ncm = matches!(config, ncm_model::Config::Ncm(_));
+        let ncm = matches!(config, cursus_model::Config::Ncm(_));
         for a in 0..4 {
             let first = prompt(&format!("the first turn of a conversation{}", ".".repeat(a)));
             for b in 0..4 {
@@ -387,7 +387,7 @@ fn a_prompt_repeating_the_last_reply_reuses_the_reply_too() {
     for config in [tiny_tok_v2_config(), tiny_ncm_v2_config(), tiny_tok_config(), tiny_ncm_config()]
     {
         let engine = engine_with_reuse(config.clone(), true);
-        let ncm = matches!(config, ncm_model::Config::Ncm(_));
+        let ncm = matches!(config, cursus_model::Config::Ncm(_));
         let first = prompt("an agent's first prompt, of some length");
         let (reply, _) = run(&engine, request(first.clone(), 24, greedy));
         let mut next = first.clone();

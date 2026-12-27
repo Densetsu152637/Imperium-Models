@@ -24,7 +24,7 @@ use crate::layers::{
     hybrid_kinds, init_normal, linear, norm_after, rms_norm,
 };
 use crate::quant::{QLinear as Linear, tied_head};
-use crate::speculative::DraftHead;
+use crate::legacy::speculative::DraftHead;
 
 #[derive(Module, Debug)]
 pub struct DecoderBlock {
@@ -419,7 +419,7 @@ impl NcmLm {
     /// [`Self::forward`] and the draft head's logits `[B, N - k, V]` over the same positions
     /// (`draft[:, t - k]` is the draft head's guess for token t, made from the concept's
     /// condition alone), sharing the encoder and backbone. The training loss adds
-    /// [`crate::speculative::draft_loss`] of the draft logits. Panics without a draft head.
+    /// [`crate::legacy::speculative::draft_loss`] of the draft logits. Panics without a draft head.
     pub fn forward_with_draft(&self, tokens: Tensor<2, Int>) -> (Tensor<3>, Tensor<3>) {
         let (logits, draft) = self.forward_parts(tokens, true);
         (logits, draft.expect("forward_with_draft needs a model with a draft head"))
@@ -864,7 +864,7 @@ impl NcmLm {
     }
 }
 
-/// The two passes of self-speculative decoding ([`crate::speculative`]).
+/// The two passes of self-speculative decoding ([`crate::legacy::speculative`]).
 impl NcmLm {
     /// The draft head's logits `[B, k, V]` for every token of the next concept, in one pass: its
     /// slot queries, conditioned on `cond` `[B, 1, d]`, attend to each other and to the encoder
@@ -1593,7 +1593,7 @@ impl NcmLm {
 
 /// NCM concept steps of several separate streams (slots) batched together, as one captured
 /// CUDA graph per set of slots, captured lazily and kept (up to
-/// [`crate::tok::SLOT_GRAPHS`]): [`NcmLm::append_slots`] of each slot's written concept
+/// [`crate::legacy::tok::SLOT_GRAPHS`]): [`NcmLm::append_slots`] of each slot's written concept
 /// (encoder, the cross-attention keys, pooling and the backbone step, each slot's layers
 /// through its own [`crate::layers::StackStep`] and cursors, the retrieval layers of pooled
 /// slot caches in one set of launches) and then [`NcmLm::decode_slots`] of the next concept,
@@ -1698,7 +1698,7 @@ impl GraphedNcmSlots {
         let epochs: Vec<u64> = caches.iter().map(|c| c.epoch).collect();
         self.graphs.retain(|(k, g)| k != key || g.as_ref().map_or(true, |g| g.epochs == epochs));
         if !self.graphs.iter().any(|(k, _)| k == key) {
-            if self.graphs.len() >= crate::tok::SLOT_GRAPHS {
+            if self.graphs.len() >= crate::legacy::tok::SLOT_GRAPHS {
                 drop(self.graphs.remove(0));
             }
             let graph = model.capture_slots_step(&tokens, caches, settings).map(Box::new);

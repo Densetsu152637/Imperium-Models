@@ -6,19 +6,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use burn::tensor::FloatDType;
-use ncm_model::{Config, quant, weights};
-use ncm_server::engine::{DeviceChoice, Engine, EngineOptions, make_device};
-use ncm_server::vocab::Vocab;
+use cursus_model::{Config, quant, weights};
+use cursus_server::engine::{DeviceChoice, Engine, EngineOptions, make_device};
+use cursus_server::vocab::Vocab;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 pub(super) const CONTEXT: usize = 16_384;
 
-const MANIFEST_ENV: &str = "NCM_PREFIX_MANIFEST";
-const WEIGHTS_ENV: &str = "NCM_PREFIX_WEIGHTS";
-const TOKENIZER_ENV: &str = "NCM_PREFIX_TOKENIZER";
-const CONFIG_ENV: &str = "NCM_PREFIX_CONFIG";
+const MANIFEST_ENV: &str = "CURSUS_PREFIX_MANIFEST";
+const WEIGHTS_ENV: &str = "CURSUS_PREFIX_WEIGHTS";
+const TOKENIZER_ENV: &str = "CURSUS_PREFIX_TOKENIZER";
+const CONFIG_ENV: &str = "CURSUS_PREFIX_CONFIG";
 
 pub(super) const ARTIFACT_ENV: [&str; 4] = [MANIFEST_ENV, WEIGHTS_ENV, TOKENIZER_ENV, CONFIG_ENV];
 

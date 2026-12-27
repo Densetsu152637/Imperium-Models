@@ -3,7 +3,7 @@
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Device, Int, Tensor, TensorData};
-use ncm_model::{NcmConfig, NcmLm, TokConfig, TokenLm};
+use cursus_model::{NcmConfig, NcmLm, TokConfig, TokenLm};
 use serde::Deserialize;
 
 const FIXTURE: &str = include_str!("fixtures/parity.json");

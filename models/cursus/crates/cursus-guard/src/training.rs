@@ -5,19 +5,19 @@
 //!
 //! The checks must not stall the GPU, so none reads a device value per step. The loss and code
 //! checks accumulate two flags on the device ([`Guard::record_loss`], [`Guard::record_codes`]);
-//! every `NCM_CHECK_EVERY` steps ([`Guard::end_step`]) the device is synced and the flags are
+//! every `CURSUS_CHECK_EVERY` steps ([`Guard::end_step`]) the device is synced and the flags are
 //! read, the window's wall time is compared with the step limit and the pool with its cap. A bad
 //! value is caught at most that many steps late.
 //!
 //! Environment knobs (all optional):
 //!
-//! - `NCM_CHECK_EVERY`: steps between checks (default 25 on CUDA builds, 1 on CPU builds).
-//! - `NCM_STEP_BUDGET_MS`: a step may take at most this long on average over a check window
+//! - `CURSUS_CHECK_EVERY`: steps between checks (default 25 on CUDA builds, 1 on CPU builds).
+//! - `CURSUS_STEP_BUDGET_MS`: a step may take at most this long on average over a check window
 //!   (`0` turns the step watchdog off). Default: ten times the median of earlier windows' step
 //!   times, at least 2000 ms. Until three steps are timed a warm-up limit applies
-//!   (`NCM_STEP_WARMUP_MS`, default 300000: the first steps compile kernels).
-//! - `NCM_TEST_TIMEOUT_S`: the whole run may take at most this long (default: none).
-//! - `NCM_VRAM_CAP_GB`: the most memory the CUDA pool may hold (default 11; `0` leaves only the
+//!   (`CURSUS_STEP_WARMUP_MS`, default 300000: the first steps compile kernels).
+//! - `CURSUS_TEST_TIMEOUT_S`: the whole run may take at most this long (default: none).
+//! - `CURSUS_VRAM_CAP_GB`: the most memory the CUDA pool may hold (default 11; `0` leaves only the
 //!   cap that [`crate::start::check_start`] derives from the free memory).
 //!
 //! A background thread ends the process (exit code 86 or 87) when a window overruns its limit by
@@ -75,14 +75,14 @@ impl GuardConfig {
 
     pub fn from_vars(get: impl Fn(&str) -> Option<String>, cuda: bool) -> Self {
         let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok());
-        let step_budget_ms = num("NCM_STEP_BUDGET_MS");
-        let total = num("NCM_TEST_TIMEOUT_S").filter(|s| *s > 0.0);
-        let cap_gb = num("NCM_VRAM_CAP_GB").unwrap_or(DEFAULT_VRAM_GB);
+        let step_budget_ms = num("CURSUS_STEP_BUDGET_MS");
+        let total = num("CURSUS_TEST_TIMEOUT_S").filter(|s| *s > 0.0);
+        let cap_gb = num("CURSUS_VRAM_CAP_GB").unwrap_or(DEFAULT_VRAM_GB);
         let default_every = if cuda { 25.0 } else { 1.0 };
         Self {
-            check_every: num("NCM_CHECK_EVERY").unwrap_or(default_every).max(1.0) as u64,
+            check_every: num("CURSUS_CHECK_EVERY").unwrap_or(default_every).max(1.0) as u64,
             step_budget_ms,
-            warmup_ms: num("NCM_STEP_WARMUP_MS").unwrap_or(DEFAULT_WARMUP_MS),
+            warmup_ms: num("CURSUS_STEP_WARMUP_MS").unwrap_or(DEFAULT_WARMUP_MS),
             total_timeout: total.map(Duration::from_secs_f64),
             vram_cap: (cuda && cap_gb > 0.0).then_some((cap_gb * (1u64 << 30) as f64) as u64),
             timing: (cuda || step_budget_ms.is_some() || total.is_some())
@@ -129,7 +129,7 @@ impl Guard {
     /// A guard that asks `probe` about the device.
     pub fn with_probe(cfg: GuardConfig, probe: Arc<dyn DeviceProbe>) -> Self {
         // The stray-code flag is process-wide: clear one left by an earlier run.
-        ncm_model::hybrid::take_stray_codes();
+        cursus_model::legacy::hybrid::take_stray_codes();
         let shared = Arc::new(Shared {
             window_start_ms: AtomicU64::new(u64::MAX),
             limit_ms: AtomicU64::new(u64::MAX),
@@ -180,7 +180,7 @@ impl Guard {
             && self.origin.elapsed() > total
         {
             return Err(guard_err(format!(
-                "the run passed its {:.0} s timeout (NCM_TEST_TIMEOUT_S) before step {step}",
+                "the run passed its {:.0} s timeout (CURSUS_TEST_TIMEOUT_S) before step {step}",
                 total.as_secs_f64()
             )));
         }
@@ -248,7 +248,7 @@ impl Guard {
         self.probe.sync(device)?;
         // Codes the hybrid's training draws found outside their codebook (already on the host
         // there, so this costs nothing).
-        if ncm_model::hybrid::take_stray_codes() {
+        if cursus_model::legacy::hybrid::take_stray_codes() {
             return Err(guard_err(format!(
                 "the hybrid's training draws saw codes outside their codebook by step {step} (non-finite activations leave the nearest-entry search no valid answer)"
             )));
@@ -278,7 +278,7 @@ impl Guard {
             if ms > limit {
                 return Err(guard_err(format!(
                     "steps {from}..={step} averaged {ms:.0} ms, over the {limit:.0} ms limit \
-                     (NCM_STEP_BUDGET_MS)"
+                     (CURSUS_STEP_BUDGET_MS)"
                 )));
             }
         }
@@ -399,7 +399,7 @@ mod tests {
     fn a_pool_over_its_cap_ends_the_run() {
         for (reserved, over) in [(4u64 << 30, false), ((4u64 << 30) + 1, true)] {
             let probe = Arc::new(Script { lost: false, reserved: Some(reserved) });
-            let mut g = Guard::with_probe(cfg(&[("NCM_VRAM_CAP_GB", "4")], true), probe);
+            let mut g = Guard::with_probe(cfg(&[("CURSUS_VRAM_CAP_GB", "4")], true), probe);
             g.begin_step(1).unwrap();
             let r = g.end_step(1, true, &Device::flex());
             assert_eq!(r.is_err(), over);
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn a_slow_window_ends_the_run() {
-        let vars = [("NCM_STEP_BUDGET_MS", "1"), ("NCM_STEP_WARMUP_MS", "1")];
+        let vars = [("CURSUS_STEP_BUDGET_MS", "1"), ("CURSUS_STEP_WARMUP_MS", "1")];
         let mut g = Guard::with_probe(cfg(&vars, false), Arc::new(Script::default()));
         g.begin_step(1).unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -433,13 +433,13 @@ mod tests {
         assert!(gpu.timing);
         assert_eq!(gpu.check_every, 25);
         assert_eq!(gpu.vram_cap, Some(11 * (1u64 << 30)));
-        assert_eq!(cfg(&[("NCM_CHECK_EVERY", "7")], true).check_every, 7);
-        assert_eq!(cfg(&[("NCM_VRAM_CAP_GB", "0")], true).vram_cap, None);
-        assert_eq!(cfg(&[("NCM_VRAM_CAP_GB", "4")], true).vram_cap, Some(4 * (1u64 << 30)));
-        assert!(cfg(&[("NCM_STEP_BUDGET_MS", "500")], false).timing);
-        assert!(!cfg(&[("NCM_STEP_BUDGET_MS", "0")], true).timing);
+        assert_eq!(cfg(&[("CURSUS_CHECK_EVERY", "7")], true).check_every, 7);
+        assert_eq!(cfg(&[("CURSUS_VRAM_CAP_GB", "0")], true).vram_cap, None);
+        assert_eq!(cfg(&[("CURSUS_VRAM_CAP_GB", "4")], true).vram_cap, Some(4 * (1u64 << 30)));
+        assert!(cfg(&[("CURSUS_STEP_BUDGET_MS", "500")], false).timing);
+        assert!(!cfg(&[("CURSUS_STEP_BUDGET_MS", "0")], true).timing);
         assert_eq!(
-            cfg(&[("NCM_TEST_TIMEOUT_S", "90")], false).total_timeout,
+            cfg(&[("CURSUS_TEST_TIMEOUT_S", "90")], false).total_timeout,
             Some(Duration::from_secs(90))
         );
     }
@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(g.step_limit_ms(), 3000.0);
         g.window_avgs_ms = vec![10.0, 20.0, 15.0];
         assert_eq!(g.step_limit_ms(), MIN_STEP_MS);
-        let mut fixed = Guard::new(cfg(&[("NCM_STEP_BUDGET_MS", "700")], false));
+        let mut fixed = Guard::new(cfg(&[("CURSUS_STEP_BUDGET_MS", "700")], false));
         fixed.timed_steps = 9;
         assert_eq!(fixed.step_limit_ms(), 700.0);
     }
@@ -462,7 +462,7 @@ mod tests {
     fn a_non_finite_loss_stops_the_run_at_the_check() {
         let device = Device::flex();
         let loss = |v: f32| Tensor::<1>::from_floats([v], &device);
-        let mut g = Guard::new(cfg(&[("NCM_CHECK_EVERY", "3")], false));
+        let mut g = Guard::new(cfg(&[("CURSUS_CHECK_EVERY", "3")], false));
         for step in 1..=2 {
             g.begin_step(step).unwrap();
             g.record_loss(&loss(if step == 1 { f32::NAN } else { 1.0 }));

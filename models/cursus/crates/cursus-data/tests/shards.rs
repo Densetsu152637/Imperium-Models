@@ -1,7 +1,7 @@
 //! Shard writer and reader, and the deterministic validation split.
 
-use ncm_data::docs::is_validation;
-use ncm_data::shards::{ShardWriter, read_shard};
+use cursus_data::docs::is_validation;
+use cursus_data::shards::{ShardWriter, read_shard};
 use sha2::{Digest, Sha256};
 
 #[test]

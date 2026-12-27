@@ -3,7 +3,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage, imageops};
-use ncm_server::vision::{Observation, PixelBox, VisionConfig, observe};
+use cursus_server::vision::{Observation, PixelBox, VisionConfig, observe};
 use tokio::sync::Mutex;
 
 const WIDTH: u32 = 96;

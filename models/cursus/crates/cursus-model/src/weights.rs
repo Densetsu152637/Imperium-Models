@@ -1,4 +1,4 @@
-//! Weight files: the on-disk format shared by training, evaluation and the `ncm-server` runtime.
+//! Weight files: the on-disk format shared by training, evaluation and the `cursus-server` runtime.
 //!
 //! A weight file is one [safetensors](https://github.com/huggingface/safetensors) file written
 //! by Burn's `SafetensorsStore`. Tensor names are Burn module paths (`emb.weight`,

@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use clap::Parser;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, RgbImage};
-use ncm_server::vision::{Observation, decode_source};
+use cursus_server::vision::{Observation, decode_source};
 use serde::Serialize;
 
 const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -20,7 +20,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
-#[command(about = "Save an offline image label overlay from a loopback ncm-server")]
+#[command(about = "Save an offline image label overlay from a loopback cursus-server")]
 struct Args {
     /// Loopback HTTP origin with an explicit port, such as http://127.0.0.1:8080
     server: String,
@@ -285,7 +285,7 @@ fn escape_html(value: &str) -> String {
 mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
-    use ncm_server::vision::{Feature, PixelBox};
+    use cursus_server::vision::{Feature, PixelBox};
     use sha2::{Digest, Sha256};
 
     #[test]

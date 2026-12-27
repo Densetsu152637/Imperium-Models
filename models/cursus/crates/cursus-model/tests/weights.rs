@@ -2,8 +2,8 @@
 //! CPU backend, tiny configs.
 
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
-use ncm_model::weights::{self, CONFIG_KEY, FORMAT, FORMAT_KEY};
-use ncm_model::{Config, NcmLm, TokenLm, tiny_ncm, tiny_tok};
+use cursus_model::weights::{self, CONFIG_KEY, FORMAT, FORMAT_KEY};
+use cursus_model::{Config, NcmLm, TokenLm, tiny_ncm, tiny_tok};
 
 fn device() -> Device {
     Device::flex()
@@ -56,8 +56,8 @@ fn the_ncm_round_trips() {
 fn v2_models_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let device = device();
-    let v2 = ncm_model::tiny_v2(2, 2, 4);
-    let tok_cfg = ncm_model::tiny_tok_v2(v2.clone());
+    let v2 = cursus_model::tiny_v2(2, 2, 4);
+    let tok_cfg = cursus_model::tiny_tok_v2(v2.clone());
     let path = dir.path().join("tok-v2.safetensors");
     device.seed(1);
     let model = TokenLm::new(&tok_cfg, &device);
@@ -69,7 +69,7 @@ fn v2_models_round_trip() {
         weights::load_weights(TokenLm::new(&tok_cfg, &device), &path, FloatDType::F32).unwrap();
     assert_eq!(before, values(loaded.forward(tokens(&device, 12), None)));
 
-    let ncm_cfg = ncm_model::tiny_ncm_v2(8, v2);
+    let ncm_cfg = cursus_model::tiny_ncm_v2(8, v2);
     let path = dir.path().join("ncm-v2.safetensors");
     device.seed(1);
     let model = NcmLm::new(&ncm_cfg, &device);
@@ -117,7 +117,7 @@ fn another_architecture_is_refused() {
     let device = device();
     weights::save_weights(&TokenLm::new(&tiny_tok(8), &device), &Config::Tok(tiny_tok(8)), &path)
         .unwrap();
-    let wide = ncm_model::TokConfig { n_layers: 6, ..tiny_tok(8) };
+    let wide = cursus_model::TokConfig { n_layers: 6, ..tiny_tok(8) };
     let wide = TokenLm::new(&wide, &device);
     assert!(weights::load_weights(wide, &path, FloatDType::F32).is_err(), "fewer layers");
     let ncm = NcmLm::new(&tiny_ncm(8, 4), &device);

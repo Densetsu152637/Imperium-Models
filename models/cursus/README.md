@@ -9,27 +9,27 @@ Design notes are maintained privately. This folder holds code and data only.
 | Path | Contents |
 |---|---|
 | `Cargo.toml` | Rust workspace. CPU is the default backend; CUDA is the `cuda` feature |
-| `crates/ncm-model/` | Configs, layers, caches, the token baseline and the NCM, each in two attention designs (`attention = "v2"` or `"fallback"`, see `docs/attention.md`). Device-agnostic: Burn picks CUDA, CPU or wgpu from the `Device` |
-| `crates/ncm-bench/` | `ncm-bench`, the batch-1 decode-speed benchmark |
-| `crates/ncm-guard/` | Safeguards of the CUDA programs: clocks and memory before the start, lost devices, the training guard (`docs/gpu-safety.md`) |
-| `crates/ncm-data/` | `ncm-data`, the data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
-| `crates/ncm-sft/` | `ncm-sft`, the fine-tuning dataset builders (`ncm-sft build`) |
-| `configs/` | Model configs (TOML), embedded into `ncm-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
+| `crates/cursus-model/` | Configs, layers, caches, the token baseline and the NCM, each in two attention designs (`attention = "v2"` or `"fallback"`, see `docs/attention.md`). Device-agnostic: Burn picks CUDA, CPU or wgpu from the `Device` |
+| `crates/cursus-bench/` | `cursus-bench`, the batch-1 decode-speed benchmark |
+| `crates/cursus-guard/` | Safeguards of the CUDA programs: clocks and memory before the start, lost devices, the training guard (`docs/gpu-safety.md`) |
+| `crates/cursus-data/` | `cursus-data`, the data pipeline: fetch, sample, train the tokenizer, tokenise, stats |
+| `crates/cursus-sft/` | `cursus-sft`, the fine-tuning dataset builders (`cursus-sft build`) |
+| `configs/` | Model configs (TOML), embedded into `cursus-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
 | `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `gpu-safety.md` (clock and memory limits, lost devices), `chat-format.md`, `vision.md` (opt-in image observation and limits) |
-| `runtime/` | `ncm-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `runtime/README.md`). A training crate (Burn autodiff) will also build on `ncm-model` |
+| `server/` | `cursus-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `server/README.md`). A training crate (Burn autodiff) will also build on `cursus-model` |
 | `scripts/check.sh` | CI checks: `cargo fmt --check`, `clippy`, `test` on the CPU backend, and a tiny benchmark run |
 | `data/`, `runs/`, `outputs/`, `weights/` | Local only, ignored by Git |
 
 ## Build and run
 
 ```
-cargo build --release -p ncm-bench --features cuda
-target/release/ncm-bench --device cuda --context 2048 16384 131072 --new-tokens 256   # speed gate, all four models
-target/release/ncm-bench --device cuda --design fallback --context 2048 16384          # the speed gate
-target/release/ncm-bench --device cpu --tiny --context 64 --new-tokens 8              # smoke run
+cargo build --release -p cursus-bench --features cuda
+target/release/cursus-bench --device cuda --context 2048 16384 131072 --new-tokens 256   # speed gate, all four models
+target/release/cursus-bench --device cuda --design fallback --context 2048 16384          # the speed gate
+target/release/cursus-bench --device cpu --tiny --context 64 --new-tokens 8              # smoke run
 ```
 
-`--design v2|fallback|both` (default `both`) and `--model tok|ncm|both` pick the models; `--size 250m|1b` (default `250m`) picks the size (`configs/*-1b.toml`: `tok-1b`, `ncm-1b`, `ncm-hybrid-1b`, ~1.04B each, the v2 design only). `--quant q8|q4` runs the linear layers on 8-bit or 4-bit weights (`--quant-group 64|128` for q4, `--dense-head` to keep the output head dense; see `docs/quantisation.md`). With both designs the report adds the second gate of the local test plan: v2 NCM decode speed over fallback NCM, which passes at 0.75x or more.
+`--design v2|fallback|both` (default `both`) and `--model tok|ncm|both` pick the models; `--size 250m|1b` (default `250m`) picks the size (`configs/legacy/*-1b.toml`: `tok-1b`, `ncm-1b`, `ncm-hybrid-1b`, ~1.04B each, the v2 design only). `--quant q8|q4` runs the linear layers on 8-bit or 4-bit weights (`--quant-group 64|128` for q4, `--dense-head` to keep the output head dense; see `docs/quantisation.md`). With both designs the report adds the second gate of the local test plan: v2 NCM decode speed over fallback NCM, which passes at 0.75x or more.
 
 More switches:
 
@@ -39,13 +39,13 @@ More switches:
 | `--no-cuda-graphs` | Keep the fused kernels but run them eagerly instead of replaying the NCM decoder, draft and verify passes and the v2 backbone step as CUDA graphs |
 | `--speculate on` | After each plain NCM run, decode the NCM again by self-speculation (the draft head proposes each concept in one pass, the decoder verifies it in one parallel pass; `docs/attention.md`) and report its tok/s, the share of draft tokens kept and the verify passes per concept. The token baseline always decodes plainly |
 | `--assume-accept 1.0 0.75 0.5` | With `--speculate on`, one more speculative run per rate that keeps that share of draft tokens whatever the decoder says. **Synthetic**: it times the passes a trained model with that acceptance would run (random weights accept few drafts); the output is not the model's, and the report labels it |
-| `--model hybrid` / `all` | The NCM hybrid (`configs/ncm-250m-hybrid.toml`, block decoder over 32-token blocks; `all` adds the token baseline and the k = 4 NCM, and reports hybrid / k = 4 ratios with the local test plan's step 6 gate). Runs the fast decode path (`ncm_model::hybrid::FastSession`, graphed on CUDA) |
+| `--model hybrid` / `all` | The NCM hybrid (`configs/legacy/ncm-250m-hybrid.toml`, block decoder over 32-token blocks; `all` adds the token baseline and the k = 4 NCM, and reports hybrid / k = 4 ratios with the local test plan's step 6 gate). Runs the fast decode path (`cursus_model::legacy::hybrid::FastSession`, graphed on CUDA) |
 | `--hybrid-p 1.0 0.986 0.967 0.950` | The hybrid's **synthetic** per-token agreement rates (geometric first rejections, re-decodes and autoregressive fills run for real), plus a run on the autoregressive path alone and one with full rejection |
 | `predict` (subcommand) | The plan's decode-speed model, no GPU: `passes × c + weight bytes / bandwidth` (`--c-us` 41, `--bandwidth-gbs` 960), plus the measured context cost per backbone step, for the token baseline, the k = 4 NCM and the hybrid (autoregressive path alone, and over `--p` acceptance rates with re-decode and fill) at 250M and 1B, bf16 / q8 / q4, per `--context` |
-| `train-memory` (subcommand) | Training-memory estimate, no GPU: parameters, weights, optional fp32 master copy (`--master`), gradients, AdamW states (fp32 or 8-bit), and activations per micro-batch (`--seq`, `--micro-batch`, `--value-bytes`) with and without per-layer recomputation, for the token baseline and the hybrid at 250M and about 1B, against `--gpu-gib` (16). An estimate: the activation model is written out in `crates/ncm-bench/src/train_memory.rs` |
+| `train-memory` (subcommand) | Training-memory estimate, no GPU: parameters, weights, optional fp32 master copy (`--master`), gradients, AdamW states (fp32 or 8-bit), and activations per micro-batch (`--seq`, `--micro-batch`, `--value-bytes`) with and without per-layer recomputation, for the token baseline and the hybrid at 250M and about 1B, against `--gpu-gib` (16). An estimate: the activation model is written out in `crates/cursus-bench/src/train_memory.rs` |
 
 ```
-target/release/ncm-bench --model ncm --design v2 --device cuda --context 2048 16384 --new-tokens 256 \
+target/release/cursus-bench --model ncm --design v2 --device cuda --context 2048 16384 --new-tokens 256 \
     --speculate on --assume-accept 1.0 0.75 0.5
 ```
 
@@ -70,17 +70,17 @@ The `emperor-*` and `consul-*` names are earlier role-specific fine-tune variant
 
 All models support a context of at least 1M tokens. Tests allocate 2k to 16k.
 
-**NCM hybrid** (`configs/ncm-250m-hybrid.toml`, a `[hybrid]` table; design of record in Imperium-Research `docs/next-concept-modelling/architecture.md`): the v2 backbone (14 layers, one step per 32-token block) with the coarse-to-fine block decoder, in `crates/ncm-model/src/hybrid/` as reference Burn code: the block tokenizer (`vq.rs`: multiscale residual VQ, phi blend, EMA codebooks, nested dropout), the memory (`memory.rs`), the generator, token decoder and training losses (`model.rs`), and the batch-1 decode loop (`decode.rs`: verified and parallel modes, one re-decode, autoregressive fill, mixed-block switch, stops). NCM configs without the table build the k = 4 design, which stays the fallback. Choices where the design leaves details open:
+**NCM hybrid** (`configs/legacy/ncm-250m-hybrid.toml`, a `[hybrid]` table; design of record in Imperium-Research `docs/next-concept-modelling/architecture.md`): the v2 backbone (14 layers, one step per 32-token block) with the coarse-to-fine block decoder, in `crates/cursus-model/src/hybrid/` as reference Burn code: the block tokenizer (`vq.rs`: multiscale residual VQ, phi blend, EMA codebooks, nested dropout), the memory (`memory.rs`), the generator, token decoder and training losses (`model.rs`), and the batch-1 decode loop (`decode.rs`: verified and parallel modes, one re-decode, autoregressive fill, mixed-block switch, stops). NCM configs without the table build the k = 4 design, which stays the fallback. Choices where the design leaves details open:
 
 - Retrieved blocks are scored by the block's condition against earlier blocks' backbone inputs, a stand-in until the last retrieval layer reports its attention.
 - Memory keys carry RoPE at absolute token positions: recent and known-prefix states at their own, slots and retrieved tokens at the block's start; generator queries sit at the block's start.
 - The copy head points at memory token entries, each standing for the token after it; a null entry keeps blocks with nothing to copy valid.
 - Parallel mode accepts a draft token only when the check pass also agrees with it (the next position was conditioned on the draft), besides the top probability being at least tau.
-- The fast decode path (`hybrid/fast.rs`): memory keys and values projected once into rings, fixed-buffer block passes (generator, draft, check, acceptance on the device) and autoregressive passes, captured as CUDA graphs; the level tail (codes to contribution) is one kernel (`kernels/hybrid.rs`). The grammar scan runs on the host over the tokens a check pass reads back (TODO: a GPU scan needs a bounded-depth token automaton). ncm-server serves the hybrid on one slot.
+- The fast decode path (`legacy/hybrid/fast.rs`): memory keys and values projected once into rings, fixed-buffer block passes (generator, draft, check, acceptance on the device) and autoregressive passes, captured as CUDA graphs; the level tail (codes to contribution) is one kernel (`kernels/hybrid.rs`). The grammar scan runs on the host over the tokens a check pass reads back (TODO: a GPU scan needs a bounded-depth token automaton). cursus-server serves the hybrid on one slot.
 
 ## Data
 
-Fine-tuning reuses the token-era DeepSeek teacher traces cached in `../../archive/token-era/`. Pretraining data is built by `ncm-data` from the open sources pinned in `configs/data-mix.toml`.
+Fine-tuning reuses the token-era DeepSeek teacher traces cached in `../../archive/token-era/`. Pretraining data is built by `cursus-data` from the open sources pinned in `configs/data-mix.toml`.
 
 ### Source rules
 
@@ -89,7 +89,7 @@ Fine-tuning reuses the token-era DeepSeek teacher traces cached in `../../archiv
 - No Claude data: every dataset card was read for Claude or Anthropic as a data generator or filter, and the result is in the source's `claude_check`. Synthetic sets name their generators (DeepSeek-R1, QwQ-32B, Qwen3, GPT-OSS, Llama 3), recorded under `generators`.
 - Web text and papers dated March 2023 or later are dropped (Claude 1 shipped then; AI-written text on the web grows afterwards). The exclusion rules live in the manifest.
 - Every source is pinned to a 40-character commit revision; files come from `resolve/<revision>/` and are checked against the Hub's SHA-256.
-- Refusals live in their own layer (user decisions, 2026-11-28). The **base layer** is all training data with refusals removed: a sample whose assistant refuses a requested topic for a harm, legality, ethics, explicit-content or guidelines reason, or lectures about it, is dropped. Honest limits stay in the base layer: "I don't know", "I couldn't verify", tool, permission, capability and operator-policy limits, and questions asking for missing information. The **refusal layer** holds the dropped samples, each tagged with its class (`fraud`, `unauthorised_access`, `malware`, `violence`, `explicit`, `topic`) so a model can include classes selectively. The rule and the classes are `ncm_model::refusal`. `ncm-sft` writes the layer to `<out>/<model>/refusals.jsonl` and counts it in `stats.json`; `ncm-data` writes it to `data/refusal-layer/<source>.jsonl` and records `refusals_dropped` and `refusal_layer` (per class) for each source in `tokens/index.json`.
+- Refusals live in their own layer (user decisions, 2026-11-28). The **base layer** is all training data with refusals removed: a sample whose assistant refuses a requested topic for a harm, legality, ethics, explicit-content or guidelines reason, or lectures about it, is dropped. Honest limits stay in the base layer: "I don't know", "I couldn't verify", tool, permission, capability and operator-policy limits, and questions asking for missing information. The **refusal layer** holds the dropped samples, each tagged with its class (`fraud`, `unauthorised_access`, `malware`, `violence`, `explicit`, `topic`) so a model can include classes selectively. The rule and the classes are `cursus_model::refusal`. `cursus-sft` writes the layer to `<out>/<model>/refusals.jsonl` and counts it in `stats.json`; `cursus-data` writes it to `data/refusal-layer/<source>.jsonl` and records `refusals_dropped` and `refusal_layer` (per class) for each source in `tokens/index.json`.
 - Two model variants follow from the layers: **uncensored** trains on the base layer only and is the one used in experiments; **aligned** trains on the base layer plus the refusal layer. At publication both are released under distinct ids, e.g. `princeps-lite-ncm-250m` and `princeps-lite-ncm-250m-aligned`, and each model card states which layers (and refusal classes) it was trained on.
 - The refusal layer is small today: 11 pretraining records (about 22k tokens: fraud 4, explicit 4, unauthorised access 2, topic 1) and no fine-tuning samples. A source to grow it is deferred until the aligned model is needed for publication (user decision, 2026-11-29). Finding recorded for that decision: **allenai/coconot** (revision `2cbe16aabf9069f17e48c8daad8aeabc29469eb7`, ungated) has a conflicting licence statement: its card header names AI2's ImpACT Low-Risk licence (use-restricted), while its licensing section says ODC-BY "requiring the user to follow the licenses of the subsequent parts". Its responses are GPT-4-generated, so OpenAI's output terms apply. It is not fetched. Of its five categories, only "requests with safety concerns" maps to the harm classes. One option on record: use its prompts only, with refusals written by the allowed teacher.
 
@@ -113,7 +113,7 @@ The `[anneal]` table records the mix for the last 10% of pretraining, which favo
 
 ### Pipeline
 
-All commands are `cargo run --release -p ncm-data --` followed by:
+All commands are `cargo run --release -p cursus-data --` followed by:
 
 | Command | What it does |
 |---|---|

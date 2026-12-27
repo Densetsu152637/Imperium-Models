@@ -165,7 +165,7 @@ claude_check = "fixture"
 }
 
 /// One main-phase source `s` with the given extra TOML lines (kind, fields, filters).
-pub fn single_source(extra: &str) -> ncm_data::manifest::Source {
+pub fn single_source(extra: &str) -> cursus_data::manifest::Source {
     let glob = if extra.contains("glob =") {
         ""
     } else {
@@ -194,5 +194,5 @@ share = 1.0
 {extra}
 "#
     );
-    ncm_data::manifest::Mix::parse(&text).unwrap().sources.remove(0)
+    cursus_data::manifest::Mix::parse(&text).unwrap().sources.remove(0)
 }

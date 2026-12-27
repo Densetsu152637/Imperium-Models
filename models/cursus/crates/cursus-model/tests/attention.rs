@@ -5,11 +5,11 @@
 use burn::module::Module;
 use burn::tensor::activation::sigmoid;
 use burn::tensor::{Device, Distribution, Int, Tensor, TensorData};
-use ncm_model::config::{NCM_250M_V2_TOML, TOK_250M_V2_TOML};
-use ncm_model::delta::{delta_rule_chunked, delta_rule_recurrent};
-use ncm_model::layers::{Rope, Yarn};
-use ncm_model::retrieval::{dequantize_keys, quantize_keys};
-use ncm_model::{
+use cursus_model::config::{CONCEPT_250M_V2_TOML, TOK_250M_V2_TOML};
+use cursus_model::delta::{delta_rule_chunked, delta_rule_recurrent};
+use cursus_model::layers::{Rope, Yarn};
+use cursus_model::retrieval::{dequantize_keys, quantize_keys};
+use cursus_model::{
     Config, Design, LayerCache, NcmConfig, NcmLm, TokConfig, TokenLm, V2Config, cache_bytes,
     cache_bytes_with, ncm_250m_v2, tiny_ncm_v2, tiny_tok_v2, tiny_v2, tok_250m_v2,
 };
@@ -378,12 +378,12 @@ fn yarn_stretches_long_wavelengths_and_keeps_short_ones() {
 
 #[test]
 fn shipped_v2_configs_parse() {
-    for text in [TOK_250M_V2_TOML, NCM_250M_V2_TOML] {
+    for text in [TOK_250M_V2_TOML, CONCEPT_250M_V2_TOML] {
         let cfg = Config::parse(text).expect("v2 config");
         assert_eq!(cfg.design(), Design::V2);
         assert_eq!(Config::parse(&cfg.to_toml()).expect("round trip"), cfg);
     }
-    assert_eq!(Config::parse(ncm_model::config::NCM_250M_TOML).unwrap().design(), Design::Fallback);
+    assert_eq!(Config::parse(cursus_model::config::CONCEPT_250M_TOML).unwrap().design(), Design::Fallback);
     assert!(Config::parse("model = \"tok\"\nattention = \"v3\"\n").is_err());
     assert!(Config::parse("model = \"tok\"\n[v2]\nbogus = 1\n").is_err());
 }

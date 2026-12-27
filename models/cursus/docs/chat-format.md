@@ -1,6 +1,6 @@
 # NCM chat format
 
-The text format of every fine-tuning sample for the NCM models (Princeps, serving the Emperor and Consul Ratio profiles). The tokenizer reserves each tag below as a single special token, so no tag may appear inside message content. One renderer, `ncm_model::chat` (`crates/ncm-model/src/chat.rs`), produces it for every crate: `ncm-sft` renders the token-era teacher data and refuses records whose content already holds a reserved tag, `ncm-data` renders the pretraining chat and reasoning sources and defuses reserved tags in them (a space after the first character, `< |im_end|>`), and the runtime renders prompts.
+The text format of every fine-tuning sample for the NCM models (Princeps, serving the Emperor and Consul Ratio profiles). The tokenizer reserves each tag below as a single special token, so no tag may appear inside message content. One renderer, `cursus_model::chat` (`crates/cursus-model/src/chat.rs`), produces it for every crate: `cursus-sft` renders the token-era teacher data and refuses records whose content already holds a reserved tag, `cursus-data` renders the pretraining chat and reasoning sources and defuses reserved tags in them (a space after the first character, `< |im_end|>`), and the runtime renders prompts.
 
 ## Turns
 
@@ -25,7 +25,7 @@ You are Emperor, the root agent of an Imperium session. ...
 <|im_end|>
 ```
 
-The definitions are Imperium's tool contract (`crates/ncm-sft/tools/`). Qwen's `# Tools` boilerplate and default system prompt are not used.
+The definitions are Imperium's tool contract (`crates/cursus-sft/tools/`). Qwen's `# Tools` boilerplate and default system prompt are not used.
 
 ## Assistant turn
 
@@ -35,7 +35,7 @@ Parts appear in this order, joined by a newline (the think block is always prese
 2. The visible text.
 3. One `<tool_call>\n{json}\n</tool_call>` block per call, in order. The JSON is `{"name": ..., "arguments": {...}}` with the arguments as an object, keys in the teacher's order.
 
-The span from the first character of the body through `<|im_end|>` is what SFT trains on; `ncm-sft` writes it as `assistant_spans` (byte ranges of `text`).
+The span from the first character of the body through `<|im_end|>` is what SFT trains on; `cursus-sft` writes it as `assistant_spans` (byte ranges of `text`).
 
 ```text
 <|im_start|>assistant
@@ -83,6 +83,6 @@ The migration step has no rollback.
 
 ## Dataset files
 
-`ncm-sft build` writes, per model, `sft.jsonl`, `needs-regeneration.jsonl` and `stats.json` under `data/sft/<model>/`. Each `sft.jsonl` line has `id`, `source_file`, `split` (`train` or `val`, about 2% val by SHA-256 of the id), `meta`, `tools` (definitions), `messages` (structured), `text` (this format) and `assistant_spans`.
+`cursus-sft build` writes, per model, `sft.jsonl`, `needs-regeneration.jsonl` and `stats.json` under `data/sft/<model>/`. Each `sft.jsonl` line has `id`, `source_file`, `split` (`train` or `val`, about 2% val by SHA-256 of the id), `meta`, `tools` (definitions), `messages` (structured), `text` (this format) and `assistant_spans`.
 
 Structured `messages`: `{role, content, reasoning?, tool_calls?: [{id, name, arguments}], tool_call_id?}`.

@@ -1,9 +1,9 @@
-//! `ncm-bench train-step`: the NCM hybrid's training step time, measured. Random weights and
+//! `cursus-bench train-step`: the NCM hybrid's training step time, measured. Random weights and
 //! random tokens, the design's training draws ([`TrainPlan::sample`]), both losses, the
 //! backward pass and an AdamW update; warm-up steps first (kernel compilation, autotuning),
 //! then timed steps, each ending in a device sync. It reports seconds per step, training tokens
 //! per second and the days a token budget takes. No weights are saved: a measurement, not a
-//! training run. The training guard ([`ncm_guard::training`]) checks every step, outside the
+//! training run. The training guard ([`cursus_guard::training`]) checks every step, outside the
 //! timed part, and ends the run on NaN, stray codes, a runaway step, a full pool or a lost device.
 
 use std::time::Instant;
@@ -12,16 +12,16 @@ use burn::module::Module;
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData};
 use clap::Parser;
-use ncm_guard::probe::{BurnProbe, DeviceProbe};
-use ncm_guard::start::GpuArgs;
-use ncm_guard::training::{Guard, GuardConfig, GuardError};
-use ncm_model::hybrid::train::training_device;
-use ncm_model::hybrid::{HybridLm, TrainPlan};
-use ncm_model::{ncm_250m_hybrid, ncm_hybrid_1b};
+use cursus_guard::probe::{BurnProbe, DeviceProbe};
+use cursus_guard::start::GpuArgs;
+use cursus_guard::training::{Guard, GuardConfig, GuardError};
+use cursus_model::legacy::hybrid::train::training_device;
+use cursus_model::legacy::hybrid::{HybridLm, TrainPlan};
+use cursus_model::{ncm_250m_hybrid, ncm_hybrid_1b};
 use serde_json::{Value, json};
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "ncm-bench train-step", about = "Measured hybrid training step time.")]
+#[command(name = "cursus-bench train-step", about = "Measured hybrid training step time.")]
 pub struct TrainStepCli {
     /// Model size: 250m or 1b.
     #[arg(long, default_value = "250m")]
@@ -115,7 +115,7 @@ pub fn run(cli: &TrainStepCli, config: GuardConfig) -> Result<Value, GuardError>
         #[cfg(feature = "cuda")]
         if cli.phases {
             sync()?;
-            let (used, reserved, allocs) = ncm_model::kernels::memory_usage(&base);
+            let (used, reserved, allocs) = cursus_model::kernels::memory_usage(&base);
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             println!(
                 "    memory {what}: {:.2} GiB in use, {:.2} GiB reserved, {allocs} allocations",

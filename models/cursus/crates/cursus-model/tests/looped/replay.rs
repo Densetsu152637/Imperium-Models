@@ -1,6 +1,6 @@
 use burn::tensor::{Device, Tensor};
-use ncm_model::layers::Rope;
-use ncm_model::looped::{
+use cursus_model::layers::Rope;
+use cursus_model::looped::{
     CachedToken, Depth, DepthFork, KvRow, LoopConfig, LoopError, LoopLm, LoopState, MiddleWeights,
     RowTag, Schedule, TokenTrace,
 };

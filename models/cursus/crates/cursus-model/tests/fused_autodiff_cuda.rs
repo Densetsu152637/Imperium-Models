@@ -16,7 +16,7 @@ fn rms_norm_gradients_survive_the_fused_path() {
     let norm = RmsNormConfig::new(64).init(&device);
     let x = Tensor::<2>::random([8, 64], Distribution::Normal(0.0, 1.0), &device).require_grad();
 
-    let fused = ncm_model::fused::rms_norm(&norm, x.clone());
+    let fused = cursus_model::fused::rms_norm(&norm, x.clone());
     let grads = (fused.clone() * fused.clone()).sum().backward();
     let g_fused = x.grad(&grads);
 

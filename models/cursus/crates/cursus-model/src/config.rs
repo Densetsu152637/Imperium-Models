@@ -3,27 +3,30 @@
 //! Field names and defaults are those of the first (PyTorch-era) configs. `attention` picks the
 //! attention design and the `[v2]` table holds the settings of the newer one; see
 //! `docs/attention.md`.
+//!
+//! The configs shipped here and the v2 (DeltaNet and retrieval) settings serve only the retired
+//! designs in [`crate::legacy`].
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 /// The 250M token-baseline config, embedded so binaries need no config directory.
-pub const TOK_250M_TOML: &str = include_str!("../../../configs/tok-250m.toml");
+pub const TOK_250M_TOML: &str = include_str!("../../../configs/legacy/tok-250m.toml");
 /// The 250M NCM config.
-pub const NCM_250M_TOML: &str = include_str!("../../../configs/ncm-250m.toml");
+pub const CONCEPT_250M_TOML: &str = include_str!("../../../configs/legacy/ncm-250m.toml");
 /// The 250M token baseline in the v2 attention design.
-pub const TOK_250M_V2_TOML: &str = include_str!("../../../configs/tok-250m-v2.toml");
+pub const TOK_250M_V2_TOML: &str = include_str!("../../../configs/legacy/tok-250m-v2.toml");
 /// The 250M NCM in the v2 attention design.
-pub const NCM_250M_V2_TOML: &str = include_str!("../../../configs/ncm-250m-v2.toml");
+pub const CONCEPT_250M_V2_TOML: &str = include_str!("../../../configs/legacy/ncm-250m-v2.toml");
 /// The 250M NCM hybrid: v2 backbone over 32-token blocks, coarse-to-fine block decoder.
-pub const NCM_250M_HYBRID_TOML: &str = include_str!("../../../configs/ncm-250m-hybrid.toml");
+pub const CONCEPT_250M_HYBRID_TOML: &str = include_str!("../../../configs/legacy/ncm-250m-hybrid.toml");
 /// The ~1B token baseline (Princeps at 1B).
-pub const TOK_1B_TOML: &str = include_str!("../../../configs/tok-1b.toml");
+pub const TOK_1B_TOML: &str = include_str!("../../../configs/legacy/tok-1b.toml");
 /// The ~1B NCM (k = 4).
-pub const NCM_1B_TOML: &str = include_str!("../../../configs/ncm-1b.toml");
+pub const CONCEPT_1B_TOML: &str = include_str!("../../../configs/legacy/ncm-1b.toml");
 /// The ~1B NCM hybrid.
-pub const NCM_HYBRID_1B_TOML: &str = include_str!("../../../configs/ncm-hybrid-1b.toml");
+pub const CONCEPT_HYBRID_1B_TOML: &str = include_str!("../../../configs/legacy/ncm-hybrid-1b.toml");
 
 /// Every `full_every`-th layer (1-based) attends over the whole context.
 pub fn is_full_layer(index: usize, full_every: usize) -> bool {
@@ -120,7 +123,7 @@ impl Default for V2Config {
 
 /// The hybrid block decoder (`[hybrid]` in an NCM config; design of record: the research
 /// repository's `docs/next-concept-modelling/architecture.md`). An NCM config with this table
-/// builds [`crate::hybrid::HybridLm`]; without it, the k-token design ([`crate::NcmLm`]), which
+/// builds [`crate::legacy::hybrid::HybridLm`]; without it, the k-token design ([`crate::NcmLm`]), which
 /// stays the fallback decoder design.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -183,7 +186,7 @@ pub struct HybridConfig {
     /// `memory_chunk · q · (recent + memory_chunk · L)` per head.
     pub memory_chunk: usize,
     /// Training: gradient checkpointing (recompute memory-bound activations in the backward
-    /// pass; see [`crate::hybrid::train::training_device`]).
+    /// pass; see [`crate::legacy::hybrid::train::training_device`]).
     pub checkpointing: bool,
 }
 
@@ -331,7 +334,7 @@ pub struct NcmConfig {
     pub dec_kv_heads: usize,
     pub dec_ff_dim: usize,
     /// Layers of the parallel draft head on the local decoder, which proposes a whole concept
-    /// in one pass for self-speculative decoding (`src/speculative.rs`); at most `dec_layers`.
+    /// in one pass for self-speculative decoding (`src/legacy/speculative.rs`); at most `dec_layers`.
     /// 0, the default, builds no draft head (configs from before it).
     pub draft_layers: usize,
     pub bb_dim: usize,
@@ -474,7 +477,7 @@ pub fn tok_250m() -> TokConfig {
 
 /// The 250M NCM.
 pub fn ncm_250m() -> NcmConfig {
-    parse_ncm(NCM_250M_TOML)
+    parse_ncm(CONCEPT_250M_TOML)
 }
 
 /// The 250M token baseline in the v2 attention design.
@@ -484,12 +487,12 @@ pub fn tok_250m_v2() -> TokConfig {
 
 /// The 250M NCM in the v2 attention design.
 pub fn ncm_250m_v2() -> NcmConfig {
-    parse_ncm(NCM_250M_V2_TOML)
+    parse_ncm(CONCEPT_250M_V2_TOML)
 }
 
 /// The 250M NCM hybrid (v2 backbone of 14 layers over 32-token blocks, block decoder).
 pub fn ncm_250m_hybrid() -> NcmConfig {
-    parse_ncm(NCM_250M_HYBRID_TOML)
+    parse_ncm(CONCEPT_250M_HYBRID_TOML)
 }
 
 /// The ~1B token baseline (v2 design).
@@ -499,12 +502,12 @@ pub fn tok_1b() -> TokConfig {
 
 /// The ~1B NCM (k = 4, v2 design).
 pub fn ncm_1b() -> NcmConfig {
-    parse_ncm(NCM_1B_TOML)
+    parse_ncm(CONCEPT_1B_TOML)
 }
 
 /// The ~1B NCM hybrid.
 pub fn ncm_hybrid_1b() -> NcmConfig {
-    parse_ncm(NCM_HYBRID_1B_TOML)
+    parse_ncm(CONCEPT_HYBRID_1B_TOML)
 }
 
 /// The 250M token baseline of `design`.

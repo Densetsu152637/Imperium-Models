@@ -1,7 +1,7 @@
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::tensor::{Device, Gradients, Tensor};
-use ncm_model::halting::{Decision, HaltTrace, HaltingArm, HaltingError, HaltingMode, Route};
-use ncm_model::looped::{Depth, LoopError, LoopLm, MiddleWeights, Schedule, SequenceLayout};
+use cursus_model::halting::{Decision, HaltTrace, HaltingArm, HaltingError, HaltingMode, Route};
+use cursus_model::looped::{Depth, LoopError, LoopLm, MiddleWeights, Schedule, SequenceLayout};
 
 use super::fixture::{
     BOUNDS, D, DEEP, H, SHALLOW, close, config, head, model, policy, same_tensor, same_trace,
@@ -215,8 +215,8 @@ fn invalid_admission_and_batch_inputs_leave_all_requests_intact() {
     let device = Device::flex();
     let model = model(None, &device);
     for bounds in [
-        ncm_model::halting::DepthBounds { probe: 2, fallback: 1, continuation: H },
-        ncm_model::halting::DepthBounds { continuation: H + 1, ..BOUNDS },
+        cursus_model::halting::DepthBounds { probe: 2, fallback: 1, continuation: H },
+        cursus_model::halting::DepthBounds { continuation: H + 1, ..BOUNDS },
     ] {
         let mut invalid = policy(head([0.0; 2], 0.0));
         invalid.bounds = bounds;
@@ -232,7 +232,7 @@ fn invalid_admission_and_batch_inputs_leave_all_requests_intact() {
         Err(HaltingError::InvalidPolicy)
     ));
     let untied_config =
-        ncm_model::looped::LoopConfig { middle_weights: MiddleWeights::Untied, ..config(None) };
+        cursus_model::looped::LoopConfig { middle_weights: MiddleWeights::Untied, ..config(None) };
     let untied = LoopLm::new(untied_config, &device).unwrap();
     assert!(matches!(
         HaltingArm::new(&untied, HaltingMode::Adaptive(policy(head([0.0; 2], 0.0)))),

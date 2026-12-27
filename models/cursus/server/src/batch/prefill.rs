@@ -17,7 +17,7 @@ impl Batcher {
         // (their sliding windows attend over the window plus the whole piece).
         let chunk = match &self.model {
             Model::Tok(_) => self.core.chunk,
-            _ => self.core.chunk.min(ncm_model::ncm::ENCODER_CHUNK),
+            _ => self.core.chunk.min(cursus_model::legacy::ncm::ENCODER_CHUNK),
         };
         // The NCM's chunks are whole concepts (its streams are too).
         let chunk = (chunk - chunk % k).max(k);

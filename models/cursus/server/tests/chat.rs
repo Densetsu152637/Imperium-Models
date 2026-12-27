@@ -2,7 +2,7 @@
 
 mod common;
 
-use ncm_server::chat::{
+use cursus_server::chat::{
     self, Event, Message, OutputParser, Reply, Role, ToolCall, ToolDef, defuse, parse_tool_call,
     render,
 };

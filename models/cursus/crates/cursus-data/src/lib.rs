@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use error::{IoContext, Result};
 
-/// The `models/ncm` directory this crate lives in.
+/// The `models/cursus` directory this crate lives in.
 pub fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
@@ -26,7 +26,7 @@ pub fn workspace_root() -> PathBuf {
 pub fn model_vocab_size(root: &Path) -> Result<usize> {
     let mut sizes = Vec::new();
     for name in ["ncm-250m.toml", "tok-250m.toml"] {
-        let path = root.join("configs").join(name);
+        let path = root.join("configs").join("legacy").join(name);
         let text = std::fs::read_to_string(&path).ctx(format!("reading {}", path.display()))?;
         let v: toml::Table =
             toml::from_str(&text).map_err(|e| error::Error::Manifest(e.to_string()))?;

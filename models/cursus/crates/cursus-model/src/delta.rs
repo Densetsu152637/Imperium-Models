@@ -13,6 +13,8 @@
 //! use the chunked form ([`delta_rule_chunked`]): inside a chunk of `C` tokens the `u` vectors
 //! solve a unit lower-triangular system, inverted exactly with log2(C) matrix products, and the
 //! state is carried from chunk to chunk. Both are plain Burn tensor code (reference versions).
+//!
+//! This module is part of the v2 design and serves only the retired designs in [`crate::legacy`].
 
 use burn::module::{Module, Param};
 use burn::nn::{Initializer, RmsNorm};

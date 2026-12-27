@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use ncm_sft::pipeline::{Model, build, policy_for};
+use cursus_sft::pipeline::{Model, build, policy_for};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "ncm-sft", about = "Token-era teacher data to NCM fine-tuning datasets")]
+#[command(name = "cursus-sft", about = "Token-era teacher data to NCM fine-tuning datasets")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -69,7 +69,7 @@ fn main() -> ExitCode {
                 );
             }
             Err(error) => {
-                eprintln!("ncm-sft: {error}");
+                eprintln!("cursus-sft: {error}");
                 return ExitCode::FAILURE;
             }
         }

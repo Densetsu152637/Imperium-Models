@@ -3,10 +3,10 @@
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, RmsNorm};
 use burn::tensor::{Device, Tensor};
-use ncm_model::cache::KvCache;
-use ncm_model::halting::HaltTrace;
-use ncm_model::layers::{Attention, Mlp, Rope, rms_norm};
-use ncm_model::looped::{Depth, LoopConfig, RowTag};
+use cursus_model::cache::KvCache;
+use cursus_model::halting::HaltTrace;
+use cursus_model::layers::{Attention, Mlp, Rope, rms_norm};
+use cursus_model::looped::{Depth, LoopConfig, RowTag};
 
 use super::fixture::{initialized, same_tensor};
 
@@ -149,7 +149,7 @@ pub(super) fn compare(
 }
 
 fn check_trace_sources(
-    block: &ncm_model::looped::BlockTrace,
+    block: &cursus_model::looped::BlockTrace,
     current: &[Entry],
     history: &History,
     window: usize,

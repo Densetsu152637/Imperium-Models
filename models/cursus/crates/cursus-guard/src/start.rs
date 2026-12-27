@@ -75,11 +75,11 @@ impl Load {
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct GpuArgs {
     /// CUDA only: do not start when the core clock is more than this above stock. Without it
-    /// ncm-server only warns and ncm-bench allows 150.
+    /// cursus-server only warns and cursus-bench allows 150.
     #[arg(long, value_name = "MHZ")]
     pub max_core_offset: Option<u32>,
     /// CUDA only: do not start when the memory clock is more than this above stock. Without it
-    /// ncm-server only warns and ncm-bench allows 0.
+    /// cursus-server only warns and cursus-bench allows 0.
     #[arg(long, value_name = "MHZ")]
     pub max_memory_offset: Option<u32>,
     /// CUDA only: start despite clocks above the ceiling. For a person who accepts that the

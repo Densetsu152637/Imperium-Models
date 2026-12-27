@@ -5,8 +5,8 @@ mod baseline;
 
 use burn::module::Module;
 use burn::tensor::{Device, Tensor};
-use ncm_model::looped::feedback::{Feedback, FeedbackMode, TokenWork};
-use ncm_model::looped::{LoopConfig, MiddleWeights};
+use cursus_model::looped::feedback::{Feedback, FeedbackMode, TokenWork};
+use cursus_model::looped::{LoopConfig, MiddleWeights};
 use serde::Deserialize;
 
 use super::fixture::{config, model, values, weights_with_bottleneck};

@@ -1,4 +1,4 @@
 //! The structured form of one conversation, before it is rendered to NCM text (shared in
-//! `ncm_model::chat`).
+//! `cursus_model::chat`).
 
-pub use ncm_model::chat::{Message, Role, ToolCall, ToolDef};
+pub use cursus_model::chat::{Message, Role, ToolCall, ToolDef};

@@ -1,7 +1,7 @@
 //! The NCM chat format: rendering conversations to the text the models were fine-tuned on, and
 //! parsing generated output back into reasoning, content and tool calls.
 //!
-//! The format is rendered by the shared `ncm_model::chat` (the fine-tuning format defines it):
+//! The format is rendered by the shared `cursus_model::chat` (the fine-tuning format defines it):
 //!
 //! ```text
 //! <|im_start|>system
@@ -36,7 +36,7 @@
 //! body ends with a newline before `<|im_end|>`. A request ends with the open generation prompt
 //! `<|im_start|>assistant\n`.
 
-use ncm_model::chat as shared;
+use cursus_model::chat as shared;
 use serde_json::Value;
 
 use crate::vocab::{Specials, Utf8Stream, Vocab};
@@ -109,7 +109,7 @@ pub struct ToolDef {
 
 /// Makes text safe to encode: a reserved tag written in message content must not become the
 /// control token (`<|im_end|>` in a user message would end the turn). This is the shared rule
-/// of `ncm_model::chat::defuse`, the same one the data pipeline applies to documents.
+/// of `cursus_model::chat::defuse`, the same one the data pipeline applies to documents.
 pub fn defuse(text: &str) -> String {
     shared::defuse(text).into_owned()
 }

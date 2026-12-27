@@ -16,8 +16,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use ncm_server::engine::{Backend, Engine, GenRequest, planned_capacity};
-use ncm_server::sampling::SamplingParams;
+use cursus_server::engine::{Backend, Engine, GenRequest, planned_capacity};
+use cursus_server::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 
 use artifacts::{ARTIFACT_ENV, Artifacts, CONTEXT, Manifest};
@@ -25,9 +25,9 @@ use cases::{Arm, Case, Prompt, fixtures, pack};
 use process::{MAX_RESULT_BYTES, read_bounded, run, verify_source};
 use scoring::{Comparison, MAX_TOKENS, Outcome, Score, Summary, score};
 
-const ARM_ENV: &str = "NCM_PREFIX_WORKER_ARM";
+const ARM_ENV: &str = "CURSUS_PREFIX_WORKER_ARM";
 const WORKER_TEST: &str = "trained_prefix_quality_worker";
-const RESULT_ENV: &str = "NCM_PREFIX_WORKER_RESULT";
+const RESULT_ENV: &str = "CURSUS_PREFIX_WORKER_RESULT";
 
 #[derive(Debug, Deserialize, Serialize)]
 enum WorkerError {
@@ -260,6 +260,6 @@ fn worker_refuses_missing_artifacts_before_model_loading() {
         .expect("worker launched and returned a structured result");
     assert!(matches!(
         result,
-        Err(WorkerError::Inputs(reason)) if reason == "missing NCM_PREFIX_MANIFEST"
+        Err(WorkerError::Inputs(reason)) if reason == "missing CURSUS_PREFIX_MANIFEST"
     ));
 }

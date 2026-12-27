@@ -37,7 +37,7 @@ use super::memory::{LayerKv, Memory};
 use super::model::{Entries, HybridLm, PassShape, retrieved_tokens};
 use crate::cache::{LayerCache, LayerSnapshot};
 use crate::layers::Rope;
-use crate::ncm::ENCODER_CHUNK;
+use crate::legacy::ncm::ENCODER_CHUNK;
 
 /// How a reply decodes.
 #[derive(Clone, Debug)]
@@ -335,7 +335,7 @@ impl HybridSession {
     }
 
     /// [`Self::prefill_slots`] for pieces of different lengths (varlen): `pieces[i]` (each
-    /// non-empty, at most [`crate::ncm::ENCODER_CHUNK`] tokens) continues `sessions[i]`, all
+    /// non-empty, at most [`crate::legacy::ncm::ENCODER_CHUNK`] tokens) continues `sessions[i]`, all
     /// encoded in one packed encoder pass ([`crate::layers::Stack::forward_packed`]: projections
     /// and MLPs once over every token, the mixers per piece, nothing padded).
     pub fn prefill_packed(

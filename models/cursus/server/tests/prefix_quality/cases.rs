@@ -1,5 +1,5 @@
-use ncm_server::chat::{Message, Role, ToolCall, ToolDef, encode_aligned_prefix, render};
-use ncm_server::vocab::Vocab;
+use cursus_server::chat::{Message, Role, ToolCall, ToolDef, encode_aligned_prefix, render};
+use cursus_server::vocab::Vocab;
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug)]
@@ -133,7 +133,7 @@ pub(super) fn pack(vocab: &Vocab, case: &Case, unit: usize) -> Result<[Prompt; 2
 mod tests {
     use std::collections::HashSet;
 
-    use ncm_server::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
+    use cursus_server::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
 
     use super::*;
 

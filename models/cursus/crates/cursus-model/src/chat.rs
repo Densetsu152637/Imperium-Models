@@ -1,5 +1,5 @@
-//! The NCM chat format at text level, shared by the data pipeline (`ncm-data`), the SFT
-//! converter (`ncm-sft`) and the runtime; see `docs/chat-format.md`.
+//! The NCM chat format at text level, shared by the data pipeline (`cursus-data`), the SFT
+//! converter (`cursus-sft`) and the runtime; see `docs/chat-format.md`.
 //!
 //! Turns are `<|im_start|>{role}\n{content}<|im_end|>\n`. The tokenizer reserves every tag
 //! below as one special token, so none of them may appear inside message content: callers

@@ -1,4 +1,4 @@
-//! `ncm-bench train-memory`: a training-memory estimate (pure arithmetic, no GPU) for the NCM
+//! `cursus-bench train-memory`: a training-memory estimate (pure arithmetic, no GPU) for the NCM
 //! hybrid and the token baseline at 250M and about 1B parameters, against a GPU's memory
 //! (default 16 GiB, the RTX 5080).
 //!
@@ -20,14 +20,14 @@
 //! the two columns).
 
 use clap::Parser;
-use ncm_model::hybrid::HybridLm;
-use ncm_model::{Config, NcmLm, TokenLm, V2Config};
+use cursus_model::legacy::hybrid::HybridLm;
+use cursus_model::{Config, NcmLm, TokenLm, V2Config};
 use serde_json::{Value, json};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "ncm-bench train-memory", about = "Training-memory estimate (no GPU).")]
+#[command(name = "cursus-bench train-memory", about = "Training-memory estimate (no GPU).")]
 pub struct TrainMemoryCli {
     /// Tokens per training sequence.
     #[arg(long, default_value_t = 4096)]
@@ -258,12 +258,12 @@ pub fn run(cli: &TrainMemoryCli) -> Value {
         cli.gpu_gib
     );
     let models = [
-        ("250m", "tok-250m", Config::Tok(ncm_model::tok_250m_v2())),
-        ("250m", "ncm-250m", Config::Ncm(ncm_model::ncm_250m_v2())),
-        ("250m", "hybrid-250m", Config::Ncm(ncm_model::ncm_250m_hybrid())),
-        ("1b", "tok-1b", Config::Tok(ncm_model::tok_1b())),
-        ("1b", "ncm-1b", Config::Ncm(ncm_model::ncm_1b())),
-        ("1b", "hybrid-1b", Config::Ncm(ncm_model::ncm_hybrid_1b())),
+        ("250m", "tok-250m", Config::Tok(cursus_model::tok_250m_v2())),
+        ("250m", "ncm-250m", Config::Ncm(cursus_model::ncm_250m_v2())),
+        ("250m", "hybrid-250m", Config::Ncm(cursus_model::ncm_250m_hybrid())),
+        ("1b", "tok-1b", Config::Tok(cursus_model::tok_1b())),
+        ("1b", "ncm-1b", Config::Ncm(cursus_model::ncm_1b())),
+        ("1b", "hybrid-1b", Config::Ncm(cursus_model::ncm_hybrid_1b())),
     ];
     let results: Vec<Value> = models
         .iter()

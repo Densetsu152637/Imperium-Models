@@ -1,8 +1,8 @@
 use burn::tensor::{Device, Tensor, TensorData};
-use ncm_model::looped::depth_mix::{
+use cursus_model::looped::depth_mix::{
     DepthMix, MixMode, MixSequence, MixWork, TrainingSourceRetention,
 };
-use ncm_model::looped::{LoopError, LoopLm, SequenceOutput};
+use cursus_model::looped::{LoopError, LoopLm, SequenceOutput};
 
 use super::fixture::{
     GRADIENT, IDS, close, comparison_bound, config, different, gradients, init, tensor_close,

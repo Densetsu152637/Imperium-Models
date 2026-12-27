@@ -1,7 +1,7 @@
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::tensor::{Device, Tensor};
-use ncm_model::looped::feedback::{Feedback, FeedbackError, FeedbackMode, FeedbackOutput};
-use ncm_model::looped::{CachedToken, Depth, KvRow, LoopError, TokenTrace};
+use cursus_model::looped::feedback::{Feedback, FeedbackError, FeedbackMode, FeedbackOutput};
+use cursus_model::looped::{CachedToken, Depth, KvRow, LoopError, TokenTrace};
 
 use super::fixture::{assert_tensor, config, model, values, weights};
 
@@ -248,7 +248,7 @@ fn drops_and_rejects_unpublished_outputs_and_preserves_the_committed_prefix() {
 fn rejects_shared_backbone_and_incompatible_feedback_map() {
     let device = Device::flex();
     let mut cfg = config(None);
-    cfg.middle_weights = ncm_model::looped::MiddleWeights::Shared;
+    cfg.middle_weights = cursus_model::looped::MiddleWeights::Shared;
     let shared = model(cfg, &device);
     let shared_result = Feedback::new(&shared, FeedbackMode::Disabled);
     assert!(matches!(shared_result, Err(FeedbackError::UntiedRequired)));

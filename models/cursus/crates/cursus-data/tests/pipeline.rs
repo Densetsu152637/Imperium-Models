@@ -2,12 +2,12 @@
 
 mod common;
 
-use ncm_data::lock::{Lock, LockEntry};
-use ncm_data::manifest::Mix;
-use ncm_data::sample::{self, SampleOptions};
-use ncm_data::shards::{TokenIndex, read_shard};
-use ncm_data::tokenize::{self, Options};
-use ncm_data::{stats, tokenizer};
+use cursus_data::lock::{Lock, LockEntry};
+use cursus_data::manifest::Mix;
+use cursus_data::sample::{self, SampleOptions};
+use cursus_data::shards::{TokenIndex, read_shard};
+use cursus_data::tokenize::{self, Options};
+use cursus_data::{stats, tokenizer};
 use serde_json::json;
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -123,7 +123,7 @@ fn builds_tokenizer_and_shards_that_decode_back_to_the_documents() {
         .map(|d| tok.decode(&d.iter().map(|&t| t as u32).collect::<Vec<_>>(), false).unwrap())
         .collect();
     let expected: Vec<&String> =
-        docs.iter().filter(|d| !ncm_data::docs::is_validation("a", d, mix.val_fraction)).collect();
+        docs.iter().filter(|d| !cursus_data::docs::is_validation("a", d, mix.val_fraction)).collect();
     assert_eq!(decoded.len(), expected.len());
     for (got, want) in decoded.iter().zip(expected) {
         assert_eq!(got, want);

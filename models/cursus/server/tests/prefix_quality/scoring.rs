@@ -1,6 +1,6 @@
-use ncm_server::chat::{OutputParser, Reply};
-use ncm_server::engine::Finish;
-use ncm_server::vocab::Vocab;
+use cursus_server::chat::{OutputParser, Reply};
+use cursus_server::engine::Finish;
+use cursus_server::vocab::Vocab;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -149,7 +149,7 @@ impl Summary {
 
 #[cfg(test)]
 mod tests {
-    use ncm_server::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
+    use cursus_server::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
 
     use super::*;
 

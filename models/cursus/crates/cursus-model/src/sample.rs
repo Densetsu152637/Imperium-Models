@@ -2,7 +2,7 @@
 //! sampled decode step can stay inside a captured CUDA graph like a greedy one.
 //!
 //! One cube per row of logits. The kernel keeps the same candidates as the host sampler
-//! (`ncm-server`'s `sampling.rs`): the `top_k` largest logits (all for 0), then the smallest
+//! (`cursus-server`'s `sampling.rs`): the `top_k` largest logits (all for 0), then the smallest
 //! prefix of them, best first, whose probability at the temperature reaches `top_p`. Both cuts
 //! are found by bisection over the logits' order-preserving 32-bit keys (exact, ties kept
 //! together). With a top-k cut (up to 2,048) the kernel first bounds the candidates: one pass

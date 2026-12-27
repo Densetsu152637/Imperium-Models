@@ -15,17 +15,17 @@ use std::sync::{Mutex, MutexGuard};
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Bool, Device, Distribution, FloatDType, Int, Tensor, TensorData};
-use ncm_model::delta::{
+use cursus_model::delta::{
     DeltaCache, DeltaSpec, GatedDeltaNet, delta_rule_chunked, delta_rule_recurrent,
 };
-use ncm_model::fused::{active, argmax_last, set_cuda_graphs, set_fused_kernels};
-use ncm_model::layers::Rope;
-use ncm_model::ncm::{GraphedAppend, GraphedDecoder, GraphedStep};
-use ncm_model::quant::{self, QuantSpec, format::Format};
-use ncm_model::retrieval::{LatentCache, RetrievalSpec, SparseRetrieval};
-use ncm_model::sample::SampleSettings;
-use ncm_model::tok::GraphedTok;
-use ncm_model::{
+use cursus_model::fused::{active, argmax_last, set_cuda_graphs, set_fused_kernels};
+use cursus_model::layers::Rope;
+use cursus_model::legacy::ncm::{GraphedAppend, GraphedDecoder, GraphedStep};
+use cursus_model::quant::{self, QuantSpec, format::Format};
+use cursus_model::retrieval::{LatentCache, RetrievalSpec, SparseRetrieval};
+use cursus_model::sample::SampleSettings;
+use cursus_model::legacy::tok::GraphedTok;
+use cursus_model::{
     Acceptance, NcmLm, SpecStats, Speculator, TokenLm, tiny_ncm, tiny_ncm_v2, tiny_tok,
     tiny_tok_v2, tiny_v2,
 };
@@ -66,10 +66,10 @@ pub fn gemv_matches(device: &Device, tol: f32) {
     ] {
         let x = Tensor::<3>::random([1, rows, k], normal, device);
         let w = Tensor::<2>::random([k, n], normal, device);
-        let got = values(ncm_model::kernels::gemv(x.clone(), w.clone()));
+        let got = values(cursus_model::kernels::gemv(x.clone(), w.clone()));
         // Split-K combines in the last cube to arrive, which resets its counter: a second call
         // of the same shape gives the same result.
-        let again = values(ncm_model::kernels::gemv(x.clone(), w.clone()));
+        let again = values(cursus_model::kernels::gemv(x.clone(), w.clone()));
         assert_eq!(got, again, "gemv {rows}x{k}x{n}: a repeated call differs");
         let want = values(to_cpu(&x).matmul(to_cpu(&w).unsqueeze::<3>()));
         let err = rel_error(&got, &want);
@@ -79,7 +79,7 @@ pub fn gemv_matches(device: &Device, tol: f32) {
     for (rows, k, n) in [(1, 512, 32000), (4, 64, 300)] {
         let x = Tensor::<3>::random([1, rows, k], normal, device);
         let emb = Tensor::<2>::random([n, k], normal, device);
-        let got = values(ncm_model::kernels::gemv(x.clone(), emb.clone().transpose()));
+        let got = values(cursus_model::kernels::gemv(x.clone(), emb.clone().transpose()));
         let want = values(to_cpu(&x).matmul(to_cpu(&emb).transpose().unsqueeze::<3>()));
         let err = rel_error(&got, &want);
         eprintln!("gemv transposed {rows}x{k}x{n}: error over scale {err:.2e}");
@@ -104,11 +104,11 @@ pub fn gemm_small_matches(device: &Device, tol: f32) {
         let x = Tensor::<3>::random([1, rows, k], normal, device);
         let (got, want) = if transposed {
             let emb = Tensor::<2>::random([n, k], normal, device);
-            let got = values(ncm_model::kernels::gemm_small(x.clone(), emb.clone().transpose()));
+            let got = values(cursus_model::kernels::gemm_small(x.clone(), emb.clone().transpose()));
             (got, values(to_cpu(&x).matmul(to_cpu(&emb).transpose().unsqueeze::<3>())))
         } else {
             let w = Tensor::<2>::random([k, n], normal, device);
-            let got = values(ncm_model::kernels::gemm_small(x.clone(), w.clone()));
+            let got = values(cursus_model::kernels::gemm_small(x.clone(), w.clone()));
             (got, values(to_cpu(&x).matmul(to_cpu(&w).unsqueeze::<3>())))
         };
         let err = rel_error(&got, &want);
@@ -117,13 +117,13 @@ pub fn gemm_small_matches(device: &Device, tol: f32) {
     }
 }
 
-/// The fused MLP half ([`ncm_model::layers::Mlp::residual_step`]: add, norm, gate/up GEMV with
+/// The fused MLP half ([`cursus_model::layers::Mlp::residual_step`]: add, norm, gate/up GEMV with
 /// SwiGLU, down GEMV with the residual add) against the same block run unfused on the CUDA
 /// path (`fused::set_fused_mlp(false)`) and on the CPU in f32: the models' widths, one and
 /// four rows, dense and quantised weights, with and without the residual delta.
 pub fn fused_mlp_matches(device: &Device, tol: f32) {
-    use ncm_model::fused::set_fused_mlp;
-    use ncm_model::layers::{Mlp, rms_norm};
+    use cursus_model::fused::set_fused_mlp;
+    use cursus_model::layers::{Mlp, rms_norm};
     let normal = Distribution::Normal(0.0, 1.0);
     // GEMV rows and the small-M tile kernel (9 ..= 64 rows).
     for (rows, d, ff) in [
@@ -166,15 +166,15 @@ pub fn fused_mlp_matches(device: &Device, tol: f32) {
 }
 
 /// The fused projections of the attention half against the same ops unfused, on CUDA and on
-/// the CPU in f32: [`ncm_model::mlp_fused::norm_linear`] (the pre-norm in the GEMV's prologue,
+/// the CPU in f32: [`cursus_model::mlp_fused::norm_linear`] (the pre-norm in the GEMV's prologue,
 /// with and without the gate's sigmoid in its epilogue) and
-/// [`ncm_model::mlp_fused::gated_linear`] (the output gate's product in the prologue), for one,
+/// [`cursus_model::mlp_fused::gated_linear`] (the output gate's product in the prologue), for one,
 /// three and eight rows (a block decoder's levels), dense and quantised weights.
 pub fn fused_projections_match(device: &Device, tol: f32) {
     use burn::tensor::activation::sigmoid;
-    use ncm_model::layers::rms_norm;
-    use ncm_model::mlp_fused::{gated_linear, norm_linear};
-    use ncm_model::quant::QLinear;
+    use cursus_model::layers::rms_norm;
+    use cursus_model::mlp_fused::{gated_linear, norm_linear};
+    use cursus_model::quant::QLinear;
     let normal = Distribution::Normal(0.0, 1.0);
     // Eight rows of 960 still fit the quantised kernel's staged row (8 * (960 + 31) slots).
     for (rows, d, n) in [
@@ -214,11 +214,11 @@ pub fn fused_projections_match(device: &Device, tol: f32) {
     }
 }
 
-/// The fused RoPE kernel ([`ncm_model::rope_fused::rope`], plain and after QK-norm) against
+/// The fused RoPE kernel ([`cursus_model::rope_fused::rope`], plain and after QK-norm) against
 /// `layers::apply_rope` of the (normed) heads on the CUDA reference path and on the CPU in f32:
 /// strided (swapped) inputs, head widths 64, 128 and 16, a few positions.
 pub fn fused_rope_matches(device: &Device, tol: f32) {
-    use ncm_model::layers::{apply_rope, rms_norm};
+    use cursus_model::layers::{apply_rope, rms_norm};
     let normal = Distribution::Normal(0.0, 1.0);
     for (b, h, t, d) in [(1, 8, 1, 64), (2, 4, 3, 128), (1, 2, 5, 16)] {
         device.seed(8);
@@ -228,13 +228,13 @@ pub fn fused_rope_matches(device: &Device, tol: f32) {
         let cpu_rope = Rope::new(37, t, d, 10_000.0, 1.0, &cpu());
         let norm = rms_norm(d, 1e-6, device);
         let cpu_norm = cpu_copy(&norm);
-        let got = ncm_model::rope_fused::rope(swapped.clone(), &rope, None).expect("these widths");
+        let got = cursus_model::rope_fused::rope(swapped.clone(), &rope, None).expect("these widths");
         let cuda_ref = reference(|| apply_rope(swapped.clone(), &rope));
         let want = apply_rope(to_cpu(&swapped), &cpu_rope);
         let what = format!("rope {b}x{h}x{t}x{d}");
         assert_close(&what, &values(got), &values(cuda_ref), &values(want), tol);
         let gamma = Some((norm.gamma.val(), 1e-6));
-        let got = ncm_model::rope_fused::rope(swapped.clone(), &rope, gamma).expect("these widths");
+        let got = cursus_model::rope_fused::rope(swapped.clone(), &rope, gamma).expect("these widths");
         let cuda_ref = reference(|| apply_rope(norm.forward(x.clone()).swap_dims(1, 2), &rope));
         let want = apply_rope(cpu_norm.forward(to_cpu(&x)).swap_dims(1, 2), &cpu_rope);
         let what = format!("qk-norm rope {b}x{h}x{t}x{d}");
@@ -260,11 +260,11 @@ pub fn norm_matches(device: &Device, tol: f32) {
         let cpu_norm = cpu_copy(&norm);
         let want = values(cpu_norm.forward(to_cpu(&x)));
         let cuda_ref = values(reference(|| norm.forward(x.clone())));
-        let got = values(ncm_model::fused::rms_norm(&norm, x.clone()));
+        let got = values(cursus_model::fused::rms_norm(&norm, x.clone()));
         assert_close(&format!("rms_norm {rows}x{d}"), &got, &cuda_ref, &want, tol);
         let sum_want = to_cpu(&x) + to_cpu(&delta);
         let want = values(cpu_norm.forward(sum_want.clone()));
-        let (sum, normed) = ncm_model::fused::add_rms_norm(&norm, x.clone(), delta.clone());
+        let (sum, normed) = cursus_model::fused::add_rms_norm(&norm, x.clone(), delta.clone());
         let cuda_ref = values(reference(|| norm.forward(x.clone() + delta.clone())));
         assert_close(
             &format!("add_rms_norm sum {rows}x{d}"),
@@ -374,7 +374,7 @@ pub fn graphed_sampled_step_matches(device: &Device) {
 /// 12-token row (one row per draw, each its own counter) against the exact probabilities; a
 /// near-zero temperature takes the argmax.
 pub fn sampler_matches_distribution(device: &Device) {
-    use ncm_model::sample::{SampleParams, sample};
+    use cursus_model::sample::{SampleParams, sample};
     let logits: Vec<f32> = vec![1.2, -0.4, 2.0, 0.3, 1.9, -2.0, 0.0, 1.1, 0.8, -1.0, 0.5, 1.95];
     let v = logits.len();
     let rows = 20_000;
@@ -446,7 +446,7 @@ pub fn graphed_step_matches(device: &Device, spec: Option<QuantSpec>) {
     }
 }
 
-/// One [`GraphedStep`] kept across [`ncm_model::NcmCache::reset`]: the reset writes into the
+/// One [`GraphedStep`] kept across [`cursus_model::NcmCache::reset`]: the reset writes into the
 /// buffers the graph was captured against, so the graph keeps serving and decodes the same
 /// prompt to the same tokens as before (both designs).
 pub fn graphed_step_survives_reset(device: &Device) {
@@ -454,7 +454,7 @@ pub fn graphed_step_survives_reset(device: &Device) {
         let model = build_ncm(&cfg, None, device);
         let mut cache = model.make_cache(64 + 4 * 8 + 4, 1, device);
         let mut graphed = GraphedStep::default();
-        let mut run = |cache: &mut ncm_model::NcmCache| {
+        let mut run = |cache: &mut cursus_model::NcmCache| {
             let cond = model.prefill(ncm_prompt(device), cache, 16);
             let (mut next, _) = model.decode_concept(cond, cache, None, false);
             let mut tokens = Vec::new();
@@ -527,8 +527,8 @@ fn tok_decode(model: &TokenLm, graphs: bool, steps: usize, device: &Device) -> V
 
 /// A tiny v2 config with YaRN on the retrieval key (factor 4 over 16 positions, so it changes
 /// the tables within the tests' runs); its indexer keys are 8-bit, as by default.
-fn yarn_v2() -> ncm_model::V2Config {
-    ncm_model::V2Config { ret_yarn_factor: 4.0, ret_yarn_original: 16, ..tiny_v2(2, 2, 4) }
+fn yarn_v2() -> cursus_model::V2Config {
+    cursus_model::V2Config { ret_yarn_factor: 4.0, ret_yarn_original: 16, ..tiny_v2(2, 2, 4) }
 }
 
 /// The token baseline's graphed step (embedding, stack, logits, argmax) gives the same tokens
@@ -582,7 +582,7 @@ pub fn quant_specs() -> [QuantSpec; 2] {
 
 /// A tiny NCM of `cfg` with random weights, its linear layers (draft head included) quantised
 /// per `spec`.
-fn build_ncm(cfg: &ncm_model::NcmConfig, spec: Option<QuantSpec>, device: &Device) -> NcmLm {
+fn build_ncm(cfg: &cursus_model::NcmConfig, spec: Option<QuantSpec>, device: &Device) -> NcmLm {
     device.seed(9);
     quant::build(spec, || NcmLm::new(cfg, device))
 }
@@ -1111,11 +1111,11 @@ pub fn attend_decode_matches(device: &Device, tol: f32) {
         // Caches with spare capacity, narrowed like a growing cache's view.
         let k = Tensor::<4>::random([b, kvh, keys + 5, d], normal, device).narrow(2, 0, keys);
         let v = Tensor::<4>::random([b, kvh, keys + 5, d], normal, device).narrow(2, 0, keys);
-        assert!(ncm_model::kernels::attend_decode_fits(rows, d, keys));
+        assert!(cursus_model::kernels::attend_decode_fits(rows, d, keys));
         let (qc, kc, vc) = (to_cpu(&q), to_cpu(&k), to_cpu(&v));
         let scores = qc.matmul(kc.swap_dims(2, 3)) * (1.0 / (d as f64).sqrt());
         let kernel = |mask: Option<Tensor<2, Bool>>, t: usize| {
-            values(ncm_model::kernels::attend_decode(q.clone(), k.clone(), v.clone(), mask, t))
+            values(cursus_model::kernels::attend_decode(q.clone(), k.clone(), v.clone(), mask, t))
         };
         let got = kernel(None, 1);
         let want = values(softmax(scores.clone(), 3).matmul(vc.clone()));
@@ -1140,11 +1140,11 @@ pub fn attend_decode_matches(device: &Device, tol: f32) {
     }
 }
 
-/// Per-row settings ([`ncm_model::sample::SampleParams::rows`]): each row samples with its own
+/// Per-row settings ([`cursus_model::sample::SampleParams::rows`]): each row samples with its own
 /// settings and counter, a greedy row (top-k 1) takes its argmax, and a row's draws do not
 /// depend on the other rows (the same row alone, with the same counter, draws the same token).
 pub fn sampler_rows_are_independent(device: &Device) {
-    use ncm_model::sample::{SampleParams, sample};
+    use cursus_model::sample::{SampleParams, sample};
     let logits: Vec<f32> = vec![1.2, -0.4, 2.0, 0.3, 1.9, -2.0, 0.0, 1.1, 0.8, -1.0, 0.5, 1.95];
     let v = logits.len();
     let rows = 4;
@@ -1173,10 +1173,10 @@ pub fn sampler_rows_are_independent(device: &Device) {
 /// the same device: every level of the tiny hybrid (upsampled and identity levels), with and
 /// without an accumulator.
 pub fn level_tail_matches(device: &Device, tol: f32) {
-    let cfg = ncm_model::tiny_hybrid(ncm_model::tiny_v2(2, 2, 4));
+    let cfg = cursus_model::tiny_hybrid(cursus_model::tiny_v2(2, 2, 4));
     let h = cfg.hybrid.clone().expect("hybrid");
     device.seed(5);
-    let tok = ncm_model::hybrid::BlockTokenizer::new(
+    let tok = cursus_model::legacy::hybrid::BlockTokenizer::new(
         &h,
         cfg.vocab_size,
         cfg.local_dim,
@@ -1205,14 +1205,14 @@ pub fn level_tail_matches(device: &Device, tol: f32) {
     }
 }
 
-/// Slot caches allocated together ([`ncm_model::TokenLm::make_slot_caches`], the retrieval
+/// Slot caches allocated together ([`cursus_model::TokenLm::make_slot_caches`], the retrieval
 /// layers' rows of shared buffers, decoded in one set of launches) give the same batched steps
 /// as separately allocated slot caches, for slots at different positions and past the point
 /// where retrieval turns sparse (blocks of 4, top 2, window 8).
 pub fn pooled_slot_steps_match(device: &Device, tol: f32) {
-    let cfg = ncm_model::tiny_tok_v2(tiny_v2(4, 2, 8));
+    let cfg = cursus_model::tiny_tok_v2(tiny_v2(4, 2, 8));
     device.seed(3);
-    let model = ncm_model::TokenLm::new(&cfg, device);
+    let model = cursus_model::TokenLm::new(&cfg, device);
     let mut pooled = model.make_slot_caches(3, 96, device);
     let mut separate: Vec<_> = (0..3).map(|_| model.make_cache(96, 1, device)).collect();
     for (i, len) in [21usize, 40, 33].into_iter().enumerate() {
@@ -1224,10 +1224,10 @@ pub fn pooled_slot_steps_match(device: &Device, tol: f32) {
     for step in 0..12 {
         let ids: Vec<i32> = (0..3).map(|i| ((step * 5 + i * 3) % cfg.vocab_size) as i32).collect();
         let token = Tensor::<2, Int>::from_data(TensorData::new(ids, [3, 1]), device);
-        let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+        let mut rows: Vec<&mut [cursus_model::LayerCache]> =
             pooled.iter_mut().map(|c| c.as_mut_slice()).collect();
         let got = values(model.step_slots(token.clone(), &mut rows));
-        let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+        let mut rows: Vec<&mut [cursus_model::LayerCache]> =
             separate.iter_mut().map(|c| c.as_mut_slice()).collect();
         let want = values(model.step_slots(token, &mut rows));
         assert_close(&format!("pooled slot step {step}"), &got, &want, &want, tol);
@@ -1238,20 +1238,20 @@ pub fn pooled_slot_steps_match(device: &Device, tol: f32) {
         let ids: Vec<i32> = (0..2).map(|i| ((step * 3 + i * 5) % cfg.vocab_size) as i32).collect();
         let token = Tensor::<2, Int>::from_data(TensorData::new(ids, [2, 1]), device);
         let (a, rest) = pooled.split_at_mut(1);
-        let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+        let mut rows: Vec<&mut [cursus_model::LayerCache]> =
             vec![rest[1].as_mut_slice(), a[0].as_mut_slice()];
         let got = values(model.step_slots(token.clone(), &mut rows));
         let (a, rest) = separate.split_at_mut(1);
-        let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+        let mut rows: Vec<&mut [cursus_model::LayerCache]> =
             vec![rest[1].as_mut_slice(), a[0].as_mut_slice()];
         let want = values(model.step_slots(token, &mut rows));
         assert_close(&format!("pooled subset step {step}"), &got, &want, &want, tol);
     }
     let token = Tensor::<2, Int>::from_data(TensorData::new(vec![1i32, 2, 3], [3, 1]), device);
-    let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+    let mut rows: Vec<&mut [cursus_model::LayerCache]> =
         pooled.iter_mut().map(|c| c.as_mut_slice()).collect();
     let got = values(model.step_slots(token.clone(), &mut rows));
-    let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+    let mut rows: Vec<&mut [cursus_model::LayerCache]> =
         separate.iter_mut().map(|c| c.as_mut_slice()).collect();
     let want = values(model.step_slots(token, &mut rows));
     assert_close("pooled step after the subset", &got, &want, &want, tol);
@@ -1260,21 +1260,21 @@ pub fn pooled_slot_steps_match(device: &Device, tol: f32) {
     for (t, seed) in [(5usize, 7usize), (1, 2)] {
         let ids: Vec<i32> = (0..3 * t).map(|j| ((j * seed + 1) % cfg.vocab_size) as i32).collect();
         let tokens = Tensor::<2, Int>::from_data(TensorData::new(ids, [3, t]), device);
-        let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+        let mut rows: Vec<&mut [cursus_model::LayerCache]> =
             pooled.iter_mut().map(|c| c.as_mut_slice()).collect();
         let got = values(model.prefill_slots(tokens.clone(), &mut rows, t));
-        let mut rows: Vec<&mut [ncm_model::LayerCache]> =
+        let mut rows: Vec<&mut [cursus_model::LayerCache]> =
             separate.iter_mut().map(|c| c.as_mut_slice()).collect();
         let want = values(model.prefill_slots(tokens, &mut rows, t));
         assert_close(&format!("pooled {t}-token step"), &got, &want, &want, tol);
     }
 }
 
-/// The NCM's batched concept-step graph ([`ncm_model::ncm::GraphedNcmSlots`], greedy) gives
+/// The NCM's batched concept-step graph ([`cursus_model::legacy::ncm::GraphedNcmSlots`], greedy) gives
 /// the same concepts as the eager batched step (`append_slots`, then `decode_slots` by
 /// argmax), for two slots at different positions with pooled slot caches.
 pub fn graphed_ncm_slots_match_eager(device: &Device) {
-    use ncm_model::sample::SampleSettings;
+    use cursus_model::sample::SampleSettings;
     let cfg = tiny_ncm_v2(8, tiny_v2(2, 2, 4));
     device.seed(9);
     let model = NcmLm::new(&cfg, device);
@@ -1288,14 +1288,14 @@ pub fn graphed_ncm_slots_match_eager(device: &Device) {
         model.prefill(prompt.clone(), &mut graphed[i], 4 * k);
         model.prefill(prompt, &mut eager[i], 4 * k);
     }
-    let mut graphs = ncm_model::ncm::GraphedNcmSlots::default();
+    let mut graphs = cursus_model::legacy::ncm::GraphedNcmSlots::default();
     let settings = [SampleSettings::GREEDY; 2];
     let mut written: Vec<i32> = (0..2 * k).map(|j| (j * 3 % cfg.vocab_size) as i32).collect();
     for step in 0..6 {
         let tokens = Tensor::<2, Int>::from_data(TensorData::new(written.clone(), [2, k]), device);
-        let mut g: Vec<&mut ncm_model::NcmCache> = graphed.iter_mut().collect();
+        let mut g: Vec<&mut cursus_model::NcmCache> = graphed.iter_mut().collect();
         let got = graphs.step(&model, &[0, 1], tokens.clone(), &mut g, &settings);
-        let mut e: Vec<&mut ncm_model::NcmCache> = eager.iter_mut().collect();
+        let mut e: Vec<&mut cursus_model::NcmCache> = eager.iter_mut().collect();
         let cond = model.append_slots(tokens, &mut e);
         let mut argmax = |_: usize, logits: &Tensor<3>| argmax_last(logits.clone()).reshape([2, 1]);
         let want = ints(model.decode_slots(cond, &mut e, &mut argmax));
@@ -1308,9 +1308,9 @@ pub fn graphed_ncm_slots_match_eager(device: &Device) {
 }
 
 /// The fused RoPE with per-batch-row tables (the hybrid's batched slots) against the plain
-/// tensor ops of [`ncm_model::hybrid::RopeTables::apply`] with the fused kernels off.
+/// tensor ops of [`cursus_model::legacy::hybrid::RopeTables::apply`] with the fused kernels off.
 pub fn rope_tables_match(device: &Device, tol: f32) {
-    use ncm_model::hybrid::RopeTables;
+    use cursus_model::legacy::hybrid::RopeTables;
     let normal = Distribution::Normal(0.0, 1.0);
     for (b, h, t, d) in [(3, 8, 1, 64), (2, 4, 5, 64), (4, 2, 3, 16)] {
         device.seed(9);
@@ -1328,7 +1328,7 @@ pub fn rope_tables_match(device: &Device, tol: f32) {
         let refs: Vec<&RopeTables> = rows.iter().collect();
         let tables = RopeTables::stack(&refs);
         let got =
-            ncm_model::rope_fused::rope_tables(x.clone(), tables.cos.clone(), tables.sin.clone())
+            cursus_model::rope_fused::rope_tables(x.clone(), tables.cos.clone(), tables.sin.clone())
                 .expect("these widths");
         let want = reference(|| tables.apply(x.clone()));
         let what = format!("per-row rope {b}x{h}x{t}x{d}");
@@ -1338,7 +1338,7 @@ pub fn rope_tables_match(device: &Device, tol: f32) {
 
 /// Rows of NaN and of -inf name a valid index from the argmax kernel, and only a NaN is noted.
 pub fn argmax_reports_nan_and_stays_in_range(device: &Device) {
-    use ncm_model::nan_picks;
+    use cursus_model::nan_picks;
     let v = 1000usize;
     let pick = |fill: f32, at: f32| {
         let mut data = vec![fill; v];
@@ -1358,7 +1358,7 @@ pub fn argmax_reports_nan_and_stays_in_range(device: &Device) {
 /// Rows with nothing to pick (all NaN, all -inf) name a valid index from every sampler path
 /// (plain, top-k, top-p), never the kernel's internal sentinel that a later gather would index.
 pub fn sampler_degenerate_rows_stay_in_range(device: &Device) {
-    use ncm_model::sample::{SampleParams, sample};
+    use cursus_model::sample::{SampleParams, sample};
     let v = 300usize;
     let mut data = vec![0.0f32; 3 * v];
     data[..v].fill(f32::NAN);
@@ -1373,17 +1373,17 @@ pub fn sampler_degenerate_rows_stay_in_range(device: &Device) {
             drawn.iter().all(|&i| (0..v as i64).contains(&i)),
             "top_k {top_k} top_p {top_p}: {drawn:?}"
         );
-        assert!(ncm_model::nan_picks::take(device), "the NaN row is noted");
+        assert!(cursus_model::nan_picks::take(device), "the NaN row is noted");
     }
 }
 
 /// Stray codes (negative, past the book) in the level-tail kernel read a valid entry (entry 0)
 /// instead of addressing outside the codebook: the output equals that of all-zero codes.
 pub fn level_tail_clamps_stray_codes(device: &Device) {
-    let cfg = ncm_model::tiny_hybrid(ncm_model::tiny_v2(2, 2, 4));
+    let cfg = cursus_model::tiny_hybrid(cursus_model::tiny_v2(2, 2, 4));
     let h = cfg.hybrid.clone().expect("hybrid");
     device.seed(6);
-    let tok = ncm_model::hybrid::BlockTokenizer::new(
+    let tok = cursus_model::legacy::hybrid::BlockTokenizer::new(
         &h,
         cfg.vocab_size,
         cfg.local_dim,

@@ -1,9 +1,9 @@
 use burn::tensor::Device;
-use ncm_model::looped::depth_mix::comparison::{
+use cursus_model::looped::depth_mix::comparison::{
     PairError, PairRecord, PairSpec, QualityRecord, compare_initialized,
 };
-use ncm_model::looped::depth_mix::{MixWork, TrainingSourceRetention};
-use ncm_model::looped::{LoopLm, SequenceLayout};
+use cursus_model::looped::depth_mix::{MixWork, TrainingSourceRetention};
+use cursus_model::looped::{LoopLm, SequenceLayout};
 
 use super::fixture::{IDS, config, init, values};
 use super::oracle::{Reference, Routing};

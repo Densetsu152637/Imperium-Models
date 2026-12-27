@@ -36,7 +36,7 @@ impl Core {
                 0
             }
         };
-        let chunk = self.chunk.clamp(1, ncm_model::ncm::ENCODER_CHUNK);
+        let chunk = self.chunk.clamp(1, cursus_model::legacy::ncm::ENCODER_CHUNK);
         if !prefill_hybrid_chunks(&stream[cached..], chunk, run.cancel, |piece| {
             session.prefill(model, piece);
         }) {
@@ -85,7 +85,7 @@ impl Core {
         *kept = next;
         self.sync()?;
         acceptance.graphed = cfg!(feature = "cuda")
-            && ncm_model::fused::graphs_active(&self.device)
+            && cursus_model::fused::graphs_active(&self.device)
             && session.failure().is_none();
         Ok(GenStats {
             prompt_tokens: prompt.len(),
@@ -424,7 +424,7 @@ impl Core {
                         return Tensor::from_data(TensorData::new(vec![token], [1, 1]), &device);
                     }
                     if !host {
-                        return ncm_model::fused::argmax_last(logits.clone()).reshape([1, 1]);
+                        return cursus_model::fused::argmax_last(logits.clone()).reshape([1, 1]);
                     }
                     let limit = run.max_tokens.saturating_sub(run.emitted);
                     let token = if ended || j - forced.len() >= limit {
@@ -538,7 +538,7 @@ impl Core {
         history: &mut Vec<i32>,
         run: &mut Run<'_>,
     ) -> Result<GenStats, EngineError> {
-        use ncm_model::tok::GraphedTok;
+        use cursus_model::legacy::tok::GraphedTok;
         let sampled = !run.params.is_greedy();
         let graphed = if sampled {
             let settings = device_sampling(run.params);
@@ -593,7 +593,7 @@ impl Core {
     }
 
     /// The NCM after its prompt (`cond`; the pending prompt tokens `pending` start the first
-    /// concept). Greedy requests replay [`ncm_model::ncm::GraphedStep`] (append the concept
+    /// concept). Greedy requests replay [`cursus_model::legacy::ncm::GraphedStep`] (append the concept
     /// just written and decode the next one in one graph), or decode by self-speculation with
     /// `--speculate` (a first concept with pending tokens is decoded plainly, forcing them);
     /// sampled ones replay its device-sampling variant. Concepts are cut at the end-of-concept
@@ -610,7 +610,7 @@ impl Core {
         history: &mut Vec<i32>,
         run: &mut Run<'_>,
     ) -> Result<GenStats, EngineError> {
-        use ncm_model::ncm::GraphedStep;
+        use cursus_model::legacy::ncm::GraphedStep;
         let k = model.concept_size();
         let sampled = !run.params.is_greedy();
         let speculate = !sampled && self.speculate && model.has_draft_head();

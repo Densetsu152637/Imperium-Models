@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use burn::tensor::{Device, FloatDType};
-use ncm_model::hybrid::HybridLm;
-use ncm_model::{Config, NcmLm, TokenLm};
+use cursus_model::legacy::hybrid::HybridLm;
+use cursus_model::{Config, NcmLm, TokenLm};
 
 use crate::api::ApiError;
 use crate::cli::ArchArg;

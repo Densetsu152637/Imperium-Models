@@ -22,7 +22,7 @@ use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use ncm_guard::loss::DeviceLost;
+use cursus_guard::loss::DeviceLost;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::StreamExt;
@@ -173,7 +173,7 @@ impl AppState {
         // Generic OpenAI clients send their own model name: serve it, but say so once.
         if stood_in && self.mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
             eprintln!(
-                "ncm-server: model `{}` asked for, serving `{}` (one model is loaded: any name is served)",
+                "cursus-server: model `{}` asked for, serving `{}` (one model is loaded: any name is served)",
                 name.unwrap_or_default(),
                 model.alias
             );
@@ -294,7 +294,7 @@ async fn models(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiEr
                 "id": m.alias,
                 "object": "model",
                 "created": unix_time(),
-                "owned_by": "ncm-server",
+                "owned_by": "cursus-server",
                 "meta": {
                     "arch": info.arch,
                     "n_params": info.params,

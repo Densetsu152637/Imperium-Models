@@ -1,11 +1,11 @@
 //! Labelled analysis runs after the causal paired rollouts.
 
 use burn::tensor::Device;
-use ncm_model::halting::{
+use cursus_model::halting::{
     AdaptivePolicy, Decision, DecisionRule, GainEstimator, HaltingArm, HaltingMode, PredictedGains,
     Route,
 };
-use ncm_model::looped::{
+use cursus_model::looped::{
     Depth, LoopError, LoopLm, LoopState, Schedule, SequenceLayout, TokenTrace,
 };
 

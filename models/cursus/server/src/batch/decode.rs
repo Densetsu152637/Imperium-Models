@@ -262,7 +262,7 @@ impl Batcher {
     /// which also draws their next tokens; returns the rows left to step eagerly.
     #[cfg(feature = "cuda")]
     fn tok_graph_step(&mut self, feed: Vec<(usize, i32)>) -> Vec<(usize, i32)> {
-        if !ncm_model::fused::graphs_active(self.device()) {
+        if !cursus_model::fused::graphs_active(self.device()) {
             return feed;
         }
         let (graphed, eager): (Vec<_>, Vec<_>) = feed.into_iter().partition(|&(i, _)| {
@@ -298,7 +298,7 @@ impl Batcher {
 
     /// NCM: one concept per slot. The concept each slot wrote last step is appended first
     /// (deferred, so that on CUDA the append and the next decoder pass run as one graph replay
-    /// of the slot set, [`ncm_model::ncm::GraphedNcmSlots`]); then the next concept is written
+    /// of the slot set, [`cursus_model::legacy::ncm::GraphedNcmSlots`]); then the next concept is written
     /// from each slot's condition (pending prompt tokens forced first).
     fn ncm_step(&mut self, rows: &[usize]) {
         if self.core.speculate && self.ncm_speculate_step(rows) {
@@ -340,7 +340,7 @@ impl Batcher {
             let mut pick = |j: usize, logits: &Tensor<3>| -> Tensor<2, Int> {
                 let device_only = (0..b).all(|r| !host[r] && forced[r].get(j).is_none());
                 if device_only {
-                    return ncm_model::fused::argmax_last(logits.clone()).reshape([b, 1]);
+                    return cursus_model::fused::argmax_last(logits.clone()).reshape([b, 1]);
                 }
                 let v = logits.dims()[2];
                 let all = read_logits(logits);
@@ -381,7 +381,7 @@ impl Batcher {
 
     /// `--speculate`: when every slot of `rows` decodes greedily, unconstrained and with no
     /// pending prompt tokens, and the model has a draft head, writes their next concepts by
-    /// batched self-speculation ([`ncm_model::speculate_slots`]: one draft pass over all the
+    /// batched self-speculation ([`cursus_model::speculate_slots`]: one draft pass over all the
     /// slots, then verify passes over the slots still open, the decoder's cross-attention per
     /// slot and everything else batched). Returns false (nothing done) otherwise.
     fn ncm_speculate_step(&mut self, rows: &[usize]) -> bool {
@@ -406,11 +406,11 @@ impl Batcher {
                 .collect(),
             0,
         );
-        let mut stats = ncm_model::SpecStats::default();
+        let mut stats = cursus_model::SpecStats::default();
         let picked = {
             let (caches, _) = slot_caches_ncm(&mut self.slots, rows);
             let caches: Vec<&NcmCache> = caches.into_iter().map(|c| &*c).collect();
-            ncm_model::speculate_slots(model, cond, &caches, &mut stats)
+            cursus_model::speculate_slots(model, cond, &caches, &mut stats)
         };
         let picked: Vec<u32> = picked.into_iter().map(|t| t as u32).collect();
         self.ncm_emit(rows, &picked, &vec![0; rows.len()]);
@@ -450,7 +450,7 @@ impl Batcher {
     /// greedy rows by argmax). Returns the next concepts `[rows * k]`, or None to step eagerly.
     #[cfg(feature = "cuda")]
     fn ncm_graph_step(&mut self, rows: &[usize]) -> Option<Vec<u32>> {
-        if !ncm_model::fused::graphs_active(self.device()) {
+        if !cursus_model::fused::graphs_active(self.device()) {
             return None;
         }
         // Greedy rows only: a sampled request's draws must come from one generator for the whole

@@ -1,9 +1,9 @@
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Device, Tensor, TensorData};
-use ncm_model::halting::{
+use cursus_model::halting::{
     AdaptivePolicy, AffineScore, DecisionRule, DepthBounds, FrozenScorer, GainEstimator,
 };
-use ncm_model::looped::{KvRow, LoopConfig, LoopLm, MiddleWeights, Schedule, TokenTrace};
+use cursus_model::looped::{KvRow, LoopConfig, LoopLm, MiddleWeights, Schedule, TokenTrace};
 
 pub(super) const D: usize = 1;
 pub(super) const H: usize = 3;

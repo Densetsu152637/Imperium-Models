@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use ncm_data::hub::{Hub, RepoFile, plan, supports_prefix};
-use ncm_data::lock::{Lock, LockEntry};
+use cursus_data::hub::{Hub, RepoFile, plan, supports_prefix};
+use cursus_data::lock::{Lock, LockEntry};
 use sha2::{Digest, Sha256};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -113,7 +113,7 @@ fn sha(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn setup(data: &[u8], advertised_sha: &str) -> (Server, Hub, ncm_data::manifest::Source, RepoFile) {
+fn setup(data: &[u8], advertised_sha: &str) -> (Server, Hub, cursus_data::manifest::Source, RepoFile) {
     let listing = format!(
         r#"{{"siblings": [{{"rfilename": "data/part.jsonl", "size": 134, "lfs": {{"sha256": "{advertised_sha}", "size": {}}}}}]}}"#,
         data.len()

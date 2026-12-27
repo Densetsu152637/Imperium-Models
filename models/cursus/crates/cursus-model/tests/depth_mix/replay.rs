@@ -1,6 +1,6 @@
 use burn::tensor::Device;
-use ncm_model::looped::depth_mix::{DepthMix, MixMode, MixSequence, MixToken};
-use ncm_model::looped::{Depth, LoopError, LoopLm, MiddleWeights, RowTag};
+use cursus_model::looped::depth_mix::{DepthMix, MixMode, MixSequence, MixToken};
+use cursus_model::looped::{Depth, LoopError, LoopLm, MiddleWeights, RowTag};
 
 use super::fixture::{IDS, config, different, init, tensor_close};
 use super::oracle::{Reference, Routing};

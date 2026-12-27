@@ -39,7 +39,7 @@ use burn::{
 
 use crate::config::NcmConfig;
 use crate::layers::{Attention, CrossQuery, Mlp, Rope, init_normal, rms_norm};
-use crate::ncm::{NcmCache, NcmLm};
+use crate::legacy::ncm::{NcmCache, NcmLm};
 
 // ------------------------------------------------------------------------------ draft head
 
@@ -235,7 +235,7 @@ impl SpecStats {
 ///
 /// On CUDA with the fused kernels and graphs on, the draft pass and the verify pass are each
 /// captured as a CUDA graph once the cross-attention ring is full (like
-/// [`crate::ncm::GraphedDecoder`]) and replayed for every concept; elsewhere they run eagerly.
+/// [`crate::legacy::ncm::GraphedDecoder`]) and replayed for every concept; elsewhere they run eagerly.
 pub struct Speculator {
     acceptance: Acceptance,
     /// Point of the synthetic decisions' sequence.

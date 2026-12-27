@@ -7,11 +7,11 @@ pub(crate) fn with_hooks<T>(
     constraint: &mut Option<Box<dyn Constraint>>,
     sampler: &mut Sampler,
     ids: Specials,
-    f: impl FnOnce(&mut ncm_model::hybrid::Hooks) -> T,
+    f: impl FnOnce(&mut cursus_model::legacy::hybrid::Hooks) -> T,
 ) -> T {
     use std::cell::RefCell;
     if constraint.is_none() {
-        return f(&mut ncm_model::hybrid::Hooks::default());
+        return f(&mut cursus_model::legacy::hybrid::Hooks::default());
     }
     let shared = RefCell::new((constraint.take(), sampler));
     let mut scan = |proposed: &[i32]| {
@@ -37,7 +37,7 @@ pub(crate) fn with_hooks<T>(
         token as i32
     };
     let out = {
-        let mut hooks = ncm_model::hybrid::Hooks {
+        let mut hooks = cursus_model::legacy::hybrid::Hooks {
             scan: Some(&mut scan),
             pick: Some(&mut pick),
             ..Default::default()
@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn nonzero_temperature_scores_use_fast_cpu_rows_and_the_host_sampler() {
-        use ncm_model::{NcmConfig, tiny_hybrid, tiny_v2};
+        use cursus_model::{NcmConfig, tiny_hybrid, tiny_v2};
 
         let ids = Vocab::new(byte_tokenizer(), BYTE_TOKENIZER_SIZE).unwrap().ids;
         let params = SamplingParams { temperature: 0.5, ..Default::default() };

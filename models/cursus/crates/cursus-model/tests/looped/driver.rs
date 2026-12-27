@@ -2,10 +2,10 @@ use std::num::NonZeroUsize;
 
 use burn::module::Module;
 use burn::tensor::Device;
-use ncm_model::looped::{
+use cursus_model::looped::{
     BlockTrace, LoopConfig, LoopError, LoopLm, MiddleWeights, Schedule, SequenceLayout, WorkLedger,
 };
-use ncm_model::{TokenLm, tok_250m};
+use cursus_model::{TokenLm, tok_250m};
 use serde::Deserialize;
 
 use super::fixture::{IDS, config, distinguishable, initialized, inventory};

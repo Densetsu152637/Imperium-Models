@@ -11,16 +11,16 @@ use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Device, Tensor};
 use clap::Parser;
 use common::{TestServer, guarded_engine, request, tiny_ncm_config, tiny_tok_config, vocab};
-use ncm_guard::clocks::{CardClocks, ClockReading};
-use ncm_guard::loss::DeviceLost;
-use ncm_guard::probe::DeviceProbe;
-use ncm_guard::start::{Card, GpuReader, PciAddress};
-use ncm_model::{Config, NcmLm, TokenLm};
-use ncm_server::app::{Machine, run, start_on};
-use ncm_server::cli::Cli;
-use ncm_server::engine::{Backend, DeviceGuard, Engine, EngineError};
-use ncm_server::sampling::SamplingParams;
-use ncm_server::server::AppState;
+use cursus_guard::clocks::{CardClocks, ClockReading};
+use cursus_guard::loss::DeviceLost;
+use cursus_guard::probe::DeviceProbe;
+use cursus_guard::start::{Card, GpuReader, PciAddress};
+use cursus_model::{Config, NcmLm, TokenLm};
+use cursus_server::app::{Machine, run, start_on};
+use cursus_server::cli::Cli;
+use cursus_server::engine::{Backend, DeviceGuard, Engine, EngineError};
+use cursus_server::sampling::SamplingParams;
+use cursus_server::server::AppState;
 use serde_json::{Value, json};
 
 /// A device that is lost on command and holds as much memory as it is told.
@@ -157,12 +157,12 @@ fn nan_weights(config: &Config, dir: &std::path::Path) -> std::path::PathBuf {
     let device = Device::flex();
     let path = dir.join("nan.safetensors");
     match config {
-        Config::Tok(c) => ncm_model::weights::save_weights(
+        Config::Tok(c) => cursus_model::weights::save_weights(
             &TokenLm::new(c, &device).map(&mut Poison),
             config,
             &path,
         ),
-        Config::Ncm(c) => ncm_model::weights::save_weights(
+        Config::Ncm(c) => cursus_model::weights::save_weights(
             &NcmLm::new(c, &device).map(&mut Poison),
             config,
             &path,
@@ -255,7 +255,7 @@ impl GpuReader for OneCard {
 /// A server for a tiny random model, with `flags` added.
 fn tiny_server(config: &std::path::Path, flags: &[&str]) -> Cli {
     std::fs::write(config, tiny_tok_config().to_toml()).unwrap();
-    let base = ["ncm-server", "--random-weights", "--arch", "tok", "--port", "0", "--no-warmup"];
+    let base = ["cursus-server", "--random-weights", "--arch", "tok", "--port", "0", "--no-warmup"];
     let cli = Cli::try_parse_from(base.iter().chain(flags)).unwrap();
     Cli { config: Some(config.to_owned()), ..cli }
 }
@@ -291,7 +291,7 @@ async fn a_cuda_start_is_refused_above_a_ceiling_that_was_set_or_without_memory(
     assert!(refusal.contains("not enough free memory on the GPU"), "{refusal}");
 }
 
-const CHILD: &str = "NCM_TEST_SERVER_THAT_LOSES_ITS_DEVICE";
+const CHILD: &str = "CURSUS_TEST_SERVER_THAT_LOSES_ITS_DEVICE";
 
 /// Not a test of its own: the server process of the next test.
 #[test]
@@ -358,7 +358,7 @@ async fn the_server_process_ends_with_its_own_exit_code_after_a_lost_device() {
 #[tokio::test]
 async fn a_lost_device_ends_the_server_after_it_has_said_why() {
     let state = Arc::new(AppState::loading("m", "", 1, SamplingParams::GREEDY));
-    let ending = tokio::spawn(ncm_server::app::device_loss(state.clone(), Duration::from_secs(1)));
+    let ending = tokio::spawn(cursus_server::app::device_loss(state.clone(), Duration::from_secs(1)));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!ending.is_finished(), "a healthy server goes on");
     state.set_device_lost(DeviceLost { reason: "a scripted reset".into() });

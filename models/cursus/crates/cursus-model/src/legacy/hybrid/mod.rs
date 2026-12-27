@@ -49,7 +49,7 @@ pub fn hybrid_cache_bytes(
     index_itemsize: usize,
 ) -> usize {
     let h = cfg.hybrid.as_ref().expect("a hybrid config");
-    let (encoder, backbone) = crate::ncm::ncm_specs(cfg);
+    let (encoder, backbone) = crate::legacy::ncm::ncm_specs(cfg);
     let blocks = max_tokens.div_ceil(h.block);
     let backbone = backbone.cache_bytes(blocks, itemsize, index_itemsize, 1);
     let encoder = encoder.cache_bytes(max_tokens, itemsize, index_itemsize, 1);

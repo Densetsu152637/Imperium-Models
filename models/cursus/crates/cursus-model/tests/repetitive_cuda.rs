@@ -4,10 +4,10 @@
 #![cfg(feature = "cuda")]
 
 use burn::tensor::{Device, Int, Tensor, TensorData};
-use ncm_model::{Config, TokenLm};
+use cursus_model::{Config, TokenLm};
 
 fn logits_after(len: usize) -> (usize, f32) {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/tok-250m-v2.toml");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../configs/legacy/tok-250m-v2.toml");
     let Config::Tok(cfg) = Config::load(path).expect("config") else { panic!("a token config") };
     let device = Device::cuda(0);
     device.seed(0);

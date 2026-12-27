@@ -14,10 +14,10 @@ use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Scripted, TestServer};
 use image::{ExtendedColorType, ImageFormat, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
-use ncm_server::registry::ModelEntry;
-use ncm_server::sampling::SamplingParams;
-use ncm_server::server::AppState;
-use ncm_server::vision::VisionConfig;
+use cursus_server::registry::ModelEntry;
+use cursus_server::sampling::SamplingParams;
+use cursus_server::server::AppState;
+use cursus_server::vision::VisionConfig;
 use serde_json::{Value, json};
 
 const MODEL: &str = "fixture-expert";
@@ -68,7 +68,7 @@ impl Expert {
         VisionConfig::new(false, Some(self.endpoint.clone()), Some(MODEL.into())).unwrap()
     }
 
-    async fn ncm_server(&self) -> TestServer {
+    async fn cursus_server(&self) -> TestServer {
         let backend = Arc::new(Scripted::new("Okay.<|im_end|>", 4096));
         let state =
             AppState::ready(backend, "scripted", SamplingParams::GREEDY).with_vision(self.config());
@@ -223,7 +223,7 @@ async fn expert_receives_pixels_and_returns_labels_bound_to_each_image() {
         Json(reply).into_response()
     })
     .await;
-    let server = expert.ncm_server().await;
+    let server = expert.cursus_server().await;
 
     let (status, body) = post_json(&server, LABELS_PATH, json!({"image_url": &first_url})).await;
     let first = assert_observation(status, &body, FIRST_LABEL, WIDTH / 2);
@@ -256,7 +256,7 @@ async fn expert_receives_pixels_and_returns_labels_bound_to_each_image() {
 async fn malformed_image_chat_is_rejected_before_any_expert_call() {
     let _observations = OBSERVATIONS.lock().await;
     let (expert, calls) = counting_expert().await;
-    let server = expert.ncm_server().await;
+    let server = expert.cursus_server().await;
     let (url, _) = fixture_jpeg(Rgb([225, 22, 35]), Rgb([28, 42, 219]));
     let mut bad_metadata = image_chat(&url);
     bad_metadata["stream"] = json!("not a boolean");
@@ -356,7 +356,7 @@ async fn invalid_expert_replies_fail_without_poisoning_subsequent_requests() {
             Json(reply).into_response()
         })
         .await;
-        let server = expert.ncm_server().await;
+        let server = expert.cursus_server().await;
         let (status, body) = post_json(&server, LABELS_PATH, json!({"image_url": &url})).await;
         assert_error_response(status, &body);
         let (status, body) = post_json(&server, LABELS_PATH, json!({"image_url": &url})).await;
@@ -383,7 +383,7 @@ async fn expert_response_stream_has_a_size_limit() {
         ([(header::CONTENT_TYPE, "application/json")], body).into_response()
     })
     .await;
-    let server = expert.ncm_server().await;
+    let server = expert.cursus_server().await;
     let (url, _) = fixture_jpeg(Rgb([225, 22, 35]), Rgb([28, 42, 219]));
     let (status, body) = post_json(&server, LABELS_PATH, json!({"image_url": &url})).await;
     assert_error_response(status, &body);
@@ -408,7 +408,7 @@ async fn expert_redirects_are_rejected_without_forwarding_pixels() {
             .into_response()
     })
     .await;
-    let server = expert.ncm_server().await;
+    let server = expert.cursus_server().await;
     let (url, _) = fixture_jpeg(Rgb([225, 22, 35]), Rgb([28, 42, 219]));
     let (status, body) = post_json(&server, LABELS_PATH, json!({"image_url": &url})).await;
     assert_error_response(status, &body);

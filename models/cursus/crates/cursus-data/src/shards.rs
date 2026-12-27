@@ -43,7 +43,7 @@ pub struct SourceStats {
     pub val: Counts,
     /// Documents skipped for exceeding the size cap.
     pub skipped_oversize: u64,
-    /// Chat and trace records dropped by the no-refusals rule ([`ncm_model::refusal`]).
+    /// Chat and trace records dropped by the no-refusals rule ([`cursus_model::refusal`]).
     #[serde(default)]
     pub refusals_dropped: u64,
     /// The dropped records by class, written to `data/refusal-layer/<source>.jsonl`.

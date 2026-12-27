@@ -1,4 +1,4 @@
-//! `ncm-server`: an OpenAI-compatible HTTP server over the NCM and the token baseline, launched
+//! `cursus-server`: an OpenAI-compatible HTTP server over the NCM and the token baseline, launched
 //! and spoken to like llama.cpp's `llama-server`. See `README.md` in the crate folder.
 
 pub mod api;

@@ -2,8 +2,8 @@
 //! step-by-step greedy decoding. CPU backend, tiny configs of both attention designs.
 
 use burn::tensor::{Device, Int, Tensor, TensorData};
-use ncm_model::speculative::accept_or_resample;
-use ncm_model::{
+use cursus_model::legacy::speculative::accept_or_resample;
+use cursus_model::{
     Acceptance, NcmCache, NcmConfig, NcmLm, Speculator, draft_loss, tiny_ncm, tiny_ncm_v2, tiny_v2,
 };
 
@@ -128,8 +128,8 @@ fn slot_speculation_equals_plain_greedy() {
                 .flat_map(|(c, cache)| values(model.draft_concept(c.clone(), cache)))
                 .collect();
             assert!(max_diff(&draft, &single) < 1e-4, "{} draft step {step}", cfg.attention.name());
-            let mut stats = ncm_model::SpecStats::default();
-            let got = ncm_model::speculate_slots(&model, cond, &refs, &mut stats);
+            let mut stats = cursus_model::SpecStats::default();
+            let got = cursus_model::speculate_slots(&model, cond, &refs, &mut stats);
             assert_eq!(got, want, "{} step {step}", cfg.attention.name());
             assert_eq!(stats.concepts, 3);
             for (r, cache) in caches.iter_mut().enumerate() {

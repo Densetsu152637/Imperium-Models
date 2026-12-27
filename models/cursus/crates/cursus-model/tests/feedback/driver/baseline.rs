@@ -1,7 +1,7 @@
 use burn::module::Module;
 use burn::tensor::Device;
-use ncm_model::looped::feedback::TokenWork;
-use ncm_model::looped::{LoopConfig, MiddleWeights, SequenceLayout, TokenTrace, WorkLedger};
+use cursus_model::looped::feedback::TokenWork;
+use cursus_model::looped::{LoopConfig, MiddleWeights, SequenceLayout, TokenTrace, WorkLedger};
 
 use super::{Pair, Run, estimated_middle_gradient_adds, model, score_targets};
 
@@ -60,7 +60,7 @@ fn account(cfg: &LoopConfig, traces: &[TokenTrace]) -> Vec<TokenWork> {
         .map(|(t, token)| {
             let cumulative =
                 cfg.work(&schedules[..=t], SequenceLayout::Streaming, ITEM_BYTES).unwrap();
-            let slots = |block: &ncm_model::looped::BlockTrace| {
+            let slots = |block: &cursus_model::looped::BlockTrace| {
                 block.score_shape.into_iter().map(|size| size as u128).product::<u128>()
             };
             let blocks = &token.blocks;

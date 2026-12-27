@@ -1,7 +1,7 @@
 //! Benchmark CLI: help text, thresholds and a tiny CPU run.
 
 use clap::{CommandFactory, Parser};
-use ncm_bench::{Cli, fallback_verdict, run, verdict};
+use cursus_bench::{Cli, fallback_verdict, run, verdict};
 
 #[test]
 fn help_lists_the_documented_flags() {
@@ -38,7 +38,7 @@ fn cuda_is_refused_without_the_feature() {
     if cfg!(feature = "cuda") {
         return;
     }
-    let cli = Cli::parse_from(["ncm-bench", "--device", "cuda", "--tiny"]);
+    let cli = Cli::parse_from(["cursus-bench", "--device", "cuda", "--tiny"]);
     assert!(run(&cli).unwrap_err().contains("--features cuda"));
 }
 
@@ -51,7 +51,7 @@ fn fallback_floor() {
 #[test]
 fn tiny_cpu_run_reports_both_models_in_both_designs() {
     let cli = Cli::parse_from([
-        "ncm-bench",
+        "cursus-bench",
         "--tiny",
         "--device",
         "cpu",
@@ -90,7 +90,7 @@ fn tiny_cpu_run_reports_both_models_in_both_designs() {
 #[test]
 fn design_flag_picks_one_design() {
     let cli = Cli::parse_from([
-        "ncm-bench",
+        "cursus-bench",
         "--tiny",
         "--device",
         "cpu",
@@ -115,7 +115,7 @@ fn design_flag_picks_one_design() {
 #[test]
 fn speculate_reports_real_and_synthetic_runs() {
     let cli = Cli::parse_from([
-        "ncm-bench",
+        "cursus-bench",
         "--tiny",
         "--device",
         "cpu",
@@ -146,7 +146,7 @@ fn speculate_reports_real_and_synthetic_runs() {
 
 #[test]
 fn assume_accept_needs_speculate_and_a_rate() {
-    let base = ["ncm-bench", "--tiny", "--device", "cpu", "--model", "ncm"];
+    let base = ["cursus-bench", "--tiny", "--device", "cpu", "--model", "ncm"];
     let off = Cli::parse_from(base.iter().chain(&["--assume-accept", "0.5"]));
     assert!(run(&off).unwrap_err().contains("--speculate on"));
     let bad = Cli::parse_from(base.iter().chain(&["--speculate", "on", "--assume-accept", "1.5"]));
@@ -156,7 +156,7 @@ fn assume_accept_needs_speculate_and_a_rate() {
 #[test]
 fn hybrid_runs_against_the_k4_ncm() {
     let cli = Cli::parse_from([
-        "ncm-bench",
+        "cursus-bench",
         "--tiny",
         "--device",
         "cpu",
@@ -186,7 +186,7 @@ fn hybrid_runs_against_the_k4_ncm() {
     assert_eq!(runs[3]["redecodes_per_block"].as_f64().map(|r| r > 0.0), Some(true));
     assert_eq!(payload["hybrid_over_ncm_v2"].as_array().unwrap().len(), 4);
     let bad = Cli::parse_from([
-        "ncm-bench",
+        "cursus-bench",
         "--tiny",
         "--device",
         "cpu",
@@ -200,7 +200,7 @@ fn hybrid_runs_against_the_k4_ncm() {
 
 #[test]
 fn train_memory_estimates_every_model() {
-    use ncm_bench::train_memory::{TrainMemoryCli, run};
+    use cursus_bench::train_memory::{TrainMemoryCli, run};
     let cli = TrainMemoryCli::parse_from(["train-memory", "--seq", "4096", "--micro-batch", "1"]);
     let payload = run(&cli);
     let models = payload["models"].as_array().unwrap();
@@ -225,7 +225,7 @@ fn train_memory_estimates_every_model() {
 /// autoregressive path alone sits between full rejection and full acceptance.
 #[test]
 fn predict_matches_the_plans_checks() {
-    use ncm_bench::predict::{PredictCli, run};
+    use cursus_bench::predict::{PredictCli, run};
     let cli = PredictCli::parse_from(["predict", "--size", "250m", "--context", "2048"]);
     let rows = run(&cli)["rows"].as_array().unwrap().clone();
     let rate = |format: &str, model: &str| {

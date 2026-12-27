@@ -6,18 +6,18 @@
 use std::sync::{Arc, Mutex};
 
 use burn::tensor::FloatDType;
-use ncm_model::{
+use cursus_model::{
     Config, NcmConfig, TokConfig, tiny_ncm, tiny_ncm_v2, tiny_tok, tiny_tok_v2, tiny_v2,
 };
-use ncm_server::api::ApiError;
-use ncm_server::engine::{
+use cursus_server::api::ApiError;
+use cursus_server::engine::{
     Backend, DeviceChoice, DeviceGuard, Engine, EngineError, EngineOptions, Finish, GenRequest,
     GenStats, ModelInfo, make_device,
 };
-use ncm_server::sampling::SamplingParams;
-use ncm_server::server::{AppState, router};
-use ncm_server::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
-use ncm_server::vocab::Vocab;
+use cursus_server::sampling::SamplingParams;
+use cursus_server::server::{AppState, router};
+use cursus_server::testing::{BYTE_TOKENIZER_SIZE, byte_tokenizer};
+use cursus_server::vocab::Vocab;
 
 pub fn tiny_tok_config() -> Config {
     Config::Tok(TokConfig { vocab_size: BYTE_TOKENIZER_SIZE, ..tiny_tok(8) })
@@ -168,7 +168,7 @@ impl Backend for Scripted {
             decode_tokens: sent,
             cached_tokens: 0,
             capture_s: 0.0,
-            path: ncm_server::engine::DecodePath::Eager,
+            path: cursus_server::engine::DecodePath::Eager,
             queue_s: 0.0,
             mean_batch: 1.0,
             forked: false,

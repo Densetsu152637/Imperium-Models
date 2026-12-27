@@ -2,8 +2,8 @@
 
 mod common;
 
-use ncm_data::chat::defuse;
-use ncm_data::tokenizer::{self, EOT_ID, IM_END_ID, SPECIAL_TOKENS, THINK_END_ID, THINK_ID};
+use cursus_data::chat::defuse;
+use cursus_data::tokenizer::{self, EOT_ID, IM_END_ID, SPECIAL_TOKENS, THINK_END_ID, THINK_ID};
 use tokenizers::Tokenizer;
 
 const VOCAB: usize = 600;

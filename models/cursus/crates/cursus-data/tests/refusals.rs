@@ -3,10 +3,10 @@
 
 mod common;
 
-use ncm_data::lock::{Lock, LockEntry};
-use ncm_data::manifest::Mix;
-use ncm_data::tokenize::{self, Options};
-use ncm_data::tokenizer;
+use cursus_data::lock::{Lock, LockEntry};
+use cursus_data::manifest::Mix;
+use cursus_data::tokenize::{self, Options};
+use cursus_data::tokenizer;
 use serde_json::{Value, json};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";

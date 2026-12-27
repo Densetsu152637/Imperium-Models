@@ -3,9 +3,9 @@
 mod common;
 
 use common::{engine, request, tiny_ncm_config};
-use ncm_server::chat::{Message, Role, ToolDef, encode_aligned_prefix, render};
-use ncm_server::engine::{Backend, Engine};
-use ncm_server::sampling::SamplingParams;
+use cursus_server::chat::{Message, Role, ToolDef, encode_aligned_prefix, render};
+use cursus_server::engine::{Backend, Engine};
+use cursus_server::sampling::SamplingParams;
 
 fn cached_tokens(engine: &Engine, prompt: Vec<u32>, boundary: usize) -> usize {
     let mut job = request(prompt, 1, SamplingParams::GREEDY);

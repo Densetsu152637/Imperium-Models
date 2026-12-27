@@ -3,9 +3,9 @@
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, RmsNorm};
 use burn::tensor::{Bool, Device, Tensor, TensorData};
-use ncm_model::cache::KvCache;
-use ncm_model::layers::{Attention, Mlp, Rope, rms_norm};
-use ncm_model::looped::{LoopConfig, SequenceOutput};
+use cursus_model::cache::KvCache;
+use cursus_model::layers::{Attention, Mlp, Rope, rms_norm};
+use cursus_model::looped::{LoopConfig, SequenceOutput};
 
 use super::fixture::{tensor_close, token_tensor};
 

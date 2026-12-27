@@ -4,14 +4,14 @@ This guide is for operators wiring image evidence into the NCM server and Ratio.
 
 ## Choose one opt-in mode
 
-Vision is off by default. Start ncm-server with exactly one of these modes:
+Vision is off by default. Start cursus-server with exactly one of these modes:
 
 ```sh
 # Deterministic pixel-derived color and shape labels
-ncm-server --model weights/model.safetensors --vision-components
+cursus-server --model weights/model.safetensors --vision-components
 
 # Semantic labels from an explicitly bound local OpenAI-compatible image model
-ncm-server --model weights/model.safetensors \
+cursus-server --model weights/model.safetensors \
   --vision-expert-url http://127.0.0.1:8001/v1/chat/completions \
   --vision-expert-model local-vision-model
 ```
@@ -46,7 +46,7 @@ The expert transport has a 30-second total request/response deadline. Sanitized 
 
 ## Local image overlay example
 
-From models/ncm/runtime, the optional example submits a local PNG or JPEG to the server and writes a new standalone HTML overlay:
+From models/cursus/server, the optional example submits a local PNG or JPEG to the server and writes a new standalone HTML overlay:
 
 ```sh
 cargo run --example label_image -- http://127.0.0.1:8080 image.png labels.html

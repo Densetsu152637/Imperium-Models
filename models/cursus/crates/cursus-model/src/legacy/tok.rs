@@ -185,7 +185,7 @@ impl TokenLm {
 /// The token baseline's greedy decode step as one captured CUDA graph per cache, replayed for
 /// every token: embedding, the stack step ([`crate::layers::StackStep`]: DeltaNet and retrieval
 /// layers in v2, attention layers through device cursors in the fallback design), the logits and
-/// the argmax, the same work [`crate::ncm::GraphedStep`] captures for the NCM. Before each
+/// the argmax, the same work [`crate::legacy::ncm::GraphedStep`] captures for the NCM. Before each
 /// replay the input token, the RoPE tables of the position and the cache positions are copied
 /// in; after it the host positions advance. On other devices, with the fused kernels or graphs
 /// off, or if the capture fails, [`GraphedTok::step`] runs [`TokenLm::step`] and the argmax

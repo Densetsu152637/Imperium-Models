@@ -1,10 +1,11 @@
-//! Next Concept Model (NCM) and the same-size token baseline, built on Burn.
+//! Cursus model code: shared layers, caches and kernels, and the looped-decoder research arms,
+//! built on Burn. The retired Next Concept Model (NCM) and its token baseline are in [`legacy`].
 //!
 //! Burn 0.22 picks the compute backend (CUDA, CPU, wgpu) from the `Device` at run time, so
 //! every type here works on whichever backends the final binary enables. Tests and CI use the
-//! CPU backend; `ncm-bench` adds CUDA behind a cargo feature.
+//! CPU backend; `cursus-bench` adds CUDA behind a cargo feature.
 //!
-//! Both models come in two attention designs, picked by the config's `attention` key: `v2`
+//! Both legacy models come in two attention designs, picked by the config's `attention` key: `v2`
 //! (gated DeltaNet and sparse retrieval, the adopted design) and `fallback` (sliding-window
 //! attention with periodic full layers). See `docs/attention.md`.
 
@@ -15,17 +16,16 @@ pub mod delta;
 pub mod fused;
 pub(crate) mod graph;
 pub mod halting;
-pub mod hybrid;
 #[cfg(feature = "cuda")]
 pub(crate) mod inplace;
 #[cfg(feature = "cuda")]
 pub mod kernels;
 pub mod layers;
+pub mod legacy;
 pub mod looped;
 #[cfg(feature = "cuda")]
 pub mod mlp_fused;
 pub mod nan_picks;
-pub mod ncm;
 pub mod quant;
 pub mod refusal;
 pub mod retrieval;
@@ -33,8 +33,6 @@ pub mod retrieval;
 pub mod rope_fused;
 #[cfg(feature = "cuda")]
 pub mod sample;
-pub mod speculative;
-pub mod tok;
 pub mod weights;
 
 pub use cache::{KvCache, LayerCache};
@@ -43,9 +41,11 @@ pub use config::{
     ncm_250m_hybrid, ncm_250m_of, ncm_250m_v2, ncm_hybrid_1b, tiny_hybrid, tiny_ncm, tiny_ncm_v2,
     tiny_tok, tiny_tok_v2, tiny_v2, tok_1b, tok_250m, tok_250m_of, tok_250m_v2,
 };
-pub use ncm::{NcmCache, NcmLm, NcmParts, ncm_cache_bytes};
-pub use speculative::{Acceptance, DraftLoss, SpecStats, Speculator, draft_loss, speculate_slots};
-pub use tok::{TokParts, TokenLm, tok_cache_bytes};
+pub use legacy::ncm::{NcmCache, NcmLm, NcmParts, ncm_cache_bytes};
+pub use legacy::speculative::{
+    Acceptance, DraftLoss, SpecStats, Speculator, draft_loss, speculate_slots,
+};
+pub use legacy::tok::{TokParts, TokenLm, tok_cache_bytes};
 
 /// Bytes per indexer-key value in the v2 design: 8-bit keys, as in DeepSeek-V3.2, with one scale
 /// per position at the run dtype (`V2Config::idx_8bit`).
