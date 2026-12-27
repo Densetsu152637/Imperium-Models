@@ -241,7 +241,7 @@ mod tests {
     fn an_added_token_beyond_the_reserved_ones_is_refused() {
         for special in [false, true] {
             let mut tok = load(&fixture("tokenizer.json")).unwrap();
-            tok.add_tokens([AddedToken::from("zzz", special)]).unwrap();
+            assert_eq!(tok.add_tokens(&[AddedToken::from("zzz", special)]), 1);
             assert!(RawText::new(&tok).is_err(), "special: {special}");
         }
     }
