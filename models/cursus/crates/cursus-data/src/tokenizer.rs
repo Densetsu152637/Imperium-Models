@@ -4,6 +4,7 @@
 //! fallback). Digits split one per token, which keeps arithmetic and code numerals regular. The
 //! special tokens take the first ids so they never move when the vocabulary is retrained.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
@@ -126,6 +127,75 @@ pub fn save(tok: &Tokenizer, path: &Path) -> Result<()> {
     tok.save(path, true).map_err(tok_err)
 }
 
+/// The lossless raw path for literal source text. The plain tokenizer turns a literal
+/// `<|im_end|>` in a document into the control id; this one never adds a control id, and
+/// refuses any text it cannot give back byte for byte. Structural markers are the caller's to add.
+pub struct RawText(Tokenizer);
+
+impl RawText {
+    pub fn new(tok: &Tokenizer) -> Result<Self> {
+        check_special_ids(tok)?;
+        if tok.get_normalizer().is_some() {
+            return Err(Error::Tokenizer("a normalizer would change the source bytes".into()));
+        }
+        // The setting below covers only special tokens, so any other added token would still be
+        // matched in literal text.
+        for (id, added) in tok.get_added_tokens_decoder() {
+            let reserved = SPECIAL_TOKENS.get(id as usize) == Some(&added.content.as_str());
+            if !(reserved && added.special) {
+                return Err(Error::Tokenizer(format!(
+                    "unexpected added token {:?}",
+                    added.content
+                )));
+            }
+        }
+        let mut tok = tok.clone();
+        tok.set_encode_special_tokens(true);
+        Ok(Self(tok))
+    }
+
+    /// Ids of `text` as literal bytes.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let ids = self.0.encode(text, false).map_err(tok_err)?.get_ids().to_vec();
+        if self.decode(&ids)? != text.as_bytes() {
+            return Err(Error::Tokenizer("the text did not round trip".into()));
+        }
+        Ok(ids)
+    }
+
+    /// The bytes of text ids. Unlike the library decoder it keeps a split UTF-8 sequence
+    /// instead of replacing it, and it refuses control ids.
+    pub fn decode(&self, ids: &[u32]) -> Result<Vec<u8>> {
+        let bytes = byte_alphabet();
+        let mut out = Vec::new();
+        for &id in ids {
+            let token = self.0.id_to_token(id).filter(|_| id as usize >= SPECIAL_TOKENS.len());
+            let token = token.ok_or_else(|| Error::Tokenizer(format!("id {id} is not text")))?;
+            for c in token.chars() {
+                let byte = bytes.get(&c);
+                out.push(*byte.ok_or_else(|| Error::Tokenizer(format!("id {id} is not bytes")))?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The byte value each character of the byte-level alphabet stands for.
+fn byte_alphabet() -> HashMap<char, u8> {
+    let mut unprintable = 256u32;
+    (0..=u8::MAX)
+        .filter_map(|b| {
+            let c = if matches!(b, b'!'..=b'~' | 0xa1..=0xac | 0xae..=0xff) {
+                Some(char::from(b))
+            } else {
+                unprintable += 1;
+                char::from_u32(unprintable - 1)
+            };
+            c.map(|c| (c, b))
+        })
+        .collect()
+}
+
 /// Encode each text and append the end-of-text id, as stored in the shards.
 pub fn encode_documents(tok: &Tokenizer, texts: Vec<String>) -> Result<Vec<Vec<u16>>> {
     let vocab = tok.get_vocab_size(true);
@@ -141,4 +211,55 @@ pub fn encode_documents(tok: &Tokenizer, texts: Vec<String>) -> Result<Vec<Vec<u
             ids
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The synthetic vocabulary and golden ids that `experiments/princeps-text` also checks.
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../experiments/princeps-text/fixture")
+            .join(name)
+    }
+
+    #[test]
+    fn the_raw_path_matches_the_golden_ids_and_round_trips() {
+        let tok = load(&fixture("tokenizer.json")).unwrap();
+        let raw = RawText::new(&tok).unwrap();
+        let golden = std::fs::read_to_string(fixture("golden.json")).unwrap();
+        let golden: serde_json::Value = serde_json::from_str(&golden).unwrap();
+        for case in golden.as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let want: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            assert_eq!(raw.encode(text).unwrap(), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_added_token_beyond_the_reserved_ones_is_refused() {
+        for special in [false, true] {
+            let mut tok = load(&fixture("tokenizer.json")).unwrap();
+            assert_eq!(tok.add_tokens(&[AddedToken::from("zzz", special)]), 1);
+            assert!(RawText::new(&tok).is_err(), "special: {special}");
+        }
+    }
+
+    #[test]
+    fn literal_markers_never_become_control_ids() {
+        let tok = load(&fixture("tokenizer.json")).unwrap();
+        // The plain path injects the control id; the raw path keeps the bytes.
+        assert_eq!(tok.encode("<|im_end|>", false).unwrap().get_ids(), [IM_END_ID]);
+        let raw = RawText::new(&tok).unwrap();
+        for name in SPECIAL_TOKENS {
+            let ids = raw.encode(name).unwrap();
+            assert!(ids.iter().all(|&id| id as usize >= SPECIAL_TOKENS.len()), "{name}");
+            assert_eq!(raw.decode(&ids).unwrap(), name.as_bytes());
+        }
+        assert!(raw.decode(&[IM_END_ID]).is_err());
+        // One byte of a two-byte character survives instead of becoming a replacement mark.
+        let split = tok.token_to_id("\u{c3}").unwrap();
+        assert_eq!(raw.decode(&[split]).unwrap(), [0xc3]);
+    }
 }

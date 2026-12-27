@@ -1,0 +1,11 @@
+{
+  "name": "cursus-byte-bpe-32k",
+  "source": "models/shared/data/tokenizer/tokenizer.json (local, not in Git); its sha256 matches tokenizer_sha256 in the token shard index",
+  "identity": {
+    "file_sha256": "d8485cd00d5b8d9c5f57d8b1b586be77b7c4b67cc393feeba87de76e3b391cc8",
+    "vocab_sha256": "be1303bb75371dd6b98dd9aa69adf6eb05568cab26d2bb372260bab705f753b2",
+    "merges_sha256": "132875e5bc46ba55ce3c0d3b3c64bf675d18c302e2193d2042972ad6a0cf0126",
+    "vocab_size": 32000,
+    "merges": 31728
+  }
+}

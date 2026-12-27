@@ -45,6 +45,7 @@ check consul-only '["consul"]' affected models/consul/new
 check emperor-and-dependent-consul '["emperor","consul"]' affected models/emperor/a
 check emperor-and-cursus '["emperor","consul","cursus"]' affected models/emperor/a models/cursus/a
 check outside-models-nothing '[]' affected experiments/a archive/a README.md
+check tokenizer-fixture '["cursus"]' affected experiments/princeps-text/fixture/golden.json
 check mixed-with-outside '["cursus"]' affected models/cursus/a experiments/a
 check diffusion-only '["diffusion"]' affected models/diffusion/imperium_diffusion/api.py
 check diffusion-and-cursus '["cursus","diffusion"]' affected models/diffusion/tests/test_api.py models/cursus/a
