@@ -20,7 +20,8 @@ pub const TOK_250M_V2_TOML: &str = include_str!("../../../configs/legacy/tok-250
 /// The 250M NCM in the v2 attention design.
 pub const CONCEPT_250M_V2_TOML: &str = include_str!("../../../configs/legacy/ncm-250m-v2.toml");
 /// The 250M NCM hybrid: v2 backbone over 32-token blocks, coarse-to-fine block decoder.
-pub const CONCEPT_250M_HYBRID_TOML: &str = include_str!("../../../configs/legacy/ncm-250m-hybrid.toml");
+pub const CONCEPT_250M_HYBRID_TOML: &str =
+    include_str!("../../../configs/legacy/ncm-250m-hybrid.toml");
 /// The ~1B token baseline (Princeps at 1B).
 pub const TOK_1B_TOML: &str = include_str!("../../../configs/legacy/tok-1b.toml");
 /// The ~1B NCM (k = 4).

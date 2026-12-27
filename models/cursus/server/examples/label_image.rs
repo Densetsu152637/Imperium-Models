@@ -10,9 +10,9 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use clap::Parser;
+use cursus_server::vision::{Observation, decode_source};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, RgbImage};
-use cursus_server::vision::{Observation, decode_source};
 use serde::Serialize;
 
 const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -284,8 +284,8 @@ fn escape_html(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::codecs::jpeg::JpegEncoder;
     use cursus_server::vision::{Feature, PixelBox};
+    use image::codecs::jpeg::JpegEncoder;
     use sha2::{Digest, Sha256};
 
     #[test]

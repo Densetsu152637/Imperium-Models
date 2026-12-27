@@ -23,8 +23,8 @@ use crate::layers::{
     Attention, CrossAttention, LayerKind, Mlp, Rope, Stack, StackSpec, fallback_kinds,
     hybrid_kinds, init_normal, linear, norm_after, rms_norm,
 };
-use crate::quant::{QLinear as Linear, tied_head};
 use crate::legacy::speculative::DraftHead;
+use crate::quant::{QLinear as Linear, tied_head};
 
 #[derive(Module, Debug)]
 pub struct DecoderBlock {

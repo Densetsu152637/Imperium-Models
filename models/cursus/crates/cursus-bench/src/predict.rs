@@ -195,7 +195,12 @@ pub fn run(cli: &PredictCli) -> Value {
         cli.c_us, cli.bandwidth_gbs
     );
     let sizes: Vec<(&str, TokConfig, NcmConfig, NcmConfig)> = [
-        ("250m", cursus_model::tok_250m_v2(), cursus_model::ncm_250m_v2(), cursus_model::ncm_250m_hybrid()),
+        (
+            "250m",
+            cursus_model::tok_250m_v2(),
+            cursus_model::ncm_250m_v2(),
+            cursus_model::ncm_250m_hybrid(),
+        ),
         ("1b", cursus_model::tok_1b(), cursus_model::ncm_1b(), cursus_model::ncm_hybrid_1b()),
     ]
     .into_iter()

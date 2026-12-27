@@ -383,7 +383,10 @@ fn shipped_v2_configs_parse() {
         assert_eq!(cfg.design(), Design::V2);
         assert_eq!(Config::parse(&cfg.to_toml()).expect("round trip"), cfg);
     }
-    assert_eq!(Config::parse(cursus_model::config::CONCEPT_250M_TOML).unwrap().design(), Design::Fallback);
+    assert_eq!(
+        Config::parse(cursus_model::config::CONCEPT_250M_TOML).unwrap().design(),
+        Design::Fallback
+    );
     assert!(Config::parse("model = \"tok\"\nattention = \"v3\"\n").is_err());
     assert!(Config::parse("model = \"tok\"\n[v2]\nbogus = 1\n").is_err());
 }

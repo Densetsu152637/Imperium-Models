@@ -21,10 +21,10 @@ use cursus_model::delta::{
 use cursus_model::fused::{active, argmax_last, set_cuda_graphs, set_fused_kernels};
 use cursus_model::layers::Rope;
 use cursus_model::legacy::ncm::{GraphedAppend, GraphedDecoder, GraphedStep};
+use cursus_model::legacy::tok::GraphedTok;
 use cursus_model::quant::{self, QuantSpec, format::Format};
 use cursus_model::retrieval::{LatentCache, RetrievalSpec, SparseRetrieval};
 use cursus_model::sample::SampleSettings;
-use cursus_model::legacy::tok::GraphedTok;
 use cursus_model::{
     Acceptance, NcmLm, SpecStats, Speculator, TokenLm, tiny_ncm, tiny_ncm_v2, tiny_tok,
     tiny_tok_v2, tiny_v2,
@@ -228,13 +228,15 @@ pub fn fused_rope_matches(device: &Device, tol: f32) {
         let cpu_rope = Rope::new(37, t, d, 10_000.0, 1.0, &cpu());
         let norm = rms_norm(d, 1e-6, device);
         let cpu_norm = cpu_copy(&norm);
-        let got = cursus_model::rope_fused::rope(swapped.clone(), &rope, None).expect("these widths");
+        let got =
+            cursus_model::rope_fused::rope(swapped.clone(), &rope, None).expect("these widths");
         let cuda_ref = reference(|| apply_rope(swapped.clone(), &rope));
         let want = apply_rope(to_cpu(&swapped), &cpu_rope);
         let what = format!("rope {b}x{h}x{t}x{d}");
         assert_close(&what, &values(got), &values(cuda_ref), &values(want), tol);
         let gamma = Some((norm.gamma.val(), 1e-6));
-        let got = cursus_model::rope_fused::rope(swapped.clone(), &rope, gamma).expect("these widths");
+        let got =
+            cursus_model::rope_fused::rope(swapped.clone(), &rope, gamma).expect("these widths");
         let cuda_ref = reference(|| apply_rope(norm.forward(x.clone()).swap_dims(1, 2), &rope));
         let want = apply_rope(cpu_norm.forward(to_cpu(&x)).swap_dims(1, 2), &cpu_rope);
         let what = format!("qk-norm rope {b}x{h}x{t}x{d}");
@@ -1327,9 +1329,12 @@ pub fn rope_tables_match(device: &Device, tol: f32) {
             .collect();
         let refs: Vec<&RopeTables> = rows.iter().collect();
         let tables = RopeTables::stack(&refs);
-        let got =
-            cursus_model::rope_fused::rope_tables(x.clone(), tables.cos.clone(), tables.sin.clone())
-                .expect("these widths");
+        let got = cursus_model::rope_fused::rope_tables(
+            x.clone(),
+            tables.cos.clone(),
+            tables.sin.clone(),
+        )
+        .expect("these widths");
         let want = reference(|| tables.apply(x.clone()));
         let what = format!("per-row rope {b}x{h}x{t}x{d}");
         assert_close(&what, &values(got), &values(want.clone()), &values(want), tol);

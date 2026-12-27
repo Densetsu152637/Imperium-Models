@@ -468,7 +468,8 @@ fn incremental_autoregressive_path_matches_training_forward() {
         let (memory, _) = session.block_memories(&model, &block[..known]);
         let train = out.memory.block(blk);
         assert_eq!(memory.extra_pos, train.extra_pos);
-        let flags = |m: &cursus_model::legacy::hybrid::Memory| values(m.extra_hidden.clone().int().float());
+        let flags =
+            |m: &cursus_model::legacy::hybrid::Memory| values(m.extra_hidden.clone().int().float());
         assert_eq!(flags(&memory), flags(&train));
         // Hidden entries may differ (padding); compare the visible ones.
         let d = cfg.local_dim;

@@ -358,7 +358,8 @@ async fn the_server_process_ends_with_its_own_exit_code_after_a_lost_device() {
 #[tokio::test]
 async fn a_lost_device_ends_the_server_after_it_has_said_why() {
     let state = Arc::new(AppState::loading("m", "", 1, SamplingParams::GREEDY));
-    let ending = tokio::spawn(cursus_server::app::device_loss(state.clone(), Duration::from_secs(1)));
+    let ending =
+        tokio::spawn(cursus_server::app::device_loss(state.clone(), Duration::from_secs(1)));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!ending.is_finished(), "a healthy server goes on");
     state.set_device_lost(DeviceLost { reason: "a scripted reset".into() });

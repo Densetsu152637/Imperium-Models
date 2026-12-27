@@ -13,11 +13,11 @@ use axum::routing::post;
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Scripted, TestServer};
-use image::{ExtendedColorType, ImageFormat, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
 use cursus_server::registry::ModelEntry;
 use cursus_server::sampling::SamplingParams;
 use cursus_server::server::AppState;
 use cursus_server::vision::VisionConfig;
+use image::{ExtendedColorType, ImageFormat, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
 use serde_json::{Value, json};
 
 const MODEL: &str = "fixture-expert";

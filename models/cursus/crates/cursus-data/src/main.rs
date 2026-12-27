@@ -10,7 +10,9 @@ use cursus_data::hub::{self, Hub, Task};
 use cursus_data::lock::Lock;
 use cursus_data::manifest::{Mix, Source};
 use cursus_data::sample::{self, SampleOptions};
-use cursus_data::{model_vocab_size, parse_count, shards, stats, tokenize, tokenizer, workspace_root};
+use cursus_data::{
+    model_vocab_size, parse_count, shards, stats, tokenize, tokenizer, workspace_root,
+};
 
 #[derive(Parser)]
 #[command(name = "cursus-data", about = "Cursus stage 2 data pipeline", version)]

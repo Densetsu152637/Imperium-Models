@@ -30,7 +30,8 @@ impl DeviceProbe for BurnProbe {
         #[cfg(feature = "cuda")]
         {
             let plain = device.clone().without_autodiff();
-            cursus_model::fused::active(&plain).then(|| cursus_model::kernels::memory_usage(&plain).1)
+            cursus_model::fused::active(&plain)
+                .then(|| cursus_model::kernels::memory_usage(&plain).1)
         }
         #[cfg(not(feature = "cuda"))]
         {

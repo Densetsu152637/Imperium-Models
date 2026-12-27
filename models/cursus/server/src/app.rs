@@ -476,8 +476,9 @@ mod tests {
             ],
         ];
         for flags in cases {
-            let cli = Cli::try_parse_from(["cursus-server"].into_iter().chain(flags.iter().copied()))
-                .expect("vision arguments parse");
+            let cli =
+                Cli::try_parse_from(["cursus-server"].into_iter().chain(flags.iter().copied()))
+                    .expect("vision arguments parse");
             let error = start(cli).await.err().expect("invalid vision configuration");
             assert!(error.starts_with("invalid vision configuration:"), "{error}");
         }

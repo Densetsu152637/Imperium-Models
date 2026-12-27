@@ -113,7 +113,10 @@ fn sha(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn setup(data: &[u8], advertised_sha: &str) -> (Server, Hub, cursus_data::manifest::Source, RepoFile) {
+fn setup(
+    data: &[u8],
+    advertised_sha: &str,
+) -> (Server, Hub, cursus_data::manifest::Source, RepoFile) {
     let listing = format!(
         r#"{{"siblings": [{{"rfilename": "data/part.jsonl", "size": 134, "lfs": {{"sha256": "{advertised_sha}", "size": {}}}}}]}}"#,
         data.len()

@@ -2251,6 +2251,100 @@ dependencies = [
 ]
 
 [[package]]
+name = "cursus-bench"
+version = "0.0.0"
+dependencies = [
+ "burn",
+ "clap",
+ "cursus-guard",
+ "cursus-model",
+ "serde_json",
+]
+
+[[package]]
+name = "cursus-data"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "cursus-model",
+ "flate2",
+ "globset",
+ "hex",
+ "parquet",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "toml 0.9.12+spec-1.1.0",
+ "ureq 3.5.2",
+]
+
+[[package]]
+name = "cursus-guard"
+version = "0.0.0"
+dependencies = [
+ "burn",
+ "clap",
+ "cudarc",
+ "cursus-model",
+ "nvml-wrapper",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cursus-model"
+version = "0.0.0"
+dependencies = [
+ "burn",
+ "burn-cubecl",
+ "cubecl-cuda",
+ "cubecl-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "cursus-server"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "burn",
+ "clap",
+ "cursus-guard",
+ "cursus-model",
+ "futures-util",
+ "image",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
+name = "cursus-sft"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "cursus-model",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4337,100 +4431,6 @@ name = "nb"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d5439c4ad607c3c23abf66de8c8bf57ba8adcd1f129e699851a6e43935d339d"
-
-[[package]]
-name = "ncm-bench"
-version = "0.0.0"
-dependencies = [
- "burn",
- "clap",
- "ncm-guard",
- "ncm-model",
- "serde_json",
-]
-
-[[package]]
-name = "ncm-data"
-version = "0.0.0"
-dependencies = [
- "clap",
- "flate2",
- "globset",
- "hex",
- "ncm-model",
- "parquet",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokenizers",
- "toml 0.9.12+spec-1.1.0",
- "ureq 3.5.2",
-]
-
-[[package]]
-name = "ncm-guard"
-version = "0.0.0"
-dependencies = [
- "burn",
- "clap",
- "cudarc",
- "ncm-model",
- "nvml-wrapper",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "ncm-model"
-version = "0.0.0"
-dependencies = [
- "burn",
- "burn-cubecl",
- "cubecl-cuda",
- "cubecl-runtime",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "ncm-server"
-version = "0.0.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "burn",
- "clap",
- "futures-util",
- "image",
- "ncm-guard",
- "ncm-model",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokenizers",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
-name = "ncm-sft"
-version = "0.0.0"
-dependencies = [
- "clap",
- "ncm-model",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "ndarray"

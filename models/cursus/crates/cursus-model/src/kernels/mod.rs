@@ -1665,7 +1665,9 @@ mod cache_tests {
     #[test]
     fn kernel_cache_version_names_this_build() {
         let version = super::kernel_cache_version();
-        assert!(version.starts_with(&format!("cursus-{}-cubecl-0.11.4-", env!("CARGO_PKG_VERSION"))));
+        assert!(
+            version.starts_with(&format!("cursus-{}-cubecl-0.11.4-", env!("CARGO_PKG_VERSION")))
+        );
         let hash = version.rsplit('-').next().expect("a hash");
         assert_eq!(hash.len(), 16);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));

@@ -1,9 +1,9 @@
 //! Synthetic pixel fixtures for the public CPU observation path.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cursus_server::vision::{Observation, PixelBox, VisionConfig, observe};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage, imageops};
-use cursus_server::vision::{Observation, PixelBox, VisionConfig, observe};
 use tokio::sync::Mutex;
 
 const WIDTH: u32 = 96;
