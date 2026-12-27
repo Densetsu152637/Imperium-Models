@@ -175,7 +175,7 @@ pub struct Cli {
     #[arg(long)]
     pub no_cuda_graphs: bool,
     /// Directory of the on-disk CUDA kernel cache (default: the user cache directory's
-    /// `ncm/kernels`).
+    /// `cursus/kernels`).
     #[arg(long, value_name = "DIR")]
     pub kernel_cache_dir: Option<PathBuf>,
     /// Compile every kernel anew instead of keeping them on disk.

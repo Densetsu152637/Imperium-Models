@@ -78,7 +78,7 @@ fn resolve_config(cli: &Cli) -> Result<Config, String> {
     match cli.arch {
         Some(ArchArg::Tok) => Ok(Config::Tok(tok_250m())),
         Some(ArchArg::Ncm) => Ok(Config::Ncm(ncm_250m())),
-        None => Err("cannot tell the architecture: pass --arch tok|ncm or --config, or a weight \
+        None => Err("cannot tell the architecture: pass --arch legacy-tok|legacy-ncm or --config, or a weight \
                      file with a config in its header"
             .into()),
     }
@@ -129,7 +129,7 @@ pub fn plan(cli: &Cli) -> Result<Plan, String> {
         weights_path
             .as_deref()
             .and_then(Path::file_stem)
-            .map_or_else(|| "ncm-random".to_owned(), |s| s.to_string_lossy().into_owned())
+            .map_or_else(|| "cursus-random".to_owned(), |s| s.to_string_lossy().into_owned())
     });
     Ok(Plan {
         config,

@@ -173,7 +173,7 @@ fn a_listener_that_leaves_stops_generation() {
 fn model_info_reports_the_launch_context_and_cache() {
     let engine = build(tiny_ncm_config(), 130);
     let info = engine.info();
-    assert_eq!(info.arch, "ncm");
+    assert_eq!(info.arch, "legacy-ncm");
     assert_eq!(info.ctx, 128, "rounded down to whole concepts");
     assert_eq!(info.unit, 4);
     assert!(info.cache_bytes > 0);

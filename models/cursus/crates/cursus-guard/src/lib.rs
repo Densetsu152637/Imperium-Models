@@ -9,6 +9,7 @@
 //! [`probe::DeviceProbe`], so every rule here is tested without a GPU.
 
 pub mod clocks;
+pub mod env;
 pub mod loss;
 pub mod memory;
 #[cfg(feature = "cuda")]

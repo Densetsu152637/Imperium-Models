@@ -597,7 +597,7 @@ fn prepare_for(
         Some(_) => return Err(ApiError::invalid("align_prefix must be a boolean")),
     };
     let info = backend.info();
-    let (prompt, stable_prefix) = if align && info.arch == "ncm" {
+    let (prompt, stable_prefix) = if align && info.arch == "legacy-ncm" {
         chat::encode_aligned_prefix(backend.vocab(), &request.messages, &request.tools, info.unit)
     } else {
         let text = chat::render(&request.messages, &request.tools, true);

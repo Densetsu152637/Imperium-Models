@@ -63,8 +63,8 @@ impl FromStr for ModelSpec {
         let mut parts = rest.split(',');
         let source = match parts.next().unwrap_or_default() {
             "" => return Err(format!("`{text}`: no model source")),
-            "random:tok" => SpecSource::Random(ArchArg::Tok),
-            "random:ncm" => SpecSource::Random(ArchArg::Ncm),
+            "random:legacy-tok" | "random:tok" => SpecSource::Random(ArchArg::Tok),
+            "random:legacy-ncm" | "random:ncm" => SpecSource::Random(ArchArg::Ncm),
             path => SpecSource::File(PathBuf::from(path)),
         };
         let mut spec =

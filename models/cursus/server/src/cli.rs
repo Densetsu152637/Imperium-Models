@@ -18,9 +18,11 @@ use crate::registry::ModelSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ArchArg {
-    /// The token baseline.
+    /// The token baseline of the retired Next Concept Model design.
+    #[value(name = "legacy-tok", alias = "tok")]
     Tok,
-    /// The Next Concept Model.
+    /// The retired Next Concept Model.
+    #[value(name = "legacy-ncm", alias = "ncm")]
     Ncm,
 }
 
@@ -138,7 +140,7 @@ pub struct Cli {
     #[arg(long)]
     pub no_warmup: bool,
     /// Directory of the on-disk CUDA kernel cache (default: the user cache directory's
-    /// `ncm/kernels`): a restarted server skips compiling the kernels a previous run compiled.
+    /// `cursus/kernels`): a restarted server skips compiling the kernels a previous run compiled.
     #[arg(long, value_name = "DIR")]
     pub kernel_cache_dir: Option<PathBuf>,
     /// Compile every kernel anew instead of keeping them on disk.
@@ -254,5 +256,24 @@ impl Cli {
             notes.push("--mmproj ignored: native multimodal projectors are unsupported".into());
         }
         notes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::ValueEnum;
+
+    use super::ArchArg;
+
+    #[test]
+    fn arch_values_and_their_pre_rename_aliases_parse() {
+        for (text, arch) in [
+            ("legacy-tok", ArchArg::Tok),
+            ("tok", ArchArg::Tok),
+            ("legacy-ncm", ArchArg::Ncm),
+            ("ncm", ArchArg::Ncm),
+        ] {
+            assert_eq!(ArchArg::from_str(text, false), Ok(arch), "{text}");
+        }
     }
 }

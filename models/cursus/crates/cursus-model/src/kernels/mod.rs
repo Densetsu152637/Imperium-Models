@@ -1608,17 +1608,17 @@ pub fn qmatmul(
 /// hash of this crate's sources (cached kernels are keyed by name and launch settings, not by
 /// their code, so another build's cache must never be read).
 pub fn kernel_cache_version() -> String {
-    format!("ncm-{}-cubecl-0.11.4-{}", env!("CARGO_PKG_VERSION"), env!("CURSUS_SOURCE_HASH"))
+    format!("cursus-{}-cubecl-0.11.4-{}", env!("CARGO_PKG_VERSION"), env!("CURSUS_SOURCE_HASH"))
 }
 
 /// The default root of the on-disk kernel cache: the user's cache directory (`LOCALAPPDATA` on
-/// Windows, `XDG_CACHE_HOME` or `~/.cache` elsewhere), under `ncm/kernels`.
+/// Windows, `XDG_CACHE_HOME` or `~/.cache` elsewhere), under `cursus/kernels`.
 pub fn default_kernel_cache_root() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
-    Some(base.join("ncm").join("kernels"))
+    Some(base.join("cursus").join("kernels"))
 }
 
 /// Keeps compiled CUDA kernels on disk across processes, under `root` (default
@@ -1665,7 +1665,7 @@ mod cache_tests {
     #[test]
     fn kernel_cache_version_names_this_build() {
         let version = super::kernel_cache_version();
-        assert!(version.starts_with(&format!("ncm-{}-cubecl-0.11.4-", env!("CARGO_PKG_VERSION"))));
+        assert!(version.starts_with(&format!("cursus-{}-cubecl-0.11.4-", env!("CARGO_PKG_VERSION"))));
         let hash = version.rsplit('-').next().expect("a hash");
         assert_eq!(hash.len(), 16);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1674,7 +1674,7 @@ mod cache_tests {
     #[test]
     fn default_kernel_cache_root_is_under_ncm_kernels() {
         if let Some(root) = super::default_kernel_cache_root() {
-            assert!(root.ends_with(std::path::Path::new("ncm").join("kernels")));
+            assert!(root.ends_with(std::path::Path::new("cursus").join("kernels")));
         }
     }
 }

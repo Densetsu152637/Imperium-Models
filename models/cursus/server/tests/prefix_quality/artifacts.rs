@@ -40,8 +40,7 @@ pub(super) struct Artifacts {
 }
 
 fn input_path(name: &str) -> Result<PathBuf, String> {
-    env::var_os(name)
-        .filter(|path| !path.is_empty())
+    cursus_guard::env::renamed(name, |n| env::var_os(n).filter(|path| !path.is_empty()))
         .map(PathBuf::from)
         .ok_or_else(|| format!("missing {name}"))
 }

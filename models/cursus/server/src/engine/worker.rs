@@ -81,7 +81,7 @@ impl Engine {
         #[cfg(debug_assertions)]
         let worker_panic_after = panic_after.clone();
         std::thread::Builder::new()
-            .name("ncm-engine".into())
+            .name("cursus-engine".into())
             .spawn(move || {
                 let built =
                     catch_unwind(AssertUnwindSafe(|| Core::build(options, worker_vocab, guard)));

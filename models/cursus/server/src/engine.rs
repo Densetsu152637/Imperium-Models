@@ -597,7 +597,7 @@ impl Core {
                 let params = NcmLm::new(cfg, &device).parts().total();
                 let state =
                     State::Ncm { model, cache, kept: Vec::new(), graphs: NcmGraphs::default() };
-                (state, params, "ncm")
+                (state, params, "legacy-ncm")
             }
         };
         let info = ModelInfo {

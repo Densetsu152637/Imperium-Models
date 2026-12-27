@@ -20,6 +20,8 @@
 //! - `CURSUS_VRAM_CAP_GB`: the most memory the CUDA pool may hold (default 11; `0` leaves only the
 //!   cap that [`crate::start::check_start`] derives from the free memory).
 //!
+//! The pre-rename names are still read for one release, with a warning ([`crate::env::renamed`]).
+//!
 //! A background thread ends the process (exit code 86 or 87) when a window overruns its limit by
 //! a wide margin, which a loop stuck in a device call cannot notice itself. CPU runs without
 //! those variables only get the finite and range checks, so a slow machine cannot trip them.
@@ -27,6 +29,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::env::renamed;
 
 use burn::tensor::{Device, FloatDType, Int, Tensor};
 
@@ -74,7 +78,7 @@ impl GuardConfig {
     }
 
     pub fn from_vars(get: impl Fn(&str) -> Option<String>, cuda: bool) -> Self {
-        let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok());
+        let num = |k: &str| renamed(k, &get).and_then(|v| v.trim().parse::<f64>().ok());
         let step_budget_ms = num("CURSUS_STEP_BUDGET_MS");
         let total = num("CURSUS_TEST_TIMEOUT_S").filter(|s| *s > 0.0);
         let cap_gb = num("CURSUS_VRAM_CAP_GB").unwrap_or(DEFAULT_VRAM_GB);
@@ -349,7 +353,7 @@ fn watch(shared: &Shared, origin: Instant, total: Option<Duration>) {
             // A margin over the limit: the loop's own check reports an overrun that returns.
             if ran > limit.saturating_mul(2).saturating_add(5_000) {
                 eprintln!(
-                    "ncm watchdog: a check window has run {ran} ms (limit {limit} ms); exiting"
+                    "cursus watchdog: a check window has run {ran} ms (limit {limit} ms); exiting"
                 );
                 std::process::exit(86);
             }
@@ -357,7 +361,7 @@ fn watch(shared: &Shared, origin: Instant, total: Option<Duration>) {
         if let Some(total) = total
             && now > total + Duration::from_secs(30)
         {
-            eprintln!("ncm watchdog: the run passed its timeout of {total:?}; exiting");
+            eprintln!("cursus watchdog: the run passed its timeout of {total:?}; exiting");
             std::process::exit(87);
         }
     }
@@ -405,6 +409,13 @@ mod tests {
             assert_eq!(r.is_err(), over);
             assert!(!over || r.unwrap_err().to_string().contains("over its cap of 4.00 GiB"));
         }
+    }
+
+    #[test]
+    fn a_pre_rename_variable_is_still_read_and_the_new_name_wins() {
+        assert_eq!(cfg(&[("NCM_CHECK_EVERY", "7")], true).check_every, 7);
+        let both = [("NCM_CHECK_EVERY", "7"), ("CURSUS_CHECK_EVERY", "9")];
+        assert_eq!(cfg(&both, true).check_every, 9);
     }
 
     #[test]
