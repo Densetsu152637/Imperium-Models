@@ -95,6 +95,13 @@ jobs:
         run: |
           python3 -m unittest discover -s experiments/princeps-pack -p 'test_*.py' -v
           python3 experiments/princeps-pack/check.py
+      # The text-tokeniser harness; the library cross-checks its independent encoder.
+      - name: Test the text-tokeniser harness
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/text"
+          "$RUNNER_TEMP/text/bin/python" -m pip install --only-binary=:all: tokenizers==0.22.2
+          "$RUNNER_TEMP/text/bin/python" -m unittest discover -s experiments/princeps-text -p 'test_*.py' -v
       # Experiment-only PRs have an empty model matrix. The gate always requires this job.
       - name: Run synthetic models-eot tests
         env:
