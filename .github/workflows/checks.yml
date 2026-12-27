@@ -87,6 +87,12 @@ jobs:
             fi
           fi
           bash "$script"
+      # Runs here, in the job no fast path skips: it reads Markdown, which that path skips.
+      - name: Check historical packing claims
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m unittest discover -s experiments/princeps-pack -p 'test_*.py' -v
+          python3 experiments/princeps-pack/check.py
       # Experiment-only PRs have an empty model matrix. The gate always requires this job.
       - name: Run synthetic models-eot tests
         env:

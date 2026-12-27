@@ -1,0 +1,733 @@
+{
+ "status": "archived; excluded from current architecture and speed comparisons; hold N-PACK-GO",
+ "archive": {
+  "sha256": "a541a0452a2543e8ada3e8fc4a5bd479a1ef6a678502abe53ed68685bc5d4919",
+  "bytes": 127841180,
+  "published": false
+ },
+ "score_source": {
+  "repository": "https://github.com/Densetsu152637/Imperium-Models",
+  "revision": "09194fcd2d056539a188bb9e76bba77ad006e594"
+ },
+ "parameters": {
+  "candidates": 8,
+  "block_rows": 32,
+  "tie_rule": "lowest original column",
+  "recorded_row_sets": 12,
+  "model_sizes": [
+   "250M",
+   "1B"
+  ],
+  "initializations": 2
+ },
+ "implementation": [
+  {
+   "role": "enumeration, bit packing and independent masked-maximum check (entry point)",
+   "bytes": 6655,
+   "sha256": "76208b0585cd626949864dce8f0f7b6875aa0fac7b617c1d58a27d82a69a0fe3"
+  },
+  {
+   "role": "recorded counts written by the entry point",
+   "bytes": 690,
+   "sha256": "03fb72b83a6e109dcad07eb15281e5e042eaa69ddbc922a38b14be20812c389a"
+  },
+  {
+   "role": "imported helper module 1",
+   "bytes": 5625,
+   "sha256": "40bb8ddc0c07dfe00c3e47114289629bc499b15aa0d7bd17bae9fb9dd2f9a8d6"
+  },
+  {
+   "role": "imported helper module 2",
+   "bytes": 13856,
+   "sha256": "1487591516d35de5e682cf401a942ee217f0695079a4edf15366b6ca842c3d56"
+  },
+  {
+   "role": "imported helper module 3",
+   "bytes": 8177,
+   "sha256": "c1031521830fa4d937845c79b640f7407106301a087c36c0ea12594c3b41a8cf"
+  },
+  {
+   "role": "imported helper module 4",
+   "bytes": 6293,
+   "sha256": "6ea49919ff2ee29d115bb8abbd6ad6e751dbf5d4d2396d848d6860ff08d94267"
+  },
+  {
+   "role": "imported helper module 5",
+   "bytes": 4512,
+   "sha256": "c0b65cff68e530555fb26360f94b1c69a16ef495db80acc4a42a94ff704bc0c3"
+  }
+ ],
+ "fixtures": [
+  {
+   "set": 1,
+   "rule": "rule-1",
+   "model_size": "250M",
+   "rows": {
+    "bytes": 1202748,
+    "sha256": "806a3e996cb3595c8c4f072398fb4012a3649e7f33308664814b753467fa4e65"
+   },
+   "run_metadata": {
+    "bytes": 799,
+    "sha256": "5e83fd438bde9cff87f4ccca397f58fc80fb97e23b7c063ff2a071b3daf054d1"
+   }
+  },
+  {
+   "set": 2,
+   "rule": "rule-1",
+   "model_size": "1B",
+   "rows": {
+    "bytes": 1202193,
+    "sha256": "b657213e9399b7fc9f6992e8f7384dd8d6ea67a4101391c4f54ccc0de7264b5a"
+   },
+   "run_metadata": {
+    "bytes": 795,
+    "sha256": "e5f723aeb935b4aa29893e63d7712e759d8157ed0d164739cd6c099329f65655"
+   }
+  },
+  {
+   "set": 3,
+   "rule": "rule-2",
+   "model_size": "250M",
+   "rows": {
+    "bytes": 1202875,
+    "sha256": "2aae188c6101d520e972bb1c1a8e169ebe259ad4d9b4abaa5cad9ae712032d2f"
+   },
+   "run_metadata": {
+    "bytes": 802,
+    "sha256": "2e547c1ae1c34a03e36bb1d996793f2ed427bf6abbeec853cb557b44b57db55d"
+   }
+  },
+  {
+   "set": 4,
+   "rule": "rule-2",
+   "model_size": "1B",
+   "rows": {
+    "bytes": 1202440,
+    "sha256": "a027c4061a23f1652eebc334a9698cf98cd708f6e1383bda9c8622dd422d32b2"
+   },
+   "run_metadata": {
+    "bytes": 796,
+    "sha256": "54959df01142d5bf13dad48ad9feaa39afeb7b8e9fd001ca3104ac3efa96417e"
+   }
+  },
+  {
+   "set": 5,
+   "rule": "rule-3",
+   "model_size": "250M",
+   "rows": {
+    "bytes": 1231370,
+    "sha256": "470671deb10abda56abb051f44f9bd0d8080ab6daad85a12fba63818d528aaee"
+   },
+   "run_metadata": {
+    "bytes": 802,
+    "sha256": "5f86d974651b5ff3be44deb8ec29429fd88bd3ee2b8eff4803b932e2415cf712"
+   }
+  },
+  {
+   "set": 6,
+   "rule": "rule-3",
+   "model_size": "1B",
+   "rows": {
+    "bytes": 1231242,
+    "sha256": "7e45a2ceae2737b72f05a9bc4930bc8884f3a544f5de8011a179fbca3bcce0e6"
+   },
+   "run_metadata": {
+    "bytes": 798,
+    "sha256": "d60c357d57ff48d6faaad4794c5f5cda42144cd5a5bc0fa2d5eb6b87d5400d72"
+   }
+  },
+  {
+   "set": 7,
+   "rule": "rule-1",
+   "model_size": "250M",
+   "rows": {
+    "bytes": 1202101,
+    "sha256": "f74efef5eeb183a9a38c79e26a0d1026c4fcf95c8270fcec5fe848144ff87d02"
+   },
+   "run_metadata": {
+    "bytes": 805,
+    "sha256": "3046416bbe57789da636d78a29e13a2a1cc5acf7f1e6e47415550f76cc6a9f35"
+   }
+  },
+  {
+   "set": 8,
+   "rule": "rule-1",
+   "model_size": "1B",
+   "rows": {
+    "bytes": 1202119,
+    "sha256": "45a33e444b8f34353aa770ce433ec555a0afe43902450e5d645fb4f26b30d590"
+   },
+   "run_metadata": {
+    "bytes": 801,
+    "sha256": "69dbc6223a622dbd6c60c4de94e4794e6404bafc31ae78348b33648ee8e74918"
+   }
+  },
+  {
+   "set": 9,
+   "rule": "rule-2",
+   "model_size": "250M",
+   "rows": {
+    "bytes": 1202327,
+    "sha256": "4897f7c89c736c2a2b1bd227ac9e616d38e1ca12ab6602023cd321f4b8f452e8"
+   },
+   "run_metadata": {
+    "bytes": 808,
+    "sha256": "7b2eacad4a28a58b6bbc9de7c756464ccec93db643a3019bc2ee9413f852cb4d"
+   }
+  },
+  {
+   "set": 10,
+   "rule": "rule-2",
+   "model_size": "1B",
+   "rows": {
+    "bytes": 1202209,
+    "sha256": "b7a7317cd291a657e9aee5bf742c12041ad7411f9b619ee3d1791cb6dfa97ffb"
+   },
+   "run_metadata": {
+    "bytes": 803,
+    "sha256": "11888a8c3229da9869e381d4dea6510e2d861c7f368d78db985856231c88d41a"
+   }
+  },
+  {
+   "set": 11,
+   "rule": "rule-3",
+   "model_size": "250M",
+   "rows": {
+    "bytes": 1231118,
+    "sha256": "b1661d44ac8b51220eb27c0802442383d1bb13cf676e82483d2d487547646fc5"
+   },
+   "run_metadata": {
+    "bytes": 807,
+    "sha256": "b16fba69e24dc160c9c36503587efcb270fc1f0c76e69ed7934de518d20ffe7c"
+   }
+  },
+  {
+   "set": 12,
+   "rule": "rule-3",
+   "model_size": "1B",
+   "rows": {
+    "bytes": 1230820,
+    "sha256": "e4da09c763d59feca4ae0bc2ee1cb0474c5512e10ad7ec984fd0bdf7729ec986"
+   },
+   "run_metadata": {
+    "bytes": 804,
+    "sha256": "5f57fc953bd516089f008c24f121c10c0a6dd97436d2e29a3a60e0f62d9aef60"
+   }
+  }
+ ],
+ "numbers": [
+  {
+   "id": "strict-orders",
+   "value": 40320,
+   "unit": "orders",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "order-mask-decisions",
+   "value": 10281600,
+   "unit": "decisions",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "recorded-rows",
+   "value": 21504,
+   "unit": "rows",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "tied-rows",
+   "value": 629,
+   "unit": "rows",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "legal-mask-queries",
+   "value": 164864,
+   "unit": "queries",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "all-mask-queries",
+   "value": 5483520,
+   "unit": "queries",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "possible-masks",
+   "value": 255,
+   "unit": "masks",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "any-subset-index",
+   "value": 16,
+   "unit": "bits per row",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "any-subset-block",
+   "value": 64,
+   "unit": "bytes per 32 rows",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-1-masks",
+   "value": 14,
+   "unit": "masks",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-1-tied-rows",
+   "value": 90,
+   "unit": "rows",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-1-all-mask-queries",
+   "value": 1827840,
+   "unit": "queries",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-1-index",
+   "value": 6,
+   "unit": "bits per row",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-1-block",
+   "value": 24,
+   "unit": "bytes per 32 rows",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-1-table",
+   "value": 840,
+   "unit": "table bytes",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": true,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-2-masks",
+   "value": 8,
+   "unit": "masks",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-2-tied-rows",
+   "value": 123,
+   "unit": "rows",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-2-all-mask-queries",
+   "value": 1827840,
+   "unit": "queries",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-2-index",
+   "value": 11,
+   "unit": "bits per row",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-2-block",
+   "value": 44,
+   "unit": "bytes per 32 rows",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-2-table",
+   "value": 8736,
+   "unit": "table bytes",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": true,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-3-masks",
+   "value": 1,
+   "unit": "masks",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-3-tied-rows",
+   "value": 416,
+   "unit": "rows",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-3-all-mask-queries",
+   "value": 1827840,
+   "unit": "queries",
+   "kind": "enumeration",
+   "presented_as": "cpu-count",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-3-index",
+   "value": 3,
+   "unit": "bits per row",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-3-block",
+   "value": 12,
+   "unit": "bytes per 32 rows",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": false,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  },
+  {
+   "id": "rule-3-table",
+   "value": 8,
+   "unit": "table bytes",
+   "kind": "bound",
+   "presented_as": "theoretical-bound",
+   "includes": {
+    "score_collection": false,
+    "masks": false,
+    "tables": true,
+    "padding": false,
+    "synchronization": false,
+    "transport": false,
+    "decode": false,
+    "state_restoration": false
+   },
+   "parity": "cpu-choice",
+   "speed_claim": false
+  }
+ ]
+}
