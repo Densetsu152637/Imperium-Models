@@ -13,7 +13,9 @@
 #   models/consul/**   consul
 #   models/cursus/**   cursus
 #   models/diffusion/**  diffusion
-#   experiments/**, archive/**, README.md, LICENSE
+#   experiments/princeps-text/fixture/**
+#                      cursus: a cursus-data test reads these files
+#   the rest of experiments/**, archive/**, README.md, LICENSE
 #                      no model: no model check reads them (the documentation fast path still
 #                      decides whether the checks are skipped on its own allow-list). The
 #                      `changes` job runs the experiments/models-eot tests itself.
@@ -52,6 +54,7 @@ while IFS= read -r path; do
     models/consul/*) consul=true ;;
     models/cursus/*) cursus=true ;;
     models/diffusion/*) diffusion=true ;;
+    experiments/princeps-text/fixture/*) cursus=true ;; # read by a cursus-data test
     experiments/*|archive/*|README.md|LICENSE) ;;
     *) echo "$path: not placed, every model"; exit 0 ;;
   esac

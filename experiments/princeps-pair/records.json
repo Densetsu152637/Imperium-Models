@@ -1,0 +1,52 @@
+{
+ "records": [
+  {
+   "name": "ordering cue, primary implementation",
+   "class": "archived-diagnostic",
+   "repository": "Imperium-Research",
+   "revision": "4bdd295353f6da64414c8c2f4564228dbbcdc79f",
+   "inputs": {
+    "scripts/princeps/serial_controls/text_reference.py": "c69622903bf018ce17cb7ecbde5400768fa6f6c874e8255e9ba688485e819c13",
+    "scripts/princeps/serial_controls/examples.json": "52d3f735bbef0f0eeeecfa8e26cf9476787376438b9fc859942d162c028778e3"
+   },
+   "claim": "SpanCursor emits one scalar cue per completed 32-ID span. Its examples are replayed by test_pair_table."
+  },
+  {
+   "name": "signed pairs against direct means",
+   "class": "historical-unverified",
+   "repository": "Imperium-Research",
+   "revision": null,
+   "inputs": {
+    "Princeps Experiments/2026-12-23/signed-detail.md": "25c4902d2760b6a8b3b96b7b22f35998870475b9a837e7652685fa54a245962c",
+    "Princeps Experiments/2026-12-23/kernel.md": "b810f7ef6d0ef1af01bcc5a52a66277e336a397242d9784607b82636600de886",
+    "Princeps Experiments/2026-12-23/evidence/tables35.rs": "4439aa038f978d85a4630ddae058d386f275f952815bff8d5a9f57d557b4f82a"
+   },
+   "claim": "On 320 new initialized blocks stable swap loss fell 3.82 to 4.37 percent and ordinary error rose 0.67 to 0.95 percent against the matched mean. No whole teacher block was recovered. Not re-run. Local files, not in Git."
+  },
+  {
+   "name": "local against common-row rows",
+   "class": "historical-unverified",
+   "repository": "Imperium-Research",
+   "revision": null,
+   "inputs": {
+    "Princeps Experiments/2026-12-23-order-geometry/README.md": "d987e9a3c8feb02d27e01aa36ba0ba289882dbd9890017987c5bd07b9103c648",
+    "Princeps Experiments/2026-12-23-order-geometry/geometry.py": "ad05c657a6e5970948c6e24e1b76cdd5ecc33a6d12d2a518b8108860dc75deaa",
+    "Princeps Experiments/2026-12-23-order-geometry/replay.py": "e3a5feaf8806d065670bc0b095b3bebe9b50d4063a9fa047a6fc78f9e0325033",
+    "Princeps Experiments/2026-12-23-order-geometry/results.json": "d880970f81a86bbb235b29aaedb5e86c27d7476007715c719a149120fd6da8e4",
+    "Princeps Experiments/2026-12-23/evidence/order-250m.log": "bb738f502f12501502a034347642a1d2a9200dee576438bfe1c69caf124ff5a0",
+    "Princeps Experiments/2026-12-23/evidence/order-1b.log": "d358171b43710c957e6403752aa86cfc3919c6997ef4238dc3f825a7e891b73d"
+   },
+   "claim": "Separate common-row scaling lowered ordinary squared error 1.14 and 1.30 percent against signed pairs with the same scales, with equal swap error. Not re-run: the captures hold model tensors. 32 development blocks, one dictionary, levels seven and eight excluded. Local files, not in Git."
+  },
+  {
+   "name": "level-six rank and conditioning, tetrahedral frame",
+   "class": "archived-diagnostic",
+   "repository": "Imperium-Research",
+   "revision": null,
+   "inputs": {
+    "Princeps Experiments/2026-12-23-order-geometry/geometry.py": "ad05c657a6e5970948c6e24e1b76cdd5ecc33a6d12d2a518b8108860dc75deaa"
+   },
+   "claim": "Exact linear geometry: stack rank 24 with pair means and 32 with signed outer pairs. The tetrahedral frame is outside this pilot; its recorded swap error was 6.73 and 7.64 percent worse than signed pairs."
+  }
+ ]
+}
