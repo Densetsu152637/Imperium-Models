@@ -243,6 +243,10 @@ mod tests {
     use super::*;
     use crate::vision::{Feature, PixelBox};
 
+    /// Every test that observes images holds this: the observation slots are one pool for the
+    /// whole process and a two-image request takes all of them.
+    static OBSERVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn components() -> VisionConfig {
         VisionConfig::new(true, None, None).unwrap()
     }
@@ -276,6 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn replaces_multiple_inline_images_in_text_order() {
+        let _observing = OBSERVING.lock().await;
         let mut body = json!({"messages": [
             {"role": "system", "content": "keep this turn"},
             {"role": "user", "content": [
@@ -335,6 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_malformed_or_unsupported_parts_without_echoing_input() {
+        let _observing = OBSERVING.lock().await;
         for parts in [
             json!([{"type": "image_url", "image_url": "private"}]),
             json!([{"text": "private", "image_url": {"url": "private"}}]),
@@ -374,6 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_later_invalid_metadata_before_decoding() {
+        let _observing = OBSERVING.lock().await;
         for (later, message) in [
             (json!({"role": 17, "content": "text"}), "valid role on every message"),
             (json!({"role": "user", "content": [{"type": "audio"}]}), "only text and image_url"),
@@ -396,6 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn leaves_earlier_messages_unchanged_when_a_later_image_fails() {
+        let _observing = OBSERVING.lock().await;
         let mut body = json!({"messages": [
             {"role": "user", "content": [png_part(8)]},
             {"role": "user", "content": [url_part("data:image/png;base64,invalid")]}
