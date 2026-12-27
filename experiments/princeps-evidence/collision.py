@@ -48,20 +48,32 @@ def _records(shards: tuple[bytes, ...]) -> list[dict]:
 
 def _source(record: dict, lineage: dict) -> seal.Source:
     entry = lineage.get(record["id"])
-    if not entry or not entry.get("source") or "transforms" not in entry:
+    if not entry or not entry.get("source") or not {"transforms", "inputs"} <= set(entry):
         raise Collision(f"missing source and transformation lineage for {record['id']}")
     return seal.Source(
         record["id"], record["family"],
-        (*record["ancestry"], entry["source"], *entry["transforms"]),
+        (*record["ancestry"], entry["source"], *entry["inputs"]),
         record["category"], record["content"],
         tuple(map(tuple, record["ops"])), tuple(map(tuple, record["edges"])),
     )
 
 
+def _require_sealed(exclusion: dict, exclusion_digest: str) -> None:
+    if exclusion.get("version") != seal.VERSION:
+        raise Collision("unknown exclusion manifest version")
+    if fingerprint.digest(exclusion) != exclusion_digest:
+        raise Collision("exclusion manifest differs from the sealed exclusion digest")
+
+
 def check(
     shards: tuple[bytes, ...], lineage: dict, splits: dict[str, tuple[str, ...]], exclusion: dict,
+    exclusion_digest: str,
 ) -> dict:
-    """Clear the shards or raise. The receipt carries hashes and counts only."""
+    """Clear the shards or raise. The receipt carries hashes and counts only.
+
+    `exclusion_digest` is the value in the sealed manifest, held apart from `exclusion`.
+    """
+    _require_sealed(exclusion, exclusion_digest)
     records = _records(shards)
     if set(splits) != {"training", "development"}:
         raise Collision("both the training and development split manifests are required")
@@ -88,7 +100,7 @@ def check(
         "shards": [hashlib.sha256(shard).hexdigest() for shard in shards],
         "lineage": fingerprint.digest(lineage),
         "splits": {name: fingerprint.digest(list(ids)) for name, ids in splits.items()},
-        "exclusion_digest": fingerprint.digest(exclusion),
+        "exclusion_digest": exclusion_digest,
         "checker_revision": checker_revision(),
         "records": len(records),
     }
@@ -97,10 +109,10 @@ def check(
 
 def verify(
     receipt: dict, shards: tuple[bytes, ...], lineage: dict,
-    splits: dict[str, tuple[str, ...]], exclusion: dict,
+    splits: dict[str, tuple[str, ...]], exclusion: dict, exclusion_digest: str,
 ) -> None:
     """Reject a clearance presented for anything other than what was checked."""
-    current = check(shards, lineage, splits, exclusion)
+    current = check(shards, lineage, splits, exclusion, exclusion_digest)
     if receipt != current:
         changed = sorted(key for key in current if receipt.get(key) != current[key])
         raise Collision(f"reused or stale clearance: {', '.join(changed)} differ")

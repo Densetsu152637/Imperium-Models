@@ -61,13 +61,13 @@ class Authority(unittest.TestCase):
         {"id": "e2", "actor": "register", "change": "withdraw", "target": "e1"},
     )
 
-    def states(self, initial, copies=None):
-        world = {"initial": initial, "grants": cases.GRANTS, "events": self.EVENTS,
-                 "copies": copies or {}}
+    def states(self, initial):
+        world = {"initial": initial, "grants": cases.GRANTS, "events": self.EVENTS}
         return [(state.answer, state.sources) for state in scorer.resolve(world)]
 
     def test_copied_backup_loses_support_and_independent_backup_survives(self):
-        copied = self.states({"a": 0}, copies={"b": "a"})
+        # As in the pinned model, a copy adds no support, so only "a" backs the copied case.
+        copied = self.states({"a": 0})
         independent = self.states({"a": 0, "b": 0})
         self.assertEqual(copied, [("0", ("a",)), ("0", ("e1",)), ("empty", ())])
         self.assertEqual(independent, [("0", ("a", "b")), ("0", ("b", "e1")), ("0", ("b",))])

@@ -3,6 +3,7 @@ import unittest
 from unittest import mock
 
 import collision
+import fingerprint
 import fixtures
 import seal
 
@@ -21,7 +22,10 @@ def shard(*records):
 
 
 def lineage(*records):
-    return {item["id"]: {"source": f"source:{item['id']}", "transforms": []} for item in records}
+    return {
+        item["id"]: {"source": f"source:{item['id']}", "transforms": [], "inputs": []}
+        for item in records
+    }
 
 
 class Collisions(unittest.TestCase):
@@ -29,6 +33,7 @@ class Collisions(unittest.TestCase):
         sources = fixtures.sources()
         sealed = seal.seal(sources)
         self.exclusion = sealed["exclusion"]
+        self.digest = sealed["manifest"]["exclusion_digest"]
         held = {entry["family"] for entry in self.exclusion["entries"]}
         self.held = [s for s in sources if seal.features(s)["family"] in held]
         self.open = [s for s in sources if s not in self.held]
@@ -39,10 +44,14 @@ class Collisions(unittest.TestCase):
         self.splits = {"training": tuple(ids[:2]), "development": tuple(ids[2:])}
 
     def check(self):
-        return collision.check(self.shards, self.lineage, self.splits, self.exclusion)
+        return collision.check(
+            self.shards, self.lineage, self.splits, self.exclusion, self.digest
+        )
 
     def verify(self, receipt):
-        collision.verify(receipt, self.shards, self.lineage, self.splits, self.exclusion)
+        collision.verify(
+            receipt, self.shards, self.lineage, self.splits, self.exclusion, self.digest
+        )
 
     def test_disjoint_shards_get_an_opaque_receipt(self):
         receipt = self.check()
@@ -57,6 +66,7 @@ class Collisions(unittest.TestCase):
     def test_a_renamed_derivative_of_a_held_out_source_is_rejected(self):
         parser = fixtures.sources()[0]
         self.exclusion = {"version": seal.VERSION, "entries": [seal.features(parser)]}
+        self.digest = fingerprint.digest(self.exclusion)
         renamed = "def grow(crate, gap):\n    size = crate + gap * 2\n    return size"
         self.assertNotIn("widen", renamed)
         disguised = {
@@ -84,9 +94,35 @@ class Collisions(unittest.TestCase):
         with self.assertRaisesRegex(collision.Collision, "family"):
             self.check()
         self.shards = (shard(*self.records[:2]), self.shards[1])
-        self.lineage[self.records[0]["id"]]["transforms"] = [self.held[0].ancestry[0]]
+        self.lineage[self.records[0]["id"]]["inputs"] = [self.held[0].ancestry[0]]
         with self.assertRaisesRegex(collision.Collision, "ancestry"):
             self.check()
+
+    def test_a_shared_transform_is_not_shared_provenance(self):
+        for item in self.records:
+            self.lineage[item["id"]]["transforms"] = ["dedupe-v1"]
+        self.verify(self.check())
+
+    def test_a_shared_transform_input_still_straddles_the_splits(self):
+        for item in (self.records[0], self.records[2]):
+            self.lineage[item["id"]]["inputs"] = ["glossary-source"]
+        with self.assertRaisesRegex(collision.Collision, "straddle the splits by ancestry"):
+            self.check()
+
+    def test_only_the_sealed_exclusion_manifest_clears_anything(self):
+        sealed = self.exclusion
+        for reason, exclusion, digest in (
+            ("version", {"version": "bogus", "entries": []}, self.digest),
+            ("sealed exclusion digest", {**sealed, "entries": []}, self.digest),
+            ("sealed exclusion digest", sealed, "0" * 64),
+        ):
+            with self.subTest(reason), self.assertRaisesRegex(collision.Collision, reason):
+                collision.check(self.shards, self.lineage, self.splits, exclusion, digest)
+        bogus = {"version": "bogus", "entries": []}
+        with self.assertRaisesRegex(collision.Collision, "version"):
+            collision.check(
+                self.shards, self.lineage, self.splits, bogus, fingerprint.digest(bogus)
+            )
 
     def test_changed_or_reordered_shards_void_the_clearance(self):
         receipt = self.check()

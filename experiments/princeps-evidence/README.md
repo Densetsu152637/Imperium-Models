@@ -22,10 +22,11 @@ python3 -m unittest discover -s experiments/princeps-evidence -p 'test_*.py' -v
 
 You get an exclusion manifest, its digest and `collision.check`. The manifest holds hashes of held-out families, ancestry, normalized lines and workflow fragments, with no task text or labels.
 
-Call `collision.check(shards, lineage, splits, exclusion)`:
+Call `collision.check(shards, lineage, splits, exclusion, exclusion_digest)`:
 
 - `shards`: ordered JSON Lines bytes, one record per line with `id`, `family`, `ancestry`, `category`, `content`, `ops` and `edges`.
-- `lineage`: for every record ID, its `source` and the list of `transforms` applied to it.
+- `lineage`: for every record ID, its `source`, the `transforms` applied to it and the `inputs` those transforms read. The source and inputs count as ancestry. Transform names are bound in the receipt but do not link records, so two records may share a processing step.
+- `exclusion_digest`: the `exclusion_digest` of the sealed manifest, obtained separately from the exclusion manifest. A different version or content is refused.
 - `splits`: the `training` and `development` record IDs, which together list every record once.
 
 The receipt binds the ordered shard hashes, lineage, both splits, the exclusion digest and the checker sources. A consumer must call `collision.verify` with the same inputs, which repeats the check. A matching exclusion digest alone clears nothing.
