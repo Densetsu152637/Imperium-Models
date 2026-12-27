@@ -50,6 +50,9 @@ def _source(record: dict, lineage: dict) -> seal.Source:
     entry = lineage.get(record["id"])
     if not entry or not entry.get("source") or not {"transforms", "inputs"} <= set(entry):
         raise Collision(f"missing source and transformation lineage for {record['id']}")
+    for name, value in (("ancestry", record["ancestry"]), ("inputs", entry["inputs"])):
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise Collision(f"{name} of {record['id']} must be a list of strings")
     return seal.Source(
         record["id"], record["family"],
         (*record["ancestry"], entry["source"], *entry["inputs"]),

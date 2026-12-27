@@ -151,6 +151,16 @@ class Collisions(unittest.TestCase):
         with changed, self.assertRaisesRegex(collision.Collision, "checker_revision"):
             self.verify(receipt)
 
+    def test_provenance_lists_given_as_strings_are_refused(self):
+        self.lineage[self.records[0]["id"]]["inputs"] = "glossary-source"
+        with self.assertRaisesRegex(collision.Collision, "inputs of .* must be a list of strings"):
+            self.check()
+        self.setUp()
+        self.records[0]["ancestry"] = "x"
+        self.shards = (shard(*self.records[:2]), shard(self.records[2]))
+        with self.assertRaisesRegex(collision.Collision, "ancestry of .* must be a list of strings"):
+            self.check()
+
     def test_incomplete_inputs_are_rejected(self):
         for name, broken in (
             ("lineage", lambda: self.lineage.pop(self.records[0]["id"])),
