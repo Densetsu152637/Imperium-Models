@@ -46,6 +46,12 @@ pub fn vocab() -> Arc<Vocab> {
 /// seed gives. Every test engine is built under this lock.
 static BUILD: Mutex<()> = Mutex::new(());
 
+/// Held by a test that draws from that stream other than through [`guarded_engine`]: building a
+/// model or an engine itself. A draw that runs during another takes an unseeded generator.
+pub fn build_lock() -> std::sync::MutexGuard<'static, ()> {
+    BUILD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn engine(config: Config, ctx: usize) -> Engine {
     engine_with_slots(config, ctx, 1)
 }
@@ -63,7 +69,7 @@ pub fn guarded_engine(
     weights: Option<std::path::PathBuf>,
     guard: DeviceGuard,
 ) -> Result<Engine, EngineError> {
-    let _build = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    let _build = build_lock();
     let options = EngineOptions {
         config,
         ctx,

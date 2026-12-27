@@ -260,6 +260,7 @@ fn quantised_engines_load_dense_and_quantised_weight_files() {
     use cursus_model::{Config, NcmLm, TokenLm};
     use cursus_server::engine::{DeviceChoice, EngineOptions, make_device};
 
+    let _build = common::build_lock();
     let dir = tempfile::tempdir().unwrap();
     let device = make_device(DeviceChoice::Cpu, FloatDType::F32).unwrap();
     let spec = QuantSpec { format: Format::q4(64), head: true };
@@ -332,6 +333,7 @@ fn engine_with_reuse(config: cursus_model::Config, reuse: bool) -> Engine {
         warmup: false,
         slots: 1,
     };
+    let _build = common::build_lock();
     Engine::new(options, vocab()).unwrap()
 }
 
