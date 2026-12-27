@@ -102,6 +102,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/text"
           "$RUNNER_TEMP/text/bin/python" -m pip install --only-binary=:all: tokenizers==0.22.2
           "$RUNNER_TEMP/text/bin/python" -m unittest discover -s experiments/princeps-text -p 'test_*.py' -v
+      # N-EVIDENCE: synthetic, standard-library checks of the sealed cases and trajectory scorer.
+      - name: Check Princeps evidence instrument
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s experiments/princeps-evidence -p 'test_*.py' -v
       # Experiment-only PRs have an empty model matrix. The gate always requires this job.
       - name: Run synthetic models-eot tests
         env:
@@ -117,6 +121,9 @@ jobs:
           python="$RUNNER_TEMP/eot/bin/python"
           "$python" -m pip install --only-binary=:all: numpy==2.4.3
           "$python" -m unittest discover -s experiments/models-eot -p 'test_*.py' -v
+      - name: Run synthetic copy-trace fixtures
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s experiments/princeps-copy-trace -p 'test_*.py' -v
 
   checks:
     needs: changes

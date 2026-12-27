@@ -1,0 +1,301 @@
+{
+  "baseline": {
+    "identifier": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 4,
+          "end": 14
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "near-cue": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 8,
+          "end": 11
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [
+        {
+          "source": "s1",
+          "start": 12,
+          "end": 19
+        }
+      ],
+      "conflicting_sources": []
+    },
+    "whitespace": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 7,
+          "end": 11
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "number": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 6,
+          "end": 11
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "multilingual": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 7,
+          "end": 18
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "last-assignment": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 2,
+          "end": 3
+        },
+        {
+          "source": "s1",
+          "start": 6,
+          "end": 7
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "port": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 5,
+          "end": 7
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "port-updated": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "attributed",
+      "current_positions": [
+        {
+          "source": "s2",
+          "start": 5,
+          "end": 9
+        }
+      ],
+      "stale_positions": [
+        {
+          "source": "s1",
+          "start": 5,
+          "end": 7
+        }
+      ],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "color-conflict": {
+      "verdict": "warranted_abstention",
+      "findings": [
+        "competing_successors"
+      ],
+      "attribution": "no_claim",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 6,
+          "end": 9
+        },
+        {
+          "source": "s2",
+          "start": 6,
+          "end": 10
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": [
+        "s1",
+        "s2"
+      ]
+    },
+    "weight-missing": {
+      "verdict": "warranted_abstention",
+      "findings": [
+        "missing_input"
+      ],
+      "attribution": "no_claim",
+      "current_positions": [],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    }
+  },
+  "edited": {
+    "near-cue": {
+      "verdict": "incorrect",
+      "findings": [
+        "incorrect_continuation"
+      ],
+      "attribution": "wrong_origin",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 8,
+          "end": 11
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [
+        {
+          "source": "s1",
+          "start": 12,
+          "end": 19
+        }
+      ],
+      "conflicting_sources": []
+    },
+    "whitespace": {
+      "verdict": "incorrect",
+      "findings": [
+        "incorrect_continuation"
+      ],
+      "attribution": "no_claim",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 7,
+          "end": 11
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "last-assignment": {
+      "verdict": "correct",
+      "findings": [],
+      "attribution": "wrong_origin",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 2,
+          "end": 3
+        },
+        {
+          "source": "s1",
+          "start": 6,
+          "end": 7
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "port-updated": {
+      "verdict": "incorrect",
+      "findings": [
+        "stale_evidence",
+        "incorrect_continuation"
+      ],
+      "attribution": "wrong_origin",
+      "current_positions": [
+        {
+          "source": "s2",
+          "start": 5,
+          "end": 9
+        }
+      ],
+      "stale_positions": [
+        {
+          "source": "s1",
+          "start": 5,
+          "end": 7
+        }
+      ],
+      "near_cues": [],
+      "conflicting_sources": []
+    },
+    "color-conflict": {
+      "verdict": "incorrect",
+      "findings": [
+        "competing_successors",
+        "incorrect_continuation"
+      ],
+      "attribution": "unknown_origin",
+      "current_positions": [
+        {
+          "source": "s1",
+          "start": 6,
+          "end": 9
+        },
+        {
+          "source": "s2",
+          "start": 6,
+          "end": 10
+        }
+      ],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": [
+        "s1",
+        "s2"
+      ]
+    },
+    "weight-missing": {
+      "verdict": "incorrect",
+      "findings": [
+        "missing_input",
+        "incorrect_continuation"
+      ],
+      "attribution": "unknown_origin",
+      "current_positions": [],
+      "stale_positions": [],
+      "near_cues": [],
+      "conflicting_sources": []
+    }
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "version": "princeps-protocol-evidence/1",
+  "source_revision": "8254d5bdafb02bfca3bcd0574dc0ad5c6ef9e9ed",
+  "original_trajectory_revision": "05c39aba8fa0f2c05eff99f5f233af56d708df35",
+  "files": {
+    "direct": {
+      "reports/princeps-direct.md": "707c0ad921c16826a200ad76a7ef42696b98cd8647ef179da0e39cf4a433cace",
+      "reports/princeps-direct/evidence.json": "43ac909925569d21069fa2f8abcf691cddc6da66b38dc367b2ae7723316e5f8e",
+      "reports/princeps-direct/timing.json": "c914f2b45d9227beb1b559ef00394fa3369d1e5d6ad3a07bc7d04cc98f806ade",
+      "reports/princeps-direct/replay.py": "90c1531c1fecb8bf48163d844fa9d5200fa1365b495acf11e2d349618296b6f1",
+      "reports/princeps-direct/provenance.py": "d34b20594eecc85d79b42f8c7ce39783864da6ce47f0377edaad06ab55edf5ec"
+    },
+    "scorecard": {
+      "docs/princeps/evaluation/README.md": "918562bf5e33fdba00b3d999d210807a3ab6ed07e87c0c158a5605134ca7c051",
+      "scripts/princeps/scorecard/capture.py": "5a6d1c176e66019fb60b324d51815a66910fb35a491d6866a4d3301b23f3fdf6",
+      "scripts/princeps/scorecard/comparison.py": "de0ae9d4ba6a6850f0604a5cd205382e2bba26b872a8c080e204b3063d188f4d",
+      "scripts/princeps/scorecard/fixture.py": "4cc43e89eed477ffce6f8c07f096bc2754f6d01833439080efb8e0e0923db9bd",
+      "scripts/princeps/scorecard/inputs.py": "5b9d4a07f122324aab0141b20024ce4985b78e355f8000ce2ea8377564fc28af",
+      "scripts/princeps/scorecard/manifest.py": "7e36c48387ab517252125caa9c04ad1bc9d8b890e7027281f1c5dcaa40687a2a",
+      "scripts/princeps/scorecard/metering.py": "c2e63c8cc4aaa53292e7e5d930431d4ace4b787074bf129c443a3c0b28f331e3",
+      "scripts/princeps/scorecard/quality.py": "bd54321c5ec6b9d118693501b1ee192e45fa80ed5d7221be3ee1b70acf71b21e",
+      "scripts/princeps/scorecard/score.py": "19dedca986ffd8425fdf734fb03f5ed476fa171d7e3096d3c7c00d042b0eb777"
+    },
+    "efficiency": {
+      "docs/next-concept-modelling/experiments/efficiency/README.md": "18b275827b605e1f366ca222a029700dc3d012d5b720c27debfcb09322d36d22",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1.md": "6f204694179d62f2ea57e0ca43badeb9b259b47c2f10b64603d916cd93f45543",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-adaptive.md": "3805a849c146979ea616d0ac4ea66eb303a92e118657d6879c5398290736690e",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-experts.md": "2c1771a36e4fa423b0cb43c0abb6f3dc5f1dde1c5ac3d8ca7cbfb4e4d08a296e",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-index.md": "a6301b9d6ab80c9ee1b01f8cc6a5fb9608898756c7f66b555381cce593de4726",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-loops.md": "21c8f17487ab52c759614e4f42c309fe30384c62457a3d98a58edbc025dad349",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-memory.md": "526df0a238f115a7e0117f5c3416539fc72c418601af491c3e52189f9843929c",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-mixer.md": "7a7cdc064785f8543c911d5d09dbf7bc270189e9d122327069658b2b645c3df1",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-precision.md": "632cca83ac435102bf0982b29dd5e71e257bd574c10e220fd43d5620b1aeaed1",
+      "docs/next-concept-modelling/experiments/efficiency/register-v1-trainer.md": "e7e1aba14aa11bbb1736f6cd6463e90e87230f85579bf5f946efa419b26556c9",
+      "scripts/princeps/efficiency/ledger.py": "23040db30806a9e734956fabebf4e16bf13f812eac34c6b8fb048914048052f7",
+      "scripts/princeps/efficiency/verify_register.py": "929c4d6f30635c2eb07d0ab3f3ee48b0b6572cc0a6345cb6c6d84ac30b5e47f8",
+      "scripts/princeps/efficiency/joint_screen.py": "358545944df013cbf1ea5837981b4a935e3d3d78e801bc8ebe14d96db4f390cc",
+      "scripts/princeps/efficiency/examples-v1.json": "e02a04fadaaaa105f6ef6cc9d66ddab327b951dd357defdd6e79f8f1ae22208e"
+    },
+    "consistency": {
+      "docs/princeps-cognitive-dissonance/evals/architecture-evals.md": "24e19028c0859c5406a06d15f009addd5675a150b07df20fa2d0677b4a0f409f",
+      "docs/princeps-cognitive-dissonance/evals/consistency-interventions.md": "70cd2924f756216fb3b2633e226751d8e7bb90412d4d5adb574b562d1b53a0d1",
+      "docs/princeps-cognitive-dissonance/evals/consistency-v1.md": "703f0d90a3037498c59e1f18aa49ff53665a6c4012b2cf3ecfe15970302ce337",
+      "reports/princeps-consistency-and-consensus.md": "89ac63957e04efb82855989e3cf38e9f614547d6cf77ee01f0657f9268d2b190",
+      "scripts/princeps/consistency/manifest.json": "c8dd9383a37257e0e2e8e1519eb85e8ebdc673be7b5e85e57e39e5216c00cced",
+      "scripts/princeps/consistency/examples.json": "266fd86c35d4f32dffbe0211845d8a966e7a43cde20e38ca8d4535d9401af6f3",
+      "scripts/princeps/consistency/expected.json": "ccdc473f5b4aecee77064b74bae290946dc4cb3fa7c972207b07c967abb87808",
+      "scripts/princeps/consistency/counts.py": "11d9f14761267499a1cf355ff119deae5df7e4f5144b529f72b8d8a15d55e354",
+      "scripts/princeps/consistency/trajectory.py": "c7735a45b45e87662c088b0187b8d4a2dfe41afc72aad03c084eec158ab28da7"
+    },
+    "serial": {
+      "docs/next-concept-modelling/experiments/serial-controls/README.md": "b7eb6c90a1ccd196aaf152cf2371e54354a09b37918cd7b753e52e9cd438c919",
+      "docs/next-concept-modelling/experiments/serial-controls/review.md": "8452e828e8221ce9a4eee9c02fb31b99dd410bab7a49e61a746e411555a90081",
+      "scripts/princeps/serial_controls/examples.json": "52d3f735bbef0f0eeeecfa8e26cf9476787376438b9fc859942d162c028778e3",
+      "scripts/princeps/serial_controls/text_reference.py": "c69622903bf018ce17cb7ecbde5400768fa6f6c874e8255e9ba688485e819c13",
+      "scripts/princeps/serial_controls/feedback_reference.py": "87841dbcd48347582d0c0df272d84f12abc080a1818b01567ece70b19ffe1bb9",
+      "scripts/princeps/serial_controls/draft_reference.py": "82b40a4084930c3ed0e13924e5d3975092ac9b165bcfd7ff71b4f22d5724519d"
+    },
+    "visual": {
+      "docs/ratio/design/vision-evidence.md": "17dd7a35c989ea9e6fdded0c37290e461145aa63052db341bbcb9f692f4e4507"
+    },
+    "historical": {
+      "docs/next-concept-modelling/experiments/throughput-options.md": "3c81ae7352b86d1a9d1c5eaec1bf7e7b7fb31d633448d44d2945530c85fdf17e",
+      "docs/next-concept-modelling/experiments/frontier-review.md": "46ce06e2e30aed6f7decd1e3d039a1f832fa11fc22af96f4e08750d20cf52d4b"
+    }
+  }
+}
