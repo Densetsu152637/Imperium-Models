@@ -17,6 +17,9 @@ const FORMAT_KEY: &str = "cursus_format";
 const CONFIG_KEY: &str = "cursus_config";
 /// The format tag before its [`LOOP_WEIGHTS_VERSION`].
 const FORMAT_PREFIX: &str = "cursus-loop-v";
+/// Most middle passes a checkpoint header may declare: shared middle weights have no tensor per
+/// pass to bound them.
+const MAX_FILE_MIDDLE_PASSES: usize = 4096;
 
 /// Checkpoint descriptor and safetensors payload, separate from live decode state.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -66,7 +69,9 @@ fn file_error(error: impl std::fmt::Display) -> LoopError {
 impl LoopLm {
     /// The configuration in a loop checkpoint's header, without reading the tensors. `None` when
     /// the header carries neither loop key; one key without the other, another version or a
-    /// configuration that does not parse is refused.
+    /// configuration that does not parse is refused. So is one whose sizes the file cannot back:
+    /// more parameters than its bytes hold, or over 4096 middle passes. Building a model
+    /// allocates by these sizes.
     pub fn read_checkpoint_config(path: &Path) -> Result<Option<LoopConfig>, LoopError> {
         let metadata = weights::read_metadata(path).map_err(file_error)?;
         let (format, config) = match (metadata.get(FORMAT_KEY), metadata.get(CONFIG_KEY)) {
@@ -80,7 +85,21 @@ impl LoopLm {
             return Err(LoopError::WeightDescriptor);
         }
         let config: LoopConfig = serde_json::from_str(config).map_err(file_error)?;
-        config.weights()?;
+        // Two bytes is the narrowest float a weight file stores.
+        let needed = config.weights()?.unique as u128 * 2;
+        let held = std::fs::metadata(path).map_err(file_error)?.len();
+        if needed > u128::from(held) {
+            return Err(file_error(format!(
+                "the header's config needs {needed} bytes of tensors but the file has {held}"
+            )));
+        }
+        if config.middle_passes > MAX_FILE_MIDDLE_PASSES {
+            return Err(file_error(format!(
+                "the header's config has {} middle passes, over the {MAX_FILE_MIDDLE_PASSES} a \
+                 checkpoint may declare",
+                config.middle_passes
+            )));
+        }
         Ok(Some(config))
     }
 

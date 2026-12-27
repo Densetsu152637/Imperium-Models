@@ -326,6 +326,13 @@ fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
         SpecSource::File(path) => {
             sub.model = Some(path.clone());
             sub.random_weights = false;
+            // The main model's `--arch` says nothing about a file of the other family.
+            let unpinned = Cli { arch: None, ..sub.clone() };
+            if let Ok(found) = resolve_config(&unpinned)
+                && sub.arch.is_some_and(|arch| is_looped(arch) != is_looped(found.arch()))
+            {
+                sub.arch = None;
+            }
         }
         SpecSource::Random(arch) => {
             sub.model = None;
@@ -333,7 +340,38 @@ fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
             sub.random_weights = true;
         }
     }
-    plan(&sub).map_err(|e| format!("--add-model {}: {e}", spec.alias))
+    let failed = |e: String| format!("--add-model {}: {e}", spec.alias);
+    // The main command line's flags of the other family are not this model's.
+    let mut ignored = Vec::new();
+    // A config that does not resolve is reported by `plan`, after its file checks.
+    if matches!(resolve_config(&sub), Ok(ModelConfig::Looped { .. })) {
+        if std::mem::replace(&mut sub.quant, QuantArg::None) != QuantArg::None {
+            ignored.push("--quant");
+        }
+        if std::mem::take(&mut sub.speculate) {
+            ignored.push("--speculate");
+        }
+    } else {
+        if sub.depth.take().is_some() {
+            ignored.push("--depth");
+        }
+        if sub.readout.take().is_some() {
+            ignored.push("--readout");
+        }
+    }
+    let mut plan = plan(&sub).map_err(failed)?;
+    if !ignored.is_empty() {
+        plan.notes.push(format!(
+            "--add-model {}: {} do not apply to this model and are ignored for it",
+            spec.alias,
+            ignored.join(", ")
+        ));
+    }
+    Ok(plan)
+}
+
+fn is_looped(arch: ArchArg) -> bool {
+    arch == ArchArg::Looped
 }
 
 /// Every model to serve, main first, each with its estimated device bytes, checked together
@@ -532,6 +570,54 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    fn added(args: &[&str]) -> Plan {
+        let cli = Cli::try_parse_from(["cursus-server"].iter().chain(args)).expect("arguments");
+        plan(&cli).expect("the main model");
+        plan_added(&cli, &cli.add_models[0]).expect("the added model")
+    }
+
+    #[test]
+    fn an_added_model_takes_only_the_flags_of_its_family() {
+        let looped = added(&[
+            "--random-weights",
+            "--arch",
+            "legacy-ncm",
+            "--quant",
+            "q8",
+            "--speculate",
+            "--add-model",
+            "l=random:loop-tiny",
+        ]);
+        assert!(matches!(looped.config, ModelConfig::Looped { .. }));
+        assert!(looped.notes.iter().any(|n| n.contains("--quant, --speculate")));
+
+        let legacy = added(&[
+            "--random-weights",
+            "--depth",
+            "2",
+            "--readout",
+            "1",
+            "--add-model",
+            "n=random:ncm",
+        ]);
+        assert!(matches!(legacy.config, ModelConfig::Legacy(_)));
+        assert!(legacy.notes.iter().any(|n| n.contains("--depth, --readout")));
+
+        // A file of the other family keeps its own architecture under the main `--arch`.
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("legacy.safetensors");
+        std::fs::write(
+            &weights,
+            2u64.to_le_bytes().iter().chain(b"{}").copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("config.toml"), Config::Ncm(ncm_250m()).to_toml()).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+        let spec = format!("f={}", weights.display());
+        let file = added(&["--random-weights", "--arch", "looped", "--add-model", &spec]);
+        assert!(matches!(file.config, ModelConfig::Legacy(_)));
+    }
 
     #[tokio::test]
     async fn start_rejects_invalid_vision_options_before_model_planning() {

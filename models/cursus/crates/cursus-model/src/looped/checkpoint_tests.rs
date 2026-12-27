@@ -69,3 +69,33 @@ fn a_wrong_version_or_a_missing_key_is_refused() {
     assert!(load().unwrap_err().to_string().contains(FORMAT_KEY));
     assert_eq!(LoopLm::read_checkpoint_config(&path).unwrap(), None);
 }
+
+#[test]
+fn header_sizes_the_file_cannot_back_are_refused_before_a_model_is_built() {
+    let device = Device::flex();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.safetensors");
+    let model = LoopLm::new(config(), &device).unwrap();
+    let refusal = |config: LoopConfig| {
+        let json = serde_json::to_string(&config).unwrap();
+        let mut store = SafetensorsStore::from_file(&path)
+            .overwrite(true)
+            .metadata(FORMAT_KEY, "cursus-loop-v1")
+            .metadata(CONFIG_KEY, json);
+        model.save_into(&mut store).unwrap();
+        LoopLm::load_checkpoint(&path, FloatDType::F32, &device).unwrap_err().to_string()
+    };
+
+    let huge = i32::MAX as usize;
+    for oversized in [
+        LoopConfig { middle_passes: huge, ..config() },
+        LoopConfig { vocab: huge, ..config() },
+        LoopConfig { ff: huge, ..config() },
+    ] {
+        assert!(refusal(oversized).contains("bytes of tensors"));
+    }
+    // Shared weights have the same tensors at any depth, so only the pass limit stops them.
+    let deep =
+        LoopConfig { middle_weights: MiddleWeights::Shared, middle_passes: huge, ..config() };
+    assert!(refusal(deep).contains("middle passes"));
+}
