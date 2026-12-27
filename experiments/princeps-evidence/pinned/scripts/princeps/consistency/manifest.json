@@ -1,0 +1,10 @@
+{
+  "version": "princeps-consistency/1",
+  "paths": [
+    "docs/princeps-cognitive-dissonance/evals/consistency-interventions.md",
+    "docs/princeps-cognitive-dissonance/evals/consistency-v1.md",
+    "scripts/princeps/consistency/examples.json",
+    "scripts/princeps/consistency/expected.json"
+  ],
+  "sha256": "fc9a093d83c56cd386f9ea67b90621daace92476745cb42752593ad5bc097f31"
+}

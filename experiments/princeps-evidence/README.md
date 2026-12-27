@@ -1,0 +1,38 @@
+# Princeps evidence instrument
+
+N-EVIDENCE implements the frozen [pilot protocol](https://github.com/Densetsu152637/Imperium-Research/blob/614a29db9629c95274d48012cf853e4a5ad26362/docs/next-concept-modelling/princeps-research.md) with standard-library Python and fictional fixtures. It loads no model or weights, trains nothing and authorizes no run. A passing test shows that a rule separates its planted cases; it says nothing about any model.
+
+```sh
+python3 -m unittest discover -s experiments/princeps-evidence -p 'test_*.py' -v
+```
+
+| Module | What it does |
+| --- | --- |
+| `seal.py`, `fingerprint.py` | Group sources by family, ancestry, content and three-step workflow fragments, then assign splits and task IDs from the pinned seed |
+| `collision.py` | Clear training and development shards against a versioned exclusion digest |
+| `provenance.py` | Refuse teacher, distillation, model-written, Ratio and untraceable material from metadata, before reading it |
+| `scorer.py`, `counting.py`, `transitions.py` | Score ordered trajectories and count matched cohorts, transitions and active sets |
+| `uncertainty.py` | Seeded paired bootstrap over sources then seeds, and the exact-binomial family screen |
+| `cases.py` | Five-domain decision cases with domain checkers and degenerate policies |
+| `isolation.py`, `replay.py` | Canary and frozen-index checks, the no-external-memory long case and the twelve-replay block |
+| `final_eval.py` | Screen sealed final records with the pinned scorecard replay |
+| `pins.py`, `pinned/` | Byte copies of the accepted Research inputs, checked by digest |
+
+## For data builders
+
+You get an exclusion manifest, its digest and `collision.check`. The manifest holds hashes of held-out families, ancestry, normalized lines and workflow fragments, with no task text or labels.
+
+Call `collision.check(shards, lineage, splits, exclusion)`:
+
+- `shards`: ordered JSON Lines bytes, one record per line with `id`, `family`, `ancestry`, `category`, `content`, `ops` and `edges`.
+- `lineage`: for every record ID, its `source` and the list of `transforms` applied to it.
+- `splits`: the `training` and `development` record IDs, which together list every record once.
+
+The receipt binds the ordered shard hashes, lineage, both splits, the exclusion digest and the checker sources. A consumer must call `collision.verify` with the same inputs, which repeats the check. A matching exclusion digest alone clears nothing.
+
+## Limits
+
+- Overlap detection is lexical. It catches renamed code identifiers and capitalized names, reordered lines and partial copies. It misses paraphrase and renamed lowercase words in prose, so declared family and ancestry remain required. Fingerprints are unsalted hashes: they do not stop someone testing a guessed sentence against them.
+- A provenance check trusts the declared category and parents. Content screening only finds material close to a registered reserved fingerprint.
+- Real sealed cases, answers and custody stay outside this repository. The fixtures are public and are excluded from training, selection and final scoring.
+- The pinned files change only with a new accepted Research revision: update `pins.py` and `pinned/` together.
