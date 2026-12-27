@@ -1,0 +1,1 @@
+- Add the Princeps evidence instrument in `experiments/princeps-evidence/`: sealed source splits, the collision check and exclusion digest, an independent trajectory scorer pinned to the accepted Research inputs, isolation and replay checks and their CPU fixtures. All data is synthetic and it authorizes no run.
