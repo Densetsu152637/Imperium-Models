@@ -1,6 +1,13 @@
 name: Checks
 on:
   pull_request:
+    # A node pull request into a release train runs nothing; the train's pull request runs every
+    # model. `edited` makes a pull request retargeted away from release/** start this workflow.
+    branches-ignore: ['release/**']
+    types: [opened, synchronize, reopened, edited]
+  push:
+    # train/** is the merge train's branch: its full run is the merge evidence. Hosted runners only.
+    branches: ['train/**']
 permissions:
   contents: read
 concurrency:
