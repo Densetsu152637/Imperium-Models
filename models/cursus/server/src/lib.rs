@@ -8,6 +8,7 @@ pub mod chat;
 pub mod cli;
 pub mod constrain;
 pub mod engine;
+pub mod model_config;
 pub mod registry;
 pub mod sampling;
 mod scoring;

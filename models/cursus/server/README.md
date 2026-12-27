@@ -16,7 +16,7 @@ is queued. A running request keeps its slot until it finishes or is cancelled.
 Closing the HTTP response cancels generation at the next prefill chunk or
 decode step.
 
-The Cursus runtime's OpenAI-compatible HTTP server, over the retired NCM design and its token baseline (`cursus-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It works today with random weights and loads trained weights once they exist.
+The Cursus runtime's OpenAI-compatible HTTP server, over the looped decoder and the retired NCM design with its token baseline (`cursus-model`, Burn 0.22), started and spoken to like llama.cpp's `llama-server`. It works today with random weights and loads trained weights once they exist.
 
 ```bash
 # CPU (what CI builds)
@@ -30,6 +30,25 @@ cargo run --release -p cursus-server --features cuda -- --arch legacy-ncm --rand
 cursus-server --model weights/ncm-250m.safetensors --tokenizer tokenizer.json -c 1000000 --port 8080
 curl localhost:8080/v1/chat/completions -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":32}'
 ```
+
+## Looped models
+
+The looped decoder (`cursus_model::looped`) is the default architecture: `--arch looped` applies unless the weight header or `--config` names a legacy model, and a `--arch` that disagrees with either is refused.
+
+```bash
+cargo run --release -p cursus-server -- --random-weights -c 4096 --port 8080        # configs/loop-tiny.toml
+cursus-server --model weights/loop.safetensors --tokenizer tokenizer.json -c 4096 --port 8080
+```
+
+- **Weights**: one safetensors file written by `LoopLm::save_checkpoint`. Its header holds `cursus_format = "cursus-loop-v1"` (the number is `LOOP_WEIGHTS_VERSION`) and `cursus_config` (the `LoopConfig` as JSON); tensor names are the model's module paths. Another version, a missing header key, or a missing, extra or mismatched tensor is refused. `--config` is optional and must equal the header's.
+- **Config**: a TOML file with `model = "looped"` and the `LoopConfig` fields (`configs/loop-tiny.toml`, vocabulary 272 to match the built-in byte tokenizer). `--add-model` takes `random:loop-tiny`.
+- **Depth**: every token runs a fixed schedule. `--depth N` sets the middle passes (default: all) and `--readout N` the pass the output block reads (default: `--depth`). Untied weights run only the full depth.
+- **One slot**: `--parallel N` is accepted for the `llama-server` contract, and the launch log says that requests run one at a time, interactive before background. The context is not divided: the slot has all of `--ctx-size`, `/props` reports `total_slots` 1, and `id_slot` may only be 0 (or -1, any).
+- **Not supported**: `--quant` and `--speculate` are refused; `--prefill-chunk` and warm-up do nothing (one token per pass, no graphs).
+- **Prefix reuse**: one `LoopState` serves every request. A prompt that extends the previous prompt, or prompt and reply, restores that snapshot; any other restores the empty one.
+- **Memory**: the budget counts the unique parameters plus the K/V rows and attention scratch of a full context (`LoopConfig::work`); `cache_bytes` is the retained K/V rows.
+
+The sampling, scoring, tool-call, structured-output and streaming behaviour below is the same for looped models.
 
 ## What Imperium needs (the `llama-server` contract)
 
@@ -84,9 +103,9 @@ A request names its model in the `model` field (also accepted by `/tokenize` and
 
 CUDA starts are checked first: a full card is refused, raised clocks are a warning unless a ceiling is set, and a lost device ends the server with exit code 88 (`--max-core-offset`, `--max-memory-offset`, `--allow-raised-clocks`, `--vram-reserve`; see [GPU safeguards](../docs/gpu-safety.md)).
 
-`--model/-m`, `--host`, `--port` (0 picks a free one), `--ctx-size/-c` (total, allocated at launch; each request gets `ctx / parallel`), `--parallel/-np` (slots decoding together, below), `--n-gpu-layers/-ngl` (0 means CPU), `--alias/-a`, `--temp`, `--top-k`, `--top-p` (llama-server's defaults: 0.8, 40, 0.95) are llama-server's. `--cache-type-k/-v`, `--jinja`, `--threads`, `--batch-size`, `--flash-attn`, `--mlock`, `--no-mmap` and a few more are accepted and ignored so the launch line works unchanged (`-ngl`, `-np`, `-fa`, `-ctk`, `-ctv`, `-ub`, `-tb`, `-cb` are mapped to their long forms). NCM-specific: `--arch legacy-tok|legacy-ncm` (the old `tok` and `ncm` are accepted), `--random-weights` (+ `--weights-seed`), `--tokenizer`, `--config`, `--device cpu|cuda`, `--dtype bf16|f32`, `--prefill-chunk` (default 8192 for the v2 design, whose fused prefill kernels want long chunks; 512 for the fallback), `--quant none|q8|q4` (+ `--quant-group`, `--dense-head`; weight-only quantisation at load, a dense bf16 file converted as it loads, see `../docs/quantisation.md`), `--speculate` (self-speculative decoding, below), `--add-model`, `--vram-budget` (several models, above). Defaults: CUDA with bf16 when built with `--features cuda` and `-ngl` is not 0, else CPU with f32.
+`--model/-m`, `--host`, `--port` (0 picks a free one), `--ctx-size/-c` (total, allocated at launch; each request gets `ctx / parallel`), `--parallel/-np` (slots decoding together, below), `--n-gpu-layers/-ngl` (0 means CPU), `--alias/-a`, `--temp`, `--top-k`, `--top-p` (llama-server's defaults: 0.8, 40, 0.95) are llama-server's. `--cache-type-k/-v`, `--jinja`, `--threads`, `--batch-size`, `--flash-attn`, `--mlock`, `--no-mmap` and a few more are accepted and ignored so the launch line works unchanged (`-ngl`, `-np`, `-fa`, `-ctk`, `-ctv`, `-ub`, `-tb`, `-cb` are mapped to their long forms). Cursus-specific: `--arch looped|legacy-tok|legacy-ncm` (the old `tok` and `ncm` are accepted), `--random-weights` (+ `--weights-seed`), `--tokenizer`, `--config`, `--device cpu|cuda`, `--dtype bf16|f32`, `--prefill-chunk` (default 8192 for the v2 design, whose fused prefill kernels want long chunks; 512 for the fallback), `--quant none|q8|q4` (+ `--quant-group`, `--dense-head`; weight-only quantisation at load, a dense bf16 file converted as it loads, see `../docs/quantisation.md`), `--speculate` (self-speculative decoding, below), `--add-model`, `--vram-budget` (several models, above). Defaults: CUDA with bf16 when built with `--features cuda` and `-ngl` is not 0, else CPU with f32.
 
-The architecture and config come from `--config`, else the weight file's header, else `config.toml` beside the weights, else the 250M config of `--arch` (the fallback attention design; pass `--config configs/legacy/ncm-250m-v2.toml` or `tok-250m-v2.toml` for v2, see `../docs/attention.md`). The tokenizer is `--tokenizer`, else `tokenizer.json` beside the weights; with `--random-weights` and none, a built-in byte-level tokenizer (ids 0 to 10 are the special tokens, 11 to 15 reserved, 16 to 271 bytes) is used.
+The architecture and config come from `--config`, else the weight file's header, else `config.toml` beside the weights, else the 250M config of a legacy `--arch` (random looped weights: `loop-tiny`) (the fallback attention design; pass `--config configs/legacy/ncm-250m-v2.toml` or `tok-250m-v2.toml` for v2, see `../docs/attention.md`). The tokenizer is `--tokenizer`, else `tokenizer.json` beside the weights; with `--random-weights` and none, a built-in byte-level tokenizer (ids 0 to 10 are the special tokens, 11 to 15 reserved, 16 to 271 bytes) is used.
 
 ## Context and cache
 

@@ -13,11 +13,12 @@ use std::sync::{Arc, OnceLock};
 
 use burn::tensor::{Device, FloatDType};
 use cursus_model::legacy::hybrid::HybridLm;
+use cursus_model::looped::{LoopConfig, LoopError, Schedule};
 use cursus_model::{Config, NcmLm, TokenLm};
 
 use crate::api::ApiError;
 use crate::cli::ArchArg;
-use crate::engine::{Backend, itemsize, planned_cache_bytes, planned_capacity};
+use crate::engine::{Backend, itemsize, loop_ledger, planned_cache_bytes, planned_capacity};
 
 /// Where an extra model's weights come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +31,7 @@ pub enum SpecSource {
 
 /// One `--add-model ALIAS=SOURCE[,slots=N][,ctx=N][,config=PATH]`.
 ///
-/// `SOURCE` is a weight file or `random:tok` / `random:ncm`. `slots` and `ctx` default to the
+/// `SOURCE` is a weight file or `random:loop-tiny` / `random:tok` / `random:ncm`. `slots` and `ctx` default to the
 /// server's `--parallel` and `--ctx-size`; `ctx` is the model's total context, divided by its
 /// slots like the main model's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +64,7 @@ impl FromStr for ModelSpec {
         let mut parts = rest.split(',');
         let source = match parts.next().unwrap_or_default() {
             "" => return Err(format!("`{text}`: no model source")),
+            "random:loop-tiny" => SpecSource::Random(ArchArg::Looped),
             "random:legacy-tok" | "random:tok" => SpecSource::Random(ArchArg::Tok),
             "random:legacy-ncm" | "random:ncm" => SpecSource::Random(ArchArg::Ncm),
             path => SpecSource::File(PathBuf::from(path)),
@@ -98,6 +100,20 @@ pub fn estimate_bytes(config: &Config, ctx: usize, slots: usize, dtype: FloatDTy
     };
     params * itemsize(dtype)
         + planned_cache_bytes(config, planned_capacity(config, ctx), slots, dtype)
+}
+
+/// [`estimate_bytes`] for a looped model's one slot: its unique parameters, and the K/V rows and
+/// attention scratch of a run that fills `ctx` ([`WorkLedger`](cursus_model::looped::WorkLedger)).
+pub fn estimate_loop_bytes(
+    config: &LoopConfig,
+    schedule: Schedule,
+    ctx: usize,
+    dtype: FloatDType,
+) -> Result<usize, LoopError> {
+    let ledger = loop_ledger(config, schedule, ctx, dtype)?;
+    let payload = ledger.retained_kv_bytes + ledger.score_scratch_bytes + ledger.kv_scratch_bytes;
+    let params = config.weights()?.unique as u128 * itemsize(dtype) as u128;
+    usize::try_from(params + payload).map_err(|_| LoopError::Bounds)
 }
 
 /// A model that does not fit the budget.

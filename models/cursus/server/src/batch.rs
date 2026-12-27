@@ -323,6 +323,7 @@ impl Batcher {
         let (model, first) = match state {
             State::Tok { model, caches, .. } => (Model::Tok(model), Caches::Tok(caches)),
             State::Ncm { model, cache, .. } => (Model::Ncm(model), Caches::Ncm(cache)),
+            State::Looped(_) => unreachable!("a looped model has one slot"),
             State::Empty => unreachable!("a built core has a model"),
         };
         let hybrid_graphs = PassGraphs::default();
