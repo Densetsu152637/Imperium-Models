@@ -134,6 +134,13 @@ impl LoadedArm {
         Ok(result)
     }
 
+    #[cfg(test)]
+    pub(crate) fn weights_for_test(
+        &self,
+    ) -> Result<(crate::parameters::Values, crate::parameters::Values)> {
+        Ok((crate::parameters::weights(&self.model)?, self.side.values.clone()))
+    }
+
     /// The native reference owns decode, provenance and branch snapshots.
     pub fn evaluator(&self) -> Result<ModelArm<'_>> {
         ModelArm::bind(&self.model, &self.spec, &self.side)

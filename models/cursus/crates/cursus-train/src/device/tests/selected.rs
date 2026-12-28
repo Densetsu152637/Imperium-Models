@@ -6,13 +6,14 @@ use super::{signed::Fault, support::no_cost};
 use crate::{
     Error,
     admission::Purpose,
-    arms::{ArmSpec, Control, LoadedArm, Mechanism, ModelArm},
+    arms::{Control, Mechanism},
     checkpoint::Checkpoint,
     ledger::evidence::SelectedAttemptLog,
     state::{Operation, StopReason},
     trainer::{RunIo, TestFault, Trainer},
 };
 
+mod export;
 mod fixture;
 
 use fixture::{Case, connect};
@@ -290,55 +291,6 @@ fn exercise_control(mechanism: Mechanism, control: Option<Control>) {
     if mechanism == Mechanism::AdaptiveHalting {
         assert!(!receipt.exits.is_empty());
         assert_eq!(receipt.gate_macs > 0, control != Some(Control::FixedSharedMiddle));
-    }
-}
-
-#[test]
-fn selected_evaluation_and_export_replay_committed_weights() {
-    let case = Case::small(Mechanism::DelayedFeedback, None);
-    let dir = tempfile::tempdir().unwrap();
-    let grants = [case.grant()];
-    let auth = case.authority(&grants);
-    let fit = connect(&case.issuer()).unwrap();
-    let mut trainer = case.launch(&auth, &fit, &dir.path().join("selected"), false).unwrap();
-    let train = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
-    trainer.step(&auth, &train, &mut no_cost).unwrap();
-    let captured = trainer.checkpoint(&auth, &mut no_cost).unwrap();
-    assert_eq!(captured.header.state.step, 1);
-    let dev = case.stage(&mut trainer, &auth, Purpose::Evaluate).unwrap();
-    let (index, shard) = case
-        .plan
-        .input()
-        .token_shards
-        .iter()
-        .enumerate()
-        .find(|(_, shard)| shard.partition == crate::manifest::Partition::Development)
-        .unwrap();
-    let prediction = trainer.evaluate(&auth, &dev, index, 1, None, &mut no_cost).unwrap();
-    let output = dir.path().join("arm-weights");
-    trainer.export_weights(&auth, &output, &mut no_cost).unwrap();
-    let bytes = fs::read(&output).unwrap();
-    assert!(trainer.export_weights(&auth, &output, &mut no_cost).is_err());
-    assert_eq!(bytes, fs::read(output).unwrap());
-    let selected = case.selected_plan();
-    let arms = selected.selected.as_ref().unwrap();
-    let spec: ArmSpec = serde_json::from_slice(&case.arm_spec).unwrap();
-    let loaded = LoadedArm::load_cpu(&arms.manifest, spec, &bytes).unwrap();
-    let ModelArm::Delayed(decoder) = loaded.evaluator().unwrap() else {
-        panic!("wrong export arm")
-    };
-    let object = case
-        .objects
-        .iter()
-        .find(|object| crate::manifest::sha256(&object.bytes) == shard.sha256)
-        .unwrap();
-    let tokens = object.bytes[shard.range.start..shard.range.end].as_chunks::<4>().0;
-    let mut state = decoder.new_state(0, tokens.len()).unwrap();
-    for (token, output) in tokens.iter().zip(prediction.records) {
-        let actual = decoder.step(&mut state, u32::from_le_bytes(*token) as usize).unwrap();
-        let logits = actual.trace.logits.to_data().try_into_vec::<f32>().unwrap();
-        assert_eq!(logits[output.next_id].to_bits(), output.score_bits);
-        assert!(logits.iter().all(|&value| value <= logits[output.next_id]));
     }
 }
 

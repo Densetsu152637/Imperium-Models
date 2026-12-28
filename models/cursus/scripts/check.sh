@@ -31,7 +31,7 @@ cleanup_pilot() {
 trap cleanup_pilot EXIT
 if ! pilot_export="$(TMPDIR="$pilot_temp" CURSUS_PILOT_SYNTHETIC_SCRATCH="$pilot_name" \
     cargo test --locked -p cursus-sft --lib pilot::tests::export::export_pilot_fixture_bundle \
-    -- --ignored --exact --nocapture)"; then
+    -- --ignored --exact --show-output)"; then
     printf '%s\n' "$pilot_export" >&2
     exit 1
 fi
@@ -40,7 +40,7 @@ grep -Fq 'test result: ok. 1 passed;' <<<"$pilot_export"
 grep -Fq 'test pilot::tests::export::export_pilot_fixture_bundle ... ok' <<<"$pilot_export"
 if ! pilot_consumer="$(TMPDIR="$pilot_temp" CURSUS_PILOT_SYNTHETIC_SCRATCH="$pilot_name" \
     cargo test --locked -p cursus-train --lib device::tests::selected::frozen_producer_selected_transaction \
-    -- --ignored --exact --nocapture)"; then
+    -- --ignored --exact --show-output)"; then
     printf '%s\n' "$pilot_consumer" >&2
     exit 1
 fi

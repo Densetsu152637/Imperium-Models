@@ -1,5 +1,5 @@
 use burn::tensor::{Device, Tensor, TensorData, activation::log_softmax};
-use cursus_model::looped::{LoopLm, TrainingBatch, TrainingLane};
+use cursus_model::looped::{TrainingBatch, TrainingLane};
 
 use crate::parameters::grads;
 
