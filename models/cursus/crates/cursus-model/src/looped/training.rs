@@ -304,3 +304,191 @@ pub struct ArmBatchOutput<T> {
     pub training: TrainingOutput,
     pub segments: Vec<T>,
 }
+
+#[cfg(test)]
+mod arm_oracles {
+    use burn::tensor::activation::sigmoid;
+
+    use super::super::{
+        MiddleWeights,
+        block::DenseBlock,
+        depth_mix::{DepthMix, MixMode},
+    };
+    use super::*;
+    use crate::halting::{
+        AdaptivePolicy, AffineScore, DecisionRule, DepthBounds, FrozenScorer, GainEstimator,
+        HaltingArm, HaltingMode,
+    };
+    use crate::layers::Rope;
+
+    type Row = (Tensor<4>, Tensor<4>);
+
+    fn config(shared: bool) -> LoopConfig {
+        LoopConfig {
+            vocab: 11,
+            width: 4,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 2,
+            ff: 6,
+            middle_passes: 2,
+            middle_weights: if shared { MiddleWeights::Shared } else { MiddleWeights::Untied },
+            window: Some(2),
+            rope_base: 10_000.0,
+            rope_scale: 1.0,
+            norm_eps: 1e-6,
+        }
+    }
+
+    fn matches<const D: usize>(actual: &Tensor<D>, oracle: &Tensor<D>) {
+        let actual = actual.to_data().try_into_vec::<f32>().unwrap();
+        let oracle = oracle.to_data().try_into_vec::<f32>().unwrap();
+        assert_eq!(actual.len(), oracle.len());
+        for (a, b) in actual.iter().zip(oracle) {
+            assert!((a - b).abs() <= 1e-4, "{a} differs from explicit oracle {b}");
+        }
+    }
+
+    fn apply(
+        block: &DenseBlock,
+        residual: Tensor<3>,
+        rope: &Rope,
+        past: impl Iterator<Item = Row>,
+    ) -> (Tensor<3>, Row) {
+        let own = block.project(&residual, rope);
+        let current = (own.key.clone(), own.value.clone());
+        let (keys, values): (Vec<_>, Vec<_>) = past.chain([current.clone()]).unzip();
+        let output = block.apply(residual, own, Tensor::cat(keys, 2), Tensor::cat(values, 2), None);
+        (output, current)
+    }
+
+    fn explicit_exit(model: &LoopLm, ids: &[usize], depths: &[usize]) -> Tensor<3> {
+        let device = model.embedding_weight().device();
+        let mut tape: Vec<Vec<Row>> = Vec::new();
+        let mut logits = Vec::new();
+        for (position, (&id, &depth)) in ids.iter().zip(depths).enumerate() {
+            let last = position.saturating_sub(1);
+            let history = &tape[last..];
+            let rope = model.rope(position, 1, &device);
+            let embed = model.embed(&[id], &device);
+            let (stem, lead) =
+                apply(&model.lead, embed, &rope, history.iter().map(|rows| rows[0].clone()));
+            let mut rows = vec![lead];
+            let mut residual = stem;
+            for pass in 1..=depth {
+                let sources = history.iter().map(|rows| rows[pass.min(rows.len() - 2)].clone());
+                let (next, source) = apply(model.middle(pass), residual, &rope, sources);
+                residual = next;
+                rows.push(source);
+            }
+            let sources = history.iter().map(|rows| rows.last().unwrap().clone());
+            let (tail, row) = apply(&model.tail, residual, &rope, sources);
+            rows.push(row);
+            tape.push(rows);
+            logits.push(model.readout(tail).1);
+        }
+        Tensor::cat(logits, 1)
+    }
+
+    fn split_policy(model: &LoopLm, ids: &[usize]) -> AdaptivePolicy {
+        let state = model.new_state(11, ids.len()).unwrap();
+        let shallow = model.stage(&state, ids[0], 1).unwrap();
+        let read = |fork: &super::super::DepthFork| {
+            fork.traces().last().unwrap().activation.to_data().try_into_vec::<f32>().unwrap()
+        };
+        let a = read(&shallow);
+        let (prefix, _) = model.finish(shallow, 1).unwrap();
+        let b = read(&model.stage(&prefix, ids[1], 1).unwrap());
+        let difference: Vec<_> =
+            a.iter().zip(&b).map(|(&a, &b)| f64::from(b) - f64::from(a)).collect();
+        let norm = difference.iter().map(|value| value * value).sum::<f64>();
+        assert!(norm > 0.0);
+        let weights: Vec<_> = difference.iter().map(|value| value * 4.0 / norm).collect();
+        let bias = a
+            .into_iter()
+            .zip(b)
+            .zip(&weights)
+            .map(|((a, b), w)| -0.5 * w * (f64::from(a) + f64::from(b)))
+            .sum();
+        let zero = || AffineScore { bias: 0.0, weights: vec![0.0; weights.len()] };
+        let [repair, damage, later] = [zero(), zero(), zero()];
+        AdaptivePolicy {
+            bounds: DepthBounds { probe: 1, fallback: 2, continuation: 2 },
+            rule: DecisionRule {
+                estimator: GainEstimator::Signed,
+                state_weight: 0.0,
+                price_per_pass: 0.0,
+            },
+            scorer: FrozenScorer { signed: AffineScore { bias, weights }, repair, damage, later },
+        }
+    }
+
+    #[test]
+    fn arm_training_parity_explicit_mixed_depth_unroll() {
+        let device = Device::flex().autodiff();
+        let cfg = config(true);
+        let model = LoopLm::new(cfg.clone(), &device).unwrap();
+        let ids = [1, 3, 7, 2];
+        let lanes = [TrainingLane::single(&ids, &[true; 3])];
+        let batch = ArmTrainingBatch::new(&cfg, &lanes).unwrap();
+        let policy = split_policy(&model, &ids);
+        let arm = HaltingArm::new(&model, HaltingMode::Adaptive(policy)).unwrap();
+        let native = arm.forward_training(&batch).unwrap();
+        let depths: Vec<_> = native.segments[0].iter().map(|exit| exit.depth).collect();
+        assert_eq!(depths[..2], [1, 2]);
+        let expected = explicit_exit(&model, &ids, &depths);
+        matches(&native.training.logits, &expected);
+        let expected = batch.dense().with_loss(expected, &device);
+        let embedding = model.embedding_weight();
+        matches(
+            &embedding.grad(&native.training.loss_sum.backward()).unwrap(),
+            &embedding.grad(&expected.loss_sum.backward()).unwrap(),
+        );
+    }
+
+    fn explicit_mix(model: &LoopLm, ids: &[usize], scale: Tensor<1>) -> Tensor<3> {
+        let device = model.embedding_weight().device();
+        let rope = model.rope(0, ids.len(), &device);
+        let ids_i32: Vec<_> = (0..ids.len() as i32).collect();
+        let mask = crate::cache::build_mask(&device, &ids_i32, &ids_i32, model.config().window);
+        let mut residual = model.embed(ids, &device);
+        let mut earlier: Option<Tensor<3>> = None;
+        for block in [&model.lead, model.middle(1), model.middle(2), &model.tail] {
+            let query = block.project(&residual, &rope);
+            let (key, value) = match earlier.take() {
+                Some(prior) => {
+                    let change = residual.clone() - prior.clone();
+                    let weight =
+                        sigmoid(change.clone().mean_dim(2) * scale.clone().reshape([1, 1, 1]));
+                    let blended = block.project(&(prior + change * weight), &rope);
+                    (blended.key, blended.value)
+                }
+                None => (query.key.clone(), query.value.clone()),
+            };
+            earlier = Some(residual.clone());
+            residual = block.apply(residual, query, key, value, Some(mask.clone()));
+        }
+        model.readout(residual).1
+    }
+
+    #[test]
+    fn arm_training_parity_explicit_gain_unroll() {
+        let device = Device::flex().autodiff();
+        let cfg = config(false);
+        let model = LoopLm::new(cfg.clone(), &device).unwrap();
+        let ids = [1, 3, 7, 2];
+        let lanes = [TrainingLane::single(&ids, &[true; 3])];
+        let batch = ArmTrainingBatch::new(&cfg, &lanes).unwrap();
+        let primary = Tensor::full([1], 1.25, &device).require_grad();
+        let independent = Tensor::full([1], 1.25, &device).require_grad();
+        let mix = DepthMix::new(&model, MixMode::Gated).with_gain(primary.clone()).unwrap();
+        let native = mix.forward_training(&batch).unwrap();
+        let expected = explicit_mix(&model, &ids, independent.clone());
+        matches(&native.training.logits, &expected);
+        let expected = batch.dense().with_loss(expected, &device);
+        let actual_grad = primary.grad(&native.training.loss_sum.backward()).unwrap();
+        let reference_grad = independent.grad(&expected.loss_sum.backward()).unwrap();
+        matches(&actual_grad, &reference_grad);
+        assert!(reference_grad.into_scalar::<f32>().abs() > 0.0);
+    }
+}
