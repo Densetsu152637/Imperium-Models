@@ -38,8 +38,8 @@ pub enum DecoderState {
     Loop(LoopState),
     /// Adaptive or fixed halting cache.
     Halting(HaltingState),
-    /// Feedback cache and sidecar.
-    Feedback(FeedbackState),
+    /// Feedback cache and sidecar, stored out of line.
+    Feedback(Box<FeedbackState>),
     /// Depth-mixed cache.
     DepthMix(MixState),
 }
@@ -49,7 +49,9 @@ impl Target<'_> {
         match self {
             Self::Loop { model, .. } => Ok(DecoderState::Loop(model.new_state(request, limit)?)),
             Self::Halting(arm) => Ok(DecoderState::Halting(arm.new_state(request, limit)?)),
-            Self::Feedback(arm) => Ok(DecoderState::Feedback(arm.new_state(request, limit)?)),
+            Self::Feedback(arm) => {
+                Ok(DecoderState::Feedback(Box::new(arm.new_state(request, limit)?)))
+            }
             Self::DepthMix(arm) => Ok(DecoderState::DepthMix(arm.new_state(request, limit)?)),
         }
     }
@@ -86,7 +88,7 @@ impl DecoderState {
         match self {
             Self::Loop(state) => Self::Loop(state.fork()),
             Self::Halting(state) => Self::Halting(state.fork()),
-            Self::Feedback(state) => Self::Feedback(state.fork()),
+            Self::Feedback(state) => Self::Feedback(Box::new(state.fork())),
             Self::DepthMix(state) => Self::DepthMix(state.clone()),
         }
     }

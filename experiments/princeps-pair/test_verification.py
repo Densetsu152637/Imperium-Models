@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 import causal
+from pairs import SPAN
 from test_causal import VOCAB, ids, model
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "princeps-verify"))
@@ -25,14 +26,14 @@ def independent_greedy(target: causal.Model, span: causal.SpanState) -> int:
 
 
 def wrong_closer(target: causal.Model, before: list[int], correct: int) -> int:
-    """Plant an ID that changes the code of the final pair of the first span."""
-    expected = target.span_feature([*before, correct])
+    """Plant an ID that changes the first span's last synthesized feature row."""
+    expected = target.span_feature([*before, correct])[-1]
     for token in range(causal.CONTROL_IDS, VOCAB):
         if token != correct and not np.array_equal(
-            expected, target.span_feature([*before, token])
+            expected, target.span_feature([*before, token])[-1]
         ):
             return token
-    raise AssertionError("the wrong closer must disturb a real span feature")
+    raise AssertionError("the wrong closer must disturb the last row of the first span")
 
 
 class PairVerification(unittest.TestCase):
@@ -75,15 +76,16 @@ class PairVerification(unittest.TestCase):
         self.assertEqual(len(dirty.span.ids), 65)
         self.assertEqual(len(dirty.span.spans()), 2)
 
-        # A contaminated branch is observably wrong. Check the first span's delayed pair
-        # feature just before the second closes, and the logits at the wrong closer.
+        # The first span closes at SPAN - 1. Its last synthesized row is visible
+        # at 2 * SPAN - 2, immediately before the next span takes over.
         right_span = causal.SpanState([*reference.save(), correct, *suffix])
         self.assertNotEqual(dirty.span.spans()[0], right_span.spans()[0])
+        feature_at = 2 * SPAN - 2
         self.assertFalse(np.array_equal(
-            target.features(dirty.span)[62], target.features(right_span)[62]
+            target.features(dirty.span)[feature_at], target.features(right_span)[feature_at]
         ))
         self.assertFalse(np.array_equal(
-            target.logits([dirty.span])[0][31], target.logits([right_span])[0][31]
+            target.logits([dirty.span])[0][SPAN - 1], target.logits([right_span])[0][SPAN - 1]
         ))
 
         dirty.restore(before_close)
