@@ -1,0 +1,130 @@
+"""Cross a real completed-span boundary on a rejected N-PAIR branch."""
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+import causal
+from test_causal import VOCAB, ids, model
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "princeps-verify"))
+from pair_reference import PairPrefix, serial_choice, verify
+
+
+def framed(ids_: list[int]) -> list[int]:
+    """Interleave framing IDs and end with one before generating."""
+    return [token for i, value in enumerate(ids_) for token in (i % 16, value)] + [3]
+
+
+def independent_greedy(target: causal.Model, span: causal.SpanState) -> int:
+    logits = target.logits([span])[0][-1]
+    return max(range(causal.CONTROL_IDS, VOCAB), key=lambda index: (logits[index], -index))
+
+
+def wrong_closer(target: causal.Model, before: list[int], correct: int) -> int:
+    """Plant an ID that changes the code of the final pair of the first span."""
+    expected = target.span_feature([*before, correct])
+    for token in range(causal.CONTROL_IDS, VOCAB):
+        if token != correct and not np.array_equal(
+            expected, target.span_feature([*before, token])
+        ):
+            return token
+    raise AssertionError("the wrong closer must disturb a real span feature")
+
+
+class PairVerification(unittest.TestCase):
+    def assert_prefix(
+        self, target: causal.Model, got: PairPrefix, want: causal.SpanState, position: int
+    ) -> None:
+        self.assertEqual(got.position, position)
+        self.assertEqual(got.span.save(), want.save())
+        self.assertEqual(got.span.spans(), want.spans())
+        np.testing.assert_array_equal(target.features(got.span), target.features(want))
+        np.testing.assert_array_equal(target.logits([got.span])[0], target.logits([want])[0])
+
+    def run_cut(self, start: int) -> None:
+        target = model()
+        prompt = framed(ids(start))
+        base = PairPrefix.from_prompt(prompt, limit=104)
+        reference = causal.SpanState(prompt)
+        self.assert_prefix(target, base, reference, len(prompt))
+
+        accepted = []
+        dirty = base.fork()
+        if start == 30:
+            token = independent_greedy(target, reference)
+            accepted.append(token)
+            reference.commit([token])
+            partial = verify(target, base, accepted, budget=1)
+            self.assertEqual(partial.tokens, tuple(accepted))
+            self.assertEqual(partial.accepted, 1)
+            dirty = partial.prefix
+        absolute = len(prompt) + len(accepted)
+        self.assert_prefix(target, dirty, reference, absolute)
+        self.assertEqual(dirty.span.spans(), [])
+        before_close = dirty.snapshot()
+        correct = independent_greedy(target, reference)
+        wrong = wrong_closer(target, reference.save(), correct)
+        suffix = ids(33, seed=29)
+        dirty.push(wrong)
+        for token in suffix:
+            dirty.push(token)
+        self.assertEqual(len(dirty.span.ids), 65)
+        self.assertEqual(len(dirty.span.spans()), 2)
+
+        # A contaminated branch is observably wrong. Check the first span's delayed pair
+        # feature just before the second closes, and the logits at the wrong closer.
+        right_span = causal.SpanState([*reference.save(), correct, *suffix])
+        self.assertNotEqual(dirty.span.spans()[0], right_span.spans()[0])
+        self.assertFalse(np.array_equal(
+            target.features(dirty.span)[62], target.features(right_span)[62]
+        ))
+        self.assertFalse(np.array_equal(
+            target.logits([dirty.span])[0][31], target.logits([right_span])[0][31]
+        ))
+
+        dirty.restore(before_close)
+        self.assert_prefix(target, dirty, reference, absolute)
+        check = verify(target, base, [*accepted, wrong, *suffix], budget=64)
+        self.assertEqual(check.tokens, (*accepted, correct))
+        self.assertEqual(check.accepted, len(accepted))
+        self.assertEqual(base.span.save(), causal.SpanState(prompt).save())
+
+        # Resume both the explicit restore and isolated verification from the corrected
+        # prefix. Compare the next decoder choices at both boundaries and every other step.
+        dirty.push(correct)
+        reference.commit([correct])
+        verified = check.prefix
+        self.assert_prefix(target, verified, reference, absolute + 1)
+        self.assert_prefix(target, dirty, reference, absolute + 1)
+        for count in range(33, 66):
+            token = independent_greedy(target, reference)
+            self.assertEqual(serial_choice(target, verified), token)
+            self.assertEqual(serial_choice(target, dirty), token)
+            row = verify(target, verified, [token], budget=1)
+            self.assertEqual(row.tokens, (token,))
+            self.assertEqual(row.accepted, 1)
+            verified = row.prefix
+            dirty.push(token)
+            reference.commit([token])
+            if count in (33, 63, 64, 65):
+                self.assert_prefix(target, verified, reference, absolute + count - 31)
+                self.assert_prefix(target, dirty, reference, absolute + count - 31)
+                self.assertEqual(len(verified.span.spans()), count // 32)
+
+    def test_rejects_the_first_span_closer_then_replays_both_boundaries(self) -> None:
+        for start in (30, 31):
+            with self.subTest(accepted_prefix=31 - start):
+                self.run_cut(start)
+
+    def test_refuses_malformed_inputs_before_publishing_a_pair_prefix(self) -> None:
+        target = model()
+        prefix = PairPrefix.from_prompt(framed(ids(31)), limit=100)
+        saved = prefix.snapshot()
+        with self.assertRaisesRegex(ValueError, "proposal token"):
+            verify(target, prefix, [independent_greedy(target, prefix.span), VOCAB], budget=2)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            verify(target, prefix, [], budget=-1)
+        self.assertEqual(prefix.snapshot(), saved)

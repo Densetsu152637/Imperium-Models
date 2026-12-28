@@ -67,6 +67,11 @@ impl MixState {
         MixSnapshot { owner: Arc::clone(&self.owner), inner: self.inner.snapshot() }
     }
 
+    #[cfg(test)]
+    pub(crate) fn tokens(&self) -> &std::collections::VecDeque<CachedToken> {
+        self.inner.tokens()
+    }
+
     /// Restores same-lineage rows. A failure preserves position and payload.
     pub fn restore(&mut self, snapshot: &MixSnapshot) -> Result<(), LoopError> {
         if !Arc::ptr_eq(&self.owner, &snapshot.owner) {
