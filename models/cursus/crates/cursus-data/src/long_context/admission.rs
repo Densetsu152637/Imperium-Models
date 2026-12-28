@@ -1,6 +1,6 @@
 //! Validate complete lineage, partition assignment and permissions before source I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::authority::{Approval, Grants, local_path};
 use super::model::{
