@@ -27,6 +27,8 @@ ID independently. The supported native format is deterministic ByteLevel BPE in 
 and no normalization, dropout or truncation. Literal text is checked against the original
 UTF-8 bytes after tokenization, with special tokens and padding excluded from active positions.
 The text control tokenizes its entire literal input so native merges span prompt segment boundaries.
+The loader replaces the parsed native BPE with an equivalent zero-cache model before encoding,
+so matched attempts do not retain earlier text fragments.
 The separate 256-byte fixture vocabulary with three reserved IDs is restricted to initialized
 correctness artifacts. Approved pretrained controls use the compatible F32 checkpoint and checked
 native BPE. Unsupported tokenizer formats remain unavailable. The repository's controls use
@@ -43,6 +45,8 @@ ordered positions and batch instance.
 
 Open a `RegisteredRoute` from each independently approved manifest before opening any artifact.
 Registration checks a supported route's static footprint against the registered host ceiling.
+The planning estimate includes the temporary tokenizer cache allocated by the locked JSON loader,
+both vocabularies and the JSON and merge staging during replacement.
 Create one `Comparison` for the sealed panel partition, with distinct route identities, common
 preprocessing and fixed host/device capacities for one PC. Both drivers recheck each supplied
 route's identity and admitted footprint, even when the paired route is unavailable. The

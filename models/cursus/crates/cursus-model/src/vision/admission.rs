@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use tokenizers::decoders::DecoderWrapper;
 use tokenizers::models::ModelWrapper;
+use tokenizers::models::bpe::{BPE, Merges, Vocab};
 use tokenizers::{PaddingDirection, PaddingStrategy};
 
 use super::budget::estimate_host_bytes;
@@ -405,9 +406,10 @@ impl Tokenizer {
 }
 
 #[derive(Deserialize)]
-struct NativeAdditions {
+struct NativeDescription {
     version: String,
     added_tokens: Vec<NativeToken>,
+    model: NativeBpe,
 }
 
 #[derive(Deserialize)]
@@ -415,6 +417,66 @@ struct NativeToken {
     id: u32,
     content: String,
     special: bool,
+}
+
+#[derive(Deserialize)]
+struct NativeBpe {
+    vocab: Vocab,
+    merges: NativeMerges,
+    dropout: Option<f32>,
+    unk_token: Option<String>,
+    continuing_subword_prefix: Option<String>,
+    end_of_word_suffix: Option<String>,
+    #[serde(default)]
+    fuse_unk: bool,
+    #[serde(default)]
+    byte_fallback: bool,
+    #[serde(default)]
+    ignore_merges: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NativeMerges {
+    Pairs(Merges),
+    Legacy(Vec<String>),
+}
+
+impl NativeBpe {
+    fn without_cache(self) -> Result<BPE, VisionError> {
+        let merges = match self.merges {
+            NativeMerges::Pairs(pairs) => pairs,
+            NativeMerges::Legacy(lines) => lines
+                .iter()
+                .filter(|line| !line.starts_with("#version"))
+                .map(|line| {
+                    let Some((left, right)) = line.split_once(' ') else {
+                        return Err(VisionError::Incompatible("native BPE merge"));
+                    };
+                    Ok((left.to_owned(), right.to_owned()))
+                })
+                .collect::<Result<Merges, _>>()?,
+        };
+        let mut builder = BPE::builder()
+            .vocab_and_merges(self.vocab, merges)
+            .cache_capacity(0)
+            .fuse_unk(self.fuse_unk)
+            .byte_fallback(self.byte_fallback)
+            .ignore_merges(self.ignore_merges);
+        if let Some(value) = self.dropout {
+            builder = builder.dropout(value);
+        }
+        if let Some(value) = self.unk_token {
+            builder = builder.unk_token(value);
+        }
+        if let Some(value) = self.continuing_subword_prefix {
+            builder = builder.continuing_subword_prefix(value);
+        }
+        if let Some(value) = self.end_of_word_suffix {
+            builder = builder.end_of_word_suffix(value);
+        }
+        builder.build().map_err(|_| VisionError::Incompatible("native BPE"))
+    }
 }
 
 pub(super) struct NativeTokenizer {
@@ -426,6 +488,8 @@ pub(super) struct NativeTokenizer {
 
 impl NativeTokenizer {
     fn check(bytes: &[u8], spec: &TokenizerSpec, vocab: usize) -> Result<Self, VisionError> {
+        let declared: NativeDescription = serde_json::from_slice(bytes)
+            .map_err(|_| VisionError::Incompatible("native BPE declaration"))?;
         let mut inner = tokenizers::Tokenizer::from_bytes(bytes)
             .map_err(|_| VisionError::Incompatible("native tokenizer JSON"))?;
         if inner.get_vocab_size(true) != vocab
@@ -437,7 +501,7 @@ impl NativeTokenizer {
         {
             return Err(VisionError::Incompatible("native literal ByteLevel vocabulary"));
         }
-        let added = check_native_additions(bytes, spec, &inner)?;
+        let added = check_native_additions(&declared.version, declared.added_tokens, spec, &inner)?;
         check_native_padding(spec, &inner)?;
         let symbols = byte_symbols();
         if symbols.keys().any(|symbol| {
@@ -445,6 +509,8 @@ impl NativeTokenizer {
         }) {
             return Err(VisionError::Incompatible("incomplete native byte alphabet"));
         }
+        // Replace the deserialized model before any encode can populate its default cache.
+        inner.with_model(ModelWrapper::BPE(declared.model.without_cache()?));
         inner.with_padding(None);
         inner.set_encode_special_tokens(true);
         let native = Self { inner, added, symbols, vocab };
@@ -487,19 +553,18 @@ impl NativeTokenizer {
 }
 
 fn check_native_additions(
-    bytes: &[u8],
+    version: &str,
+    declarations: Vec<NativeToken>,
     spec: &TokenizerSpec,
     tokenizer: &tokenizers::Tokenizer,
 ) -> Result<BTreeSet<u32>, VisionError> {
-    let declared: NativeAdditions = serde_json::from_slice(bytes)
-        .map_err(|_| VisionError::Incompatible("native declared added tokens"))?;
     let resolved = tokenizer.get_added_tokens_decoder();
-    if declared.version != "1.0" || declared.added_tokens.len() != resolved.len() {
+    if version != "1.0" || declarations.len() != resolved.len() {
         return Err(VisionError::Incompatible("native tokenizer version or added tokens"));
     }
     let mut added = BTreeSet::new();
     let mut reserved = BTreeMap::new();
-    for item in declared.added_tokens {
+    for item in declarations {
         if !added.insert(item.id)
             || tokenizer.token_to_id(&item.content) != Some(item.id)
             || !resolved.get(&item.id).is_some_and(|actual| {
@@ -696,4 +761,13 @@ fn tensor_shapes(config: &LoopConfig) -> Result<BTreeMap<String, Vec<usize>>, Vi
             .extend(tensors.into_iter().map(|(name, shape)| (format!("{block}.{name}"), shape)));
     }
     Ok(inventory)
+}
+
+#[cfg(test)]
+impl Tokenizer {
+    pub(super) fn native_bpe(&self) -> &BPE {
+        let Self::Native(tokenizer) = self else { panic!("expected native tokenizer") };
+        let ModelWrapper::BPE(model) = tokenizer.inner.get_model() else { panic!("expected BPE") };
+        model
+    }
 }

@@ -161,7 +161,11 @@ impl Fixture {
     }
 
     pub(super) fn for_panel(kind: RouteKind) -> Self {
-        let mut fixture = Self::new(kind);
+        Self::for_panel_in_stage(kind, Stage::Correctness)
+    }
+
+    pub(super) fn for_panel_in_stage(kind: RouteKind, stage: Stage) -> Self {
+        let mut fixture = Self::in_stage(kind, stage);
         fixture.manifest.layout.max_positions = 128;
         fixture
     }
@@ -595,4 +599,63 @@ fn unknown_tokenizer_format_and_unapproved_native_route_never_open_a_component()
         )),
         Err(VisionError::Denied(_))
     ));
+}
+
+#[test]
+fn native_bpe_replacement_has_no_cache_and_charges_its_transient_load() {
+    use tokenizers::models::ModelWrapper;
+
+    for kind in [RouteKind::Native, RouteKind::Adapter] {
+        let fixture = Fixture::in_stage(kind, Stage::PretrainedControl);
+        let (manifest, mut approval) = fixture.signed();
+        let old_near_limit = 256 * 1024;
+        approval.max_host_bytes = old_near_limit;
+        assert!(matches!(RegisteredRoute::open(&manifest, &approval), Err(VisionError::Bounds)));
+        assert!(matches!(
+            admit(&manifest, &approval, &Device::flex(), |_, _| panic!(
+                "over-budget tokenizer opened"
+            )),
+            Err(VisionError::Bounds)
+        ));
+
+        let route = fixture.load();
+        let exact = route.estimated_host_bytes();
+        assert!(exact > old_near_limit);
+        approval.max_host_bytes = exact - 1;
+        assert!(matches!(
+            admit(&manifest, &approval, &Device::flex(), |_, _| panic!(
+                "near-limit tokenizer opened"
+            )),
+            Err(VisionError::Bounds)
+        ));
+        approval.max_host_bytes = exact;
+        assert!(RegisteredRoute::open(&manifest, &approval).is_ok());
+        let fitted =
+            admit(
+                &manifest,
+                &approval,
+                &Device::flex(),
+                |role, _| Ok(fixture.blobs[&role].clone()),
+            )
+            .unwrap();
+
+        let stock =
+            tokenizers::Tokenizer::from_bytes(&fixture.blobs[&Component::Tokenizer]).unwrap();
+        let ModelWrapper::BPE(stock_model) = stock.get_model() else {
+            panic!("expected native BPE")
+        };
+        let model = fitted.tokenizer.native_bpe();
+        // Serialization omits the cache. The locked BPE equality includes the option
+        // discriminant, so equal serialized models differ only if one has no cache.
+        assert_eq!(
+            serde_json::to_value(model).unwrap(),
+            serde_json::to_value(stock_model).unwrap()
+        );
+        assert_ne!(model, stock_model);
+        for _ in 0..2 {
+            assert_eq!(fitted.encode("ABCé").unwrap(), [256, 67, 195, 169]);
+            assert_eq!(fitted.encode("AB").unwrap(), [256]);
+            assert_ne!(model, stock_model);
+        }
+    }
 }

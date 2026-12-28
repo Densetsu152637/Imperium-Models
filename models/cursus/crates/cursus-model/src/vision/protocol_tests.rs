@@ -642,3 +642,43 @@ fn all_dispatch_paths_enforce_registered_footprint_even_when_the_peer_is_missing
         Err(VisionError::Bounds)
     ));
 }
+
+#[test]
+fn native_tokenizer_controls_keep_readouts_when_task_and_arm_order_reverse() {
+    let panel = panel();
+    let probes: Vec<Probe> = serde_json::from_str(PROBES).unwrap();
+    let native = Fixture::for_panel_in_stage(RouteKind::Native, Stage::PretrainedControl);
+    let adapter = Fixture::for_panel_in_stage(RouteKind::Adapter, Stage::PretrainedControl);
+    let comparison = Comparison::new(
+        &panel,
+        Partition::Final,
+        native.registration(),
+        adapter.registration(),
+        Routes::limits(),
+    )
+    .unwrap();
+    let native = native.load();
+    let adapter = adapter.load();
+    let capture = |probe: &Probe, order| {
+        let mut results = std::collections::BTreeMap::new();
+        let receipts = run_matched(
+            &panel,
+            &comparison,
+            probe.request(),
+            Ok(&native),
+            Ok(&adapter),
+            order,
+            |cell| {
+                results.insert(cell.receipt().arm(), logits(cell.outcome().unwrap()));
+            },
+        )
+        .unwrap();
+        assert_eq!(receipts.each_ref().map(MatchedReceipt::arm), order);
+        results
+    };
+    let earlier = [capture(&probes[0], Arm::ALL), capture(&probes[1], Arm::ALL)];
+    let mut reverse = Arm::ALL;
+    reverse.reverse();
+    assert_eq!(capture(&probes[1], reverse), earlier[1]);
+    assert_eq!(capture(&probes[0], reverse), earlier[0]);
+}
