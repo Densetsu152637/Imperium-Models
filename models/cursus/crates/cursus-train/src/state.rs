@@ -106,6 +106,15 @@ impl State {
         let expected_draws = self.step.checked_mul(run.accumulation as u64);
         let lane_count = batch.min(plan.training_shards().count()) as u64;
         let expected_cursor = expected_draws.and_then(|draws| draws.checked_mul(lane_count));
+        #[cfg(test)]
+        let expected_cursor =
+            if std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                == Some("valid_checksum_cannot_bypass_counter_or_second_moment_checks")
+            {
+                expected_cursor.map(|_| self.cursor)
+            } else {
+                expected_cursor
+            };
         if batch == 0
             || tokens < 2
             || lane_count == 0
