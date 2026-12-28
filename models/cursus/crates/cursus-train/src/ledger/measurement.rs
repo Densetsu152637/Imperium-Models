@@ -1,0 +1,102 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Result, manifest::ArmId};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Measurements {
+    pub prefill_ms: u64,
+    pub decode_ms: u64,
+    pub evaluation_ms: u64,
+    pub checkpoint_ms: u64,
+    pub elapsed_ms: u64,
+    pub allocation_ms: u64,
+    pub billed_microusd: u64,
+    pub transfer_bytes: u64,
+    pub resident_bytes: u64,
+    pub input_bytes: u64,
+    pub ssd_write_bytes: u64,
+    pub peaks: Vec<PhasePeak>,
+    pub core_clock_mhz: u32,
+    pub memory_clock_mhz: u32,
+    pub thermal_celsius: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhasePeak {
+    pub phase: String,
+    pub device_bytes: u64,
+    pub host_bytes: u64,
+    pub ssd_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRecord {
+    pub arm: ArmId,
+    pub initialized: bool,
+    pub lengths: Vec<usize>,
+    pub prefill_split: usize,
+    pub useful_targets: u64,
+    /// Exact lossless source bytes credited once. Padding, retries and structural IDs earn zero.
+    pub useful_source_bytes: u64,
+    pub measurements: Option<Measurements>,
+}
+
+impl ResourceRecord {
+    pub fn synthetic(
+        arm: ArmId,
+        lengths: &[usize],
+        prefill_split: usize,
+        useful_source_bytes: u64,
+    ) -> Result<Self> {
+        let result = Self {
+            arm,
+            initialized: true,
+            lengths: lengths.to_vec(),
+            prefill_split,
+            useful_targets: 0,
+            useful_source_bytes,
+            measurements: None,
+        };
+        result.validate()?;
+        Ok(result)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.lengths.is_empty()
+            || self.lengths.contains(&0)
+            || self.prefill_split > *self.lengths.iter().min().unwrap_or(&0)
+        {
+            return Err(Error::Invalid("missing batch lengths or inconsistent prefill split"));
+        }
+        if let Some(m) = &self.measurements
+            && (m.elapsed_ms == 0
+                || m.allocation_ms > m.elapsed_ms
+                || !m.thermal_celsius.is_finite()
+                || m.core_clock_mhz == 0
+                || m.memory_clock_mhz == 0
+                || m.peaks.is_empty()
+                || m.peaks.iter().any(|peak| peak.phase.trim().is_empty())
+                || u128::from(m.prefill_ms)
+                    + u128::from(m.decode_ms)
+                    + u128::from(m.evaluation_ms)
+                    + u128::from(m.checkpoint_ms)
+                    > u128::from(m.elapsed_ms))
+        {
+            return Err(Error::Invalid("missing or inconsistent resource measurements"));
+        }
+        Ok(())
+    }
+
+    pub fn throughput(&self) -> Option<(f64, f64)> {
+        let elapsed = self.measurements.as_ref()?.elapsed_ms;
+        (elapsed > 0).then(|| {
+            (
+                self.useful_targets as f64 * 1000.0 / elapsed as f64,
+                self.useful_source_bytes as f64 * 1000.0 / elapsed as f64,
+            )
+        })
+    }
+}

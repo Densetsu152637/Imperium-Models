@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "control_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+  "builder_revision": "builder-1",
+  "sources": [
+    {
+      "id": "example-open-corpus",
+      "revision": "example-1",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "origin": "open_model_written",
+      "rights": "cc0-1.0",
+      "ancestry": [],
+      "transform": "literal-text",
+      "provenance_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "clearance_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+    }
+  ],
+  "tokenizer": {
+    "sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+    "vocabulary_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+    "merges_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+    "vocab": 16
+  },
+  "record_shards": [
+    {
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "partition": "train",
+      "source_ids": [
+        "example-open-corpus"
+      ],
+      "bytes": 16
+    }
+  ],
+  "partitions": [
+    {
+      "partition": "train",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "token_shards": [
+    {
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "bytes": 16,
+      "range": {
+        "start": 0,
+        "end": 16
+      },
+      "partition": "train",
+      "records": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "tokenizer_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "builder_revision": "builder-1"
+    }
+  ]
+}

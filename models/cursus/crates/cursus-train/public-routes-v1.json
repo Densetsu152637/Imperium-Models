@@ -1,0 +1,393 @@
+{
+  "version": 1,
+  "register_sha256": "56a7ea0f5de6c8c619e315d389c87d566cb267ec651249014408d097797e7e8d",
+  "routes": [
+    {
+      "id": "R01",
+      "node": "N-crate",
+      "test": "ordinary_update_reference"
+    },
+    {
+      "id": "R02",
+      "node": "N-crate",
+      "test": "batched_forward_parity"
+    },
+    {
+      "id": "R03",
+      "node": "N-crate",
+      "test": "trainable_mask_exact"
+    },
+    {
+      "id": "R04",
+      "node": "N-crate",
+      "test": "native_import_mapping"
+    },
+    {
+      "id": "R05",
+      "node": "N-crate",
+      "test": "trace_replay"
+    },
+    {
+      "id": "R06",
+      "node": "N-crate",
+      "test": "admission_vectors"
+    },
+    {
+      "id": "R07",
+      "node": "N-crate-ARMS",
+      "reason": "Adaptive exits require a separate gated training path.",
+      "reopen": "An arm adapter has forward and gradient parity."
+    },
+    {
+      "id": "R08",
+      "node": "N-crate-ARMS",
+      "reason": "Variable work needs a matched fixed-depth control.",
+      "reopen": "Exit parity and measured work are available."
+    },
+    {
+      "id": "R09",
+      "node": "N-crate-ARMS",
+      "reason": "Delayed injection adds causal state per lane.",
+      "reopen": "The delayed arm can export and resume its state."
+    },
+    {
+      "id": "R10",
+      "node": "N-crate-ARMS",
+      "reason": "Bounded correction adds control and replay accounting.",
+      "reopen": "The correction arm matches its compute sham."
+    },
+    {
+      "id": "R11",
+      "node": "N-crate-ARMS",
+      "reason": "Depth mixing requires trained comparison arms.",
+      "reopen": "Identity and matched sham controls are implemented."
+    },
+    {
+      "id": "R12",
+      "node": "N-crate",
+      "test": "native_control_labelled"
+    },
+    {
+      "id": "R13",
+      "node": "N-crate-OPT",
+      "reason": "Order features depend on committed spans.",
+      "reopen": "The pinned span table and independent controls are available."
+    },
+    {
+      "id": "R14",
+      "node": "N-crate-OPT",
+      "reason": "Drafting requires exact provisional verification.",
+      "reopen": "A built-in trained head and verifier have an all-off baseline."
+    },
+    {
+      "id": "R15",
+      "node": "N-PILOT-AUDIT",
+      "reason": "Expensive feedback needs measured benefit.",
+      "reopen": "The inexpensive feedback comparison has a positive verdict."
+    },
+    {
+      "id": "R16",
+      "node": "N-PILOT-AUDIT",
+      "reason": "Auxiliary latent loss has no selected target or control.",
+      "reopen": "The ordinary comparison identifies a tested need for an auxiliary loss."
+    },
+    {
+      "id": "R17",
+      "node": "N-MAX",
+      "reason": "A sparse controller needs a selected route and capacity target.",
+      "reopen": "A reviewed pilot identifies a viable sparse control."
+    },
+    {
+      "id": "R18",
+      "node": "N-CONTEXT",
+      "reason": "Long-lived state needs a selected memory policy.",
+      "reopen": "The measured candidate exceeds its native context envelope."
+    },
+    {
+      "id": "R19",
+      "node": "N-CONTEXT",
+      "reason": "Write reduction changes the cache contract.",
+      "reopen": "A measured cache-write cost dominates under the shortlisted shape."
+    },
+    {
+      "id": "R20",
+      "node": "N-CONTEXT",
+      "reason": "Reduced precision can change replay decisions.",
+      "reopen": "A selected cache precision has a matched quality and memory test."
+    },
+    {
+      "id": "R21",
+      "node": "N-FIT-CHECK",
+      "reason": "Backend bottlenecks require measurements from the actual backend.",
+      "reopen": "An approved device fit window has phase measurements."
+    },
+    {
+      "id": "R22",
+      "node": "N-6",
+      "reason": "The ordinary comparison needs a trained checkpoint.",
+      "reopen": "A frozen ordinary checkpoint and independent cases are approved."
+    },
+    {
+      "id": "R23",
+      "node": "N-6",
+      "reason": "Evidence-pair supervision needs case admission.",
+      "reopen": "Independent paired partitions and provenance are cleared."
+    },
+    {
+      "id": "R24",
+      "node": "N-6",
+      "reason": "Additional objectives need a fixed weighting and independent control.",
+      "reopen": "The pair-only comparison produces a reviewable baseline."
+    },
+    {
+      "id": "R25",
+      "node": "N-6",
+      "reason": "Pair-versus-original quality needs matched exposures.",
+      "reopen": "Both arms have validated checkpoints and locked evaluation cases."
+    },
+    {
+      "id": "R26",
+      "node": "N-6",
+      "reason": "Loss-versus-original quality needs matched work and exposure.",
+      "reopen": "Loss and ordinary configurations are preregistered."
+    },
+    {
+      "id": "R27",
+      "node": "N-6",
+      "reason": "The ordinary-loss comparison needs trained paired outcomes.",
+      "reopen": "A raw ordinary and loss-only comparison has complete cells."
+    },
+    {
+      "id": "R28",
+      "node": "N-7",
+      "reason": "A fixed checkpoint must be selected from eligible evidence.",
+      "reopen": "Independent review promotes an exact tested checkpoint."
+    },
+    {
+      "id": "R29",
+      "node": "N-9",
+      "reason": "A fixed workflow needs a deployment evaluation plan.",
+      "reopen": "An eligible checkpoint and a locked workflow are available."
+    },
+    {
+      "id": "R30",
+      "node": "N-MAX",
+      "reason": "Sparse experiments need an eligible dense control.",
+      "reopen": "The pilot audit permits a sparse feasibility arm."
+    },
+    {
+      "id": "R31",
+      "node": "N-TIERS",
+      "reason": "Routing needs load and correctness evidence.",
+      "reopen": "A sparse candidate and independently matched baseline are approved."
+    },
+    {
+      "id": "R32",
+      "node": "N-LT4",
+      "reason": "Placement needs approved hardware windows.",
+      "reopen": "Route, device and residency policy are nominated."
+    },
+    {
+      "id": "R33",
+      "node": "N-IMAGE",
+      "reason": "Native image inputs have independent controls.",
+      "reopen": "The image route has a selected interface and acceptance evidence."
+    },
+    {
+      "id": "R34",
+      "node": "N-IMAGE",
+      "reason": "An image adapter needs its own comparison.",
+      "reopen": "The image route selects eligible adapter artifacts."
+    },
+    {
+      "id": "R35",
+      "node": "N-SCALE-FIT",
+      "reason": "Native deployment length depends on the selected shape.",
+      "reopen": "A deployment shape and exact boundary are nominated."
+    },
+    {
+      "id": "R36",
+      "node": "N-9",
+      "reason": "Deployment replay needs a frozen version.",
+      "reopen": "A candidate is promoted with a reproducible checkpoint and workflow."
+    },
+    {
+      "id": "R37",
+      "node": "N-9",
+      "reason": "Competitive evaluation needs controlled deployment evidence.",
+      "reopen": "The candidate is confirmed and comparison cases are cleared."
+    }
+  ],
+  "measurements": [
+    {
+      "id": "M1",
+      "node": "N-crate",
+      "test": "ledger_rejects_omitted_cells"
+    },
+    {
+      "id": "M2",
+      "node": "N-crate",
+      "test": "timing_schedule_balanced"
+    },
+    {
+      "id": "M3",
+      "node": "N-crate",
+      "test": "work_and_effective_change_counts"
+    },
+    {
+      "id": "M4",
+      "node": "N-crate",
+      "test": "resource_record_complete"
+    },
+    {
+      "id": "M5",
+      "node": "N-crate",
+      "test": "ledger_rejects_omitted_cells"
+    },
+    {
+      "id": "M6",
+      "node": "N-crate",
+      "test": "ledger_complete"
+    },
+    {
+      "id": "M7",
+      "node": "N-crate",
+      "test": "resource_record_complete"
+    },
+    {
+      "id": "M8",
+      "node": "N-crate",
+      "test": "work_and_effective_change_counts"
+    },
+    {
+      "id": "M9",
+      "node": "N-crate",
+      "test": "resource_record_complete"
+    },
+    {
+      "id": "M10",
+      "node": "N-crate",
+      "test": "trace_replay"
+    },
+    {
+      "id": "M11",
+      "node": "N-PILOT-RUN",
+      "reason": "Inference statistics require preregistered paired sources and observations.",
+      "reopen": "The pilot run is authorized and all protected cells are pinned."
+    },
+    {
+      "id": "M12",
+      "node": "N-crate",
+      "test": "ledger_250m_controls"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D1a",
+      "node": "N-crate",
+      "test": "batched_forward_parity"
+    },
+    {
+      "id": "D12",
+      "node": "N-PILOT-AUDIT",
+      "reason": "A separate compute-budget patch lacks a serial control.",
+      "reopen": "The owner approves a fresh matched comparison."
+    },
+    {
+      "id": "D13",
+      "node": "N-crate-OPT",
+      "reason": "Only a built-in optional head is in scope there.",
+      "reopen": "The head passes verification and measures a net benefit."
+    },
+    {
+      "id": "D14",
+      "node": "N-SCALE-FIT",
+      "reason": "Growth requires an eligible checkpoint and feasibility evidence.",
+      "reopen": "The unchanged native control and a separately authorized growth path are confirmed."
+    },
+    {
+      "id": "D15",
+      "node": "N-crate",
+      "reason": "Teacher outputs are excluded by the corpus contract.",
+      "reopen": "The owner changes the teacher restriction and the contract is reviewed again."
+    }
+  ],
+  "arms": [
+    {
+      "id": "fixed reuse",
+      "prerequisite": "N-LOOP",
+      "negative_controls": [
+        "Untied equal weights",
+        "Untied equal work"
+      ]
+    },
+    {
+      "id": "adaptive halting",
+      "prerequisite": "N-HALT",
+      "negative_controls": [
+        "Fixed shared middle",
+        "Fixed depth matched on execution"
+      ]
+    },
+    {
+      "id": "delayed feedback",
+      "prerequisite": "N-FEEDBACK",
+      "negative_controls": [
+        "Zero injection",
+        "Equal-norm shallow projection",
+        "Compute discarded"
+      ]
+    },
+    {
+      "id": "one-correction feedback",
+      "prerequisite": "N-FEEDBACK",
+      "negative_controls": [
+        "Zero injection",
+        "Equal-norm shallow projection",
+        "Compute discarded"
+      ]
+    },
+    {
+      "id": "depth mixing",
+      "prerequisite": "N-MIX",
+      "negative_controls": [
+        "Identity",
+        "Earlier input weights",
+        "Compute discarded"
+      ]
+    },
+    {
+      "id": "completed order",
+      "prerequisite": "N-PAIR",
+      "negative_controls": [
+        "Identity",
+        "Signed permutation",
+        "Mean",
+        "Signed halves",
+        "Work sham"
+      ]
+    },
+    {
+      "id": "draft head",
+      "prerequisite": "N-PROPOSE and N-VERIFY",
+      "negative_controls": [
+        "Head off on the same weights"
+      ]
+    },
+    {
+      "id": "native checkpoint",
+      "prerequisite": "N-SOURCE",
+      "negative_controls": [
+        "Unchanged native and native tokenizer",
+        "Lossless 32k tokenizer on identical bytes"
+      ]
+    },
+    {
+      "id": "selective updates",
+      "prerequisite": "N-crate",
+      "negative_controls": [
+        "Broader mask with identical source and work"
+      ]
+    }
+  ]
+}

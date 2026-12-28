@@ -11,6 +11,7 @@ pub mod depth_mix;
 mod model;
 mod state;
 mod stream;
+mod training;
 mod work;
 
 pub use checkpoint::{LOOP_WEIGHTS_VERSION, LoopWeights};
@@ -18,6 +19,7 @@ pub use config::{LoopConfig, LoopError, MiddleWeights, Schedule, WeightCounts};
 pub use model::{LoopLm, SequenceOutput};
 pub use state::{CachedToken, Depth, KvRow, LoopState, RowTag, StateSnapshot};
 pub use stream::{BlockTrace, DepthFork, TokenTrace};
+pub use training::{TrainingBatch, TrainingLane, TrainingOutput};
 pub use work::{SequenceLayout, WorkLedger};
 
 #[path = "../feedback/mod.rs"]

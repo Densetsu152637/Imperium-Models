@@ -1,0 +1,271 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use cursus_model::looped::{LoopConfig, MiddleWeights};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Result, parameters::shapes};
+
+mod input;
+pub use input::{
+    ByteRange, InputManifest, Origin, Partition, PartitionPin, RecordShard, Source, TokenShard,
+    Tokenizer,
+};
+
+pub fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub(crate) fn is_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmId {
+    UntiedEqualWeights,
+    UntiedEqualWork,
+    FixedSharedMiddle,
+}
+
+impl ArmId {
+    pub const ALL: [Self; 3] =
+        [Self::UntiedEqualWeights, Self::UntiedEqualWork, Self::FixedSharedMiddle];
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Pilot,
+    Synthetic,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Precision {
+    F32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    All,
+    Only(Vec<String>),
+}
+
+impl Selection {
+    pub fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(names) => names.iter().any(|entry| entry == name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightMask {
+    pub version: u32,
+    pub selection: Selection,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Arm {
+    pub id: ArmId,
+    pub model: LoopConfig,
+    pub mask: WeightMask,
+}
+
+impl Arm {
+    pub fn validate(&self) -> Result<()> {
+        let expected = if self.id == ArmId::FixedSharedMiddle {
+            MiddleWeights::Shared
+        } else {
+            MiddleWeights::Untied
+        };
+        let names = shapes(&self.model)?;
+        if self.model.middle_weights != expected
+            || self.mask.version != 1
+            || self.model.middle_passes > 4096
+        {
+            return Err(Error::Invalid("arm architecture or weight mask version"));
+        }
+        if let Selection::Only(selected) = &self.mask.selection
+            && (selected.is_empty()
+                || !unique(selected)
+                || selected.iter().any(|name| !names.contains_key(name)))
+        {
+            return Err(Error::Invalid("trainable parameter selection"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adam {
+    pub beta1: f64,
+    pub beta2: f64,
+    pub epsilon: f64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub learning_rate: f64,
+    pub steps: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seeds {
+    pub weights: u64,
+    pub data: u64,
+    pub timing: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    pub wall_ms: u64,
+    pub work_macs: u128,
+    pub device_bytes: u64,
+    pub host_bytes: u64,
+    pub ssd_bytes: u64,
+    pub spend_microusd: u64,
+}
+
+impl Budget {
+    pub(crate) fn present(self) -> bool {
+        self.wall_ms > 0
+            && self.work_macs > 0
+            && self.device_bytes > 0
+            && self.host_bytes > 0
+            && self.ssd_bytes > 0
+    }
+}
+
+/// Strict baseline run descriptor. Changing any byte requires a fresh checkpoint.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunManifest {
+    pub version: u32,
+    pub protocol_sha256: String,
+    pub protocol_revision: String,
+    pub code_revision: String,
+    pub exclusion_sha256: String,
+    pub preregistration_sha256: String,
+    pub checker_revision: String,
+    pub input_sha256: String,
+    pub receipt_sha256: String,
+    pub shards: Vec<TokenShard>,
+    pub tokenizer: Tokenizer,
+    pub control_sha256: String,
+    pub arms: [Arm; 3],
+    pub optimizer: Adam,
+    pub schedule: Schedule,
+    pub accumulation: usize,
+    pub precision: Precision,
+    pub seeds: Seeds,
+    pub ceilings: Ceilings,
+    pub grant_ids: Vec<String>,
+    pub stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ceilings {
+    untied_equal_weights: Budget,
+    untied_equal_work: Budget,
+    fixed_shared_middle: Budget,
+}
+
+impl RunManifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let run: Self = serde_json::from_slice(bytes)?;
+        run.check_header()?;
+        for (arm, expected) in run.arms.iter().zip(ArmId::ALL) {
+            arm.validate()?;
+            if arm.id != expected
+                || arm.model.vocab != run.tokenizer.vocab
+                || !run.budget(expected).present()
+            {
+                return Err(Error::Invalid("arm order, vocabulary or ceiling"));
+            }
+        }
+        Ok(run)
+    }
+
+    fn check_header(&self) -> Result<()> {
+        let digests = [
+            &self.protocol_sha256,
+            &self.exclusion_sha256,
+            &self.preregistration_sha256,
+            &self.input_sha256,
+            &self.receipt_sha256,
+            &self.control_sha256,
+        ];
+        if self.version != 1
+            || digests.into_iter().any(|value| !is_digest(value))
+            || !nonempty(&[&self.protocol_revision, &self.code_revision, &self.checker_revision])
+            || self.shards.is_empty()
+            || self.grant_ids.is_empty()
+            || !unique(&self.grant_ids)
+            || self.grant_ids.iter().any(String::is_empty)
+        {
+            return Err(Error::Invalid("run identity"));
+        }
+        if !(0.0..1.0).contains(&self.optimizer.beta1)
+            || !(0.0..1.0).contains(&self.optimizer.beta2)
+            || !positive(self.optimizer.epsilon)
+            || !positive(self.schedule.learning_rate)
+            || self.schedule.steps == 0
+            || self.accumulation == 0
+            || self.accumulation > 1024
+            || [self.seeds.data, self.seeds.weights].contains(&self.seeds.timing)
+        {
+            return Err(Error::Invalid("optimizer, schedule, accumulation or seeds"));
+        }
+        self.tokenizer.validate()
+    }
+
+    pub fn arm(&self, id: ArmId) -> &Arm {
+        &self.arms[match id {
+            ArmId::UntiedEqualWeights => 0,
+            ArmId::UntiedEqualWork => 1,
+            ArmId::FixedSharedMiddle => 2,
+        }]
+    }
+
+    pub fn budget(&self, id: ArmId) -> Budget {
+        match id {
+            ArmId::UntiedEqualWeights => self.ceilings.untied_equal_weights,
+            ArmId::UntiedEqualWork => self.ceilings.untied_equal_work,
+            ArmId::FixedSharedMiddle => self.ceilings.fixed_shared_middle,
+        }
+    }
+}
+
+fn unique<T: Ord>(values: &[T]) -> bool {
+    values.iter().collect::<BTreeSet<_>>().len() == values.len()
+}
+
+fn nonempty(values: &[&str]) -> bool {
+    values.iter().all(|s| !s.trim().is_empty())
+}
+
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+pub(super) fn inventory<'a, T>(
+    entries: &'a [T],
+    key: impl Fn(&'a T) -> &'a str,
+) -> Result<BTreeMap<&'a str, &'a T>> {
+    let index: BTreeMap<_, _> = entries.iter().map(|entry| (key(entry), entry)).collect();
+    if entries.is_empty() || index.len() != entries.len() {
+        return Err(Error::Invalid("empty or duplicate inventory"));
+    }
+    Ok(index)
+}
