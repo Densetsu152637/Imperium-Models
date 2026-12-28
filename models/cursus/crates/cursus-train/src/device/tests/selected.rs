@@ -7,7 +7,8 @@ use crate::{
     Error,
     admission::Purpose,
     arms::{ArmSpec, Control, LoadedArm, Mechanism, ModelArm},
-    checkpoint::{Checkpoint, ExpectedFrame, LockedJournal},
+    checkpoint::Checkpoint,
+    ledger::evidence::SelectedAttemptLog,
     state::{Operation, StopReason},
     trainer::{RunIo, TestFault, Trainer},
 };
@@ -149,6 +150,10 @@ fn fault_then_resume(case: &Case, checkpoint: &Path) -> Checkpoint {
     assert!(late.cost.work_macs > 0);
     assert!(late.cost.wall_ms > case.plan.run().budget(case.arm).wall_ms);
     assert_eq!(trainer.state().step, 4);
+    let durable =
+        SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &fresh, checkpoint).unwrap();
+    assert_eq!(durable.records().last().unwrap(), late);
+    assert_eq!(durable.selection_sha256(), late.selection_sha256.as_deref().unwrap());
     Checkpoint::read(checkpoint).unwrap()
 }
 
@@ -233,10 +238,9 @@ fn reject_wrong_object(case: &Case, path: &Path) {
             .is_err()
     );
     assert_eq!(opened.get(), 1);
-    let plan = case.selected_plan();
-    let locked =
-        LockedJournal::open(path, &plan, case.arm, case.shape, ExpectedFrame::Exact(None)).unwrap();
-    let attempt = locked.journal.history().last().unwrap();
+    let evidence =
+        SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &verified, path).unwrap();
+    let attempt = evidence.records().last().unwrap();
     assert_eq!(attempt.operation, Operation::Stage);
     assert!(attempt.reason.is_some());
     assert!(attempt.samples.is_empty());

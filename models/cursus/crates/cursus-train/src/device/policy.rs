@@ -216,6 +216,20 @@ impl VerifiedFit {
         Ok(())
     }
 
+    pub(crate) fn check_selected_evidence(
+        &self,
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+    ) -> Result<()> {
+        let Some(approval) = &self.0.selected else {
+            return Err(Error::Admission("independent selected FIT authority is absent"));
+        };
+        if current(plan, authority, Purpose::Train)?.grants != approval.grants_sha256 {
+            return Err(Error::Admission("selected evidence grant set differs"));
+        }
+        Ok(())
+    }
+
     pub(super) fn ledger(
         &self,
         plan: &Plan,

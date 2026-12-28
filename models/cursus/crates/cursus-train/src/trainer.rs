@@ -472,7 +472,13 @@ impl Trainer {
                         use std::io::Write as _;
                         let file = std::fs::OpenOptions::new().write(true).open(staged_path)?;
                         let mut writer = std::io::BufWriter::new(file);
-                        side.export(&mut writer, &runtime.model, selected, trainer.state.step)?;
+                        side.export(
+                            &mut writer,
+                            &runtime.model,
+                            selected,
+                            trainer.state.step,
+                            bound,
+                        )?;
                         writer.flush()?;
                     }
                     (None, None) => runtime.model.save_checkpoint(staged_path)?,
@@ -629,7 +635,7 @@ pub(crate) fn storage_path(path: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
-fn cpu_capacity(plan: &Plan) -> [usize; 2] {
+pub(crate) fn cpu_capacity(plan: &Plan) -> [usize; 2] {
     let train = plan.training_shards().count();
     let tokens = plan
         .training_shards()

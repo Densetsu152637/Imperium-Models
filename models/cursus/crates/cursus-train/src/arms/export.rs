@@ -30,7 +30,15 @@ impl SyntheticArm {
     /// Encodes current trained weights as a versioned extension of cursus-loop-v1.
     pub fn export_bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        write_export(&mut bytes, &self.model, &self.side, &self.manifest, &self.spec, self.step)?;
+        write_export(
+            &mut bytes,
+            &self.model,
+            &self.side,
+            &self.manifest,
+            &self.spec,
+            self.step,
+            u64::MAX,
+        )?;
         Ok(bytes)
     }
 }
@@ -42,6 +50,7 @@ pub(super) fn write_export(
     manifest: &ArmManifest,
     spec: &ArmSpec,
     step: u64,
+    bound: u64,
 ) -> Result<()> {
     if step == 0 {
         return Err(Error::Admission("arm export requires a committed update"));
@@ -63,6 +72,14 @@ pub(super) fn write_export(
     let header = serde_json::to_vec(&header)?;
     if header.len() > MAX_HEADER_BYTES {
         return Err(Error::Invalid("arm export header size"));
+    }
+    let size = (MAGIC.len() + std::mem::size_of::<u32>()) as u64;
+    if size
+        .checked_add(header.len() as u64)
+        .and_then(|size| size.checked_add(baseline.tensors.len() as u64))
+        .is_none_or(|size| size > bound)
+    {
+        return Err(Error::Invalid("arm export exceeded its write reservation"));
     }
     writer.write_all(MAGIC)?;
     writer.write_all(&(header.len() as u32).to_le_bytes())?;

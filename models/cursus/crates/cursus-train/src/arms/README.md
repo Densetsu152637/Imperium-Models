@@ -71,7 +71,9 @@ signed frame receipt are required on resume. The run must stage its inputs
 again. A published update and its charge survive late settlement. Evaluation
 needs an independent development grant and approved schedule capacity, and
 uses the matching native arm. Exports publish the committed tagged weights to
-a new destination under the approved schedule.
+a new destination under the approved schedule. `SelectedAttemptLog::read`
+checks the selected identities, current grants and committed frame before
+returning durable evidence, including after a stop.
 
 Work receipts separate actual loop applications, gate and skipped work, feedback
 projections and mixing work. Shape-derived optimizer, accumulation, workspace

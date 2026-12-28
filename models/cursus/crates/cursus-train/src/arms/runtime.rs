@@ -81,6 +81,7 @@ impl ArmRuntime {
         model: &LoopLm,
         selected: &SelectedRun,
         step: u64,
+        bound: u64,
     ) -> Result<()> {
         super::export::write_export(
             output,
@@ -89,6 +90,7 @@ impl ArmRuntime {
             &selected.manifest,
             &selected.spec,
             step,
+            bound,
         )
     }
 }
