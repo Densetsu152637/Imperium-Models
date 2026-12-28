@@ -150,6 +150,18 @@ fn refusal_reads_nothing() {
     })
     .unwrap();
     assert_eq!(reads.get(), 1);
+    assert!(
+        plan.sample_metered(
+            &current,
+            Purpose::Train,
+            &staged,
+            0,
+            || Err(crate::Error::Admission("live fit withdrawn")),
+            |_| reads.set(reads.get() + 1)
+        )
+        .is_err()
+    );
+    assert_eq!(reads.get(), 1);
     assert!(plan.stage(&current, Purpose::Train, |_, len| Ok(Cursor::new(vec![0; len]))).is_err());
     let now = Cell::new(1);
     let authority = ChangingAuthority { base: current, now: &now };
@@ -326,8 +338,8 @@ fn fit_recheck_validates_time_and_grants_from_one_snapshot() {
         approval: Authority { pins: &pins, grants: &grants, now_unix: 1 },
         calls: Cell::new(0),
     };
-    assert!(crate::device::recheck(&plan, &provider, Purpose::Train, 100).is_ok());
+    assert!(crate::device::check_session(&plan, &provider, Purpose::Train, 100, None).is_ok());
     assert_eq!(provider.calls.get(), 1);
-    assert!(crate::device::recheck(&plan, &provider, Purpose::Train, 100).is_err());
+    assert!(crate::device::check_session(&plan, &provider, Purpose::Train, 100, None).is_err());
     assert_eq!(provider.calls.get(), 2);
 }

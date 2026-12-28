@@ -303,15 +303,16 @@ impl Plan {
                 shards.push(None);
                 continue;
             }
-            meter(StageEvent::Boundary)?;
             self.authorize(authority, purpose)?;
+            meter(StageEvent::Boundary)?;
             let reader = open(&shard.sha256, shard.bytes)?;
+            self.authorize(authority, purpose)?;
+            meter(StageEvent::Boundary)?;
             let bytes = staging::retain(shard, reader, |event| {
-                meter(event)?;
                 if matches!(event, StageEvent::Boundary) {
                     self.authorize(authority, purpose)?;
                 }
-                Ok(())
+                meter(event)
             })?;
             shards.push(Some(bytes));
         }
@@ -320,12 +321,26 @@ impl Plan {
     }
 
     /// Rechecks independent identity and use before releasing one exact range.
-    pub fn sample<T>(
+    #[cfg(test)]
+    pub(crate) fn sample<T>(
         &self,
         authority: &dyn AuthorityProvider,
         purpose: Purpose,
         staged: &StagedShards,
         index: usize,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
+        self.sample_metered(authority, purpose, staged, index, || Ok(()), read)
+    }
+
+    /// Releases a retained range only after the live fit boundary.
+    pub(crate) fn sample_metered<T>(
+        &self,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+        staged: &StagedShards,
+        index: usize,
+        before_release: impl FnOnce() -> Result<()>,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
         self.authorize(authority, purpose)?;
@@ -337,6 +352,7 @@ impl Plan {
             .get(index)
             .and_then(Option::as_deref)
             .ok_or(Error::Admission("the selected shard does not belong to this partition"))?;
+        before_release()?;
         Ok(read(bytes))
     }
 

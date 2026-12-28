@@ -9,11 +9,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Result,
-    accounting::HEADER_LIMIT,
+    accounting::{Cost, HEADER_LIMIT, Work},
     admission::Plan,
     manifest::{ArmId, WeightMask},
     parameters::{Values, replace, shapes, weights},
-    state::State,
+    state::{Rng, State},
     step::{Moments, Optimizer},
 };
 
@@ -75,6 +75,28 @@ struct FileHeader {
 }
 
 impl Checkpoint {
+    pub(crate) fn check_header_bound(plan: &Plan, arm: ArmId, capacity: [usize; 2]) -> Result<()> {
+        let selected = plan.run().arm(arm);
+        let tensors = shapes(&selected.model)?
+            .into_iter()
+            .map(|(name, shape)| {
+                let moment_step =
+                    if selected.mask.selection.contains(&name) { u64::MAX } else { 0 };
+                DirectoryEntry { name, shape, moment_step }
+            })
+            .collect();
+        let header = Header {
+            version: 2,
+            manifest_sha256: plan.digest().into(),
+            protocol_revision: plan.run().protocol_revision.clone(),
+            arm,
+            mask: selected.mask.clone(),
+            capacity,
+            state: widest_state(),
+        };
+        encode_header(&FileHeader { header, tensors }).map(drop)
+    }
+
     pub(crate) fn capture(
         plan: &Plan,
         arm: ArmId,
@@ -197,6 +219,51 @@ impl Checkpoint {
     }
 }
 
+fn encode_header(header: &FileHeader) -> Result<Vec<u8>> {
+    let mut writer = BoundedBytes::new(HEADER_LIMIT as usize);
+    serde_json::to_writer(&mut writer, header)
+        .map_err(|_| Error::Invalid("checkpoint header exceeds its encoding bound"))?;
+    Ok(writer.into_vec())
+}
+
+/// The wire stores unsigned decimal counters. Their widest representations dominate every
+/// valid committed state, while the manifest, geometry, mask and directory are the exact values.
+fn widest_state() -> State {
+    State {
+        step: u64::MAX,
+        cursor: u64::MAX,
+        rng: Rng { state: u64::MAX, draws: u64::MAX },
+        cost: Cost {
+            wall_ms: u64::MAX,
+            allocation_ms: u64::MAX,
+            work_macs: u128::MAX,
+            spend_microusd: u64::MAX,
+            ssd_write_bytes: u64::MAX,
+            reserved_write_bytes: u64::MAX,
+            write_debit_bytes: u64::MAX,
+            input_read_bytes: u64::MAX,
+            staged_bytes: u64::MAX,
+        },
+        work: Work {
+            target_tokens: u128::MAX,
+            padded_positions: u128::MAX,
+            applied_blocks: u128::MAX,
+            legal_attention_pairs: u128::MAX,
+            executed_attention_slots: u128::MAX,
+            projection_macs: u128::MAX,
+            forward_macs: u128::MAX,
+            backward_macs: u128::MAX,
+            replay_macs: u128::MAX,
+            changed_values: u128::MAX,
+            optimizer_states: u128::MAX,
+            optimizer_steps: u128::MAX,
+            skipped_steps: u128::MAX,
+            auxiliary_targets: u128::MAX,
+            auxiliary_loss_bits: u64::MAX,
+        },
+    }
+}
+
 pub(crate) struct StagedFrame {
     temporary: tempfile::NamedTempFile,
     integrity: Sha256,
@@ -206,10 +273,7 @@ pub(crate) struct StagedFrame {
 impl StagedFrame {
     /// Final cost and stop checks occur after staging the tensor payload.
     pub fn seal(mut self, header: Header) -> Result<SealedFrame> {
-        let mut writer = BoundedBytes::new(HEADER_LIMIT as usize);
-        serde_json::to_writer(&mut writer, &FileHeader { header, tensors: self.directory })
-            .map_err(|_| Error::Invalid("checkpoint header exceeds its encoding bound"))?;
-        let json = writer.into_vec();
+        let json = encode_header(&FileHeader { header, tensors: self.directory })?;
         let size = (json.len() as u64).to_le_bytes();
         self.integrity.update(&json);
         self.integrity.update(size);
