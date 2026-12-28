@@ -408,12 +408,18 @@ fn derive(
     let mut lengths = Vec::new();
     let mut batches = Vec::new();
     let mut samples = BTreeSet::new();
-    let mut steps = 0;
+    let mut successful_steps = 0;
+    let mut useful_targets = 0u128;
     let mut credited = false;
     let mut attempts = Vec::new();
     let mut last_failed = false;
     for attempt in log.records() {
         total_work.add(attempt.work);
+        let successful_step = attempt.commits_step() && attempt.reason.is_none();
+        if successful_step {
+            successful_steps += 1;
+            useful_targets = useful_targets.saturating_add(attempt.work.target_tokens);
+        }
         for sample in &attempt.samples {
             let shard = plan
                 .input()
@@ -424,15 +430,14 @@ fn derive(
                 return Err(Error::Invalid("attempt sampled length differs"));
             }
             lengths.push(sample.tokens);
-            if attempt.commits_step() {
+            if successful_step {
                 samples.insert(sample.index);
             }
         }
         batches.extend(batches_for(attempt));
-        steps += u64::from(attempt.commits_step());
-        let qualified = steps == plan.run().schedule.steps
+        let qualified = successful_steps == plan.run().schedule.steps
             && match completion {
-                Completion::OptimizerTarget => attempt.commits_step(),
+                Completion::OptimizerTarget => successful_step,
                 Completion::Development { shard, answer_tokens } => {
                     attempt.operation == Operation::Evaluate
                         && attempt.evaluation_tokens == Some(answer_tokens)
@@ -465,14 +470,8 @@ fn derive(
         lengths,
         batches,
         prefill_split,
-        useful_targets: u64::try_from(
-            log.records()
-                .iter()
-                .filter(|record| record.commits_step())
-                .map(|record| record.work.target_tokens)
-                .sum::<u128>(),
-        )
-        .map_err(|_| Error::Invalid("target count overflow"))?,
+        useful_targets: u64::try_from(useful_targets)
+            .map_err(|_| Error::Invalid("target count overflow"))?,
         useful_source_bytes: credit.count(plan, &samples)?,
         measurements: None,
     };

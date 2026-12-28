@@ -186,6 +186,7 @@ impl NativeReceipt {
 pub struct AttemptRecord {
     pub sequence: u64,
     pub next_step: u64,
+    /// Terminal outcome. A published optimizer step can carry a wall stop.
     pub reason: Option<StopReason>,
     pub cost: Cost,
     pub work: Work,
@@ -193,7 +194,7 @@ pub struct AttemptRecord {
     pub operation: Operation,
     /// Number of prompt tokens when decoding actually began.
     pub prefill_tokens: Option<usize>,
-    /// The operation's contribution anchored in the checkpoint before frame publication.
+    /// The committed optimizer frame's cost anchor, sampled before publication.
     pub frame_cost: Option<Cost>,
     /// Number of answer tokens returned by the completed evaluation operation.
     pub evaluation_tokens: Option<usize>,
@@ -219,7 +220,7 @@ impl AttemptRecord {
     }
 
     pub(crate) fn commits_step(&self) -> bool {
-        self.operation == Operation::Step && self.reason.is_none()
+        self.operation == Operation::Step && self.frame_cost.is_some()
     }
 
     pub(crate) fn roll_back(&mut self, reason: StopReason) {

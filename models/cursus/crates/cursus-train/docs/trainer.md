@@ -80,6 +80,10 @@ the checkpoint's cost anchor. The monotonic deadline is checked after the last e
 authority callback and before replacing the frame or publishing a new export destination.
 A deadline crossed before publication preserves the old frame. Settlement records wall
 time through the operation's output publication and staging and syncing its receipt body.
+If the deadline passes after frame publication, the complete optimizer step and its cost
+anchor remain committed. The trainer returns a wall stop, disarms the session, and records
+the timeout and full settlement charge in the attempt history. That charge prevents another
+operation under the exhausted wall budget.
 The final 41-byte checksummed footer, sync and journal replacement are administrative
 settlement. This bounded tail has a write debit and no further device work or callbacks.
 Wall time is sampled before that footer. Failed footer or journal replacement leaves no
@@ -111,8 +115,10 @@ no sampling or independently trained validator claims.
 The ledger requires one row per independently assigned run and cell, verifies complete
 attempt fingerprints, retains outcomes and exclusion reasons, and measures delivered
 microbatches and prefill where present. The independently assigned completion event is the
-last scheduled optimizer step or the exact development shard and answer length after that
-step. Reopen, capture and other administrative operations contribute costs without creating
-a completion. Credit maps attribute literal source ranges once.
+last successfully settled optimizer step at the scheduled target or the exact development
+shard and answer length after the successful optimizer target. A committed step that times
+out contributes its work and costs to the totals and appears as timed out. It earns zero
+completion, useful target or source-byte credit. Reopen, capture and other administrative
+operations contribute costs without creating a completion. Credit maps attribute literal source ranges once.
 Fixture records are initialized and unmeasured. Seeded timing pairs retain chronological
 outcomes and use explicit allocation, RNG, cache and state reset receipts.

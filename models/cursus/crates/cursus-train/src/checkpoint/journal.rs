@@ -70,8 +70,12 @@ impl Settlement {
 
     pub fn apply(self, attempt: &mut AttemptRecord) {
         attempt.cost.wall_ms = attempt.cost.wall_ms.max(self.wall_ms);
-        if self.late && attempt.reason.is_none() && !attempt.commits_step() {
-            attempt.roll_back(StopReason::Wall);
+        if self.late && attempt.reason.is_none() {
+            if attempt.commits_step() {
+                attempt.reason = Some(StopReason::Wall);
+            } else {
+                attempt.roll_back(StopReason::Wall);
+            }
         }
     }
 }
@@ -184,22 +188,32 @@ impl Journal {
         if journal.frame.as_deref() != actual_digest {
             return Err(Error::Journal("checkpoint is substituted or its journal is missing"));
         }
-        journal.check_history(actual)?;
+        journal.check_history(actual, plan.run().budget(arm).wall_ms)?;
         Ok(journal)
     }
 
-    fn check_history(&self, actual: Option<&VerifiedFrame>) -> Result<()> {
+    fn check_history(&self, actual: Option<&VerifiedFrame>, wall_limit_ms: u64) -> Result<()> {
         let mut step = 0;
         let mut work = Work::default();
         let mut cost = Cost::default();
         let mut committed_cost = Cost::default();
         for (index, attempt) in self.history.iter().enumerate() {
+            let committed = attempt.commits_step();
+            let settled_cost = cost.total(attempt.cost);
+            let late = settled_cost.wall_ms > wall_limit_ms;
+            let invalid_step_outcome = match (attempt.operation, attempt.reason) {
+                (Operation::Step, None) => !committed || late,
+                (Operation::Step, Some(StopReason::Wall)) => committed && !late,
+                _ => committed,
+            };
             if attempt.sequence != index as u64 + 1
                 || attempt.next_step != step + 1
                 || attempt.cost.work_macs < attempt.work.macs()
                 || attempt.cost.write_debit_bytes
                     < attempt.cost.ssd_write_bytes.max(attempt.cost.reserved_write_bytes)
-                || attempt.frame_cost.is_some() != attempt.commits_step()
+                || attempt.frame_cost.is_some() != committed
+                || invalid_step_outcome
+                || (committed && attempt.work.skipped_steps != 0)
                 || attempt.native.is_some()
                     != (attempt.operation == Operation::Native && attempt.reason.is_none())
                 || attempt.native.as_ref().is_some_and(|receipt| !receipt.valid())
@@ -212,8 +226,8 @@ impl Journal {
                 || (attempt.operation == Operation::Evaluate
                     && attempt.reason.is_none()
                     && attempt.evaluation_tokens.is_none())
-                || attempt.work.optimizer_steps != u128::from(attempt.commits_step())
-                || (!attempt.commits_step()
+                || attempt.work.optimizer_steps != u128::from(committed)
+                || (!committed
                     && (attempt.work.changed_values != 0 || attempt.work.optimizer_states != 0))
             {
                 return Err(Error::Journal("attempt sequence, counters or outcome differ"));
@@ -228,7 +242,7 @@ impl Journal {
                 work.add(attempt.work);
                 committed_cost = cost.total(anchor);
             }
-            cost = cost.total(attempt.cost);
+            cost = settled_cost;
         }
         if let Some(frame) = actual {
             if frame.state.step != step
@@ -304,6 +318,7 @@ impl Journal {
             || journal.prepared.as_ref().is_some_and(|prepared| {
                 !is_digest(&prepared.frame)
                     || !prepared.attempt.commits_step()
+                    || prepared.attempt.reason.is_some()
                     || journal.intent.as_ref().is_none_or(|intent| {
                         intent.unresolved.is_some()
                             || intent.sequence != prepared.attempt.sequence
@@ -333,12 +348,15 @@ impl Journal {
         frame: Option<&str>,
         sample: impl FnOnce() -> Settlement,
     ) -> Result<Settlement> {
+        if attempt.commits_step() != frame.is_some() {
+            return Err(Error::Journal("settlement frame and optimizer attempt differ"));
+        }
         if let Some(frame) = frame {
             let prepared =
                 self.prepared.as_ref().ok_or(Error::Journal("frame was not prepared"))?;
             if prepared.frame != frame
                 || prepared.attempt.frame_cost != attempt.frame_cost
-                || !attempt.commits_step()
+                || attempt.reason.is_some()
             {
                 return Err(Error::Journal("settlement differs from the prepared frame"));
             }
@@ -346,8 +364,12 @@ impl Journal {
         }
         self.prepared = None;
         self.intent = None;
+        let index = self.history.len();
         self.history.push(attempt);
-        self.save_with(path, Some(sample))
+        let settlement = self.save_with(path, Some(sample))?;
+        // Later saves serialize the settled row in the body and replace the footer.
+        settlement.apply(&mut self.history[index]);
+        Ok(settlement)
     }
 
     pub fn mark_unresolved(&mut self, path: &Path, attempt: &AttemptRecord) -> Result<()> {

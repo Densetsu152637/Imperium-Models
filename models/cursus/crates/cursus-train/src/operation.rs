@@ -224,9 +224,9 @@ impl Pending {
             },
         )?;
         settle.apply(&mut self.record);
-        result.and_then(
-            |value| if settle.late { Err(Error::Stop(StopReason::Wall)) } else { Ok(value) },
-        )
+        result.and_then(|value| {
+            self.record.reason.map_or(Ok(value), |reason| Err(Error::Stop(reason)))
+        })
     }
 
     fn update(&mut self, observation: Observation) -> Result<()> {

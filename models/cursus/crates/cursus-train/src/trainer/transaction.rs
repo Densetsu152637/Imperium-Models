@@ -27,6 +27,7 @@ pub(crate) enum TestFault {
 
 impl Trainer {
     /// Runs one metered optimizer attempt against the bound run journal.
+    /// A wall stop during settlement preserves any already published optimizer frame.
     pub fn step(
         &mut self,
         authority: &dyn AuthorityProvider,
