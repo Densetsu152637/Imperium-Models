@@ -148,7 +148,7 @@ fn project_records(
     for (split, partition, assignment, jsonl) in splits {
         let records = jsonl
             .lines()
-            .map(|line| serde_json::from_str::<Record>(line))
+            .map(serde_json::from_str::<Record>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut ids = Vec::with_capacity(records.len());
         for record in records {

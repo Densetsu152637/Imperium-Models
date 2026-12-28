@@ -10,7 +10,7 @@ mod tokenizer;
 use std::cell::OnceCell;
 use std::io;
 
-use cursus_data::long_context::{self as lc, Checker, Checkpoint, LocalFile, Plan, Reader};
+use cursus_data::long_context::{self as lc, Checker, Checkpoint, LocalFile, Reader};
 use cursus_train::manifest::Tokenizer;
 
 pub use approval::{Operation, PilotLimits, PilotRequest, TrustedPermit, resume_checkpoint_sha256};
