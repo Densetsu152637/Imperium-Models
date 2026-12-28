@@ -175,9 +175,15 @@ impl ArmWork {
         work: feedback::TokenWork,
         discarded: bool,
         last_delayed: bool,
+        width: usize,
     ) {
+        // Each observed application at this position has the same matrix
+        // and prefix geometry, including the provisional suffix.
+        let total = work.projection_macs + work.rotation_macs + work.attention_macs;
+        let applications = work.block_tokens as u128;
+        let provisional = work.provisional_blocks as u128;
         let dropped_matrix = if discarded {
-            work.provisional_macs + work.feedback_macs
+            total / applications * provisional + work.feedback_macs
         } else if last_delayed {
             work.feedback_macs
                 .checked_div((work.compressions + work.expansions) as u128)
@@ -185,10 +191,13 @@ impl ArmWork {
         } else {
             0
         };
-        let dropped_rotation = if discarded { work.provisional_rotation_macs } else { 0 };
+        let dropped_rotation =
+            if discarded { work.rotation_macs / applications * provisional } else { 0 };
         self.feedback_macs += work.feedback_macs;
         self.feedback_provisional_blocks += work.provisional_blocks as u128;
-        self.feedback_control_ops += work.control_element_ops;
+        if work.expansions != 0 {
+            self.feedback_control_ops += 3 * width as u128 + 6;
+        }
         self.dense.add(Work {
             padded_positions: 1,
             applied_blocks: work.block_tokens as u128,

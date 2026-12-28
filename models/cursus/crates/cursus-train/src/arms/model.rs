@@ -93,7 +93,7 @@ impl<'a> ModelArm<'a> {
                     let len = segment.len();
                     for (index, receipt) in segment.into_iter().enumerate() {
                         let final_delayed = matches!(self, Self::Delayed(_)) && index + 1 == len;
-                        work.feedback(receipt, discarded, final_delayed);
+                        work.feedback(receipt, discarded, final_delayed, cfg.width);
                     }
                 }
                 report.training

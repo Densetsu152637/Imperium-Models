@@ -87,7 +87,7 @@ impl Feedback<'_> {
             }
         };
         let input = match injection {
-            Some(delta) => controlled_input(self.control, stem, delta, &mut work),
+            Some(delta) => controlled_input(self.control, stem, delta),
             None => stem,
         };
         let final_pass = self.suffix(prefix, &rope, input, Pass::Final, &mut work);
@@ -152,7 +152,6 @@ fn controlled_input(
     control: Option<FeedbackControl>,
     stem: Tensor<3>,
     injection: Tensor<3>,
-    work: &mut TokenWork,
 ) -> Tensor<3> {
     let Some(control) = control else {
         return stem + injection;
@@ -169,7 +168,7 @@ fn controlled_input(
     let zeros = Tensor::zeros([1, 1, width], &device);
     let shallow = Tensor::cat(vec![direction * norm, zeros.clone().narrow(2, 1, width - 1)], 2);
     let zero_injection = injection.clone().detach() * 0.0;
-    work.control_element_ops += 3 * width as u128 + 6;
+
     let used = match control {
         FeedbackControl::Inject => injection,
         FeedbackControl::NormMatchedShallow => shallow,
