@@ -97,6 +97,11 @@ impl FeedbackState {
         self.revision = Arc::new(());
     }
 
+    #[cfg(test)]
+    pub(crate) fn summary_payload(&self) -> Option<(RowTag, &Tensor<3>)> {
+        self.summary.as_ref().map(|summary| (summary.source, &summary.value))
+    }
+
     pub(super) fn previous(&self) -> Result<Option<&DelayedSummary>, FeedbackError> {
         check_summary(&self.prefix, self.delayed_width, self.summary.as_ref())?;
         Ok(self.summary.as_ref())
