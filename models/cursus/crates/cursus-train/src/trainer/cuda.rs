@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Duration;
 
 use burn::tensor::{Device, FloatDType};
@@ -7,7 +6,7 @@ use cursus_guard::{
     training::{Guard, GuardConfig, GuardError},
 };
 
-use super::{StopReason, Trainer};
+use super::{Launch, RunIo, StopReason, Trainer};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
@@ -25,11 +24,10 @@ impl Trainer {
         arm: ArmId,
         request: &FitRequest<'_>,
         fit: &dyn FitCheck,
-        path: Option<&Path>,
+        io: RunIo<'_>,
         write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
     ) -> Result<Self> {
         if request.purpose != Purpose::Train
-            || request.resume != path.is_some()
             || request.device_index != 0
             || request.tokens < plan.run().max_eval_positions
         {
@@ -47,7 +45,6 @@ impl Trainer {
             write_ledger,
         )?;
         let capacity = [request.batch, request.tokens];
-        let checkpoint = Self::load_resume(plan, authority, arm, capacity, path, fit.expires)?;
         recheck(plan, authority, Purpose::Train, fit.expires)?;
         let stock =
             GpuArgs { max_core_offset: Some(0), max_memory_offset: Some(0), ..GpuArgs::default() };
@@ -59,16 +56,14 @@ impl Trainer {
             .filter(|cap| *cap >= fit.memory.device_peak && start.warnings.is_empty())
             .ok_or(Error::Admission("device clocks or remaining memory are not verified"))?;
         recheck(plan, authority, Purpose::Train, fit.expires)?;
-        let created = cursus_guard::loss::catch_device_loss(|| {
+        let launch = Launch { plan, authority, arm, capacity, resume: request.resume, fit };
+        let mut trainer = Self::open(launch, io, || {
             let mut device = Device::cuda(0).autodiff();
             device
                 .configure(FloatDType::F32)
                 .map_err(|_| Error::Admission("device does not support f32"))?;
-            recheck(plan, authority, Purpose::Train, fit.expires)?;
-            Self::make(plan, authority, arm, capacity, fit, device, checkpoint)
-        })
-        .map_err(|_| Error::Stop(StopReason::DeviceLost))?;
-        let mut trainer = created?;
+            Ok(device)
+        })?;
         let wall_ms = plan.run().budget(arm).wall_ms;
         trainer.guard = Some(Guard::new(GuardConfig {
             check_every: 1,

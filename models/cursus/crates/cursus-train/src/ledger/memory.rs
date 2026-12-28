@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
+    accounting::{HEADER_LIMIT, JOURNAL_LIMIT},
     manifest::{Arm, Budget},
     parameters::shapes,
 };
@@ -60,8 +61,8 @@ impl MemoryLedger {
             + n * config.vocab as u128 * 16;
         let cache = n * depth * config.kv_heads as u128 * config.head_dim as u128 * 2 * 4;
         let evaluation = cache + n * config.vocab as u128 * 4 + scores * 4;
-        let checkpoint_header = u128::from(crate::checkpoint::HEADER_LIMIT);
-        let journal = u128::from(crate::checkpoint::JOURNAL_LIMIT);
+        let checkpoint_header = u128::from(HEADER_LIMIT);
+        let journal = u128::from(JOURNAL_LIMIT);
         let save = weights + optimizer + checkpoint_header + 48;
         let reload = 2 * save;
         let device_peak = weights
@@ -101,7 +102,7 @@ impl MemoryLedger {
 
     pub(crate) fn step_write_reservation(&self) -> Result<u64> {
         self.save
-            .checked_add(2 * crate::checkpoint::JOURNAL_LIMIT)
+            .checked_add(3 * JOURNAL_LIMIT + 32)
             .ok_or(Error::Invalid("checkpoint and journal write bound overflow"))
     }
 

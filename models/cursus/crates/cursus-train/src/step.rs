@@ -5,7 +5,7 @@ use cursus_model::looped::{LoopLm, TrainingBatch};
 
 use crate::{
     Error, Result,
-    ledger::Work,
+    accounting::Work,
     manifest::{Adam, Selection},
     parameters::{Values, finite, grads, replace, weights},
     state::StopReason,

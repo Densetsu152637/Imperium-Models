@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Result,
+    accounting::HEADER_LIMIT,
     admission::Plan,
     manifest::{ArmId, WeightMask},
     parameters::{Values, replace, shapes, weights},
@@ -20,12 +21,12 @@ mod atomic;
 mod journal;
 
 pub use atomic::Durability;
-pub(crate) use journal::{JOURNAL_LIMIT, Journal, LockedJournal};
+pub(crate) use atomic::publish_export;
+pub(crate) use journal::{ExpectedFrame, LockedJournal};
 
 const MAGIC: &[u8; 8] = b"CURCKP02";
 const TRAILER: u64 = 40;
 const CHUNK_VALUES: usize = 4096;
-pub(crate) const HEADER_LIMIT: u64 = 256 << 10;
 
 /// Metadata committed atomically with its model and optimizer tensors.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -205,10 +206,10 @@ pub(crate) struct StagedFrame {
 impl StagedFrame {
     /// Final cost and stop checks occur after staging the tensor payload.
     pub fn seal(mut self, header: Header) -> Result<SealedFrame> {
-        let json = serde_json::to_vec(&FileHeader { header, tensors: self.directory })?;
-        if json.len() as u64 > HEADER_LIMIT {
-            return Err(Error::Invalid("checkpoint header exceeds reserved bytes"));
-        }
+        let mut writer = BoundedBytes::new(HEADER_LIMIT as usize);
+        serde_json::to_writer(&mut writer, &FileHeader { header, tensors: self.directory })
+            .map_err(|_| Error::Invalid("checkpoint header exceeds its encoding bound"))?;
+        let json = writer.into_vec();
         let size = (json.len() as u64).to_le_bytes();
         self.integrity.update(&json);
         self.integrity.update(size);
@@ -233,11 +234,85 @@ impl SealedFrame {
     }
 }
 
-pub(crate) fn current_digest(path: &Path) -> Result<Option<String>> {
-    match File::open(path) {
-        Ok(mut file) => Ok(Some(hex::encode(read_trailer(&mut file)?.fingerprint))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+pub(crate) struct VerifiedFrame {
+    pub digest: String,
+    pub state: State,
+}
+
+pub(crate) fn verify_frame(
+    path: &Path,
+    plan: &Plan,
+    arm: ArmId,
+    shape: [usize; 2],
+) -> Result<Option<VerifiedFrame>> {
+    let mut file = match File::open(path) {
+        Ok(file) => BufReader::new(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let trailer = read_trailer(&mut file)?;
+    let mut bytes = vec![0; trailer.size as usize];
+    file.seek(SeekFrom::Start(trailer.payload_end))?;
+    file.read_exact(&mut bytes)?;
+    let FileHeader { header, tensors } = serde_json::from_slice(&bytes)?;
+    check_directory(
+        &header,
+        &tensors,
+        Some((plan, arm, shape)),
+        trailer.payload_end - MAGIC.len() as u64,
+    )?;
+    let mut integrity = Sha256::new();
+    file.seek(SeekFrom::Start(0))?;
+    let mut remaining = trailer.payload_end;
+    let mut buffer = [0; 16 * 1024];
+    while remaining != 0 {
+        let length = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..length])?;
+        integrity.update(&buffer[..length]);
+        remaining -= length as u64;
+    }
+    integrity.update(bytes);
+    integrity.update(trailer.size.to_le_bytes());
+    let computed = integrity.finalize();
+    if computed[..] != trailer.fingerprint {
+        return Err(Error::Invalid("checkpoint checksum differs"));
+    }
+    Ok(Some(VerifiedFrame { digest: hex::encode(computed), state: header.state }))
+}
+
+pub(super) struct BoundedBytes {
+    limit: usize,
+    bytes: Vec<u8>,
+}
+
+impl BoundedBytes {
+    fn new(limit: usize) -> Self {
+        Self { limit, bytes: Vec::new() }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Write for BoundedBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.bytes.len().saturating_add(bytes.len());
+        if needed > self.limit {
+            return Err(std::io::Error::other("serialization exceeds its byte limit"));
+        }
+        if needed > self.bytes.capacity() {
+            let growth = self.bytes.capacity().saturating_mul(2).max(needed).min(self.limit);
+            self.bytes
+                .try_reserve_exact(growth - self.bytes.len())
+                .map_err(std::io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

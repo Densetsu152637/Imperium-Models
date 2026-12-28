@@ -121,9 +121,28 @@ fn timing_schedule_balanced() {
 
 #[test]
 fn million_token_state_projection() {
-    let shape = dense_250m().unwrap().baseline;
-    let contexts = 1_000_000_u128;
-    let answer = 8192_u128;
+    let controls = dense_250m().unwrap();
+    let shape = controls.baseline;
+    let context: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../experiments/princeps-context/pins.json"
+    ))
+    .unwrap();
+    let tokenizer: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../experiments/princeps-text/pin.json"
+    ))
+    .unwrap();
+    let contexts = u128::from(context["native_minimum_input_tokens"].as_u64().unwrap());
+    let answer = u128::from(context["answer_allowance_tokens"].as_u64().unwrap());
+    assert_eq!((contexts, answer), (1_000_000, 32_768));
+    let vocab = tokenizer["identity"]["vocab_size"].as_u64().unwrap() as usize;
+    assert_eq!(vocab, 32_000);
+    for control in [controls.baseline, controls.equal_weights, controls.equal_work] {
+        assert_eq!(control.vocabulary, vocab);
+    }
+    assert_eq!(shape.weights, 248_523_264);
+    assert_eq!(controls.equal_weights.weights, 248_523_264);
+    assert_eq!(controls.equal_work.weights, 447_892_992);
+    assert_eq!(shape.retained_state_bytes, 25_381_306_368);
     let six_blocks = 6;
     let eight_kv_heads = 8;
     let width_per_head = 64;

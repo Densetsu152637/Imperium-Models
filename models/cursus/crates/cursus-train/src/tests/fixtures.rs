@@ -128,6 +128,7 @@ fn fixture_from(data: &Value) -> Fixture {
         "optimizer":{"beta1":0.9,"beta2":0.999,"epsilon":1e-8},
         "schedule":{"learning_rate":0.01,"steps":4},"accumulation":1,"precision":"f32","max_eval_positions":8,"max_decode_tokens":3,
         "seeds":{"weights":14,"data":17,"timing":23},
+        "trial":{"task":"literal-copy","source":"synthetic-pack","length":5,"repeat":0},
         "ceilings":{"untied_equal_weights":budget,"untied_equal_work":budget,"fixed_shared_middle":budget},
         "grant_ids":["grant-1"],"stage":"synthetic"
     });

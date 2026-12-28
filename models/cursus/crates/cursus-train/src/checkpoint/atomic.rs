@@ -37,9 +37,22 @@ pub enum Durability {
 
 pub(super) fn publish(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<Durability> {
     temporary.persist(path).map_err(|error| error.error)?;
+    Ok(directory_durability(path))
+}
+
+/// Publish a new export and fail if any file already owns that directory entry.
+pub(crate) fn publish_export(
+    temporary: tempfile::NamedTempFile,
+    path: &Path,
+) -> io::Result<Durability> {
+    temporary.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(directory_durability(path))
+}
+
+fn directory_durability(_path: &Path) -> Durability {
     #[cfg(unix)]
-    if File::open(parent(path)).and_then(|directory| directory.sync_all()).is_err() {
-        return Ok(Durability::DirectoryUnconfirmed);
+    if File::open(parent(_path)).and_then(|directory| directory.sync_all()).is_err() {
+        return Durability::DirectoryUnconfirmed;
     }
-    Ok(Durability::Synced)
+    Durability::Synced
 }

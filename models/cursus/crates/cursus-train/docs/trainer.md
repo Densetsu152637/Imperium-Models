@@ -1,78 +1,103 @@
-
 # Cursus baseline trainer
 
-The trainer runs the ordinary dense decoder, the fixed shared middle and both untied controls.
-Hosted tests use Flex CPU, fictional inputs and the workspace's Cursus check script.
+The trainer supports fixed shared middle and the two ordinary untied controls. The workspace
+Cursus check uses Flex CPU and fictional fixtures. The analytical controls use the released
+32,000-token vocabulary and RoPE base 10,000,000. The six-depth f32 KV payload for
+1,000,000 prompt positions plus 32,768 answer positions is 25,381,306,368 bytes. The payload
+figure excludes allocator and cache-management overhead, which belongs to N-FIT-CHECK.
 
 ## Manifest and clearance
 
-The run pins each manifest, both identities of the N-EVIDENCE receipt, its checker revision, the
-exact exclusion and input lineage digests, grants, masks, seeds and ceilings. The external
-authority provider resolves independent pins and grants afresh at each read, update, restore
-and publication boundary. The ordinary checker receipt has neither model-text clearance
-field. The scoped receipt requires both the independent open-text grant and tokenizer-binding
-pins and a distinct open model-written origin. Its producer is N-3b. The ordinary synthetic test
-runs the actual collision checker. The separate scoped fixture checks the wire contract.
+`Plan::parse` accepts the exact run, input and N-EVIDENCE receipt bytes. The run includes the
+preregistered task, source pack, length ceiling, repeat and sampling seed. The independent
+authority separately supplies the run, input and receipt pins, checker and exclusion pins,
+grants, and `ManifestPins.checked_input_sha256`. Scope and time come from one current snapshot.
 
-Token shards are ordered little-endian u32 objects with individual causal ranges. The trainer
-opens a bounded content-addressed reader after admission, streams the entire object to verify
-its digest, and retains only the exact approved range. No manifest path is opened. Development
-evaluation, tuning, training and tokenizer use have separate grants. Confirmation and final
-partitions stay sealed. Synthetic grants only open this crate's hosted fixtures.
+Produce the independent checked-input pin after reconciling the exact collision request's
+sources, parent links, rights, provenance and record edges with the checked builder output
+and its tokenizer, vocabulary, ordered merges, ranges and token objects. Hash an object
+with `evidence_sha256` set to the checker's canonical `receipt` field and `input` set to the
+complete parsed InputManifest v1. Encode compact JSON in ASCII with keys sorted recursively
+and array order intact. This is the encoding of Python `json.dumps(value, sort_keys=True,
+separators=(",", ":"), ensure_ascii=True)`. In a record shard, `record_ids[i]` belongs to
+`source_ids[i]`. Issue this binding independently of the presented run envelope. Refreshing
+the envelope requires that this separate pin still match the approved binding.
 
-## Admission and optimizer state
+The ordinary receipt has neither scoped field. A scoped receipt has both independently
+approved N-EVIDENCE grant and tokenizer-binding digests, including for human-only inputs.
+Openly licensed model-written text requires the scoped receipt and separate trusted consent.
+Teacher material, concealed or missing ancestry, and unknown origins are refused. The
+synthetic tests call the released checker for ordinary, scoped human and scoped model-text
+receipts. The Python and Rust wire cases include array order and escaped Unicode.
 
-The CPU and CUDA paths use one independent, consume-once fit hook on a fresh invocation. The hook
-binds the run, backend, use, shape, budget and written peak ledger. N-FIT-CHECK supplies the
-production fit policy. CPU charges tensor residency to host memory. CUDA additionally requires
-the Cursus start and training guards, with exit code 88 for a lost device. A terminal attempt
-disarms its watchdog and seals the stopped session against updates, export and device reads.
+Each token object is a sequence of little-endian u32 IDs. `Trainer::stage` opens a bounded,
+content-addressed reader after fit and authority approval, streams the whole object to
+verify its digest, and retains the exact approved range. Drop a staged handle to release its
+partition's slot before staging a replacement. The operation charges bytes read and retained
+even when a later error prevents delivery. Training, tuning, tokenizer and development
+evaluation each need explicit grants. Confirmation and final partitions remain sealed.
 
-Each optimizer step accumulates summed observed next-token gradients across padded lanes and
-normalizes once by the observed count. Stable named parameter masks control the Adam updates.
-The independent hosted oracle checks the weights, moments and steps for both decoder layouts.
+## Fit, lifecycle and optimizer
+
+Start or resume supplies the checkpoint path in `RunIo` and a fresh independent fit check.
+The hook receives the run, backend, use, shape, budget and analytical peak ledger. CPU counts
+tensor memory as host residency. CUDA also uses the Cursus start and training guards. The
+trainer checks fresh authority after the initialization lock, before restoration, before
+sample release and a model update, and after external callbacks before publication.
+Device loss stops the session and retains exit code 88.
+
+Each optimizer step sums observed next-token gradients across padded lanes and normalizes
+once by the observed count. Stable named parameter masks control the Adam updates. The
+hosted oracle compares weights and moments for both decoder layouts. The next step call uses
+the same checkpoint path already bound to the session.
 
 ## Checkpoint storage and recovery
 
-The trainer uses one full-frame replacement at every accepted optimizer step. A 250-million
-parameter f32 arm whose entire inventory is trainable writes roughly 3 GB per step for the
-weights and two Adam moments, before header and journal bytes. Every invocation must approve
-both an `ssd_bytes` peak-residency ceiling and an `ssd_write_bytes` cumulative write ceiling. The
-trainer charges a conservative upper bound for each staged frame and both journal replacements.
-Actual write bytes from the observer occupy a separate counter. The upper bound can exceed the
-bytes written by an interrupted attempt.
+The checkpoint path, lock marker and checksummed attempt history form one run. Give each
+independently assigned trial its own path in an approved directory. The journal holds up to
+1 MiB and reserves the maximum sample inventory before starting an optimizer attempt.
+A successful step replaces the full checkpoint, including a header of up to 256 KiB.
+A fully trainable 250-million-parameter f32 model writes roughly 3 GB per update for weights
+and Adam moments, before header and journal bytes.
 
-The journal holds up to 1 MiB and the frame reserves up to 256 KiB for its directory and state.
-The peak ledger reserves the old and staged checkpoint and both journal copies. Exceeding either
-write budget, a full journal or an I/O failure stops the operation. Use a separately approved
-checkpoint path for an independent trial. This module introduces no alternate cadence.
+The storage budget has both a peak residency limit and a cumulative write limit. The
+operation reserves for its payload and up to three journal replacements against the
+larger of previously reserved and observed cumulative writes. A late write also checks
+remaining space against current telemetry. These reservations are conservative write
+charges. The independently observed physical bytes have a separate counter.
 
-The path lock protects the exact prior frame, its payload checksum and the sampling shape.
-The journal records an in-flight attempt before work. After writing the tensor payload, the
-trainer checks final observed charges, seals the candidate and atomically records its digest
-before replacing the old frame. On restart, a prepared digest matching the frame settles
-success. A prepared digest with the old frame intact settles rollback and charges the attempt.
-Failure before the first frame also leaves chargeable records. An interrupted attempt without
-a final charge observation requires external recovery. If the directory sync fails after the
-replace, the trainer retains the committed state, exposes the durability status and stops.
+The journal records an intent before production work. Supply operation-local observations
+through `Observe`, including a final receipt even when work fails. A zero-valued final
+receipt explicitly observes zero external charge. An absent or failed receipt leaves the
+operation unresolved. Reopening requires the complete journal and verified checkpoint
+payload, plus the frame's original state and counters. In-flight cost reconciliation needs
+external evidence before further work can proceed. Keep that evidence in the independent
+operator's durable metering system.
+
+For an optimizer update, the prepared journal binds the old frame and the exact candidate
+after payload flush and terminal metering. Recovery accepts the candidate if it is the
+published frame and charges rollback if the old frame remains. A directory sync failure
+after replacement stops the live trainer with the committed boundary retained. Export
+uses separately approved new destinations and publishes trained cursus-loop-v1 bytes
+without clobbering any existing file. It uses the same run's cumulative write budget.
 
 ## Evaluation and evidence
 
-Evaluation has explicit prompt-plus-answer, work and wall limits and request-local decoder
-state. Training weights, Adam state, data cursor and RNG remain intact. The next
-optimizer attempt includes accumulated evaluation charges. When a run ends after
-evaluation, record the pending evaluation receipt in the independent metering log. Native CPU replay
-requires an exact N-SOURCE clearance, eligible development bytes and the same fit hook. The
-production 32k reference is pinned by N-SOURCE. A hosted synthetic test uses a separately
-pinned 32k fixture with the same bytes. Unavailable native controls have an explicit outcome.
+Evaluation uses a development range and a request-local decode cache. It checks the prompt
+and answer lengths, keeps weights, optimizer, cursor and RNG intact, and checks live limits
+across tokens and at the terminal boundary. Its costs persist in the run journal, including
+when it is the last operation. Native CPU replay holds a separate metered invocation,
+requires exact N-SOURCE clearance and compares the same development bytes with the pinned
+32k reference. A missing compatible native source is recorded as unavailable.
 
-The existing trajectory and literal-copy scorers take independently pinned policy and
-observation files through `scripts/score-records.py`. The observation carries committed token
-IDs. The pinned adapter derives rendered text, ordered actions, synthetic final receipts and
-the seven raw probe observations from those IDs. The scorer runs after decoding.
+The existing trajectory and literal-copy scorers use the pinned policy and observation files
+in `scripts/score-records.py`. The adapter joins actual committed IDs with explicitly assigned
+raw D1–D7 roles, prompt variants, sample identities and scripted challenge evidence. Synthetic
+greedy witnesses exercise this wire contract. They provide no sampling benchmark or
+independently trained validator.
 
-The ledger reconciles an independently assigned cell inventory against complete pinned attempt
-journals. Credit mappings bind the source, tokenizer and committed ranges so retries and
-structural tokens accrue no extra source-byte credit. Resource fixtures are initialized and
-unmeasured. Seeded timing pairs record both trial sides, and each side requires allocation,
-RNG, cache and state reset evidence. The dense 250M-class work figures are analytical.
+The ledger requires one row per independently assigned run and cell, verifies complete
+attempt fingerprints, retains outcomes and exclusion reasons, and measures delivered
+microbatches and prefill where present. Credit maps attribute literal source ranges once.
+Fixture records are initialized and unmeasured. Seeded timing pairs retain chronological
+outcomes and use explicit allocation, RNG, cache and state reset receipts.

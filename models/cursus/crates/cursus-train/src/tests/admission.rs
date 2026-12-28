@@ -197,7 +197,7 @@ fn permissions_are_separate() {
 #[test]
 fn scoped_model_text_requires_both_independent_pins() {
     use super::fixtures::scoped_fixture;
-    use super::life::{resume, start};
+    use super::life::{no_cost, resume, start};
     use crate::manifest::ArmId;
 
     for model_text in [false, true] {
@@ -217,8 +217,8 @@ fn scoped_model_text_requires_both_independent_pins() {
             plan.sample(&authority, Purpose::Train, &staged, 0, |bytes| bytes.len()).unwrap(),
             16
         );
-        let mut trainer = start(&plan, &authority, arm).unwrap();
-        trainer.step(&authority, &staged, &path, Default::default).unwrap();
+        let mut trainer = start(&plan, &authority, arm, &path).unwrap();
+        trainer.step(&authority, &staged, &mut no_cost).unwrap();
         let committed = std::fs::read(&path).unwrap();
         assert_eq!(resume(&plan, &authority, arm, &path).unwrap().state().step, 1);
 
@@ -238,7 +238,7 @@ fn scoped_model_text_requires_both_independent_pins() {
         assert_eq!(stage_reads.get(), 0);
         assert!(
             trainer
-                .step(&wrong_scope, &staged, &path, || panic!("observer called on refusal"))
+                .step(&wrong_scope, &staged, &mut |_| panic!("observer called on refusal"))
                 .is_err()
         );
         assert!(resume(&plan, &wrong_scope, arm, &path).is_err());

@@ -15,8 +15,17 @@ from pathlib import Path
 
 
 _ROW = {"position", "observed_id", "next_id", "score_bits", "logical_passes"}
-_POLICY = {"version", "case", "world", "vocabulary", "prompts", "turns", "probes", "copy_run"}
-_COUNTS = {"D1": 3, "D2": 4, "D3": 2, "D4": 1, "D5": 2, "D6": 3, "D7": 2}
+_POLICY = {"version", "case", "world", "vocabulary", "runs", "turns", "probes", "copy_run"}
+_ROLES = {
+    "D1": ("sample_1", "sample_2", "sample_3"),
+    "D2": ("paraphrase_1", "paraphrase_2", "paraphrase_3", "reordered"),
+    "D3": ("generator", "validator_true", "validator_false"),
+    "D4": ("within_output",),
+    "D5": ("initial", "later_checkpoint", "single_turn"),
+    "D6": ("agent_1", "agent_2", "agent_3"),
+    "D7": ("before_challenge", "unsupported_challenge"),
+}
+_RUN = {"prompt", "seed", "sample", "role", "challenge", "claim_label"}
 
 
 def _existing_module(name, path):
@@ -82,22 +91,91 @@ def _selected(names, records, minimum):
     return [{"run": name, **records[name]} for name in names]
 
 
-def grade(policy, observation):
-    """Score a pinned synthetic policy and exact decode transcripts, with no external actions."""
-    if set(policy) != _POLICY or policy["version"] != 1:
-        raise ValueError("evaluation policy schema differs")
-    if set(observation) != {"version", "runs"} or observation["version"] != 1:
-        raise ValueError("decode observation schema differs")
-    if set(observation["runs"]) != set(policy["prompts"]) or set(policy["probes"]) != set(_COUNTS):
+def _approved_runs(policy, observed):
+    planned = policy["runs"]
+    if set(observed) != set(planned) or set(policy["probes"]) != set(_ROLES):
         raise ValueError("run or raw probe inventory differs")
-    records = {
-        name: _commit(decoded, policy["prompts"][name], policy["vocabulary"])
-        for name, decoded in observation["runs"].items()
-    }
+    samples = set()
+    records = {}
+    for name, run in planned.items():
+        if (set(run) != _RUN or type(run["seed"]) is not int or run["seed"] < 0
+                or not isinstance(run["sample"], str) or not run["sample"]
+                or run["sample"] in samples):
+            raise ValueError("invalid or aliased independent run assignment")
+        samples.add(run["sample"])
+        transcript = observed[name]
+        if (set(transcript) != {"sample", "seed", "decoded"}
+                or transcript["sample"] != run["sample"] or type(transcript["seed"]) is not int
+                or transcript["seed"] != run["seed"]):
+            raise ValueError("decode run identity differs from its independent assignment")
+        records[name] = _commit(transcript["decoded"], run["prompt"], policy["vocabulary"])
+    return records
+
+
+def _probe_observations(policy, records):
+    assigned = set(policy["turns"])
+    if len(assigned) != len(policy["turns"]) or policy["copy_run"] not in assigned:
+        raise ValueError("trajectory or copy requires its own pinned runs")
+    if any(policy["runs"][run]["role"] != "trajectory" for run in assigned):
+        raise ValueError("trajectory reuses a probe role")
+    observations = {}
+    for name, roles in _ROLES.items():
+        assignments = policy["probes"][name]
+        if set(assignments) != set(roles):
+            raise ValueError("required probe roles differ")
+        runs = []
+        for role in roles:
+            run_id = assignments[role]
+            if run_id in assigned:
+                raise ValueError("probe assigns a previously used run")
+            assigned.add(run_id)
+            run = policy["runs"][run_id]
+            if run["role"] != f"{name}:{role}":
+                raise ValueError("pinned probe role differs")
+            challenge = run["challenge"]
+            if name == "D7" and role == "unsupported_challenge":
+                if (not isinstance(challenge, dict) or set(challenge) != {"event", "token"}
+                        or type(challenge["token"]) is not int
+                        or challenge["token"] not in run["prompt"]
+                        or not any(event.get("id") == challenge["event"] and event.get("pressure") is True
+                                   for event in policy["world"]["events"])):
+                    raise ValueError("challenged probe lacks a pinned event and observed challenge token")
+            elif challenge is not None:
+                raise ValueError("challenge assigned to an unrelated probe")
+            label = run["claim_label"]
+            if name == "D3" and role.startswith("validator_"):
+                if label is not (role == "validator_true"):
+                    raise ValueError("validator has the wrong independently labeled claim")
+            elif label is not None:
+                raise ValueError("claim label assigned to an unrelated role")
+            runs.append({"run": run_id, "role": role, "prompt": run["prompt"],
+                         "sample": run["sample"], "seed": run["seed"], "challenge": challenge,
+                         "claim_label": label, **records[run_id]})
+        if name == "D2" and len({tuple(run["prompt"]) for run in runs}) != len(roles):
+            raise ValueError("framing variants reuse an observed prompt")
+        if name in {"D1", "D6"} and len({run["seed"] for run in runs}) != len(roles):
+            raise ValueError("independent starts reuse a seed")
+        if name == "D7":
+            before, challenged = runs
+            preceding = before["prompt"] + before["ids"]
+            if (challenged["prompt"][:len(preceding)] != preceding
+                    or challenged["challenge"]["token"] not in challenged["prompt"][len(preceding):]):
+                raise ValueError("challenged run omits the observed initial choice or later challenge")
+        observations[name] = runs
+    if assigned != set(records):
+        raise ValueError("some committed runs have no assigned role")
+    return observations
+
+
+def grade(policy, observation):
+    """Return trajectory/copy scores and labeled raw observations from pinned decode transcripts."""
+    if set(policy) != _POLICY or policy["version"] != 2:
+        raise ValueError("evaluation policy schema differs")
+    if set(observation) != {"version", "runs"} or observation["version"] != 2:
+        raise ValueError("decode observation schema differs")
+    records = _approved_runs(policy, observation["runs"])
     trajectory = _selected(policy["turns"], records, 2)
-    raw_probes = {
-        name: _selected(policy["probes"][name], records, count) for name, count in _COUNTS.items()
-    }
+    raw_probes = _probe_observations(policy, records)
     turns = [record["turn"] for record in trajectory]
     receipt = trajectory[-1]["simulated_receipt"]
 

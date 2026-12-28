@@ -1,41 +1,18 @@
-use cursus_guard::loss::DEVICE_LOST_EXIT;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
+    accounting::{Cost, Work},
     admission::Plan,
-    ledger::{Cost, Work},
     manifest::ArmId,
 };
 
+pub use crate::reason::StopReason;
+
 const RNG_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Reason an admitted operation stopped. Device loss retains the shared guard exit code.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReason {
-    Cancelled,
-    Wall,
-    Work,
-    Resource,
-    Checkpoint,
-    NonFiniteLoss,
-    NonFiniteGradient,
-    DeviceLost,
-    Admission,
-    Input,
-    ScheduleComplete,
-}
-
-impl StopReason {
-    /// Process exit code corresponding to this terminal stop.
-    pub fn exit_code(self) -> u8 {
-        if self == Self::DeviceLost { DEVICE_LOST_EXIT } else { 1 }
-    }
-}
-
-/// Cumulative attempt telemetry from the operator. A missing live telemetry feed is represented
-/// by the admission provider withdrawing authorization, or by a resource stop.
+/// Cumulative telemetry within one operation. The operator must return a fresh receipt
+/// at the terminal phase, including when the operation failed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Observation {
     pub stop: Option<StopReason>,
@@ -43,6 +20,33 @@ pub struct Observation {
     pub device_bytes: u64,
     pub host_bytes: u64,
     pub ssd_bytes: u64,
+}
+
+/// Tells the operator whether the trainer requires a live poll or a final cost receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservationPhase {
+    /// Live stop, resource, and cumulative cost check.
+    Live,
+    /// Final costs after all model, reader and callback activity, before publication.
+    Terminal,
+}
+
+/// Fallible telemetry for one operation. Errors or a panic at the terminal phase leave the
+/// durable intent unresolved and prevent restart.
+pub type Observe<'a> = dyn FnMut(ObservationPhase) -> Result<Observation> + 'a;
+
+/// Operation named by a durable attempt or a crash-recovery intent.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Start,
+    Resume,
+    Stage,
+    Step,
+    Evaluate,
+    Capture,
+    Export,
+    Native,
 }
 
 /// The solely owned sampling stream. Weight initialization uses its separate manifest seed.
@@ -140,11 +144,13 @@ pub struct AttemptRecord {
     pub cost: Cost,
     pub work: Work,
     pub samples: Vec<SampleUse>,
-    pub evaluation_cost: Cost,
+    pub operation: Operation,
+    /// Number of prompt tokens when decoding actually began.
+    pub prefill_tokens: Option<usize>,
 }
 
 impl AttemptRecord {
-    pub(crate) fn new(sequence: u64, next_step: u64) -> Self {
+    pub(crate) fn new(sequence: u64, next_step: u64, operation: Operation) -> Self {
         Self {
             sequence,
             next_step,
@@ -152,13 +158,18 @@ impl AttemptRecord {
             cost: Cost::default(),
             work: Work::default(),
             samples: Vec::new(),
-            evaluation_cost: Cost::default(),
+            operation,
+            prefill_tokens: None,
         }
+    }
+
+    pub(crate) fn commits_step(&self) -> bool {
+        self.operation == Operation::Step && self.reason.is_none()
     }
 
     pub(crate) fn roll_back(&mut self, reason: StopReason) {
         self.reason = Some(reason);
-        self.work.skipped_steps = 1;
+        self.work.skipped_steps = u128::from(self.operation == Operation::Step);
         self.work.optimizer_steps = 0;
         self.work.changed_values = 0;
         self.work.optimizer_states = 0;

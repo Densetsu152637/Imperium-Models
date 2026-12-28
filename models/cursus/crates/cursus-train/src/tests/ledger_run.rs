@@ -13,7 +13,7 @@ use crate::{
 
 use super::{
     fixtures::fixture,
-    life::{start, with_plan},
+    life::{signal, start, with_plan},
 };
 
 #[test]
@@ -24,25 +24,33 @@ fn durable_rows_charge_failure_without_crediting_it() {
     with_plan(&data, |plan, authority, staged| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trained");
-        let mut failed = start(&plan, &authority, arm).unwrap();
+        let mut failed = start(&plan, &authority, arm, &path).unwrap();
         assert!(
             failed
-                .step(&authority, &staged, &path, || Observation {
-                    stop: Some(StopReason::Cancelled),
-                    cost: Cost { spend_microusd: 3, ..Cost::default() },
-                    ..Observation::default()
-                })
+                .step(
+                    &authority,
+                    &staged,
+                    &mut signal(|| Observation {
+                        stop: Some(StopReason::Cancelled),
+                        cost: Cost { spend_microusd: 3, ..Cost::default() },
+                        ..Observation::default()
+                    })
+                )
                 .is_err()
         );
-        let mut fresh = start(&plan, &authority, arm).unwrap();
+        let mut fresh = start(&plan, &authority, arm, &path).unwrap();
         fresh
-            .step(&authority, &staged, &path, || Observation {
-                cost: Cost { spend_microusd: 7, ..Cost::default() },
-                ..Observation::default()
-            })
+            .step(
+                &authority,
+                &staged,
+                &mut signal(|| Observation {
+                    cost: Cost { spend_microusd: 7, ..Cost::default() },
+                    ..Observation::default()
+                }),
+            )
             .unwrap();
         let log = AttemptLog::read(&plan, &authority, arm, [2, 8], &path).unwrap();
-        assert_eq!(log.records().len(), 2);
+        assert_eq!(log.records().len(), 4);
         let spans: Vec<_> = plan.input().record_shards.iter().zip(&plan.input().token_shards).flat_map(|(record,shard)| [
             json!({"shard_sha256":shard.sha256,"target_position":1,"source_id":record.source_ids[0],
                 "source_extent":8,"start":0,"end":2,"literal":true}),
@@ -72,7 +80,7 @@ fn durable_rows_charge_failure_without_crediting_it() {
             SubmittedCell::Attempted { plan: &plan, log: &log, credit: &credit, telemetry: None },
         )]);
         let report = reconcile_logs(&assigned, &submitted).unwrap();
-        assert_eq!(report.denominators.attempts, 2);
+        assert_eq!(report.denominators.attempts, 4);
         assert_eq!(report.denominators.cost_per_success_microusd, Some(10.0));
         assert_eq!(report.work[&cell].skipped_steps, 1);
         assert_eq!(report.work[&cell].auxiliary_loss_bits, 0);

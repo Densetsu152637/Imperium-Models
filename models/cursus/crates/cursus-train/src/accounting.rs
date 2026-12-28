@@ -3,6 +3,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
+pub(crate) const HEADER_LIMIT: u64 = 256 << 10;
+pub(crate) const JOURNAL_LIMIT: u64 = 1 << 20;
+const PILOT_VOCAB: usize = 32_000;
+const NATIVE_INPUT_TOKENS: usize = 1_000_000;
+const ANSWER_TOKENS: usize = 32_768;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+/// Charged time, work, storage and monetary totals.
+pub struct Cost {
+    pub wall_ms: u64,
+    pub allocation_ms: u64,
+    pub work_macs: u128,
+    pub spend_microusd: u64,
+    pub ssd_write_bytes: u64,
+    pub reserved_write_bytes: u64,
+    pub input_read_bytes: u64,
+    pub staged_bytes: u64,
+}
+
+impl Cost {
+    pub(crate) fn total(self, next: Self) -> Self {
+        Self {
+            wall_ms: self.wall_ms.saturating_add(next.wall_ms),
+            allocation_ms: self.allocation_ms.saturating_add(next.allocation_ms),
+            work_macs: self.work_macs.saturating_add(next.work_macs),
+            spend_microusd: self.spend_microusd.saturating_add(next.spend_microusd),
+            ssd_write_bytes: self.ssd_write_bytes.saturating_add(next.ssd_write_bytes),
+            input_read_bytes: self.input_read_bytes.saturating_add(next.input_read_bytes),
+            staged_bytes: self.staged_bytes.saturating_add(next.staged_bytes),
+            reserved_write_bytes: self
+                .reserved_write_bytes
+                .saturating_add(next.reserved_write_bytes),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Executed baseline work and effective optimizer changes.
@@ -73,6 +110,7 @@ impl Work {
 /// Analytical matched-control work and retained KV payload.
 pub struct ShapeCost {
     pub weights: usize,
+    pub vocabulary: usize,
     pub work: u128,
     pub retained_state_bytes: u128,
     pub retained_positions: usize,
@@ -83,13 +121,14 @@ impl ShapeCost {
         let schedule = model.full_schedule();
         let work = model.work(&[schedule; 2048], SequenceLayout::Uncached, 4)?;
         // Full attention retains every position for the dense baseline. This is a payload
-        // projection with 1,000,000 input positions and 8,192 answer positions.
-        let retained_positions = 1_008_192;
+        // projection at the committed context and answer limits.
+        let retained_positions = NATIVE_INPUT_TOKENS + ANSWER_TOKENS;
         let retained = model.window.unwrap_or(retained_positions).min(retained_positions);
         let values_per_position =
             2 * model.kv_heads as u128 * model.head_dim as u128 * (model.middle_passes + 2) as u128;
         Ok(Self {
             weights: model.weights()?.unique,
+            vocabulary: model.vocab,
             work: work.forward_macs() + work.backward_macs.unwrap_or(0),
             retained_state_bytes: retained as u128 * values_per_position * 4,
             retained_positions,
@@ -129,7 +168,7 @@ impl ControlLedger {
 /// Analytical 250M-class dense controls. No model or tokenizer is allocated.
 pub fn dense_250m() -> Result<ControlLedger> {
     let shared = LoopConfig {
-        vocab: 32768,
+        vocab: PILOT_VOCAB,
         width: 1536,
         heads: 24,
         kv_heads: 8,

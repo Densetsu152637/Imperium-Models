@@ -7,17 +7,21 @@ use cursus_model::imported::{NativeControl, NativeStatus};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
+    checkpoint::{ExpectedFrame, LockedJournal},
     device::{Backend, FitCheck, FitRequest, authorize_device, recheck},
     evaluation::Decoded,
     ledger::MemoryLedger,
     manifest::{ArmId, Partition, Stage, sha256},
-    state::StopReason,
+    operation::{Pending, guarded},
+    state::{Operation, StopReason},
+    trainer::{RunIo, storage_path},
 };
 
 /// Native-shaped artifact that passed the exact N-SOURCE stage and immutable local approval.
 pub struct NativeSource {
     checked: CheckedSource,
     approval: String,
+    resident_bytes: u64,
 }
 
 impl NativeSource {
@@ -39,11 +43,14 @@ impl NativeSource {
         } else {
             SourceStage::PretrainedControl
         };
+        let mut resident_bytes = 0;
         let checked = check_local_source(manifest, Some(expected), stage, || {
             plan.authorize(authority, Purpose::Evaluate).map_err(std::io::Error::other)?;
-            read()
+            let (checkpoint, tokenizer) = read()?;
+            resident_bytes = (checkpoint.len() as u64).saturating_add(tokenizer.len() as u64);
+            Ok((checkpoint, tokenizer))
         })?;
-        Ok(Self { checked, approval })
+        Ok(Self { checked, approval, resident_bytes })
     }
 }
 
@@ -90,21 +97,27 @@ pub struct NativeRequest<'a> {
     pub reference: ReferenceTokenizer<'a>,
 }
 
-/// Compares the unchanged native decoder on explicit CPU, behind the same one-use fit gate.
-/// A missing or incompatible checkpoint cannot substitute an initialized model.
+/// Independent fit and durable resource accounting for a native CPU invocation.
+pub struct NativeLaunch<'a> {
+    pub arm: ArmId,
+    pub fit: &'a dyn FitCheck,
+    pub io: RunIo<'a>,
+}
+
+/// Compares the unchanged native decoder on explicit CPU under an independently metered fit.
 pub fn compare(
     plan: &Plan,
     authority: &dyn AuthorityProvider,
-    arm: ArmId,
     source: Option<NativeSource>,
     request: NativeRequest<'_>,
-    fit: &dyn FitCheck,
+    launch: NativeLaunch<'_>,
     write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
 ) -> Result<NativeOutcome> {
     plan.authorize(authority, Purpose::Evaluate)?;
     let Some(source) = source else {
         return Ok(NativeOutcome::Unavailable);
     };
+    let NativeLaunch { arm, fit, io } = launch;
     let sample_digest = sha256(request.sample.as_bytes());
     check_sample(plan, arm, &source, &request, &sample_digest)?;
     let status = match source.checked.kind() {
@@ -116,37 +129,15 @@ pub fn compare(
         }
         SourceKind::Pretrained => NativeStatus::Pretrained,
     };
-    let tokens = source.checked.causal_tokens(request.sample)?;
-    let positions =
-        tokens.len().checked_add(request.steps).ok_or(Error::Stop(StopReason::Resource))?;
-    if positions > plan.run().max_eval_positions {
-        return Err(Error::Stop(StopReason::Resource));
-    }
-    let paired = pair(&source.checked, &request, sample_digest)?;
-    let revision = source.checked.revision().into();
-    let tokenizer_sha256 = sha256(source.checked.native_tokenizer_bytes());
-    let weights = source.checked.into_weights();
-    if weights.config != plan.run().arm(arm).model {
-        return Ok(NativeOutcome::Unavailable);
-    }
-    let config = weights.config.clone();
-    let schedule = config.full_schedule();
-    let forecast = config.work(
-        &vec![schedule; positions - 1],
-        cursus_model::looped::SequenceLayout::Streaming,
-        4,
-    )?;
-    if forecast.forward_macs() > plan.run().budget(arm).work_macs {
-        return Err(Error::Stop(StopReason::Work));
-    }
+    let capacity = [1, plan.run().max_eval_positions];
     let fit_request = FitRequest {
         invocation: "native-cpu-replay",
         device_index: 0,
-        batch: 1,
-        tokens: positions,
+        batch: capacity[0],
+        tokens: capacity[1],
         resume: false,
         purpose: Purpose::Evaluate,
-        extra_host_bytes: weights.tensors.len() as u64,
+        extra_host_bytes: source.resident_bytes,
     };
     let fit = authorize_device(
         plan,
@@ -157,26 +148,75 @@ pub fn compare(
         Some(fit),
         write_ledger,
     )?;
+    let path = storage_path(io.checkpoint)?;
     recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-    let unchanged = cursus_guard::loss::catch_device_loss(|| -> Result<Decoded> {
-        let imported = NativeControl::restore(config, weights, &Device::flex())?;
-        let start = std::time::Instant::now();
-        crate::evaluation::decode_checked(imported.model(), &tokens, request.steps, None, |_| {
+    let locked = LockedJournal::open(&path, plan, arm, capacity, ExpectedFrame::Exact(None))?;
+    let mut pending = Pending::begin(
+        locked,
+        &path,
+        plan.run().budget(arm),
+        plan.run().stage,
+        Operation::Native,
+        0,
+        0,
+    )?;
+    let result = guarded(|| {
+        pending.poll(io.observe)?;
+        recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
+        let tokens = source.checked.causal_tokens(request.sample)?;
+        let positions =
+            tokens.len().checked_add(request.steps).ok_or(Error::Stop(StopReason::Resource))?;
+        if positions > capacity[1] {
+            return Err(Error::Stop(StopReason::Resource));
+        }
+        let paired = pair(&source.checked, &request, sample_digest)?;
+        recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
+        let revision = source.checked.revision().into();
+        let tokenizer_sha256 = sha256(source.checked.native_tokenizer_bytes());
+        let weights = source.checked.into_weights();
+        if weights.config != plan.run().arm(arm).model {
+            return Ok(NativeOutcome::Unavailable);
+        }
+        let config = weights.config.clone();
+        let schedules = vec![config.full_schedule(); positions - 1];
+        let layout = cursus_model::looped::SequenceLayout::Streaming;
+        let forecast = config.work(&schedules, layout, 4)?.forward_macs();
+        pending.forecast(forecast)?;
+        let mut attempted = 0;
+        let unchanged = guarded(|| {
             recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-            if start.elapsed().as_millis() > u128::from(plan.run().budget(arm).wall_ms) {
-                return Err(Error::Stop(StopReason::Wall));
-            }
-            Ok(())
-        })
-    })
-    .map_err(|_| Error::Stop(StopReason::DeviceLost))??;
-    Ok(NativeOutcome::Replayed(Box::new(NativeReplay {
-        status,
-        source_revision: revision,
-        tokenizer_sha256,
-        unchanged,
-        paired,
-    })))
+            let imported = NativeControl::restore(config.clone(), weights, &Device::flex())?;
+            pending.record.prefill_tokens = Some(tokens.len());
+            crate::evaluation::decode_checked(
+                imported.model(),
+                &tokens,
+                request.steps,
+                None,
+                |position| {
+                    pending.poll(io.observe)?;
+                    recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
+                    attempted = position + 1;
+                    Ok(())
+                },
+            )
+        });
+        if attempted != 0 {
+            let executed = config.work(&schedules[..attempted], layout, 4)?.forward_macs();
+            pending.record.work.forward_macs = executed;
+            pending.record.cost.work_macs = pending.record.cost.work_macs.max(executed);
+        }
+        let unchanged = unchanged?;
+        pending.measure_terminal(io.observe)?;
+        recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
+        Ok(NativeOutcome::Replayed(Box::new(NativeReplay {
+            status,
+            source_revision: revision,
+            tokenizer_sha256,
+            unchanged,
+            paired,
+        })))
+    });
+    pending.complete(&path, io.observe, result, false)
 }
 
 fn check_sample(

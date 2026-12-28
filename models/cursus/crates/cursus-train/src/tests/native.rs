@@ -104,6 +104,12 @@ fn checked_native_and_reference_process_the_same_bytes() {
             },
         };
         let arm = ArmId::FixedSharedMiddle;
+        let path = dir.path().join("native-run");
+        let launch = |observe| crate::native::NativeLaunch {
+            arm,
+            fit: &FixtureFit,
+            io: crate::trainer::RunIo { checkpoint: &path, observe },
+        };
         let admitted = || {
             NativeSource::check(&plan, &authority, &manifest, || {
                 Ok((checkpoint.clone(), tokenizer.clone()))
@@ -111,17 +117,23 @@ fn checked_native_and_reference_process_the_same_bytes() {
             .unwrap()
         };
         assert!(matches!(
-            compare(&plan, &authority, arm, None, ask(source_bytes), &FixtureFit, |_| Ok(()))
-                .unwrap(),
+            compare(
+                &plan,
+                &authority,
+                None,
+                ask(source_bytes),
+                launch(&mut super::life::no_cost),
+                |_| Ok(())
+            )
+            .unwrap(),
             NativeOutcome::Unavailable
         ));
         let NativeOutcome::Replayed(result) = compare(
             &plan,
             &authority,
-            arm,
             Some(admitted()),
             ask(source_bytes),
-            &FixtureFit,
+            launch(&mut super::life::no_cost),
             |_| Ok(()),
         )
         .unwrap() else {
@@ -135,8 +147,15 @@ fn checked_native_and_reference_process_the_same_bytes() {
         let expected = crate::evaluation::decode(&baseline, &[80, 81, 80], 2, None).unwrap();
         assert_eq!(result.unchanged, expected);
         assert!(
-            compare(&plan, &authority, arm, Some(admitted()), ask("abb"), &FixtureFit, |_| Ok(()))
-                .is_err()
+            compare(
+                &plan,
+                &authority,
+                Some(admitted()),
+                ask("abb"),
+                launch(&mut super::life::no_cost),
+                |_| Ok(())
+            )
+            .is_err()
         );
         assert!(
             NativeSource::check(&plan, &authority, &manifest, || {

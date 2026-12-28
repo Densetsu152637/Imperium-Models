@@ -31,6 +31,7 @@ pub enum ArmId {
 }
 
 impl ArmId {
+    /// The manifest's required arm order.
     pub const ALL: [Self; 3] =
         [Self::UntiedEqualWeights, Self::UntiedEqualWork, Self::FixedSharedMiddle];
 }
@@ -59,6 +60,7 @@ pub enum Selection {
 }
 
 impl Selection {
+    /// Determines whether the stable parameter name is trainable.
     pub fn contains(&self, name: &str) -> bool {
         match self {
             Self::All => true,
@@ -86,6 +88,7 @@ pub struct Arm {
 }
 
 impl Arm {
+    /// Checks the dense baseline architecture and versioned mask.
     pub fn validate(&self) -> Result<()> {
         let expected = if self.id == ArmId::FixedSharedMiddle {
             MiddleWeights::Shared
@@ -160,6 +163,16 @@ impl Budget {
     }
 }
 
+/// Independently assigned task, source pack, length ceiling and repeat.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trial {
+    pub task: String,
+    pub source: String,
+    pub length: usize,
+    pub repeat: u32,
+}
+
 /// Strict baseline run descriptor. Changing any byte requires a fresh checkpoint.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +198,7 @@ pub struct RunManifest {
     pub max_decode_tokens: usize,
     pub precision: Precision,
     pub seeds: Seeds,
+    pub trial: Trial,
     pub ceilings: Ceilings,
     pub grant_ids: Vec<String>,
     pub stage: Stage,
@@ -200,6 +214,7 @@ pub struct Ceilings {
 }
 
 impl RunManifest {
+    /// Parses an exact versioned baseline manifest and checks its invariants.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let run: Self = serde_json::from_slice(bytes)?;
         run.check_header()?;
@@ -242,6 +257,9 @@ impl RunManifest {
             || self.schedule.steps == 0
             || self.accumulation == 0
             || self.accumulation > 1024
+            || self.trial.task.trim().is_empty()
+            || self.trial.source.trim().is_empty()
+            || self.trial.length == 0
             || self.max_eval_positions < 2
             || self.max_eval_positions > i32::MAX as usize
             || self.max_decode_tokens == 0

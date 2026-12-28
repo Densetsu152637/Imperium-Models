@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
-    checkpoint::{LockedJournal, current_digest},
+    checkpoint::{ExpectedFrame, LockedJournal},
     manifest::{ArmId, is_digest, sha256},
-    state::{AttemptRecord, StopReason},
+    state::{AttemptRecord, Operation, StopReason},
 };
 
-use super::{Attempt, Cell, Cost, Denominators, Outcome, ResourceRecord, Work, reconcile};
+use super::{
+    Attempt, BatchRecord, Cell, Cost, Denominators, Outcome, ResourceRecord, Work, reconcile,
+};
 
 /// Complete durable history resolved against the committed frame under its publication lock.
 pub struct AttemptLog {
@@ -33,8 +35,8 @@ impl AttemptLog {
         path: &Path,
     ) -> Result<Self> {
         plan.authorize(authority, Purpose::Train)?;
-        let frame = current_digest(path)?;
-        let locked = LockedJournal::open(path, plan, arm, capacity, frame.as_deref())?;
+        let locked = LockedJournal::open(path, plan, arm, capacity, ExpectedFrame::Any)?;
+        plan.authorize(authority, Purpose::Train)?;
         let records = locked.journal.history().to_vec();
         let digest = sha256(&serde_json::to_vec(&(plan.digest(), arm, capacity, &records))?);
         Ok(Self { plan_sha256: plan.digest().into(), arm, records, digest })
@@ -45,7 +47,7 @@ impl AttemptLog {
         &self.digest
     }
 
-    /// Physical optimizer attempts in durable order.
+    /// Physical operations in durable order, including evaluation and failed attempts.
     pub fn records(&self) -> &[AttemptRecord] {
         &self.records
     }
@@ -159,6 +161,7 @@ struct MeasurementDocument {
     version: u32,
     attempt_sha256: String,
     measurements: super::Measurements,
+    work_macs: u128,
 }
 
 impl MeasurementEvidence {
@@ -168,9 +171,7 @@ impl MeasurementEvidence {
             return Err(Error::Admission("measurement receipt pin differs"));
         }
         let document: MeasurementDocument = serde_json::from_slice(receipt)?;
-        let cost = log.records.iter().fold(Cost::default(), |sum, attempt| {
-            sum.total(attempt.cost).total(attempt.evaluation_cost)
-        });
+        let cost = log.records.iter().fold(Cost::default(), |sum, attempt| sum.total(attempt.cost));
         let measurements = document.measurements;
         if document.version != 1
             || document.attempt_sha256 != log.digest
@@ -178,11 +179,15 @@ impl MeasurementEvidence {
             || measurements.ssd_write_bytes < cost.ssd_write_bytes
             || measurements.elapsed_ms < cost.wall_ms
             || measurements.allocation_ms < cost.allocation_ms
+            || measurements.input_bytes < cost.input_read_bytes
+            || document.work_macs < cost.work_macs
         {
             return Err(Error::Admission("resource receipt omits charged attempt work"));
         }
         let extra_cost = Cost {
             wall_ms: measurements.elapsed_ms - cost.wall_ms,
+            input_read_bytes: measurements.input_bytes - cost.input_read_bytes,
+            work_macs: document.work_macs - cost.work_macs,
             allocation_ms: measurements.allocation_ms - cost.allocation_ms,
             spend_microusd: measurements.billed_microusd - cost.spend_microusd,
             ssd_write_bytes: measurements.ssd_write_bytes - cost.ssd_write_bytes,
@@ -219,6 +224,7 @@ pub enum SubmittedCell<'a> {
 /// Reconciled assignments, including resource summaries derived from actual sampled ranges.
 pub struct Reconciled {
     pub denominators: Denominators,
+    pub outcomes: BTreeMap<Cell, Vec<Attempt>>,
     pub work: BTreeMap<Cell, Work>,
     pub resources: BTreeMap<Cell, ResourceRecord>,
 }
@@ -231,6 +237,8 @@ pub fn reconcile_logs(
     let mut entries = BTreeMap::new();
     let mut work = BTreeMap::new();
     let mut resources = BTreeMap::new();
+    let mut used_logs = BTreeSet::new();
+    let mut used_runs = BTreeSet::new();
     let keys: BTreeSet<_> = assigned.iter().map(|entry| &entry.cell).collect();
     if keys.len() != assigned.len() || !keys.into_iter().eq(submitted.keys()) {
         return Err(Error::Invalid("the assigned cell inventory differs"));
@@ -242,7 +250,13 @@ pub fn reconcile_logs(
         }
         match &submitted[cell] {
             SubmittedCell::Attempted { plan, log, credit, telemetry } => {
+                let trial = &plan.run().trial;
                 if assignment.run_sha256 != plan.digest()
+                    || cell.seed != plan.run().seeds.data
+                    || (cell.task.as_str(), cell.source.as_str(), cell.length, cell.repeat)
+                        != (trial.task.as_str(), trial.source.as_str(), trial.length, trial.repeat)
+                    || !used_logs.insert(log.fingerprint())
+                    || !used_runs.insert((plan.digest(), cell.arm))
                     || log.plan_sha256 != plan.digest()
                     || credit.plan_sha256 != plan.digest()
                     || cell.arm != log.arm
@@ -290,7 +304,12 @@ pub fn reconcile_logs(
         }
     }
     let cells: Vec<_> = assigned.iter().map(|entry| entry.cell.clone()).collect();
-    Ok(Reconciled { denominators: reconcile(&cells, &entries)?, work, resources })
+    Ok(Reconciled {
+        denominators: reconcile(&cells, &entries)?,
+        outcomes: entries,
+        work,
+        resources,
+    })
 }
 
 struct Derived {
@@ -302,10 +321,12 @@ struct Derived {
 fn derive(plan: &Plan, cell: &Cell, log: &AttemptLog, credit: &CreditMap) -> Result<Derived> {
     let mut total_work = Work::default();
     let mut lengths = Vec::new();
+    let mut batches = Vec::new();
     let mut samples = BTreeSet::new();
     let mut completed = 0;
     let mut attempts = Vec::new();
-    for attempt in log.records() {
+    let mut last_failed = false;
+    for (index, attempt) in log.records().iter().enumerate() {
         total_work.add(attempt.work);
         for sample in &attempt.samples {
             let shard = plan
@@ -317,42 +338,41 @@ fn derive(plan: &Plan, cell: &Cell, log: &AttemptLog, credit: &CreditMap) -> Res
                 return Err(Error::Invalid("attempt sampled length differs"));
             }
             lengths.push(sample.tokens);
-            if attempt.reason.is_none() {
+            if attempt.commits_step() {
                 samples.insert(sample.index);
             }
         }
-        let (outcome, reason) = match attempt.reason {
-            None => {
-                completed += 1;
-                if completed == plan.run().schedule.steps {
-                    (Outcome::Completed, String::new())
-                } else {
-                    (Outcome::Progress, "published optimizer step".into())
-                }
-            }
-            Some(reason) => (outcome(reason), format!("{reason:?}")),
+        batches.extend(batches_for(attempt));
+        completed += u64::from(attempt.commits_step());
+        let (outcome, reason) = if let Some(reason) = attempt.reason {
+            (outcome(reason), format!("{:?}: {reason:?}", attempt.operation))
+        } else if completed == plan.run().schedule.steps && index + 1 == log.records().len() {
+            (Outcome::Completed, String::new())
+        } else if last_failed
+            && matches!(attempt.operation, Operation::Start | Operation::Resume | Operation::Step)
+        {
+            (Outcome::Retried, format!("{:?} after a recorded failure", attempt.operation))
+        } else {
+            (Outcome::Progress, format!("completed {:?}", attempt.operation))
         };
-        attempts.push(Attempt {
-            outcome,
-            reason,
-            cost: attempt.cost.total(attempt.evaluation_cost),
-        });
+        last_failed = attempt.reason.is_some();
+        attempts.push(Attempt { outcome, reason, cost: attempt.cost });
     }
     if lengths.iter().any(|&length| length > cell.length) || attempts.is_empty() {
         return Err(Error::Invalid("attempt extent is outside its assignment"));
     }
-    if lengths.is_empty() {
-        lengths.push(cell.length);
-    }
+    let mut prefill = batches.iter().filter_map(|batch| batch.prefill_tokens);
+    let prefill_split = prefill.next().filter(|value| prefill.all(|split| split == *value));
     let resource = ResourceRecord {
         arm: cell.arm,
         initialized: true,
         lengths,
-        prefill_split: 0,
+        batches,
+        prefill_split,
         useful_targets: u64::try_from(
             log.records()
                 .iter()
-                .filter(|record| record.reason.is_none())
+                .filter(|record| record.commits_step())
                 .map(|record| record.work.target_tokens)
                 .sum::<u128>(),
         )
@@ -364,8 +384,25 @@ fn derive(plan: &Plan, cell: &Cell, log: &AttemptLog, credit: &CreditMap) -> Res
     Ok(Derived { attempts, work: total_work, resource })
 }
 
+fn batches_for(attempt: &AttemptRecord) -> Vec<BatchRecord> {
+    let mut batches: Vec<BatchRecord> = Vec::new();
+    let mut draw = None;
+    for sample in &attempt.samples {
+        if draw != Some(sample.draw) {
+            draw = Some(sample.draw);
+            batches
+                .push(BatchRecord { lengths: Vec::new(), prefill_tokens: attempt.prefill_tokens });
+        }
+        if let Some(batch) = batches.last_mut() {
+            batch.lengths.push(sample.tokens);
+        }
+    }
+    batches
+}
+
 fn outcome(reason: StopReason) -> Outcome {
     match reason {
+        StopReason::Abandoned => Outcome::Abandoned,
         StopReason::Wall => Outcome::TimedOut,
         StopReason::Admission => Outcome::Refused,
         StopReason::Checkpoint => Outcome::RolledBack,

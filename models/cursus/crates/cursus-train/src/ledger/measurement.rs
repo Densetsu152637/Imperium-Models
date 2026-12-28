@@ -40,11 +40,20 @@ pub struct ResourceRecord {
     pub arm: ArmId,
     pub initialized: bool,
     pub lengths: Vec<usize>,
-    pub prefill_split: usize,
+    pub prefill_split: Option<usize>,
+    pub batches: Vec<BatchRecord>,
     pub useful_targets: u64,
     /// Exact lossless source bytes credited once. Padding, retries and structural IDs earn zero.
     pub useful_source_bytes: u64,
     pub measurements: Option<Measurements>,
+}
+
+/// Actual delivery in one microbatch or decode prompt. An absent prefill is a training batch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRecord {
+    pub lengths: Vec<usize>,
+    pub prefill_tokens: Option<usize>,
 }
 
 impl ResourceRecord {
@@ -59,7 +68,11 @@ impl ResourceRecord {
             arm,
             initialized: true,
             lengths: lengths.to_vec(),
-            prefill_split,
+            prefill_split: Some(prefill_split),
+            batches: vec![BatchRecord {
+                lengths: lengths.to_vec(),
+                prefill_tokens: Some(prefill_split),
+            }],
             useful_targets: 0,
             useful_source_bytes,
             measurements: None,
@@ -70,9 +83,15 @@ impl ResourceRecord {
 
     /// Refuses inconsistent lengths and incomplete or inconsistent measurements.
     pub fn validate(&self) -> Result<()> {
-        if self.lengths.is_empty()
-            || self.lengths.contains(&0)
-            || self.prefill_split > *self.lengths.iter().min().unwrap_or(&0)
+        if self.lengths.contains(&0)
+            || self.batches.iter().any(|batch| {
+                batch.lengths.is_empty()
+                    || batch.prefill_tokens.is_some_and(|split| split > batch.lengths[0])
+            })
+            || !self.batches.iter().flat_map(|batch| &batch.lengths).eq(&self.lengths)
+            || self.prefill_split.is_some_and(|split| {
+                !self.batches.iter().any(|batch| batch.prefill_tokens == Some(split))
+            })
         {
             return Err(Error::Invalid("missing batch lengths or inconsistent prefill split"));
         }

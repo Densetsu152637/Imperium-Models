@@ -6,11 +6,18 @@ use crate::{Error, Result, manifest::TokenShard};
 
 const BUFFER_BYTES: usize = 16 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) enum StageEvent {
+    Boundary,
+    Read(usize),
+    Retained(usize),
+}
+
 /// Retained bytes from a verified immutable object. Peak streaming scratch is fixed.
 pub(super) fn retain(
     spec: &TokenShard,
     mut reader: impl Read,
-    mut recheck: impl FnMut() -> Result<()>,
+    mut meter: impl FnMut(StageEvent) -> Result<()>,
 ) -> Result<Box<[u8]>> {
     let mut range = Vec::new();
     range
@@ -20,9 +27,10 @@ pub(super) fn retain(
     let mut offset = 0;
     let mut block = [0; BUFFER_BYTES];
     while offset < spec.bytes {
-        recheck()?;
+        meter(StageEvent::Boundary)?;
         let limit = (spec.bytes - offset).min(block.len());
         let count = reader.read(&mut block[..limit])?;
+        meter(StageEvent::Read(count))?;
         if count == 0 {
             return Err(Error::Admission("staged object is shorter than its approved size"));
         }
@@ -32,11 +40,14 @@ pub(super) fn retain(
         let end_copy = end.min(spec.range.end);
         if start_copy < end_copy {
             range.extend_from_slice(&block[start_copy - offset..end_copy - offset]);
+            meter(StageEvent::Retained(end_copy - start_copy))?;
         }
         offset = end;
     }
-    recheck()?;
-    if reader.read(&mut block[..1])? != 0 || hex::encode(hash.finalize()) != spec.sha256 {
+    meter(StageEvent::Boundary)?;
+    let tail = reader.read(&mut block[..1])?;
+    meter(StageEvent::Read(tail))?;
+    if tail != 0 || hex::encode(hash.finalize()) != spec.sha256 {
         return Err(Error::Admission("staged object identity differs"));
     }
     Ok(range.into_boxed_slice())

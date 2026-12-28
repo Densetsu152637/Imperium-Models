@@ -2,7 +2,7 @@ pub mod evidence;
 mod measurement;
 mod memory;
 pub mod timing;
-mod work;
+pub use crate::accounting::{ControlLedger, Cost, Work, dense_250m};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,37 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, manifest::ArmId};
 
-pub use measurement::{Measurements, PhasePeak, ResourceRecord};
+pub use measurement::{BatchRecord, Measurements, PhasePeak, ResourceRecord};
 pub use memory::MemoryLedger;
 pub use timing::{TimingPair, validate_timing};
-pub use work::{ControlLedger, Work, dense_250m};
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-/// Charged time, work, storage and monetary totals.
-pub struct Cost {
-    pub wall_ms: u64,
-    pub allocation_ms: u64,
-    pub work_macs: u128,
-    pub spend_microusd: u64,
-    pub ssd_write_bytes: u64,
-    pub reserved_write_bytes: u64,
-}
-
-impl Cost {
-    pub(crate) fn total(self, next: Self) -> Self {
-        Self {
-            wall_ms: self.wall_ms.saturating_add(next.wall_ms),
-            allocation_ms: self.allocation_ms.saturating_add(next.allocation_ms),
-            work_macs: self.work_macs.saturating_add(next.work_macs),
-            spend_microusd: self.spend_microusd.saturating_add(next.spend_microusd),
-            ssd_write_bytes: self.ssd_write_bytes.saturating_add(next.ssd_write_bytes),
-            reserved_write_bytes: self
-                .reserved_write_bytes
-                .saturating_add(next.reserved_write_bytes),
-        }
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]

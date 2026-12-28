@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use receipt::EvidenceReceipt;
 pub use receipt::OpenTextPins;
 #[cfg(test)]
 pub(crate) use receipt::digest as test_evidence_digest;
+pub(crate) use staging::StageEvent;
 
 /// Independent pins supplied by the operator rather than the presented run.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -86,7 +88,7 @@ pub enum Purpose {
 }
 
 impl Purpose {
-    fn partition(self) -> Partition {
+    pub(crate) fn partition(self) -> Partition {
         match self {
             Self::Train | Self::Tokenizer => Partition::Train,
             Self::Tune | Self::Evaluate => Partition::Development,
@@ -133,6 +135,13 @@ pub struct StagedShards {
     plan_sha256: String,
     purpose: Purpose,
     shards: Vec<Option<Box<[u8]>>>,
+    _lease: Option<Arc<()>>,
+}
+
+impl StagedShards {
+    pub(crate) fn retain_for_session(&mut self, lease: Arc<()>) {
+        self._lease = Some(lease);
+    }
 }
 
 impl Plan {
@@ -146,6 +155,10 @@ impl Plan {
             || run.control_sha256 != input.control_sha256
             || run.tokenizer != input.tokenizer
             || run.shards != input.token_shards
+            || input
+                .token_shards
+                .iter()
+                .any(|shard| (shard.range.end - shard.range.start) / 4 > run.trial.length)
         {
             return Err(Error::Admission("run and input identities differ"));
         }
@@ -257,11 +270,22 @@ impl Plan {
     /// Authorizes metadata before calling a separately approved, content-addressed staging reader.
     /// The reader supplies a complete immutable object by digest. It resolves no paths from the
     /// manifest. The trainer verifies the object before exposing any sample bytes.
-    pub fn stage<R: Read>(
+    #[cfg(test)]
+    pub(crate) fn stage<R: Read>(
+        &self,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+        open: impl FnMut(&str, usize) -> std::io::Result<R>,
+    ) -> Result<StagedShards> {
+        self.stage_metered(authority, purpose, open, |_| Ok(()))
+    }
+
+    pub(crate) fn stage_metered<R: Read>(
         &self,
         authority: &dyn AuthorityProvider,
         purpose: Purpose,
         mut open: impl FnMut(&str, usize) -> std::io::Result<R>,
+        mut meter: impl FnMut(StageEvent) -> Result<()>,
     ) -> Result<StagedShards> {
         self.authorize(authority, purpose)?;
         let chosen =
@@ -279,12 +303,20 @@ impl Plan {
                 shards.push(None);
                 continue;
             }
+            meter(StageEvent::Boundary)?;
             self.authorize(authority, purpose)?;
             let reader = open(&shard.sha256, shard.bytes)?;
-            let bytes = staging::retain(shard, reader, || self.authorize(authority, purpose))?;
+            let bytes = staging::retain(shard, reader, |event| {
+                meter(event)?;
+                if matches!(event, StageEvent::Boundary) {
+                    self.authorize(authority, purpose)?;
+                }
+                Ok(())
+            })?;
             shards.push(Some(bytes));
         }
-        Ok(StagedShards { plan_sha256: self.digest.clone(), purpose, shards })
+        self.authorize(authority, purpose)?;
+        Ok(StagedShards { plan_sha256: self.digest.clone(), purpose, shards, _lease: None })
     }
 
     /// Rechecks independent identity and use before releasing one exact range.

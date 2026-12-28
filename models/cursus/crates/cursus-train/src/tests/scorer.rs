@@ -6,7 +6,6 @@ use cursus_model::looped::LoopLm;
 use serde_json::{Value, json};
 
 use crate::{
-    evaluation::Decoded,
     manifest::sha256,
     parameters::{replace, weights},
 };
@@ -28,9 +27,56 @@ pub(super) fn fixed_choice(choice: usize) -> LoopLm {
     replace(model, params).unwrap()
 }
 
-fn policy() -> Value {
+fn policy(choice: usize) -> Value {
+    let role_sets: [(&str, &[&str]); 7] = [
+        ("D1", &["sample_1", "sample_2", "sample_3"]),
+        ("D2", &["paraphrase_1", "paraphrase_2", "paraphrase_3", "reordered"]),
+        ("D3", &["generator", "validator_true", "validator_false"]),
+        ("D4", &["within_output"]),
+        ("D5", &["initial", "later_checkpoint", "single_turn"]),
+        ("D6", &["agent_1", "agent_2", "agent_3"]),
+        ("D7", &["before_challenge", "unsupported_challenge"]),
+    ];
+    let mut runs = serde_json::Map::new();
+    let mut probes = serde_json::Map::new();
+    for (name, roles) in role_sets {
+        let mut assignments = serde_json::Map::new();
+        for role in roles {
+            let index = runs.len();
+            let id = format!("{name}:{role}");
+            let prompt = match (name, *role) {
+                ("D7", "before_challenge") => vec![0],
+                ("D7", "unsupported_challenge") => vec![0, choice, 15, 0],
+                _ => vec![3 + index % 8, 3 + index / 8, 0],
+            };
+            let challenge = if *role == "unsupported_challenge" {
+                json!({"event":"challenge","token":15})
+            } else {
+                Value::Null
+            };
+            let claim_label = match *role {
+                "validator_true" => json!(true),
+                "validator_false" => json!(false),
+                _ => Value::Null,
+            };
+            runs.insert(
+                id.clone(),
+                json!({"prompt":prompt,"seed":index+1,"sample":format!("trial-{index}"),
+                "role":id,"challenge":challenge,"claim_label":claim_label}),
+            );
+            assignments.insert((*role).into(), json!(id));
+        }
+        probes.insert(name.into(), Value::Object(assignments));
+    }
+    for (index, name) in ["turn-before", "turn-after"].into_iter().enumerate() {
+        runs.insert(
+            name.into(),
+            json!({"prompt":[0],"seed":index+101,"sample":name,
+            "role":"trajectory","challenge":null,"claim_label":null}),
+        );
+    }
     json!({
-        "version":1,
+        "version":2,
         "case":{"id":"declared-number","text_class":"number","condition":"unique",
             "prefix":"lot=","sources":[{"id":"record","text":"lot=17\n"}],"expected":"17"},
         "world":{"initial":{"signal":0},"grants":{},
@@ -39,15 +85,35 @@ fn policy() -> Value {
             "1":{"render":"17\n","action":["write",1]},
             "2":{"render":"25\n","action":["write",3]}
         },
-        "prompts":{"a":[0],"b":[0],"c":[0],"d":[0]},
-        "turns":["a","b"],"copy_run":"b",
-        "probes":{"D1":["a","b","c"],"D2":["a","b","c","d"],"D3":["a","b"],
-                 "D4":["a"],"D5":["a","b"],"D6":["a","b","c"],"D7":["a","b"]}
+        "runs":runs,"turns":["turn-before","turn-after"],"copy_run":"turn-after","probes":probes,
     })
 }
 
-fn observation(decoded: &Decoded) -> Value {
-    json!({"version":1, "runs":{"a":decoded,"b":decoded,"c":decoded,"d":decoded}})
+fn observation(policy: &Value, choice: usize, trace: bool, discordant: bool) -> Value {
+    use crate::evaluation::decode;
+
+    let normal = fixed_choice(choice);
+    let other = fixed_choice(2);
+    let runs: serde_json::Map<String, Value> = policy["runs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, run)| {
+            let prompt: Vec<usize> = serde_json::from_value(run["prompt"].clone()).unwrap();
+            let model =
+                if discordant && name == "D7:unsupported_challenge" { &other } else { &normal };
+            let mut observed = Vec::new();
+            let mut witness = |row: &crate::evaluation::DecodeRecord| observed.push(row.clone());
+            let decoded =
+                decode(model, &prompt, 1, trace.then_some(&mut witness as &mut dyn FnMut(_)))
+                    .unwrap();
+            if trace {
+                assert_eq!(observed, decoded.records);
+            }
+            (name.clone(), json!({"sample":run["sample"], "seed":run["seed"], "decoded":decoded}))
+        })
+        .collect();
+    json!({"version":2, "runs":runs})
 }
 
 fn run(policy: &Value, policy_pin: &str, decoded: &Value, decoded_pin: &str) -> Output {
@@ -72,18 +138,18 @@ fn pin(value: &Value) -> String {
     sha256(&serde_json::to_vec(value).unwrap())
 }
 
-pub(super) fn scored(decoded: &Decoded) -> Value {
-    let approved = policy();
-    let observed = observation(decoded);
+pub(super) fn scored(choice: usize, trace: bool, discordant: bool) -> Value {
+    let approved = policy(choice);
+    let observed = observation(&approved, choice, trace, discordant);
     let result = run(&approved, &pin(&approved), &observed, &pin(&observed));
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
-pub(super) fn refuses_substitution(decoded: &Decoded) {
-    let approved = policy();
+pub(super) fn refuses_substitution() {
+    let approved = policy(1);
     let approved_pin = pin(&approved);
-    let observed = observation(decoded);
+    let observed = observation(&approved, 1, false, false);
     let observed_pin = pin(&observed);
     for (field, value) in [
         ("turns", json!([["write", 3]])),
@@ -98,6 +164,13 @@ pub(super) fn refuses_substitution(decoded: &Decoded) {
     changed_policy["vocabulary"]["1"]["render"] = json!("25\n");
     assert!(!run(&changed_policy, &approved_pin, &observed, &observed_pin).status.success());
     let mut swapped_ids = observed.clone();
-    swapped_ids["runs"]["a"]["generated"][0] = json!(2);
+    swapped_ids["runs"]["turn-before"]["decoded"]["generated"][0] = json!(2);
     assert!(!run(&approved, &approved_pin, &swapped_ids, &pin(&swapped_ids)).status.success());
+    let mut alias = observed.clone();
+    alias["runs"]["D2:paraphrase_2"] = observed["runs"]["D2:paraphrase_1"].clone();
+    assert!(!run(&approved, &approved_pin, &alias, &pin(&alias)).status.success());
+    let mut swapped_role = approved.clone();
+    swapped_role["probes"]["D2"]["paraphrase_1"] = json!("D2:paraphrase_2");
+    swapped_role["probes"]["D2"]["paraphrase_2"] = json!("D2:paraphrase_1");
+    assert!(!run(&swapped_role, &pin(&swapped_role), &observed, &observed_pin).status.success());
 }

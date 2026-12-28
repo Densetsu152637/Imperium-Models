@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Purpose, StagedShards},
-    ledger::Cost,
-    manifest::Stage,
-    state::StopReason,
+    manifest::Partition,
+    operation::guarded,
+    state::{Observe, Operation, SampleUse, StopReason},
     trainer::Trainer,
 };
 
@@ -104,7 +104,7 @@ fn best_finite(logits: &[f32]) -> Result<(usize, f32)> {
 }
 
 impl Trainer {
-    /// Decodes an admitted development shard with a request-local cache and bounded shape.
+    /// Decodes a development range through the same bounded, metered journal as optimizer work.
     pub fn evaluate(
         &mut self,
         authority: &dyn AuthorityProvider,
@@ -112,66 +112,67 @@ impl Trainer {
         shard: usize,
         steps: usize,
         trace: Option<&mut dyn FnMut(&DecodeRecord)>,
+        observe: &mut Observe<'_>,
     ) -> Result<Decoded> {
-        self.live(authority, Purpose::Evaluate)?;
+        if let Err(error) = self.live(authority, Purpose::Evaluate) {
+            self.stop();
+            return Err(error);
+        }
         let run = self.plan.run();
         let approved = run.shards.get(shard).ok_or(Error::Admission("unknown evaluation shard"))?;
         let prompt_len = (approved.range.end - approved.range.start) / 4;
         let total = prompt_len.checked_add(steps).ok_or(Error::Stop(StopReason::Resource))?;
-        if steps == 0 || steps > run.max_decode_tokens || total > run.max_eval_positions {
-            return Err(Error::Stop(StopReason::Resource));
+        if approved.partition != Partition::Development
+            || steps == 0
+            || steps > run.max_decode_tokens
+            || total > run.max_eval_positions.min(self.capacity[1])
+        {
+            return Err(Error::Invalid("evaluation partition or shape differs"));
         }
-        let state_limit = total - 1;
-        let config = self.model().config();
-        let schedules = vec![config.full_schedule(); state_limit];
-        let forecast = config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs();
-        let prior = self.state().cost.total(self.evaluation_cost);
-        let budget = run.budget(self.arm);
-        if prior.work_macs.saturating_add(forecast) > budget.work_macs {
-            return Err(Error::Stop(StopReason::Work));
-        }
-        let ids: Vec<_> =
-            self.plan.sample(authority, Purpose::Evaluate, staged, shard, |bytes| {
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|bytes| u32::from_le_bytes(*bytes) as usize)
-                    .collect()
-            })?;
-        self.live(authority, Purpose::Evaluate)?;
-        let start = std::time::Instant::now();
-        let mut attempted = 0;
-        let decoded = cursus_guard::loss::catch_device_loss(|| {
-            let model = self.model().valid();
-            decode_checked(&model, &ids, steps, trace, |position| {
-                self.live(authority, Purpose::Evaluate)?;
-                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                if prior.wall_ms.saturating_add(elapsed) > budget.wall_ms {
-                    return Err(Error::Stop(StopReason::Wall));
+        self.perform(
+            authority,
+            Purpose::Evaluate,
+            Operation::Evaluate,
+            0,
+            observe,
+            |trainer, pending, observe| {
+                let config = trainer.model().config();
+                let schedules = vec![config.full_schedule(); total - 1];
+                let forecast =
+                    config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs();
+                pending.forecast(forecast)?;
+                let ids: Vec<_> =
+                    trainer.plan.sample(authority, Purpose::Evaluate, staged, shard, |bytes| {
+                        bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|bytes| u32::from_le_bytes(*bytes) as usize)
+                            .collect()
+                    })?;
+                pending.record.samples.push(SampleUse { index: shard, draw: 0, tokens: ids.len() });
+                trainer.live(authority, Purpose::Evaluate)?;
+                pending.record.prefill_tokens = Some(ids.len());
+                let mut attempted = 0;
+                let result = guarded(|| {
+                    let model = trainer.model().valid();
+                    decode_checked(&model, &ids, steps, trace, |position| {
+                        pending.poll(observe)?;
+                        pending.forecast(forecast.max(pending.record.cost.work_macs))?;
+                        trainer.live(authority, Purpose::Evaluate)?;
+                        attempted = position + 1;
+                        Ok(())
+                    })
+                });
+                if attempted != 0 {
+                    let executed = config
+                        .work(&schedules[..attempted], SequenceLayout::Streaming, 4)?
+                        .forward_macs();
+                    pending.record.work.forward_macs = executed;
+                    pending.record.cost.work_macs = pending.record.cost.work_macs.max(executed);
                 }
-                attempted = position + 1;
-                Ok(())
-            })
-        });
-        let elapsed = if run.stage == Stage::Synthetic {
-            0
-        } else {
-            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
-        };
-        let work_macs = if attempted == 0 {
-            0
-        } else {
-            config.work(&schedules[..attempted], SequenceLayout::Streaming, 4)?.forward_macs()
-        };
-        self.evaluation_cost =
-            self.evaluation_cost.total(Cost { wall_ms: elapsed, work_macs, ..Cost::default() });
-        match decoded {
-            Ok(decoded) => decoded,
-            Err(_) => {
-                self.stop();
-                Err(Error::Stop(StopReason::DeviceLost))
-            }
-        }
+                result
+            },
+        )
     }
 }

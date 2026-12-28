@@ -4,7 +4,7 @@ use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::tensor::{Gradients, Tensor};
 use cursus_model::looped::{LoopConfig, LoopLm};
 
-use crate::{Error, Result, state::StopReason};
+use crate::{Error, Result, reason::StopReason};
 
 pub(crate) type Values = BTreeMap<String, Tensor<1>>;
 

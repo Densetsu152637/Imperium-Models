@@ -1,5 +1,6 @@
 //! Baseline-only Cursus trainer, manifest admission and attempt accounting.
 
+mod accounting;
 pub mod admission;
 pub mod checkpoint;
 pub mod contract;
@@ -8,7 +9,9 @@ pub mod evaluation;
 pub mod ledger;
 pub mod manifest;
 pub mod native;
+mod operation;
 mod parameters;
+mod reason;
 pub mod state;
 mod step;
 pub mod trainer;
@@ -42,7 +45,8 @@ pub enum Error {
     Journal(&'static str),
     /// The current attempt stopped without publishing a partial step.
     #[error("training attempt stopped: {0:?}")]
-    Stop(state::StopReason),
+    Stop(reason::StopReason),
 }
 
+/// Result of a trainer, evidence or producer operation.
 pub type Result<T> = std::result::Result<T, Error>;
