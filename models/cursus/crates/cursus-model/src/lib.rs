@@ -48,6 +48,8 @@ pub use legacy::speculative::{
 };
 pub use legacy::tok::{TokParts, TokenLm, tok_cache_bytes};
 
+pub mod vision;
+
 /// Bytes per indexer-key value in the v2 design: 8-bit keys, as in DeepSeek-V3.2, with one scale
 /// per position at the run dtype (`V2Config::idx_8bit`).
 pub const INDEX_KEY_BYTES: usize = 1;

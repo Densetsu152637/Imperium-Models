@@ -105,10 +105,52 @@ impl LoopLm {
             self.config.check_token(token)?;
         }
         let device = self.embedding_weight().device();
-        let positions: Vec<i32> = (0..tokens.len() as i32).collect();
+        Ok(self.forward_residual(self.embed(tokens, &device)))
+    }
+
+    /// Applies the same decoder to text embeddings and validated local visual rows.
+    pub(crate) fn forward_visual(
+        &self,
+        prefix: &[usize],
+        suffix: &[usize],
+        features: &[f32],
+        image_rows: usize,
+    ) -> Result<SequenceOutput, LoopError> {
+        let length = prefix
+            .len()
+            .checked_add(image_rows)
+            .and_then(|length| length.checked_add(suffix.len()));
+        if image_rows == 0
+            || length.is_none_or(|length| length > i32::MAX as usize)
+            || image_rows.checked_mul(self.config.width) != Some(features.len())
+            || features.iter().any(|feature| !feature.is_finite())
+        {
+            return Err(LoopError::Bounds);
+        }
+        for &token in prefix.iter().chain(suffix) {
+            self.config.check_token(token)?;
+        }
+        let device = self.embedding_weight().device();
+        let mut segments = Vec::with_capacity(3);
+        if !prefix.is_empty() {
+            segments.push(self.embed(prefix, &device));
+        }
+        segments.push(Tensor::from_data(
+            TensorData::new(features.to_vec(), [1, image_rows, self.config.width]),
+            &device,
+        ));
+        if !suffix.is_empty() {
+            segments.push(self.embed(suffix, &device));
+        }
+        Ok(self.forward_residual(Tensor::cat(segments, 1)))
+    }
+
+    fn forward_residual(&self, mut residual: Tensor<3>) -> SequenceOutput {
+        let [_, length, _] = residual.dims();
+        let device = residual.device();
+        let positions: Vec<i32> = (0..length as i32).collect();
         let mask = build_mask(&device, &positions, &positions, self.config.window);
-        let rope = self.rope(0, tokens.len(), &device);
-        let mut residual = self.embed(tokens, &device);
+        let rope = self.rope(0, length, &device);
         let blocks = std::iter::once(&self.lead)
             .chain((1..=self.config.middle_passes).map(|pass| self.middle(pass)))
             .chain(std::iter::once(&self.tail));
@@ -121,7 +163,7 @@ impl LoopLm {
             rows.push(kv);
         }
         let (hidden, logits) = self.readout(residual);
-        Ok(SequenceOutput { activations, rows, hidden, logits })
+        SequenceOutput { activations, rows, hidden, logits }
     }
 }
 
