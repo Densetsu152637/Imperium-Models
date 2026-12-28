@@ -181,7 +181,7 @@ impl RawText {
 }
 
 /// The byte value each character of the byte-level alphabet stands for.
-fn byte_alphabet() -> HashMap<char, u8> {
+pub(crate) fn byte_alphabet() -> HashMap<char, u8> {
     let mut unprintable = 256u32;
     (0..=u8::MAX)
         .filter_map(|b| {

@@ -31,4 +31,5 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 parquet = { version = "60", default-features = false, features = ["snap", "zstd", "lz4", "flate2-zlib-rs", "json"] }
 
 [dev-dependencies]
+burn = { workspace = true, features = ["flex"] }
 tempfile = "3"

@@ -7,6 +7,7 @@ pub mod error;
 pub mod hub;
 pub mod lock;
 pub mod manifest;
+pub mod princeps_source;
 pub mod sample;
 pub mod shards;
 pub mod stats;
