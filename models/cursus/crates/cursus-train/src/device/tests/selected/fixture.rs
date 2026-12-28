@@ -27,6 +27,7 @@ use crate::{
         schedule::ScheduleLimits,
     },
     manifest::{ArmId, sha256},
+    optional::draft::{DraftSelection, TrainConfig},
     trainer::{RunIo, Trainer},
 };
 
@@ -170,6 +171,20 @@ impl Case {
         data_seed: u64,
         stop: bool,
     ) -> Self {
+        Self::small_for(mechanism, control, data_seed, stop, false)
+    }
+
+    pub(super) fn small_draft(training: TrainConfig) -> Self {
+        Self::small_for(Mechanism::DelayedFeedback, None, 17, true, true).with_draft(Some(training))
+    }
+
+    fn small_for(
+        mechanism: Mechanism,
+        control: Option<crate::arms::Control>,
+        data_seed: u64,
+        stop: bool,
+        framed_training: bool,
+    ) -> Self {
         let mut source = crate::tests::fixtures::fixture();
         source.run["seeds"]["data"] = json!(data_seed);
         let original = source.plan().unwrap();
@@ -181,9 +196,15 @@ impl Case {
             "train": original.training_shards().map(|index| {
                 let shard = &original.input().token_shards[index];
                 let tokens = (shard.range.end - shard.range.start) / 4;
+                let framing = framed_training && index == 0;
+                let mut observed = vec![true; tokens - 1];
+                if framing {
+                    observed[0] = false;
+                }
+                let segment_starts = if framing { vec![1] } else { Vec::new() };
                 json!({
                     "shard_index":index, "object_sha256":shard.sha256, "range":shard.range,
-                    "tokens":tokens, "observed":vec![true; tokens - 1], "segment_starts":[],
+                    "tokens":tokens, "observed":observed, "segment_starts":segment_starts,
                 })
             }).collect::<Vec<_>>(),
         }))
@@ -222,6 +243,21 @@ impl Case {
             shape: [2, 8],
             enable_extra_operations: true,
         }
+    }
+
+    pub(super) fn with_draft(mut self, training: Option<TrainConfig>) -> Self {
+        self.arm = ArmId::FixedSharedMiddle;
+        self.arm_manifest = serde_json::to_vec(&json!({
+            "version": 1,
+            "baseline_sha256": self.pins.run_sha256,
+            "switches": {},
+            "controls": {}
+        }))
+        .unwrap();
+        self.arm_spec =
+            serde_json::to_vec(&DraftSelection { draft_version: 1, training, head_seed: 19 })
+                .unwrap();
+        self
     }
 
     pub(super) fn inputs(&self) -> SelectedInputs<'_> {

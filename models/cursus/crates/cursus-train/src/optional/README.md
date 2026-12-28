@@ -23,6 +23,23 @@ a prefix. The supplied IDs, their positions and their decoder stay the same.
 
 ## Draft head
 
+For an admitted selected CPU session, use the ordinary selected entry points
+with the arm manifest's architecture switches all off. Pin the exact
+`DraftSelection` arm-spec bytes and the original producer layout in the
+independent FIT approval. Version 1 selects the fixed shared-middle target.
+The `training` field selects a head configuration or loss-off. Both
+treatments consume the same admitted segment starts and observed targets.
+The live sampler associates the masks with the delivered shard identity.
+
+Selected draft runs publish checkpoint version 4. The enabled treatment adds
+a bounded draft payload to the single target checkpoint, with its own optimizer
+and counters. The frame and journal commit them together. Resume verifies the
+original recipe, outer frame, draft payload and committed work before allocating
+the trainer. The loss-off frame keeps the selected identity without head state.
+Export from this route emits the ordinary target weights. Its output is independent
+of any head-dependent proposal. The v2 dense frame, v3 architecture frame and
+attempt journal retain their existing formats.
+
 Supply a `DraftTrial` to the in-memory matched update to enable the auxiliary loss.
 A versioned layout bound to the independently pinned input manifest fixes each lane's
 ordered ID digest, segment boundaries and shifted observations. Binding supplied

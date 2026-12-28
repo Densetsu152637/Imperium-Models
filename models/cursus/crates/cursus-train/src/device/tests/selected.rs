@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod comparison;
+mod draft;
 mod export;
 mod fixture;
 

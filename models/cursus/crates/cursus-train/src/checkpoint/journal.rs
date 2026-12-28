@@ -220,7 +220,8 @@ impl Journal {
             return Err(Error::Journal("checkpoint is substituted or its journal is missing"));
         }
         let selected = plan.selected.as_ref().map(|selected| selected.digest.as_str());
-        journal.check_history(actual, plan.run().budget(arm).wall_ms, selected)?;
+        let draft = plan.selected.as_ref().and_then(|selected| selected.draft);
+        journal.check_history(actual, plan.run().budget(arm).wall_ms, selected, draft)?;
         Ok(journal)
     }
 
@@ -229,6 +230,7 @@ impl Journal {
         actual: Option<&VerifiedFrame>,
         wall_limit_ms: u64,
         selected: Option<&str>,
+        draft: Option<crate::optional::draft::DraftSelection>,
     ) -> Result<()> {
         let mut step = 0;
         let mut work = Work::default();
@@ -248,6 +250,7 @@ impl Journal {
                 || attempt.selection_sha256.as_deref() != selected
                 || (selected.is_none() && attempt.selected_work.is_some())
                 || (selected.is_some() && committed && attempt.selected_work.is_none())
+                || !draft_work_matches(attempt, draft)
                 || attempt.cost.work_macs < attempt.work.macs()
                 || attempt.cost.write_debit_bytes
                     < attempt.cost.ssd_write_bytes.max(attempt.cost.reserved_write_bytes)
@@ -481,6 +484,36 @@ fn encode(journal: &Journal) -> Result<Vec<u8>> {
     serde_json::to_writer(&mut writer, journal)
         .map_err(|_| Error::Journal("attempt history exceeds its encoding bound"))?;
     Ok(writer.into_vec())
+}
+
+fn draft_work_matches(
+    attempt: &AttemptRecord,
+    recipe: Option<crate::optional::draft::DraftSelection>,
+) -> bool {
+    let recorded = attempt.selected_work.as_ref().and_then(|work| work.draft_training);
+    let no_loss = attempt.work.auxiliary_targets == 0 && attempt.work.auxiliary_loss_bits == 0;
+    if attempt.operation != Operation::Step || recipe.is_none() {
+        return recorded.is_none() && no_loss;
+    }
+    let Some(work) = recorded else {
+        return !attempt.commits_step() && no_loss;
+    };
+    match recipe.and_then(|recipe| recipe.training) {
+        None => work == crate::arms::DraftTrainingWork::default() && no_loss,
+        Some(config) => {
+            let loss = f64::from_bits(attempt.work.auxiliary_loss_bits);
+            work.horizon == config.horizon
+                && work.state_width == config.head.state_width
+                && work.head_starts <= work.head_scores
+                && work.head_transitions <= work.head_scores
+                && work.head_scores as u128 == attempt.work.auxiliary_targets
+                && work.target_replay_macs == attempt.work.replay_macs
+                && work.head_forward_macs <= attempt.work.forward_macs
+                && work.head_backward_bound <= attempt.work.backward_macs
+                && loss.is_finite()
+                && loss >= 0.0
+        }
+    }
 }
 
 #[cfg(test)]
