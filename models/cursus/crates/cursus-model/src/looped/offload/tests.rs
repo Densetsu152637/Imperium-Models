@@ -4,6 +4,7 @@ mod loss;
 mod parity;
 mod recovery;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use burn::backend::ExecutionError;
@@ -32,6 +33,8 @@ pub(super) struct Hooks {
     primary_read: Option<ReadBoundary>,
     primary_complete: Option<Boundary>,
     uploads: Option<Arc<Mutex<Vec<UploadRecord>>>>,
+    placement_sync: Option<ReadBoundary>,
+    worker_starts: Option<Arc<AtomicUsize>>,
 }
 
 impl Hooks {
@@ -55,6 +58,16 @@ impl Hooks {
 
     pub fn after_primary_read(&self) -> Result<(), OffloadError> {
         self.primary_complete.as_ref().map_or(Ok(()), |hook| hook())
+    }
+
+    pub fn after_placement_sync(&self) -> Result<(), ExecutionError> {
+        self.placement_sync.as_ref().map_or(Ok(()), |hook| hook())
+    }
+
+    pub fn record_worker_start(&self) {
+        if let Some(count) = &self.worker_starts {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn record_upload(

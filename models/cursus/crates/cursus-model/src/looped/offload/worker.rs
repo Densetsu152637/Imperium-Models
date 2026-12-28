@@ -62,6 +62,8 @@ impl CpuWorker {
         layout: Layout,
         #[cfg(test)] hooks: super::tests::Hooks,
     ) -> Result<Self, OffloadError> {
+        #[cfg(test)]
+        hooks.record_worker_start();
         let (queue, work) = sync_channel::<Work>(1);
         let (ready, replies) = sync_channel(1);
         let thread = thread::Builder::new()

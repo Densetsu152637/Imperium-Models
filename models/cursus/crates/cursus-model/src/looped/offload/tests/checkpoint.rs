@@ -1,7 +1,8 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use burn::backend::ExecutionError;
 use burn::tensor::{DType, FloatDType};
 use serde_json::{Map, Value, json};
 
@@ -17,8 +18,14 @@ fn split_checkpoint_placement() {
     let placement =
         VocabularyPlacement::Split { cpu_suffix: SUFFIX, execution: SplitExecution::Concurrent };
     let uploads = Arc::new(Mutex::new(Vec::new()));
-    let hooks = Hooks { uploads: Some(uploads.clone()), ..Hooks::default() };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        uploads: Some(uploads.clone()),
+        worker_starts: Some(starts.clone()),
+        ..Hooks::default()
+    };
     let mut model = fixture.mixed(placement, hooks.clone());
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
     let footprint = model.footprint();
     let counts = fixture.config.weights().unwrap();
     assert_eq!(footprint.host_staging_bytes, 4 * counts.unique);
@@ -62,7 +69,50 @@ fn split_checkpoint_placement() {
     ));
     verify_denied_inputs(&fixture, placement, &hooks);
     assert!(uploads.lock().unwrap().is_empty());
-    check_bf16_staging(&fixture);
+    check_second_placement_sync_loss(&fixture, placement);
+    check_bf16_staging();
+}
+
+fn check_second_placement_sync_loss(fixture: &Fixture, placement: VocabularyPlacement) {
+    use super::super::health::retained_on_loss;
+
+    let uploads = Arc::new(Mutex::new(Vec::new()));
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        uploads: Some(uploads.clone()),
+        worker_starts: Some(starts.clone()),
+        placement_sync: Some(Arc::new({
+            let syncs = syncs.clone();
+            move || {
+                if syncs.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err(ExecutionError::device_poisoned("scripted second placement sync"));
+                }
+                Ok(())
+            }
+        })),
+        ..Hooks::default()
+    };
+    let before = retained_on_loss();
+    let result = OffloadLm::load(
+        &fixture.path,
+        &fixture.config,
+        fixture.options(placement),
+        &fixture.device,
+        &fixture.device,
+        hooks,
+    );
+    assert!(
+        matches!(result, Err(OffloadError::DeviceLost(reason)) if reason == "scripted second placement sync")
+    );
+    assert_eq!(syncs.load(Ordering::Relaxed), 2);
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0].tied_backing, Some(SEAM * WIDTH * 4));
+    assert_eq!(uploads[1].tied_backing, None);
+    // The failed destination and the partially placed model holding the tied prefix.
+    assert_eq!(retained_on_loss() - before, 2);
 }
 
 fn verify_uploads(records: &[UploadRecord], total: usize) {
@@ -163,7 +213,15 @@ fn verify_denied_inputs(fixture: &Fixture, placement: VocabularyPlacement, hooks
     }
 }
 
-fn check_bf16_staging(fixture: &Fixture) {
+fn check_bf16_staging() {
+    let mut tied = TIED;
+    let half_step = 1.0f32 / 256.0;
+    let down = 1.0 + half_step;
+    let up = 1.0 + 3.0 * half_step;
+    let halves = [down, up, -down, -up];
+    tied[SEAM - 1] = halves;
+    tied[SEAM] = [halves[1], halves[0], halves[3], halves[2]];
+    let fixture = Fixture::with_tied(MiddleWeights::Shared, tied);
     let options = super::super::OffloadOptions {
         dtype: FloatDType::BF16,
         ..fixture.options(VocabularyPlacement::Split {
@@ -177,11 +235,9 @@ fn check_bf16_staging(fixture: &Fixture) {
     assert_eq!(prefix.shape().as_slice(), [SEAM, WIDTH]);
     let prefix: Vec<_> = prefix.convert::<f32>().try_into_vec::<f32>().unwrap();
     assert_eq!(prefix[1], 0.30078125);
-    assert_eq!(suffix[0], -2.296875);
+    assert_eq!(&prefix[(SEAM - 1) * WIDTH..], &[1.0, 1.015625, -1.0, -1.015625]);
+    assert_eq!(&suffix[..WIDTH], &[1.015625, 1.0, -1.015625, -1.0]);
     assert_eq!(suffix[WIDTH * SUFFIX - 2], -2.015625);
-    for (value, expected) in [(1.00390625, 1.0), (1.01171875, 1.015625), (-1.00390625, -1.0)] {
-        assert_eq!(super::super::staging::rounded(value, FloatDType::BF16), expected);
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

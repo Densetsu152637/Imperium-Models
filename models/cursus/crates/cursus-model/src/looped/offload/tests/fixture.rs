@@ -34,6 +34,10 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(middle_weights: MiddleWeights) -> Self {
+        Self::with_tied(middle_weights, TIED)
+    }
+
+    pub fn with_tied(middle_weights: MiddleWeights, tied: [[f32; WIDTH]; VOCAB]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("weights.safetensors");
         let config = LoopConfig {
@@ -57,7 +61,7 @@ impl Fixture {
         let device = Device::flex();
         LoopLm::new(config.clone(), &device)
             .unwrap()
-            .map(&mut Assign(Vec::new()))
+            .map(&mut Assign { path: Vec::new(), tied })
             .save_checkpoint(&path)
             .unwrap();
         Self { directory, path, config, device, schedule }
@@ -89,25 +93,28 @@ impl Fixture {
     }
 }
 
-struct Assign(Vec<String>);
+struct Assign {
+    path: Vec<String>,
+    tied: [[f32; WIDTH]; VOCAB],
+}
 
 impl ModuleMapper for Assign {
     fn enter_module(&mut self, name: &str, _container_type: &str) {
-        self.0.push(name.into());
+        self.path.push(name.into());
     }
 
     fn exit_module(&mut self, _name: &str, _container_type: &str) {
-        self.0.pop();
+        self.path.pop();
     }
 
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
-        let name = self.0.join(".");
+        let name = self.path.join(".");
         let phase = name.bytes().map(usize::from).sum::<usize>();
         param.map(|tensor| {
             let dims = tensor.dims();
             let size = dims.iter().product::<usize>();
             let values = match name.as_str() {
-                "emb.weight" => TIED.into_iter().flatten().collect(),
+                "emb.weight" => self.tied.into_iter().flatten().collect(),
                 name if name.ends_with(".gamma") => vec![1.0; size],
                 _ => (0..size)
                     .map(|index| ((phase + index * 3) % 13) as f32 * 0.006 - 0.036)

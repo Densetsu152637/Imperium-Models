@@ -56,7 +56,9 @@ fn split_overlap_and_recovery() {
         verify_interrupt(&fixture, injection);
     }
     for fault in [
-        ReplyFault::Stale,
+        ReplyFault::StalePosition,
+        ReplyFault::StaleSerial,
+        ReplyFault::StaleRequest,
         ReplyFault::Pass,
         ReplyFault::Short,
         ReplyFault::Range,
@@ -213,7 +215,9 @@ fn verify_interrupt(fixture: &Fixture, injection: Interrupt) {
 
 #[derive(Clone, Copy)]
 enum ReplyFault {
-    Stale,
+    StalePosition,
+    StaleSerial,
+    StaleRequest,
     Pass,
     Short,
     Range,
@@ -229,7 +233,9 @@ fn verify_reply_fault(fixture: &Fixture, fault: ReplyFault) {
                 return;
             }
             match fault {
-                ReplyFault::Stale => reply.ticket.position -= 1,
+                ReplyFault::StalePosition => reply.ticket.position -= 1,
+                ReplyFault::StaleSerial => reply.ticket.serial -= 1,
+                ReplyFault::StaleRequest => reply.ticket.request += 1,
                 ReplyFault::Pass => reply.ticket.schedule.readout += 1,
                 ReplyFault::Short => {
                     reply.result.as_mut().unwrap().values.pop();
@@ -249,6 +255,8 @@ fn verify_reply_fault(fixture: &Fixture, fault: ReplyFault) {
     assert!(model.step(&mut state, 0, false, &cancel).unwrap().is_none());
     let result = model.step(&mut state, 2, true, &cancel);
     assert_eq!(state.position(), 1);
+    assert_eq!(state.request(), 7);
+    assert_eq!(model.stats().committed_tokens, 1);
     assert_eq!(model.stats().joins, 0);
     if matches!(fault, ReplyFault::Panic) {
         assert!(matches!(result, Err(OffloadError::WorkerStopped)));

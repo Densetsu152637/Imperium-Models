@@ -241,7 +241,13 @@ impl Upload<'_> {
         self.hooks.record_upload(shape.as_slice(), dtype, bytes, tied_backing);
         let tensor = self.health.run(|| Ok(Tensor::from_data(data, (self.device, dtype))))?;
         let tensor = PrimaryOwned::new(tensor, self.health);
+        #[cfg(not(test))]
         self.health.sync(self.device)?;
+        #[cfg(test)]
+        self.health.sync_result(|| {
+            self.device.sync()?;
+            self.hooks.after_placement_sync()
+        })?;
         if tensor.shape() != shape || tensor.device() != *self.device || tensor.dtype() != dtype {
             return Err(weights_error("primary allocation differs from uploaded tensor"));
         }

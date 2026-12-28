@@ -134,6 +134,16 @@ impl<T> DerefMut for PrimaryOwned<T> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RETAINED_ON_LOSS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn retained_on_loss() -> usize {
+    RETAINED_ON_LOSS.get()
+}
+
 impl<T> Drop for PrimaryOwned<T> {
     fn drop(&mut self) {
         // A lost device cannot safely tear down its handles. An ordinary
@@ -142,6 +152,8 @@ impl<T> Drop for PrimaryOwned<T> {
             && let Some(value) = self.value.take()
         {
             std::mem::forget(value);
+            #[cfg(test)]
+            RETAINED_ON_LOSS.set(RETAINED_ON_LOSS.get() + 1);
         }
     }
 }
