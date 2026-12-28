@@ -12,7 +12,7 @@ const D1: &str = "11111111111111111111111111111111111111111111111111111111111111
 pub(super) const D2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 pub(super) const D3: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     pub run: Value,
     pub input: Value,
     pub receipt: Value,
@@ -94,7 +94,7 @@ fn checked() -> &'static Value {
     })
 }
 
-pub(super) fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     fixture_from(&checked()["ordinary"])
 }
 

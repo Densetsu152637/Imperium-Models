@@ -2,6 +2,7 @@ use serde::Deserialize;
 
 use crate::{Error, Result, manifest::sha256};
 
+/// Canonical public routing document checked against its committed digest.
 pub const PUBLIC_ROUTES: &str = include_str!("../public-routes-v1.json");
 
 const REGISTER_SHA256: &str = "56a7ea0f5de6c8c619e315d389c87d566cb267ec651249014408d097797e7e8d";

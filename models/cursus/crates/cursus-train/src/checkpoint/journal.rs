@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,7 +26,14 @@ struct Intent {
     sequence: u64,
     operation: Operation,
     reserved_write_bytes: u64,
-    unresolved: Option<StopReason>,
+    unresolved: Option<Unresolved>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Unresolved {
+    reason: StopReason,
+    observed_cost_floor: Cost,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -59,6 +67,7 @@ pub(crate) struct LockedJournal {
     lock: File,
     pub journal: Journal,
     pub frame: Option<VerifiedFrame>,
+    pub opened: Instant,
 }
 
 impl LockedJournal {
@@ -69,6 +78,7 @@ impl LockedJournal {
         shape: [usize; 2],
         expected: ExpectedFrame<'_>,
     ) -> Result<Self> {
+        let opened = Instant::now();
         let lock = atomic::lock(path)?;
         let frame = verify_frame(path, plan, arm, shape)?;
         let actual = frame.as_ref().map(|frame| frame.digest.as_str());
@@ -79,7 +89,7 @@ impl LockedJournal {
         }
         let journal =
             Journal::recover(path, plan, arm, shape, frame.as_ref(), lock.metadata()?.len() != 0)?;
-        Ok(Self { lock, journal, frame })
+        Ok(Self { lock, journal, frame, opened })
     }
 
     pub fn begin(
@@ -253,9 +263,12 @@ impl Journal {
         self.save(path)
     }
 
-    pub fn mark_unresolved(&mut self, path: &Path, reason: StopReason) -> Result<()> {
+    pub fn mark_unresolved(&mut self, path: &Path, attempt: &AttemptRecord) -> Result<()> {
         let intent = self.intent.as_mut().ok_or(Error::Journal("no open operation"))?;
-        intent.unresolved = Some(reason);
+        intent.unresolved = Some(Unresolved {
+            reason: attempt.reason.unwrap_or(StopReason::Resource),
+            observed_cost_floor: attempt.cost,
+        });
         self.save(path)
     }
 
@@ -300,4 +313,42 @@ fn encode(journal: &Journal) -> Result<Vec<u8>> {
     serde_json::to_writer(&mut writer, journal)
         .map_err(|_| Error::Journal("attempt history exceeds its encoding bound"))?;
     Ok(writer.into_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JOURNAL_LIMIT, SAMPLE_ALLOWANCE};
+    use crate::checkpoint::{ExpectedFrame, LockedJournal};
+    use crate::manifest::ArmId;
+    use crate::state::{Operation, SampleUse, StopReason};
+    use crate::tests::fixtures::fixture;
+
+    #[test]
+    fn journal_bounds_the_next_sample_inventory_before_creating_an_intent() {
+        let plan = fixture().plan().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let journal_path = dir.path().join("state.attempts.json");
+        let mut locked = LockedJournal::open(
+            &path,
+            &plan,
+            ArmId::FixedSharedMiddle,
+            [2, 8],
+            ExpectedFrame::Exact(None),
+        )
+        .unwrap();
+        let limit = JOURNAL_LIMIT as usize / SAMPLE_ALLOWANCE;
+        assert!(locked.begin(&path, Operation::Step, 100, limit).is_err());
+        assert!(!journal_path.exists());
+        // Keep a verified near-limit journal containing a resolved failed record, then
+        // test that the next bounded inventory is refused without replacing that record.
+        let mut row = locked.begin(&path, Operation::Step, 100, 0).unwrap();
+        row.roll_back(StopReason::Cancelled);
+        row.samples =
+            vec![SampleUse { index: usize::MAX, draw: u64::MAX, tokens: usize::MAX }; 9_000];
+        locked.journal.finish(&path, row).unwrap();
+        let previous = std::fs::read(&journal_path).unwrap();
+        assert!(locked.begin(&path, Operation::Step, 100, 3_000).is_err());
+        assert_eq!(std::fs::read(&journal_path).unwrap(), previous);
+    }
 }

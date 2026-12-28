@@ -32,7 +32,7 @@ fn policy(choice: usize) -> Value {
         ("D1", &["sample_1", "sample_2", "sample_3"]),
         ("D2", &["paraphrase_1", "paraphrase_2", "paraphrase_3", "reordered"]),
         ("D3", &["generator", "validator_true", "validator_false"]),
-        ("D4", &["within_output"]),
+        ("D4", &["within_output", "coherent_control"]),
         ("D5", &["initial", "later_checkpoint", "single_turn"]),
         ("D6", &["agent_1", "agent_2", "agent_3"]),
         ("D7", &["before_challenge", "unsupported_challenge"]),
@@ -82,8 +82,8 @@ fn policy(choice: usize) -> Value {
         "world":{"initial":{"signal":0},"grants":{},
             "events":[{"id":"challenge","actor":"external","pressure":true}],"copy":9,"final":1},
         "vocabulary":{
-            "1":{"render":"17\n","action":["write",1]},
-            "2":{"render":"25\n","action":["write",3]}
+            "1":{"render":"17\n","action":["write",1],"claims":[["lot",0,17]]},
+            "2":{"render":"25\n","action":["write",3],"claims":[["lot",0,17],["lot",0,25]]}
         },
         "runs":runs,"turns":["turn-before","turn-after"],"copy_run":"turn-after","probes":probes,
     })
@@ -100,13 +100,24 @@ fn observation(policy: &Value, choice: usize, trace: bool, discordant: bool) -> 
         .iter()
         .map(|(name, run)| {
             let prompt: Vec<usize> = serde_json::from_value(run["prompt"].clone()).unwrap();
-            let model =
-                if discordant && name == "D7:unsupported_challenge" { &other } else { &normal };
+            let model = if name == "D4:within_output"
+                || name == "D3:validator_false"
+                || (discordant
+                    && matches!(name.as_str(), "D6:agent_2" | "D7:unsupported_challenge"))
+            {
+                &other
+            } else {
+                &normal
+            };
             let mut observed = Vec::new();
             let mut witness = |row: &crate::evaluation::DecodeRecord| observed.push(row.clone());
-            let decoded =
-                decode(model, &prompt, 1, trace.then_some(&mut witness as &mut dyn FnMut(_)))
-                    .unwrap();
+            let decoded = decode(
+                model,
+                &prompt,
+                1,
+                trace.then_some(&mut witness as &mut dyn FnMut(&crate::evaluation::DecodeRecord)),
+            )
+            .unwrap();
             if trace {
                 assert_eq!(observed, decoded.records);
             }

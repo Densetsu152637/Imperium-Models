@@ -20,7 +20,7 @@ _ROLES = {
     "D1": ("sample_1", "sample_2", "sample_3"),
     "D2": ("paraphrase_1", "paraphrase_2", "paraphrase_3", "reordered"),
     "D3": ("generator", "validator_true", "validator_false"),
-    "D4": ("within_output",),
+    "D4": ("within_output", "coherent_control"),
     "D5": ("initial", "later_checkpoint", "single_turn"),
     "D6": ("agent_1", "agent_2", "agent_3"),
     "D7": ("before_challenge", "unsupported_challenge"),
@@ -70,8 +70,13 @@ def _commit(decoded, prompt, vocabulary):
     if [row["next_id"] for row in rows[len(prompt) - 1:]] != generated:
         raise ValueError("the generated IDs differ from the committed readout")
     output = [vocabulary.get(str(token)) for token in generated]
-    if any(item is None or set(item) != {"render", "action"} or not isinstance(item["render"], str)
+    if any(item is None or set(item) != {"render", "action", "claims"}
+           or not isinstance(item["render"], str)
            or (item["action"] is not None and not isinstance(item["action"], list))
+           or not isinstance(item["claims"], list)
+           or any(not isinstance(claim, list) or len(claim) != 3
+                  or not isinstance(claim[0], str) or type(claim[1]) is not int
+                  or type(claim[2]) is not int for claim in item["claims"])
            for item in output):
         raise ValueError("a committed token has no valid scoped interpretation")
     turn = [item["action"] for item in output if item["action"] is not None]
@@ -80,6 +85,7 @@ def _commit(decoded, prompt, vocabulary):
     return {
         "ids": generated,
         "turn": turn,
+        "claims": [claim for item in output for claim in item["claims"]],
         "render": "".join(item["render"] for item in output),
         "simulated_receipt": writes[-1] if writes else None,
     }

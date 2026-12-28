@@ -86,6 +86,57 @@ fn durable_rows_charge_failure_without_crediting_it() {
         assert_eq!(report.work[&cell].auxiliary_loss_bits, 0);
         assert_eq!(report.resources[&cell].useful_source_bytes, 4);
         assert!(report.resources[&cell].throughput().is_none());
+        assert!(
+            report.outcomes[&cell].iter().any(|row| row.outcome == crate::ledger::Outcome::Retried)
+        );
+        assert_eq!(report.resources[&cell].batches.len(), 1);
+
+        let wrong_key = Cell { seed: cell.seed + 1, ..cell.clone() };
+        let wrong = [Assignment {
+            cell: wrong_key.clone(),
+            run_sha256: plan.digest().into(),
+            attempt_sha256: Some(log.fingerprint().into()),
+        }];
+        let wrong_row = BTreeMap::from([(
+            wrong_key,
+            SubmittedCell::Attempted { plan: &plan, log: &log, credit: &credit, telemetry: None },
+        )]);
+        assert!(reconcile_logs(&wrong, &wrong_row).is_err());
+
+        let second = Cell { repeat: cell.repeat + 1, ..cell.clone() };
+        let duplicate = [
+            Assignment {
+                cell: cell.clone(),
+                run_sha256: plan.digest().into(),
+                attempt_sha256: Some(log.fingerprint().into()),
+            },
+            Assignment {
+                cell: second.clone(),
+                run_sha256: plan.digest().into(),
+                attempt_sha256: Some(log.fingerprint().into()),
+            },
+        ];
+        let reused = BTreeMap::from([
+            (
+                cell.clone(),
+                SubmittedCell::Attempted {
+                    plan: &plan,
+                    log: &log,
+                    credit: &credit,
+                    telemetry: None,
+                },
+            ),
+            (
+                second,
+                SubmittedCell::Attempted {
+                    plan: &plan,
+                    log: &log,
+                    credit: &credit,
+                    telemetry: None,
+                },
+            ),
+        ]);
+        assert!(reconcile_logs(&duplicate, &reused).is_err());
         let omitted = BTreeMap::from([(cell, SubmittedCell::Unrun { reason: "omitted".into() })]);
         assert!(reconcile_logs(&assigned, &omitted).is_err());
     });

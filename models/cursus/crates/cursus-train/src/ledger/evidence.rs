@@ -34,10 +34,44 @@ impl AttemptLog {
         capacity: [usize; 2],
         path: &Path,
     ) -> Result<Self> {
-        plan.authorize(authority, Purpose::Train)?;
+        Self::read_for(plan, authority, arm, capacity, path, Purpose::Train)
+    }
+
+    /// Reads known, durable CPU native replay receipts under development evaluation authority.
+    pub fn read_native(
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        arm: ArmId,
+        path: &Path,
+    ) -> Result<Self> {
+        Self::read_for(
+            plan,
+            authority,
+            arm,
+            [1, plan.run().max_eval_positions],
+            path,
+            Purpose::Evaluate,
+        )
+    }
+
+    fn read_for(
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        arm: ArmId,
+        capacity: [usize; 2],
+        path: &Path,
+        purpose: Purpose,
+    ) -> Result<Self> {
+        plan.authorize(authority, purpose)?;
         let locked = LockedJournal::open(path, plan, arm, capacity, ExpectedFrame::Any)?;
-        plan.authorize(authority, Purpose::Train)?;
+        plan.authorize(authority, purpose)?;
         let records = locked.journal.history().to_vec();
+        let native = purpose == Purpose::Evaluate;
+        if records.is_empty()
+            || records.iter().any(|row| (row.operation == Operation::Native) != native)
+        {
+            return Err(Error::Journal("no matching durable operation evidence"));
+        }
         let digest = sha256(&serde_json::to_vec(&(plan.digest(), arm, capacity, &records))?);
         Ok(Self { plan_sha256: plan.digest().into(), arm, records, digest })
     }

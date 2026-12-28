@@ -13,7 +13,7 @@ use crate::{
     ledger::MemoryLedger,
     manifest::{ArmId, Partition, Stage, sha256},
     operation::{Pending, guarded},
-    state::{Operation, StopReason},
+    state::{Observe, Operation, StopReason},
     trainer::{RunIo, storage_path},
 };
 
@@ -151,6 +151,7 @@ pub fn compare(
     let path = storage_path(io.checkpoint)?;
     recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
     let locked = LockedJournal::open(&path, plan, arm, capacity, ExpectedFrame::Exact(None))?;
+    recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
     let mut pending = Pending::begin(
         locked,
         &path,
@@ -160,63 +161,90 @@ pub fn compare(
         0,
         0,
     )?;
+    pending.record.cost.input_read_bytes = source.resident_bytes;
+    let context = ReplayContext { plan, authority, arm, expires: fit.expires, status };
     let result = guarded(|| {
-        pending.poll(io.observe)?;
-        recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-        let tokens = source.checked.causal_tokens(request.sample)?;
-        let positions =
-            tokens.len().checked_add(request.steps).ok_or(Error::Stop(StopReason::Resource))?;
-        if positions > capacity[1] {
-            return Err(Error::Stop(StopReason::Resource));
-        }
-        let paired = pair(&source.checked, &request, sample_digest)?;
-        recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-        let revision = source.checked.revision().into();
-        let tokenizer_sha256 = sha256(source.checked.native_tokenizer_bytes());
-        let weights = source.checked.into_weights();
-        if weights.config != plan.run().arm(arm).model {
-            return Ok(NativeOutcome::Unavailable);
-        }
-        let config = weights.config.clone();
-        let schedules = vec![config.full_schedule(); positions - 1];
-        let layout = cursus_model::looped::SequenceLayout::Streaming;
-        let forecast = config.work(&schedules, layout, 4)?.forward_macs();
-        pending.forecast(forecast)?;
-        let mut attempted = 0;
-        let unchanged = guarded(|| {
-            recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-            let imported = NativeControl::restore(config.clone(), weights, &Device::flex())?;
-            pending.record.prefill_tokens = Some(tokens.len());
-            crate::evaluation::decode_checked(
-                imported.model(),
-                &tokens,
-                request.steps,
-                None,
-                |position| {
-                    pending.poll(io.observe)?;
-                    recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-                    attempted = position + 1;
-                    Ok(())
-                },
-            )
-        });
-        if attempted != 0 {
-            let executed = config.work(&schedules[..attempted], layout, 4)?.forward_macs();
-            pending.record.work.forward_macs = executed;
-            pending.record.cost.work_macs = pending.record.cost.work_macs.max(executed);
-        }
-        let unchanged = unchanged?;
+        let outcome = replay(&context, source, request, sample_digest, &mut pending, io.observe)?;
         pending.measure_terminal(io.observe)?;
-        recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-        Ok(NativeOutcome::Replayed(Box::new(NativeReplay {
-            status,
-            source_revision: revision,
-            tokenizer_sha256,
-            unchanged,
-            paired,
-        })))
+        context.authorize()?;
+        Ok(outcome)
     });
     pending.complete(&path, io.observe, result, false)
+}
+
+struct ReplayContext<'a> {
+    plan: &'a Plan,
+    authority: &'a dyn AuthorityProvider,
+    arm: ArmId,
+    expires: u64,
+    status: NativeStatus,
+}
+
+impl ReplayContext<'_> {
+    fn authorize(&self) -> Result<()> {
+        recheck(self.plan, self.authority, Purpose::Evaluate, self.expires)
+    }
+}
+
+fn replay(
+    context: &ReplayContext<'_>,
+    source: NativeSource,
+    request: NativeRequest<'_>,
+    sample_digest: String,
+    pending: &mut Pending,
+    observe: &mut Observe<'_>,
+) -> Result<NativeOutcome> {
+    pending.poll(observe)?;
+    context.authorize()?;
+    let tokens = source.checked.causal_tokens(request.sample)?;
+    let positions =
+        tokens.len().checked_add(request.steps).ok_or(Error::Stop(StopReason::Resource))?;
+    if positions > context.plan.run().max_eval_positions {
+        return Err(Error::Stop(StopReason::Resource));
+    }
+    let paired = pair(&source.checked, &request, sample_digest)?;
+    context.authorize()?;
+    let source_revision = source.checked.revision().into();
+    let tokenizer_sha256 = sha256(source.checked.native_tokenizer_bytes());
+    let weights = source.checked.into_weights();
+    if weights.config != context.plan.run().arm(context.arm).model {
+        return Ok(NativeOutcome::Unavailable);
+    }
+    let config = weights.config.clone();
+    let schedules = vec![config.full_schedule(); positions - 1];
+    let layout = cursus_model::looped::SequenceLayout::Streaming;
+    let forecast = config.work(&schedules, layout, 4)?.forward_macs();
+    pending.forecast(forecast)?;
+    let mut attempted = 0;
+    let unchanged = guarded(|| {
+        context.authorize()?;
+        let imported = NativeControl::restore(config.clone(), weights, &Device::flex())?;
+        pending.record.prefill_tokens = Some(tokens.len());
+        crate::evaluation::decode_checked(
+            imported.model(),
+            &tokens,
+            request.steps,
+            None,
+            |position| {
+                pending.poll(observe)?;
+                context.authorize()?;
+                attempted = position + 1;
+                Ok(())
+            },
+        )
+    });
+    if attempted != 0 {
+        let executed = config.work(&schedules[..attempted], layout, 4)?.forward_macs();
+        pending.record.work.forward_macs = executed;
+        pending.record.cost.work_macs = pending.record.cost.work_macs.max(executed);
+    }
+    Ok(NativeOutcome::Replayed(Box::new(NativeReplay {
+        status: context.status,
+        source_revision,
+        tokenizer_sha256,
+        unchanged: unchanged?,
+        paired,
+    })))
 }
 
 fn check_sample(

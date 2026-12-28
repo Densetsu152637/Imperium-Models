@@ -2,7 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::Instant;
 
-use cursus_guard::loss::catch_device_loss;
+use cursus_guard::loss::{DeviceLost, catch_device_loss};
 
 use crate::{
     Error, Result,
@@ -40,6 +40,15 @@ impl Pending {
         payload_write_bound: u64,
         max_samples: usize,
     ) -> Result<Self> {
+        let native = operation == Operation::Native;
+        if journal
+            .journal
+            .history()
+            .iter()
+            .any(|record| (record.operation == Operation::Native) != native)
+        {
+            return Err(Error::Admission("native replay requires its own run journal"));
+        }
         let prior = journal.journal.cost();
         // Intent, prepared publication, possible late failure. The extra bytes cover the first
         // lock marker. Logical payload charges and reported physical writes are kept separately.
@@ -47,7 +56,12 @@ impl Pending {
             .checked_add(3 * JOURNAL_LIMIT + 32)
             .ok_or(Error::Stop(StopReason::Resource))?;
         permit_write(prior, reservation, budget)?;
-        if prior.wall_ms >= budget.wall_ms {
+        let started = journal.opened;
+        let preflight_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if prior.wall_ms >= budget.wall_ms
+            || (stage != Stage::Synthetic
+                && prior.wall_ms.saturating_add(preflight_ms) >= budget.wall_ms)
+        {
             return Err(Error::Stop(StopReason::Wall));
         }
         if prior.work_macs >= budget.work_macs {
@@ -56,7 +70,6 @@ impl Pending {
         if prior.spend_microusd >= budget.spend_microusd {
             return Err(Error::Stop(StopReason::Resource));
         }
-        let started = Instant::now();
         let record = journal.begin(path, operation, reservation, max_samples)?;
         Ok(Self { journal, record, prior, budget, started, stage, terminal: Terminal::Awaiting })
     }
@@ -119,15 +132,14 @@ impl Pending {
             // The durable prepared intent already contains the final receipt and both frame IDs.
             return result;
         }
-        if self.terminal == Terminal::Unknown {
-            if self.before_write(JOURNAL_LIMIT).is_ok() {
-                let reason = result.as_ref().err().map_or(StopReason::Resource, stop_reason);
-                self.journal.journal.mark_unresolved(path, reason)?;
-            }
-            return result.and(Err(Error::Journal("terminal observation is unavailable")));
-        }
         if let Err(error) = &result {
             self.record.roll_back(stop_reason(error));
+        }
+        if self.terminal == Terminal::Unknown {
+            if self.before_write(JOURNAL_LIMIT).is_ok() {
+                self.journal.journal.mark_unresolved(path, &self.record)?;
+            }
+            return result.and(Err(Error::Journal("terminal observation is unavailable")));
         }
         // On insufficient write headroom the original durable intent must remain unresolved.
         self.before_write(JOURNAL_LIMIT)?;
@@ -189,6 +201,12 @@ pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(|| catch_device_loss(work)))
         .map_err(|_| Error::Journal("operation callback or model panicked"))?
         .unwrap_or(Err(Error::Stop(StopReason::DeviceLost)))
+        .map_err(|error| match &error {
+            Error::Model(cause) if DeviceLost::from_message(&cause.to_string()).is_some() => {
+                Error::Stop(StopReason::DeviceLost)
+            }
+            _ => error,
+        })
 }
 
 fn stop_reason(error: &Error) -> StopReason {

@@ -41,10 +41,7 @@ pub(super) fn publish(temporary: tempfile::NamedTempFile, path: &Path) -> io::Re
 }
 
 /// Publish a new export and fail if any file already owns that directory entry.
-pub(crate) fn publish_export(
-    temporary: tempfile::NamedTempFile,
-    path: &Path,
-) -> io::Result<Durability> {
+pub(crate) fn publish_export(temporary: tempfile::TempPath, path: &Path) -> io::Result<Durability> {
     temporary.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(directory_durability(path))
 }

@@ -339,13 +339,16 @@ impl Trainer {
                 pending.before_write(bound.saturating_add(crate::accounting::JOURNAL_LIMIT))?;
                 let staged = tempfile::Builder::new()
                     .suffix(".safetensors")
-                    .tempfile_in(target.parent().ok_or(Error::Invalid("export parent"))?)?;
-                trainer.model.save_checkpoint(staged.path())?;
-                let actual = std::fs::File::open(staged.path())?;
+                    .tempfile_in(target.parent().ok_or(Error::Invalid("export parent"))?)?
+                    .into_temp_path();
+                let staged_path: &Path = staged.as_ref();
+                trainer.model.save_checkpoint(staged_path)?;
+                let actual = std::fs::OpenOptions::new().write(true).open(staged_path)?;
                 if actual.metadata()?.len() > bound {
                     return Err(Error::Invalid("export exceeded its reserved size"));
                 }
                 actual.sync_all()?;
+                drop(actual);
                 pending.measure_terminal(observe)?;
                 trainer.live(authority, Purpose::Train)?;
                 pending.before_write(crate::accounting::JOURNAL_LIMIT)?;

@@ -33,7 +33,7 @@ impl Trainer {
         observe: &mut Observe<'_>,
     ) -> Result<()> {
         if self.state.step >= self.plan.run().schedule.steps {
-            self.live(authority, Purpose::Train)?;
+            self.live(authority, Purpose::Train).inspect_err(|_| self.stop())?;
             return Err(Error::Stop(StopReason::ScheduleComplete));
         }
         let max_samples = self.capacity[0]

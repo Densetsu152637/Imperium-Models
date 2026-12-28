@@ -105,11 +105,17 @@ fn checked_native_and_reference_process_the_same_bytes() {
         };
         let arm = ArmId::FixedSharedMiddle;
         let path = dir.path().join("native-run");
-        let launch = |observe| crate::native::NativeLaunch {
-            arm,
-            fit: &FixtureFit,
-            io: crate::trainer::RunIo { checkpoint: &path, observe },
-        };
+        fn launch<'a>(
+            arm: ArmId,
+            path: &'a std::path::Path,
+            observe: &'a mut crate::trainer::Observe<'a>,
+        ) -> crate::native::NativeLaunch<'a> {
+            crate::native::NativeLaunch {
+                arm,
+                fit: &FixtureFit,
+                io: crate::trainer::RunIo { checkpoint: path, observe },
+            }
+        }
         let admitted = || {
             NativeSource::check(&plan, &authority, &manifest, || {
                 Ok((checkpoint.clone(), tokenizer.clone()))
@@ -122,7 +128,7 @@ fn checked_native_and_reference_process_the_same_bytes() {
                 &authority,
                 None,
                 ask(source_bytes),
-                launch(&mut super::life::no_cost),
+                launch(arm, &path, &mut super::life::no_cost),
                 |_| Ok(())
             )
             .unwrap(),
@@ -133,7 +139,7 @@ fn checked_native_and_reference_process_the_same_bytes() {
             &authority,
             Some(admitted()),
             ask(source_bytes),
-            launch(&mut super::life::no_cost),
+            launch(arm, &path, &mut super::life::no_cost),
             |_| Ok(()),
         )
         .unwrap() else {
@@ -146,13 +152,17 @@ fn checked_native_and_reference_process_the_same_bytes() {
         assert_eq!(result.paired.target_ids.len(), 2);
         let expected = crate::evaluation::decode(&baseline, &[80, 81, 80], 2, None).unwrap();
         assert_eq!(result.unchanged, expected);
+        let log = crate::ledger::evidence::AttemptLog::read_native(&plan, &authority, arm, &path)
+            .unwrap();
+        assert_eq!(log.records().len(), 1);
+        assert!(log.records()[0].cost.work_macs > 0);
         assert!(
             compare(
                 &plan,
                 &authority,
                 Some(admitted()),
                 ask("abb"),
-                launch(&mut super::life::no_cost),
+                launch(arm, &path, &mut super::life::no_cost),
                 |_| Ok(())
             )
             .is_err()

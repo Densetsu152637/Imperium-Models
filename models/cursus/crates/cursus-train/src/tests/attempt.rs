@@ -334,3 +334,151 @@ fn actual_nonfinite_second_batch_and_staging_io_leave_the_frame_intact() {
         });
     }
 }
+
+#[test]
+fn payload_and_well_formed_history_edits_fail_under_the_run_lock() {
+    use crate::ledger::evidence::AttemptLog;
+
+    with_plan(&fixture(), |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let journal = dir.path().join("state.attempts.json");
+        let mut train = start(&plan, &auth, ARM, &path).unwrap();
+        plain(&mut train, &auth, &staged).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        let mut changed = old.clone();
+        changed[8] ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        assert!(resume(&plan, &auth, ARM, &path).is_err());
+        assert!(AttemptLog::read(&plan, &auth, ARM, [2, 8], &path).is_err());
+        assert!(matches!(
+            train.step(&auth, &staged, &mut |_| panic!("corrupt frame reached observer")),
+            Err(Error::Invalid(_))
+        ));
+        std::fs::write(&path, old).unwrap();
+
+        let bytes = std::fs::read(&journal).unwrap();
+        let index = bytes.len() - 32;
+        let mut document: serde_json::Value = serde_json::from_slice(&bytes[..index]).unwrap();
+        document["history"][0]["cost"]["reserved_write_bytes"] = json!(1);
+        let mut edited = serde_json::to_vec(&document).unwrap();
+        edited.extend_from_slice(&bytes[index..]);
+        std::fs::write(&journal, edited).unwrap();
+        assert!(matches!(resume(&plan, &auth, ARM, &path), Err(Error::Journal(_))));
+        assert!(AttemptLog::read(&plan, &auth, ARM, [2, 8], &path).is_err());
+    });
+}
+
+#[test]
+fn observed_writes_are_reserved_before_any_new_journal_write() {
+    use crate::accounting::JOURNAL_LIMIT;
+    use crate::state::ObservationPhase;
+
+    let mut data = fixture();
+    data.run["ceilings"]["fixed_shared_middle"]["ssd_write_bytes"] =
+        json!(18 * JOURNAL_LIMIT + 300_000);
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut train = start(&plan, &auth, ARM, &path).unwrap();
+        for _ in 0..2 {
+            train
+                .step(&auth, &staged, &mut |phase| {
+                    let mut value = Observation::default();
+                    if phase == ObservationPhase::Terminal {
+                        value.cost.ssd_write_bytes = 8 * JOURNAL_LIMIT;
+                    }
+                    Ok(value)
+                })
+                .unwrap();
+        }
+        assert!(train.state().cost.ssd_write_bytes > train.state().cost.reserved_write_bytes);
+        let journal = dir.path().join("state.attempts.json");
+        let before = std::fs::read(&journal).unwrap();
+        assert!(matches!(
+            train.step(&auth, &staged, &mut |_| panic!("reservation must precede any observer")),
+            Err(Error::Stop(StopReason::Resource))
+        ));
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+    });
+}
+
+#[test]
+fn withdrawal_after_prepare_preserves_the_prior_frame_and_final_charge() {
+    use crate::admission::{AuthorityProvider, TrustedGrant};
+    use crate::state::ObservationPhase;
+
+    struct Withdraw<'a> {
+        base: Authority<'a>,
+        journal: std::path::PathBuf,
+        terminal_seen: &'a Cell<bool>,
+        refused: &'a Cell<bool>,
+    }
+    impl AuthorityProvider for Withdraw<'_> {
+        fn current(&self) -> crate::Result<Authority<'_>> {
+            let mut grants: &[TrustedGrant<'_>] = self.base.grants;
+            if self.terminal_seen.get() {
+                let bytes = std::fs::read(&self.journal)?;
+                let body: serde_json::Value = serde_json::from_slice(&bytes[..bytes.len() - 32])?;
+                if body["prepared"]["attempt"]["next_step"] == json!(2) {
+                    self.refused.set(true);
+                    grants = &[];
+                }
+            }
+            Ok(Authority { grants, ..self.base })
+        }
+    }
+
+    with_plan(&fixture(), |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut trainer = start(&plan, &auth, ARM, &path).unwrap();
+        plain(&mut trainer, &auth, &staged).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let terminal_seen = Cell::new(false);
+        let refused = Cell::new(false);
+        let auth_live = Withdraw {
+            base: auth,
+            journal: dir.path().join("state.attempts.json"),
+            terminal_seen: &terminal_seen,
+            refused: &refused,
+        };
+        let result = trainer.step(&auth_live, &staged, &mut |phase| {
+            terminal_seen.set(phase == ObservationPhase::Terminal);
+            Ok(Observation {
+                cost: Cost { spend_microusd: 9, ..Cost::default() },
+                ..Observation::default()
+            })
+        });
+        assert!(matches!(result, Err(Error::Admission(_))));
+        assert!(refused.get());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut resumed = resume(&plan, &auth, ARM, &path).unwrap();
+        plain(&mut resumed, &auth, &staged).unwrap();
+        assert_eq!(resumed.state().cost.spend_microusd, 9);
+    });
+}
+
+#[test]
+fn export_reserves_writes_before_device_capture() {
+    let mut data = fixture();
+    let plan = data.plan().unwrap();
+    let ledger = crate::ledger::MemoryLedger::calculate(plan.run().arm(ARM), 2, 8).unwrap();
+    data.run["ceilings"]["fixed_shared_middle"]["ssd_write_bytes"] =
+        json!(ledger.step_write_reservation().unwrap() + 3 * crate::accounting::JOURNAL_LIMIT + 32);
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trainer");
+        let target = dir.path().join("export.safetensors");
+        let mut trainer = start(&plan, &auth, ARM, &path).unwrap();
+        plain(&mut trainer, &auth, &staged).unwrap();
+        let initial = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            trainer
+                .export_weights(&auth, &target, &mut |_| panic!("export passed write admission")),
+            Err(Error::Stop(StopReason::Resource))
+        ));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), initial);
+    });
+}

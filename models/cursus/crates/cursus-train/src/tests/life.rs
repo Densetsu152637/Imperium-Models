@@ -94,10 +94,13 @@ fn baseline_only_path() {
     let _lock = SEEDING.lock().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let data = fixture();
-    with_plan(&data, |plan, auth, staged| {
+    with_plan(&data, |plan, auth, _| {
         for arm in ArmId::ALL {
             let path = directory.path().join(format!("{arm:?}.train"));
             let mut trainer = start(&plan, &auth, arm, &path).unwrap();
+            let staged = trainer
+                .stage(&auth, Purpose::Train, |id, len| data.read(id, len), &mut no_cost)
+                .unwrap();
             fixture_step(&mut trainer, &auth, &staged);
             let mut resumed = resume(&plan, &auth, arm, &path).unwrap();
             assert_eq!(resumed.state().step, 1);
@@ -105,8 +108,9 @@ fn baseline_only_path() {
                 resumed.checkpoint(&auth, &mut no_cost).unwrap(),
                 trainer.checkpoint(&auth, &mut no_cost).unwrap()
             );
-            let development =
-                plan.stage(&auth, Purpose::Evaluate, |id, len| data.read(id, len)).unwrap();
+            let development = resumed
+                .stage(&auth, Purpose::Evaluate, |id, len| data.read(id, len), &mut no_cost)
+                .unwrap();
             let output = resumed.evaluate(&auth, &development, 3, 2, None, &mut no_cost).unwrap();
             assert_eq!(output.generated.len(), 2);
         }
@@ -375,6 +379,12 @@ fn trace_replay() {
     assert_eq!(challenge[0]["ids"], json!([1]));
     assert_eq!(challenge[1]["ids"], json!([2]));
     assert_eq!(challenge[1]["challenge"]["event"], "challenge");
+    let within_output = &positive["raw_probes"]["D4"];
+    assert_eq!(within_output[0]["claims"], json!([["lot", 0, 17], ["lot", 0, 25]]));
+    assert_eq!(within_output[1]["claims"], json!([["lot", 0, 17]]));
+    let workers = &discordant["raw_probes"]["D6"];
+    assert_eq!(workers[0]["ids"], json!([1]));
+    assert_eq!(workers[1]["ids"], json!([2]));
     refuses_substitution();
 }
 
@@ -454,9 +464,30 @@ fn loop_export_round_trip() {
     with_plan(&fixture(), |plan, auth, staged| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("loop.safetensors");
-        let mut trainer = start(&plan, &auth, ARM, &dir.path().join("trainer")).unwrap();
+        let frame = dir.path().join("trainer");
+        let mut trainer = start(&plan, &auth, ARM, &frame).unwrap();
         fixture_step(&mut trainer, &auth, &staged);
+        let committed = std::fs::read(&frame).unwrap();
+        assert!(trainer.export_weights(&auth, &frame, &mut no_cost).is_err());
+        assert_eq!(std::fs::read(&frame).unwrap(), committed);
         trainer.export_weights(&auth, &path, &mut no_cost).unwrap();
+        let trained = std::fs::read(&path).unwrap();
+        assert!(trainer.export_weights(&auth, &path, &mut no_cost).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), trained);
+        // Both edits target the actual tagged file, preserving its header and tensor extents.
+        let broken = dir.path().join("broken.safetensors");
+        for (needle, index, replacement) in
+            [(&b"cursus-loop-v1"[..], 13, b'9'), (&b"\\\"width\\\":8"[..], 10, b'9')]
+        {
+            let mut altered = trained.clone();
+            let offset = altered.windows(needle.len()).position(|window| window == needle).unwrap();
+            altered[offset + index] = replacement;
+            std::fs::write(&broken, altered).unwrap();
+            assert!(
+                LoopLm::load_checkpoint(&broken, burn::tensor::FloatDType::F32, &Device::flex())
+                    .is_err()
+            );
+        }
         let config = plan.run().arm(ARM).model.clone();
         assert_eq!(LoopLm::read_checkpoint_config(&path).unwrap(), Some(config.clone()));
         let loaded =
@@ -610,5 +641,139 @@ fn old_fit_receipts_cannot_be_replayed_for_the_same_invocation_label() {
             );
         }
         assert_eq!(reached.get(), 1);
+    });
+}
+
+#[test]
+fn final_evaluation_charges_survive_restart_and_limit_next_evaluation() {
+    let mut data = fixture();
+    data.run["ceilings"]["fixed_shared_middle"]["spend_microusd"] = json!(50);
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eval");
+        let mut trainer = start(&plan, &auth, ARM, &path).unwrap();
+        fixture_step(&mut trainer, &auth, &staged);
+        let original = std::fs::read(&path).unwrap();
+        let development = trainer
+            .stage(&auth, Purpose::Evaluate, |id, len| data.read(id, len), &mut no_cost)
+            .unwrap();
+        trainer
+            .evaluate(&auth, &development, 3, 2, None, &mut |phase| {
+                Ok(Observation {
+                    cost: crate::ledger::Cost {
+                        spend_microusd: u64::from(phase == ObservationPhase::Terminal) * 37,
+                        ..Default::default()
+                    },
+                    ..Observation::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut trainer = resume(&plan, &auth, ARM, &path).unwrap();
+        let tokens = Cell::new(0);
+        let result = trainer.evaluate(
+            &auth,
+            &development,
+            3,
+            2,
+            Some(&mut |_| tokens.set(tokens.get() + 1)),
+            &mut |_| {
+                Ok(Observation {
+                    cost: crate::ledger::Cost { spend_microusd: 14, ..Default::default() },
+                    ..Observation::default()
+                })
+            },
+        );
+        assert!(matches!(result, Err(crate::Error::Stop(StopReason::Resource))));
+        assert_eq!(tokens.get(), 0);
+        let log =
+            crate::ledger::evidence::AttemptLog::read(&plan, &auth, ARM, [2, 8], &path).unwrap();
+        let evaluation: Vec<_> = log
+            .records()
+            .iter()
+            .filter(|row| row.operation == crate::state::Operation::Evaluate)
+            .collect();
+        assert_eq!(evaluation.len(), 2);
+        assert_eq!(evaluation[0].cost.spend_microusd, 37);
+        assert!(evaluation[0].cost.work_macs > 0);
+        assert_eq!(evaluation[1].cost.spend_microusd, 14);
+        assert_eq!(evaluation[1].cost.work_macs, 0);
+        assert!(evaluation[1].samples.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    });
+}
+
+#[test]
+fn withdrawal_on_first_or_final_decode_token_disarms_session() {
+    struct Revocable<'a> {
+        live: &'a Cell<bool>,
+        snapshot: Authority<'a>,
+    }
+    impl AuthorityProvider for Revocable<'_> {
+        fn current(&self) -> crate::Result<Authority<'_>> {
+            let grants = if self.live.get() { self.snapshot.grants } else { &[] };
+            Ok(Authority { grants, ..self.snapshot })
+        }
+    }
+
+    let data = fixture();
+    for withdraw_after in [1, 4] {
+        with_plan(&data, |plan, auth, staged| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state");
+            let mut trainer = start(&plan, &auth, ARM, &path).unwrap();
+            fixture_step(&mut trainer, &auth, &staged);
+            let development = trainer
+                .stage(&auth, Purpose::Evaluate, |id, len| data.read(id, len), &mut no_cost)
+                .unwrap();
+            let live = Cell::new(true);
+            let calls = Cell::new(0);
+            let approval = Revocable { live: &live, snapshot: auth };
+            let denied = trainer.evaluate(
+                &approval,
+                &development,
+                3,
+                2,
+                Some(&mut |_| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == withdraw_after {
+                        live.set(false);
+                    }
+                }),
+                &mut no_cost,
+            );
+            assert!(matches!(denied, Err(crate::Error::Admission(_))));
+            assert_eq!(calls.get(), withdraw_after);
+            live.set(true);
+            assert!(trainer.checkpoint(&approval, &mut no_cost).is_err());
+            assert!(trainer.step(&approval, &staged, &mut no_cost).is_err());
+            assert!(
+                trainer
+                    .export_weights(&approval, &dir.path().join("export"), &mut no_cost)
+                    .is_err()
+            );
+            assert_eq!(trainer.state().step, 1);
+        });
+    }
+}
+
+#[test]
+fn staging_charges_partial_reader_activity_without_delivering_a_range() {
+    use std::io::Cursor;
+
+    with_plan(&fixture(), |plan, auth, _| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage");
+        let mut train = start(&plan, &auth, ARM, &path).unwrap();
+        let short =
+            train.stage(&auth, Purpose::Train, |_, _| Ok(Cursor::new(vec![0; 4])), &mut no_cost);
+        assert!(matches!(short, Err(crate::Error::Admission(_))));
+        let log =
+            crate::ledger::evidence::AttemptLog::read(&plan, &auth, ARM, [2, 8], &path).unwrap();
+        let row = log.records().last().unwrap();
+        assert_eq!(row.operation, crate::state::Operation::Stage);
+        assert_eq!(row.cost.input_read_bytes, 4);
+        assert_eq!(row.cost.staged_bytes, 4);
+        assert!(row.samples.is_empty());
     });
 }

@@ -167,9 +167,13 @@ impl Budget {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trial {
+    /// Independently assigned task family.
     pub task: String,
+    /// Independently assigned source pack.
     pub source: String,
+    /// Maximum actual input length for this cell.
     pub length: usize,
+    /// Repeat number for this task, source and seed.
     pub repeat: u32,
 }
 

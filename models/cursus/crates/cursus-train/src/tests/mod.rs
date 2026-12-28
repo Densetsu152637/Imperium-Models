@@ -2,7 +2,7 @@ mod adam;
 mod admission;
 mod attempt;
 mod contract;
-mod fixtures;
+pub(crate) mod fixtures;
 mod ledger;
 mod ledger_run;
 mod life;

@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::admission::{Authority, AuthorityProvider, ManifestPins, Purpose, TrustedGrant};
 use crate::manifest::{InputManifest, RunManifest, sha256};
 
-use super::fixtures::{D2, D3, fixture};
+use super::fixtures::{D2, D3, fixture, scoped_fixture};
 
 #[test]
 fn manifest_strict() {
@@ -300,4 +300,35 @@ fn checker_binding_wire_examples() {
     assert_eq!(test_evidence_digest(&example).unwrap(), digest);
     example["input"]["record_ids"].as_array_mut().unwrap().swap(0, 1);
     assert_ne!(test_evidence_digest(&example).unwrap(), digest);
+}
+
+#[test]
+fn fit_recheck_validates_time_and_grants_from_one_snapshot() {
+    struct Withdraw<'a> {
+        approval: Authority<'a>,
+        calls: Cell<usize>,
+    }
+    impl AuthorityProvider for Withdraw<'_> {
+        fn current(&self) -> crate::Result<Authority<'_>> {
+            let calls = self.calls.get();
+            self.calls.set(calls + 1);
+            let grants = if calls == 0 { self.approval.grants } else { &[] };
+            Ok(Authority { grants, ..self.approval })
+        }
+    }
+
+    let fixture = scoped_fixture(true);
+    let plan = fixture.plan().unwrap();
+    let bytes = fixture.grant_bytes();
+    let digest = sha256(&bytes);
+    let pins = fixture.pins();
+    let grants = [TrustedGrant { bytes: &bytes, expected_sha256: &digest }];
+    let provider = Withdraw {
+        approval: Authority { pins: &pins, grants: &grants, now_unix: 1 },
+        calls: Cell::new(0),
+    };
+    assert!(crate::device::recheck(&plan, &provider, Purpose::Train, 100).is_ok());
+    assert_eq!(provider.calls.get(), 1);
+    assert!(crate::device::recheck(&plan, &provider, Purpose::Train, 100).is_err());
+    assert_eq!(provider.calls.get(), 2);
 }
