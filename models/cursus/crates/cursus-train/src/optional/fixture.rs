@@ -1,5 +1,5 @@
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Device, Gradients, Tensor, TensorData};
 use cursus_model::draft::DraftHead;
 use cursus_model::looped::{LoopConfig, LoopLm, MiddleWeights};
 
@@ -78,7 +78,13 @@ pub(super) fn values<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
 }
 
 pub(super) fn head_parameter(head: &DraftHead, name: &str) -> Vec<f32> {
-    let mut probe = Probe { path: Vec::new(), name, found: None };
+    let mut probe = Probe { path: Vec::new(), name, found: None, gradients: None };
+    head.visit(&mut probe);
+    probe.found.unwrap()
+}
+
+pub(super) fn head_derivative(head: &DraftHead, name: &str, gradients: &Gradients) -> Vec<f32> {
+    let mut probe = Probe { path: Vec::new(), name, found: None, gradients: Some(gradients) };
     head.visit(&mut probe);
     probe.found.unwrap()
 }
@@ -87,6 +93,7 @@ struct Probe<'a> {
     path: Vec<String>,
     name: &'a str,
     found: Option<Vec<f32>>,
+    gradients: Option<&'a Gradients>,
 }
 
 impl ModuleVisitor for Probe<'_> {
@@ -100,7 +107,11 @@ impl ModuleVisitor for Probe<'_> {
 
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         if self.path.join(".") == self.name {
-            self.found = Some(values(param.val()));
+            let value = param.val();
+            self.found = match self.gradients {
+                Some(gradients) => value.grad(gradients).map(values),
+                None => Some(values(value)),
+            };
         }
     }
 }

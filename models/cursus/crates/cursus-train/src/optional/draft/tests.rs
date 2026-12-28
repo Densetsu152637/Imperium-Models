@@ -10,7 +10,7 @@ use cursus_model::{
 
 use super::*;
 use crate::optional::fixture::{
-    REJECT, TOP, VOCAB, WIDTH, fixed_head, head_parameter, mask, model, values,
+    REJECT, TOP, VOCAB, WIDTH, fixed_head, head_derivative, head_parameter, mask, model, values,
 };
 
 const CONFIG: TrainConfig = TrainConfig {
@@ -211,7 +211,7 @@ fn auxiliary_masks() {
         (&right[..], &[false, true, false][..]),
         (&last[..], &[false, false, true][..]),
     ];
-    let expected_loss = explicit_loss(&target, &trial, &groups);
+    let (expected_loss, expected_output) = explicit_update(&target, &trial, &groups);
     let observed = actual.step(target_step(), &step, Some(&mut trial), &mut work).unwrap();
     let baseline = off.step(target_step(), &step, None, &mut DraftWork::default()).unwrap();
     assert_eq!(observed.target_tokens, 7);
@@ -221,36 +221,61 @@ fn auxiliary_masks() {
     assert_eq!(work.head_transitions, 7);
     assert_eq!(observed.auxiliary_targets, 9);
     assert!((work.loss_sum - expected_loss).abs() < 1e-4);
+    let output = head_parameter(trial.head(), "output.weight");
+    for (actual, expected) in output.iter().zip(expected_output) {
+        assert!((actual - expected).abs() < 1e-6, "head weights {actual} vs {expected}");
+    }
     same_target(&off, &actual);
     check_gradient_masks(&device, &target);
     check_inactive_position(&device, target);
 }
 
-fn explicit_loss(target: &LoopLm, trial: &DraftTrial, groups: &[(&[usize], &[bool])]) -> f64 {
-    groups
-        .iter()
-        .map(|&(ids, eligible)| {
-            let hidden = target.forward(ids).unwrap().hidden.detach();
-            let zero = Tensor::zeros([1], &hidden.device());
-            let mut boundary = vec![false; ids.len()];
-            boundary[0] = true;
-            let result = training_loss(
-                zero,
-                Auxiliary::Enabled { head: trial.head(), horizon: 2, weight: 1.0 },
-                DraftBatch {
-                    hidden: &hidden,
-                    ids,
-                    context_allowed: &vec![true; ids.len()],
-                    eligible,
-                    document_starts: &boundary,
-                },
-            )
-            .unwrap();
-            f64::from(result.auxiliary.unwrap().into_scalar::<f32>()) * result.labels as f64
+fn explicit_update(
+    target: &LoopLm,
+    trial: &DraftTrial,
+    groups: &[(&[usize], &[bool])],
+) -> (f64, Vec<f32>) {
+    let mut total: Option<Tensor<1>> = None;
+    let mut counts = Vec::new();
+    for &(ids, eligible) in groups {
+        let hidden = target.forward(ids).unwrap().hidden.detach();
+        let zero = Tensor::zeros([1], &hidden.device());
+        let mut boundary = vec![false; ids.len()];
+        boundary[0] = true;
+        let result = training_loss(
+            zero,
+            Auxiliary::Enabled { head: trial.head(), horizon: 2, weight: 1.0 },
+            DraftBatch {
+                hidden: &hidden,
+                ids,
+                context_allowed: &vec![true; ids.len()],
+                eligible,
+                document_starts: &boundary,
+            },
+        )
+        .unwrap();
+        counts.push(result.labels);
+        let sum = result.auxiliary.unwrap() * result.labels as f64;
+        total = Some(match total {
+            Some(previous) => previous + sum,
+            None => sum,
+        });
+    }
+    assert_eq!(counts, [3, 4, 1, 1]);
+    let total = total.unwrap();
+    let sum = f64::from(total.clone().into_scalar::<f32>());
+    let gradients = total.backward();
+    let derivative = head_derivative(trial.head(), "output.weight", &gradients);
+    let expected = head_parameter(trial.head(), "output.weight")
+        .into_iter()
+        .zip(derivative)
+        .map(|(weight, grad)| {
+            let step = f64::from(grad) * CONFIG.weight * CONFIG.learning_rate / 9.0;
+            (f64::from(weight) - step) as f32
         })
-        .sum()
+        .collect();
+    (sum, expected)
 }
-
 fn check_gradient_masks(device: &Device, target: &LoopLm) {
     // Even with the longer configured horizon, the isolated labels leave recurrent weights
     // and the token table inactive. A first-step token need not be teacher-forced again.
