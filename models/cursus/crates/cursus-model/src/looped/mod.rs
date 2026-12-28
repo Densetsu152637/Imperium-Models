@@ -9,6 +9,7 @@ mod config;
 #[path = "../depth_mix/mod.rs"]
 pub mod depth_mix;
 mod model;
+pub mod offload;
 mod state;
 mod stream;
 mod training;
