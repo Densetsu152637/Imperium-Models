@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::Device;
 
 use crate::draft::decode::propose;
 use crate::draft::{DecodePath, DecodeWork, Drafting, Inference, decode};
@@ -9,7 +9,7 @@ use crate::verification::{Control, End, Sampling, Slot};
 
 use super::fixture::{
     A, B, C, EOS, FULL, NEGATIVE, PARTIAL, PROMPT, ZERO, all, changing_masks, head, mask, model,
-    options, request, same_slots, serial, target, values,
+    options, request, same_slots, serial, target,
 };
 
 #[test]
@@ -142,30 +142,78 @@ fn head_reads_current_mask_only_and_later_scores_depend_on_prior_proposal() {
     let hidden = slot.prefix().hidden;
     let head = head(&device, FULL);
     let first = mask(&[A, C]);
+    let only_a = mask(&[A]);
+    let only_c = mask(&[C]);
     let only_b = mask(&[B]);
     let only_negative = mask(&[NEGATIVE]);
-    let run = |second: &[bool]| {
-        propose(
+    let run = |first: &[bool], second: &[bool]| {
+        let mut seen = Vec::new();
+        let ids = propose(
             &head,
             hidden,
-            [first.as_ref(), second].into_iter(),
+            [first, second].into_iter(),
             None,
             &mut DecodeWork::default(),
+            |row, id| seen.push((id, row.iter().map(|value| value.to_bits()).collect::<Vec<_>>())),
         )
-        .unwrap()
+        .unwrap();
+        (ids, seen)
     };
-    assert_eq!(run(&only_b), [A, B]);
-    assert_eq!(run(&only_negative), [A, NEGATIVE]);
-    let leaked = |future: usize| [future, future];
-    assert_ne!(
-        leaked(B)[0],
-        leaked(NEGATIVE)[0],
-        "a gold-dependent first score violates this gate"
-    );
+    let (left, left_rows) = run(&first, &only_b);
+    let (right, right_rows) = run(&first, &only_negative);
+    assert_eq!(left, [A, B]);
+    assert_eq!(right, [A, NEGATIVE]);
+    assert!(same_early_rows(&left_rows, &right_rows, 1));
 
-    let start = head.start(hidden.clone());
-    let id = |id: usize| Tensor::from_data(TensorData::new(vec![id as i32], [1, 1]), &device);
-    let after_a = head.advance(start.clone(), id(A));
-    let after_c = head.advance(start, id(C));
-    assert_ne!(values(&head.logits(after_a)), values(&head.logits(after_c)));
+    // Both A and C are legal at the first position. The planted shortcut changes
+    // the first choice only when it sees the second mask.
+    let mut leaked = right_rows;
+    leaked[0].0 = C;
+    assert!(first[leaked[0].0]);
+    assert!(!same_early_rows(&left_rows, &leaked, 1));
+
+    let (via_a, a_rows) = run(&only_a, &first);
+    let (via_c, c_rows) = run(&only_c, &first);
+    assert_eq!((via_a[0], via_c[0]), (A, C));
+    assert_eq!(a_rows[0].1, c_rows[0].1);
+    assert_ne!(a_rows[1].1, c_rows[1].1, "the real loop must feed the selected prior ID");
+}
+
+fn same_early_rows(a: &[(usize, Vec<u32>)], b: &[(usize, Vec<u32>)], count: usize) -> bool {
+    matches!((a.get(..count), b.get(..count)), (Some(left), Some(right)) if left == right)
+}
+
+#[test]
+fn corrected_prefix_discards_a_legal_stale_suffix_and_restarts_from_the_target() {
+    let device = Device::flex();
+    let model = model(&device, MiddleWeights::Shared);
+    let target = target(&model);
+    let head = head(&device, PARTIAL);
+    let control = || {
+        let mut control = Control::new(all(), None, Some(4));
+        for (position, legal) in [(1, [A, C]), (2, [B, C]), (3, [A, B])] {
+            control.set_mask(position, mask(&legal)).unwrap();
+        }
+        control
+    };
+    let request = request(Sampling::Greedy);
+    let mut slot = Slot::new(target, request, Some(control()), &PROMPT).unwrap();
+    let mut reference = Slot::new(target, request, Some(control()), &PROMPT).unwrap();
+    let mut mode = Inference::Greedy(Drafting::new(&head, 3, NonZeroUsize::MIN).unwrap());
+    let mut work = DecodeWork::default();
+    let checked = decode(&mut slot, &mut mode, options(3, false), &mut work).unwrap();
+    assert_eq!(checked.proposals, [A, C, A]);
+    assert_eq!(checked.batch.tokens, [A, B]);
+    assert_eq!(checked.batch.accepted, 1);
+    assert_eq!(work.verification.examined, 2);
+    for id in [A, B] {
+        assert_eq!(serial(&mut reference, 1).tokens, [id]);
+    }
+    same_slots(&slot, &reference);
+    assert!(slot.prefix().legal[A]);
+    let next = decode(&mut slot, &mut mode, options(1, false), &mut work).unwrap();
+    assert_eq!(next.batch.tokens, [B]);
+    assert_ne!(next.batch.tokens[0], checked.proposals[2]);
+    assert_eq!(serial(&mut reference, 1).tokens, [B]);
+    same_slots(&slot, &reference);
 }

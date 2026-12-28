@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use burn::tensor::{Tensor, TensorData};
+use serde::Serialize;
 
 use crate::verification::{
     Batch, Error as VerifyError, MAX_DRAFT, Sampling, ScoreKind, Scores, Slot, Verify, VerifyWork,
@@ -51,7 +52,7 @@ impl<'a> Drafting<'a> {
 }
 
 /// Path used to obtain a published batch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum DecodePath {
     /// Inference is disabled or the request has no room for a proposal.
     Serial,
@@ -66,16 +67,18 @@ pub enum DecodePath {
 }
 
 /// Result after the original authoritative slot has published the batch.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Published {
     /// Target-authorized IDs and their verification outcome.
     pub batch: Batch,
     /// Branch selected for the attempt.
     pub path: DecodePath,
+    /// Proposed IDs, including the unexamined suffix discarded after the target stopped.
+    pub proposals: Vec<usize>,
 }
 
 /// Work observed by the draft wrapper, accumulated across calls for one request.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct DecodeWork {
     /// Every call, including an error or an empty terminal batch.
     pub attempts: usize,
@@ -146,8 +149,8 @@ fn run(
     let branch = slot.begin(&slot.revision())?;
     let (draft, path) = select(slot, inference, options, work);
     let start = Instant::now();
-    let result = match draft {
-        Some(ids) => slot.verify_metered(&branch, &ids, options, &mut work.verification),
+    let result = match &draft {
+        Some(ids) => slot.verify_metered(&branch, ids, options, &mut work.verification),
         None => slot.serial_metered(&branch, options.budget, &mut work.verification),
     };
     work.verification_elapsed += start.elapsed();
@@ -158,7 +161,7 @@ fn run(
     {
         drafting.observe(&batch);
     }
-    Ok(Published { batch, path })
+    Ok(Published { batch, path, proposals: draft.unwrap_or_default() })
 }
 
 fn select(
@@ -182,7 +185,7 @@ fn select(
     }
 
     let start = Instant::now();
-    let result = propose(drafting.head, slot.prefix().hidden, masks, eos, work);
+    let result = propose(drafting.head, slot.prefix().hidden, masks, eos, work, |_, _| {});
     work.head_elapsed += start.elapsed();
     match result {
         Ok(ids) => (Some(ids), DecodePath::GreedyDraft),
@@ -199,6 +202,7 @@ pub(super) fn propose<'a>(
     masks: impl ExactSizeIterator<Item = &'a [bool]>,
     eos: Option<usize>,
     work: &mut DecodeWork,
+    mut observe_row: impl FnMut(&[f32], usize),
 ) -> Result<Vec<usize>, Error> {
     head.check_hidden(hidden)?;
     let count = masks.len();
@@ -214,6 +218,7 @@ pub(super) fn propose<'a>(
         let logits = head.logits(state.clone()).into_data().convert::<f32>();
         let values = logits.try_into_vec::<f32>().map_err(|_| VerifyError::ScoreRow)?;
         let id = Scores::new(&values, ScoreKind::Logits, mask)?.greedy();
+        observe_row(&values, id);
         ids.push(id);
         work.proposed += 1;
         if eos == Some(id) || index + 1 == count {

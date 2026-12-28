@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use burn::tensor::Tensor;
+use serde::Serialize;
 
 use crate::halting::Route;
 use crate::looped::Schedule;
@@ -14,7 +15,7 @@ use super::{DecoderState, Error, ScoreKind, Scores, Target};
 pub const MAX_DRAFT: usize = 64;
 
 /// Request-local resettable CPU random stream. Each published sample advances it once.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct RandomStream {
     /// Request seed, independent of slot order.
     pub seed: u64,
@@ -36,7 +37,7 @@ impl RandomStream {
 }
 
 /// Request decision policy. Sampled decoding always uses the serial target.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Sampling {
     /// No random draws.
     Greedy,
@@ -54,7 +55,7 @@ impl Sampling {
 }
 
 /// Bounds and initial draw policy of one request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Request {
     /// Request label attached to the target's committed state.
     pub id: u64,
@@ -67,6 +68,7 @@ pub struct Request {
 }
 
 /// Frozen legal mask, optional consumed EOS, and optional absolute stopping boundary.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Control {
     legal: Box<[bool]>,
     masks: BTreeMap<usize, Box<[bool]>>,
@@ -114,7 +116,7 @@ impl Control {
 }
 
 /// Limits for a pending verification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Verify {
     /// Maximum number of output IDs, including correction or bonus.
     pub budget: usize,
@@ -123,7 +125,7 @@ pub struct Verify {
 }
 
 /// Why the candidate stopped issuing target steps.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum End {
     /// EOS was consumed, or the base had already consumed EOS.
     Eos,
@@ -140,7 +142,7 @@ pub enum End {
 }
 
 /// Candidate output. Only a successful slot publish makes these IDs authoritative.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Batch {
     /// Accepted prefix, then at most one corrective or bonus token, in target order.
     pub tokens: Vec<usize>,
@@ -156,12 +158,14 @@ pub struct Batch {
 
 /// Executed target calls for one phase. Attempted calls that fail internally have
 /// no completed work trace. Their count and elapsed call time are still charged.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct StepWork {
     /// Actual target step invocations, including a call returning an error.
     pub attempted: usize,
     /// Target step invocations that returned a work trace.
     pub completed: usize,
+    /// Invoked calls with incomplete internal work and no returned trace.
+    pub unknown_calls: usize,
     /// Completed block applications, including provisional feedback work.
     pub block_tokens: usize,
     /// Completed target vocabulary readouts.
@@ -172,6 +176,12 @@ pub struct StepWork {
     pub feedback_projections: usize,
     /// Extra QKV projection rows executed by depth mixing.
     pub extra_qkv_rows: u128,
+    /// Scalar operations blending the depth mix inputs.
+    pub mix_blend_ops: u128,
+    /// Scalar operations for the depth mix gate's mean.
+    pub mix_gate_mean_ops: u128,
+    /// Depth-mix gate nonlinearities.
+    pub mix_gate_sigmoids: u128,
     /// Time inside target calls. Deferred device execution may finish outside this interval.
     pub elapsed: Duration,
 }
@@ -185,7 +195,7 @@ impl StepWork {
 }
 
 /// Observed verification work, independent of which branch is published.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct VerifyWork {
     /// Proposals the verifier reached, including a token that returned an error.
     pub examined: usize,

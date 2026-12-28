@@ -80,6 +80,10 @@ pub(super) const CASES: [Workload; 6] = [
     },
 ];
 
-pub(super) fn decode_bytes(ids: &[usize]) -> Vec<u8> {
-    ids.iter().flat_map(|&id| TOKENIZER[id].bytes()).collect()
+pub(super) fn decode_bytes(ids: &[usize]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for &id in ids {
+        out.extend_from_slice(TOKENIZER.get(id)?.as_bytes());
+    }
+    Some(out)
 }

@@ -1,13 +1,9 @@
-use std::collections::VecDeque;
-
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::{Device, Tensor, TensorData};
 
 use crate::draft::{DraftConfig, DraftHead};
-use crate::looped::{CachedToken, LoopConfig, LoopLm, MiddleWeights};
-use crate::verification::{
-    Batch, Control, DecoderState, Prefix, Request, Sampling, Slot, Target, Verify,
-};
+use crate::looped::{LoopConfig, LoopLm, MiddleWeights};
+use crate::verification::{Batch, Control, Request, Sampling, Slot, Target, Verify};
 
 pub(super) const A: usize = 0;
 pub(super) const B: usize = 1;
@@ -135,52 +131,6 @@ pub(super) fn values<const D: usize>(tensor: &Tensor<D>) -> Vec<f32> {
     tensor.clone().into_data().convert::<f32>().try_into_vec().unwrap()
 }
 
-pub(super) fn cache(state: &DecoderState) -> &VecDeque<CachedToken> {
-    match state {
-        DecoderState::Loop(state) => state.tokens(),
-        DecoderState::Halting(state) => state.tokens(),
-        DecoderState::Feedback(state) => state.tokens(),
-        DecoderState::DepthMix(state) => state.tokens(),
-    }
-}
-
 pub(super) fn same_slots(got: &Slot<'_>, expected: &Slot<'_>) {
-    assert_eq!(got.sampling(), expected.sampling());
-    same_prefixes(got.prefix(), expected.prefix());
-}
-
-pub(super) fn same_prefixes(got_prefix: Prefix<'_>, expected_prefix: Prefix<'_>) {
-    assert_eq!(got_prefix.state.position(), expected_prefix.state.position());
-    assert_eq!(got_prefix.logits, expected_prefix.logits);
-    assert_eq!(values(got_prefix.hidden), values(expected_prefix.hidden));
-    assert_eq!(got_prefix.schedule, expected_prefix.schedule);
-    assert_eq!(got_prefix.halting, expected_prefix.halting);
-    assert_eq!(got_prefix.legal, expected_prefix.legal);
-    assert_eq!(got_prefix.terminal, expected_prefix.terminal);
-    if let (DecoderState::Feedback(got), DecoderState::Feedback(expected)) =
-        (got_prefix.state, expected_prefix.state)
-    {
-        let payload = |state: &crate::looped::feedback::FeedbackState| {
-            state.summary_payload().map(|(tag, row)| (tag, values(row)))
-        };
-        assert_eq!(payload(got), payload(expected));
-    }
-    let got_cache = cache(got_prefix.state);
-    let expected_cache = cache(expected_prefix.state);
-    assert_eq!(got_cache.len(), expected_cache.len());
-    for (got, expected) in got_cache.iter().zip(expected_cache) {
-        assert_eq!(got.schedule, expected.schedule);
-        assert_eq!(got.middle.len(), expected.middle.len());
-        assert_row(&got.lead, &expected.lead);
-        got.middle.iter().zip(&expected.middle).for_each(|(got, expected)| {
-            assert_row(got, expected);
-        });
-        assert_row(&got.tail, &expected.tail);
-    }
-}
-
-fn assert_row(got: &crate::looped::KvRow, expected: &crate::looped::KvRow) {
-    assert_eq!(got.tag, expected.tag);
-    assert_eq!(values(&got.key), values(&expected.key));
-    assert_eq!(values(&got.value), values(&expected.value));
+    crate::draft::parity::compare_slots(got, expected).unwrap();
 }

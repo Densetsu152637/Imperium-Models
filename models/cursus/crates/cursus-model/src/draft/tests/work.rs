@@ -126,3 +126,59 @@ fn feedback_meter_includes_provisional_blocks_absent_from_the_final_trace() {
     assert_eq!(work.target.feedback_projections, 2);
     assert_eq!(work.target.readouts, 1);
 }
+
+#[test]
+fn rejects_different_state_variants_with_matching_outputs() {
+    use crate::draft::parity::{ParityError, compare_slots};
+    use crate::looped::depth_mix::{DepthMix, MixMode};
+
+    let device = Device::flex();
+    let model = model(&device, MiddleWeights::Untied);
+    let mix = DepthMix::new(&model, MixMode::Disabled);
+    let request = request(Sampling::Greedy);
+    let control = || Some(Control::new(all(), None, None));
+    let fixed = Slot::new(target(&model), request, control(), &PROMPT).unwrap();
+    let same = Slot::new(target(&model), request, control(), &PROMPT).unwrap();
+    let wrong = Slot::new(Target::DepthMix(&mix), request, control(), &PROMPT).unwrap();
+    assert_eq!(fixed.next_logits(), wrong.next_logits());
+    assert_eq!(fixed.state().position(), wrong.state().position());
+    let crate::verification::DecoderState::Loop(fixed_state) = fixed.state() else {
+        panic!("expected fixed-loop state");
+    };
+    let crate::verification::DecoderState::DepthMix(wrong_state) = wrong.state() else {
+        panic!("expected depth-mix state");
+    };
+    let original = &fixed_state.tokens()[0].lead.key;
+    let substitute = &wrong_state.tokens()[0].lead.key;
+    assert_eq!(original.clone().into_data(), substitute.clone().into_data());
+    assert_eq!(compare_slots(&fixed, &wrong), Err(ParityError::StateKind));
+    same_slots(&fixed, &same);
+}
+
+#[test]
+fn catches_transient_wrong_rows_before_they_roll_out() {
+    use crate::draft::measurement::{Outcome, replay_boundary};
+    use crate::draft::parity::ParityError;
+
+    let device = Device::flex();
+    let model = model(&device, MiddleWeights::Shared);
+    let target = target(&model);
+    let request = request(Sampling::Greedy);
+    let control = || Some(Control::new(mask(&[B]), None, None));
+    let mut oracle = Slot::new(target, request, control(), &PROMPT).unwrap();
+    let mut contaminated = Slot::new(target, request, control(), &[NEGATIVE]).unwrap();
+    let mut genuine = Slot::new(target, request, control(), &PROMPT).unwrap();
+    let mut genuine_oracle = Slot::new(target, request, control(), &PROMPT).unwrap();
+    assert_eq!(serial(&mut contaminated, 1).tokens, [B]);
+    assert_eq!(serial(&mut genuine, 1).tokens, [B]);
+    assert_eq!(
+        replay_boundary(&contaminated, &mut oracle, &[B]),
+        Err(Outcome::Diverged(ParityError::Cache))
+    );
+    assert_eq!(replay_boundary(&genuine, &mut genuine_oracle, &[B]), Ok(()));
+
+    for _ in 0..3 {
+        assert_eq!(serial(&mut contaminated, 1).tokens, serial(&mut oracle, 1).tokens);
+    }
+    same_slots(&contaminated, &oracle);
+}

@@ -1,5 +1,5 @@
 use burn::module::{Module, ModuleVisitor, Param};
-use burn::tensor::{Device, Tensor};
+use burn::tensor::{Device, Tensor, TensorData};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -148,6 +148,15 @@ pub(super) fn shapes<'a>(
         Shape::mix("mix-previous-and-current", untied, MixMode::PreviousAndCurrent),
         Shape::mix("mix-gated", untied, MixMode::Gated),
     ]
+}
+
+pub(super) fn failing_feedback<'a>(model: &'a LoopLm, device: &Device) -> Shape<'a> {
+    // A=2.0 produces a finite summary. B=2.25 overflows during the subsequent compression.
+    let weights = FeedbackWeights {
+        down: Tensor::from_data(TensorData::new(vec![1.6e38_f32, 0.], [2, 1]), device),
+        up: Tensor::from_data(TensorData::new(vec![0.0_f32, 0.], [1, 2]), device),
+    };
+    Shape::feedback("feedback-internal-failure", model, FeedbackMode::Delayed(weights))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]

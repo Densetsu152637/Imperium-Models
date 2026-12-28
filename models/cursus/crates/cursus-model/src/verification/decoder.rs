@@ -71,6 +71,7 @@ impl Target<'_> {
         work.attempted += 1;
         let start = Instant::now();
         let result = self.step_inner(state, token, Some(&mut *work));
+        work.unknown_calls += usize::from(result.is_err());
         work.elapsed += start.elapsed();
         result
     }
@@ -110,6 +111,9 @@ impl Target<'_> {
                 if let Some(work) = work {
                     work.record(trace.output.blocks.len(), 1);
                     work.extra_qkv_rows += trace.mix.extra_qkv_rows;
+                    work.mix_blend_ops += trace.mix.mix_element_ops;
+                    work.mix_gate_mean_ops += trace.mix.gate_mean_ops;
+                    work.mix_gate_sigmoids += trace.mix.gate_sigmoids;
                 }
                 trace.output
             }

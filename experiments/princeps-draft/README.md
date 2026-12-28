@@ -8,31 +8,50 @@ correction, bonus and EOS goes through the original target slot. The verifier ev
 each proposal on its own causal prefix and discards the remaining proposal IDs at the
 first rejection.
 
-## Switches
+## Inference and training switches
 
 - Start with `Inference::Serial` for the reference path. Build `Inference::Greedy` with a
-  `Drafting` value to opt in for one request. Set the maximum horizon and consecutive
+  fresh `Drafting` value to opt in for one request. Set the maximum horizon and consecutive
   zero-acceptance limit. When that limit is reached, the request continues serially.
   A nonfinite or incompatible head falls back for the affected attempt. In sampled
   requests, the original unit-temperature categorical target owns every draw, including
   the request-local counter.
 - Set `Auxiliary::Enabled` independently to add the weighted mean future-ID loss to a
-  scalar base loss. Pass the normalized decoder rows and aligned input IDs. A row at
-  position `i` starts by predicting the ID at `i + 1`. Mark legal context rows with
-  `context_allowed`, eligible labels with `eligible`, and the first row of every document
-  with `document_starts`. Supply document-isolated hidden rows for packed input. The
-  rollout stops at the first masked label or document boundary, and can use an eligible
-  label as input only after scoring it. `Auxiliary::Disabled` returns the base loss
-  directly, with or without a head. If all candidate labels are excluded, the base loss
-  is also returned directly.
+  scalar base loss with the same dtype and device. Pass the normalized decoder rows and
+  aligned input IDs. A row at position `i` starts by predicting the ID at `i + 1`. Mark
+  legal context rows with `context_allowed`, eligible labels with `eligible`, and the first
+  row of every document with `document_starts`. Supply document-isolated hidden rows for
+  packed input. The rollout stops at the first masked label or document boundary, and can
+  use an eligible label as input only after scoring it. `Auxiliary::Disabled` returns the
+  base loss directly, with or without a head. If all candidate labels are excluded, the
+  base loss is also returned directly.
 - Use a Burn autodiff device for the objective and update `DraftHead` through its
   `Module` parameters. Use `save_weights` and `restore_weights` to carry the versioned
   head tensors independently of the original target checkpoint.
 
-## Hosted replay and measurements
+## Paired measurement API
 
-From `models/cursus`, the standard `cursus-model` tests include the matched CPU replay
-and the training, distribution and rollback controls. The focused hosted selector is
+Use `draft::measurement::measure_pair` with one `Case`, a head, the draft `Policy` and a
+detokenizer that returns exact continuation bytes. Supply pinned artifact identities for
+the model, layers, target parameters, tokenizer, head parameters and workload. The runner
+borrows one immutable target and shares the prompt, limits, original sampler and explicit
+legal controls across all treatments. The returned `PairMeasurement` is serializable and
+binds the actual request settings and proposal policy to the as-run receipts.
+
+Call `validate` to require head-absent serial, head-present serial and enabled controls in
+each pairing. An enabled greedy arm must verify proposals. An enabled sampled arm must
+preserve the serial draws. The reference gate requires exact IDs, bytes and state,
+including a separate serial check at every publication boundary and one cancelled
+continuation. `validate_against` additionally checks the intended binding. Withhold credit
+when a required treatment is missing, the head fails, target work is unknown, or a
+comparison does not complete. The returned receipts still carry observed work and actual
+outcomes. Use `measure_cancelled_branch` to record standalone staged verification with
+rollback evidence or an error.
+
+## Hosted fixtures
+
+From `models/cursus`, the standard `cursus-model` tests include the paired CPU replay,
+causal and rollback controls, training and sampled distributions. The focused selector is
 `cargo test --locked -p cursus-model draft::tests`.
 
 Run the receipt driver on an authorized CPU runner with:
@@ -41,32 +60,24 @@ Run the receipt driver on an authorized CPU runner with:
 cargo test --locked -p cursus-model draft::tests::replay::report_cpu_matrix -- --exact --ignored --nocapture
 ```
 
-These commands await hosted verification. The driver writes `cursus-draft-replay/1`
-JSON records to standard output within the test harness output. A complete measurement
-includes the target configuration, layer policy, parameter inventory checksum and scalar
-count, tokenizer byte table, workload, sampler, and head state. Each pair uses the same
-borrowed target object and checks the exact parameter inventory. The checksum is a
-receipt label for the synthetic run. It does not replace the pairing check. Pairing
-covers the head-absent serial reference, head-present serial control, enabled greedy
-draft, and sampled serial fallback. Separate fixtures exercise free code, constrained
-code, prose, structured output, and multilingual bytes. The constrained fixtures supply
-a fixed legal set for each position.
+These commands await hosted verification. Both invocations build the same
+`cursus-draft-replay/2` records. The second also emits JSON lines within the test harness
+output. The matrix includes fixed depth, halting, feedback and depth mix, with free code,
+constrained code, prose, structured output and multilingual bytes. The constrained fixtures
+supply a fixed legal set for each position.
 
-The receipt records all prefill and decode requests, including controlled failures and
-a cancelled branch with performed target work. The
-target counters distinguish invoked calls from calls returning a work trace. Completed
-work includes feedback's provisional block applications, halting gate calls and extra
-depth-mix projection rows as applicable. An internally failing target call contributes
-its invocation and elapsed call time. Its incomplete block work is unknown. A failed
-or cancelled branch contributes the work it already performed, with zero newly
-committed IDs. Compare proposed, examined, accepted, corrective, bonus and committed
-counts separately. The continuation check stages and cancels an additional target
-operation after measurement.
+Target counters distinguish attempted calls, calls returning work traces, and calls with
+unknown incomplete internal work. Completed work includes block applications, readouts,
+halting gates, feedback projections including provisional block work, and depth-mix extra
+projection rows and blend/gate operations. Failed and cancelled branches retain performed
+work. The transcripts include proposed, examined, accepted, corrective, bonus and
+committed counts. Memory traffic and incomplete internal operations remain outside these
+counters.
 
-The driver records elapsed time where the calls occur. Prefill, head, verification,
-target-call and total intervals overlap and should not be added together. The verifier
-still executes the target once for each committed ID in each successful fixture.
-Synthetic measurements establish correctness and observed work on the fixture shape.
-Use the same identity, output, distribution and failed-attempt checks at the intended
-deployment shape before enabling a deployment experiment or making a performance
-claim. The replay does not measure real workload frequency.
+The measured intervals cover prefill and attempted decode, including the score readbacks
+those operations need. Case cloning, serial oracle work, cache readbacks for parity,
+detokenization and serialization run outside those intervals. Head and target timings are
+nested within decode. They should not be added to it. The verifier still executes a target
+step for each committed ID. The driver supplies no speed estimate or production frequency.
+Repeat the correctness, failure and work controls at the intended deployment shape before
+making a deployment or performance claim.

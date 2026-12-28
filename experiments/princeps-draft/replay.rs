@@ -4,77 +4,24 @@ mod shapes;
 mod workloads;
 
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
 
 use burn::tensor::Device;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::draft::{DecodePath, DecodeWork, DraftHead, Drafting, Inference, Published, decode};
-use crate::looped::{LoopConfig, MiddleWeights};
-use crate::verification::{Control, RandomStream, Sampling, Slot, StepWork, VerifyWork};
-
-use super::fixture::{
-    A, FULL, PROMPT, VOCAB, ZERO, all, model, options, request, same_prefixes, same_slots, serial,
+use crate::draft::measurement::{
+    Arm, Case, Identity, Outcome, PairError, PairMeasurement, Policy, measure_cancelled_branch,
+    measure_pair,
 };
+use crate::draft::{DecodePath, DraftConfig, DraftHead};
+use crate::looped::MiddleWeights;
+use crate::verification::{Control, RandomStream, Sampling, StepWork};
+
+use super::fixture::{A, B, FULL, VOCAB, ZERO, head, mask, model, options, request};
 use shapes::{Parameters, Shape};
 use workloads::{CASES, TOKENIZER, Workload, decode_bytes};
 
-#[derive(Clone, Copy)]
-struct Binding<'a> {
-    target: &'a str,
-    model: &'a LoopConfig,
-    tokenizer: &'a [&'a str],
-    sampling: Sampling,
-    layers: &'a Value,
-    parameters: &'a Parameters,
-    workload: Workload,
-}
-
-impl<'a> Binding<'a> {
-    fn new(shape: &'a Shape<'_>, workload: Workload, sampling: Sampling) -> Self {
-        Self {
-            target: shape.name,
-            model: shape.model.config(),
-            tokenizer: &TOKENIZER,
-            sampling,
-            layers: &shape.layers,
-            parameters: &shape.parameters,
-            workload,
-        }
-    }
-
-    fn compare(self, other: Self) -> Result<(), &'static str> {
-        for (same, field) in [
-            (self.target == other.target, "target"),
-            (self.model == other.model, "model"),
-            (self.tokenizer == other.tokenizer, "tokenizer"),
-            (self.sampling == other.sampling, "sampler"),
-            (self.layers == other.layers, "layers"),
-            (self.parameters == other.parameters, "parameters"),
-            (self.workload == other.workload, "workload"),
-        ] {
-            if !same {
-                return Err(field);
-            }
-        }
-        Ok(())
-    }
-
-    fn report(self) -> Value {
-        json!({
-            "target": self.target,
-            "model": self.model,
-            "tokenizer": self.tokenizer,
-            "sampler": format!("{:?}", self.sampling),
-            "layers": self.layers,
-            "parameter_checksum": checksum(self.parameters),
-            "parameter_scalars": self.parameters.scalar_count(),
-            "workload": self.workload,
-            "device": "cpu-flex-f32",
-        })
-    }
-}
+const POLICY: Policy = Policy { horizon: 3, reject_after: NonZeroUsize::MIN };
 
 fn checksum(value: &impl Serialize) -> String {
     let sum = serde_json::to_vec(value)
@@ -86,291 +33,140 @@ fn checksum(value: &impl Serialize) -> String {
     format!("{sum:016x}")
 }
 
-#[derive(Clone, Copy)]
-enum Arm<'a> {
-    Absent,
-    Off(&'a DraftHead),
-    Enabled(&'a DraftHead),
-}
-
-impl<'a> Arm<'a> {
-    fn inference(self) -> Inference<'a> {
-        match self {
-            Self::Enabled(head) => {
-                Inference::Greedy(Drafting::new(head, 3, NonZeroUsize::MIN).unwrap())
-            }
-            Self::Absent | Self::Off(_) => Inference::Serial,
-        }
-    }
-
-    fn report(self) -> Value {
-        let (label, head) = match self {
-            Self::Absent => ("serial-no-head", None),
-            Self::Off(head) => ("serial-head-off", Some(head)),
-            Self::Enabled(head) => ("draft-enabled", Some(head)),
-        };
-        json!({
-            "mode": label,
-            "head": head.map(|head| json!({
-                "config": head.config(),
-                "parameter_checksum": checksum(&Parameters::module(head)),
-            })),
-        })
+fn identity(shape: &Shape<'_>, workload: Workload, head: &DraftHead) -> Identity {
+    Identity {
+        target: shape.name.into(),
+        model: serde_json::to_string(shape.model.config()).unwrap(),
+        layers: shape.layers.to_string(),
+        target_parameters: checksum(&shape.parameters),
+        tokenizer: checksum(&TOKENIZER),
+        head_parameters: checksum(&Parameters::module(head)),
+        workload: workload.name.into(),
     }
 }
 
-struct Run<'a> {
-    binding: Binding<'a>,
-    slot: Slot<'a>,
-    ids: Vec<usize>,
-    bytes: Vec<u8>,
-    batches: Vec<Published>,
-    prefill: StepWork,
-    work: DecodeWork,
-    prefill_elapsed: Duration,
-    elapsed: Duration,
+fn pair(
+    shape: &Shape<'_>,
+    workload: Workload,
+    sampling: Sampling,
+    head: &DraftHead,
+) -> PairMeasurement {
+    let identity = identity(shape, workload, head);
+    let control = workload.control();
+    let case = Case {
+        target: shape.target(),
+        identity: &identity,
+        request: request(sampling),
+        control: &control,
+        prompt: workload.prompt,
+        output: options(workload.budget, true),
+    };
+    measure_pair(case, head, POLICY, decode_bytes).unwrap()
 }
 
-fn run<'a>(shape: &'a Shape<'_>, workload: Workload, sampling: Sampling, arm: Arm<'_>) -> Run<'a> {
-    let binding = Binding::new(shape, workload, sampling);
-    let mut prefill = StepWork::default();
-    let mut work = DecodeWork::default();
-    let start = Instant::now();
-    let prime = Slot::new_metered(
-        shape.target(),
-        request(binding.sampling),
-        Some(workload.control()),
-        workload.prompt,
-        &mut prefill,
-    );
-    let prefill_elapsed = start.elapsed();
-    let mut slot = prime.unwrap_or_else(|error| {
-        panic!("{} prefill failed after {prefill:?}: {error}", workload.name);
+fn record(shape: &Shape<'_>, kind: &str, receipt: &impl Serialize, report: bool) -> Value {
+    let value = json!({
+        "schema": "cursus-draft-replay/2",
+        "kind": kind,
+        "device": "cpu-flex-f32",
+        "tokenizer": TOKENIZER,
+        "target_parameter_scalars": shape.parameters.scalar_count(),
+        "measurement": serde_json::to_value(receipt).unwrap(),
     });
-    let mut mode = arm.inference();
-    let mut batches = Vec::new();
-    let mut ids = Vec::new();
-    while ids.len() < workload.budget && slot.prefix().terminal.is_none() {
-        let budget = workload.budget - ids.len();
-        let published = decode(&mut slot, &mut mode, options(budget, true), &mut work)
-            .unwrap_or_else(|error| {
-                panic!("{} decode failed after {work:?}: {error}", workload.name)
-            });
-        assert!(!published.batch.tokens.is_empty(), "active attempt did not emit");
-        ids.extend(&published.batch.tokens);
-        batches.push(published);
+    if report {
+        println!("{value}");
     }
-    let bytes = decode_bytes(&ids);
-    let elapsed = start.elapsed();
-    Run { binding, slot, ids, bytes, batches, prefill, work, prefill_elapsed, elapsed }
+    value
 }
 
-fn require_serial(work: &DecodeWork) -> Result<(), &'static str> {
-    let draft_counts = [
-        work.head_starts,
-        work.head_scores,
-        work.head_transitions,
-        work.proposed,
-        work.verification.examined,
-        work.accepted,
-        work.corrections,
-        work.bonuses,
-    ];
-    if draft_counts.into_iter().all(|count| count == 0)
-        && work.verification.target.attempted == work.committed
-    {
-        Ok(())
-    } else {
-        Err("serial control performed draft work or miscounted target work")
+fn require_observed_shape_costs(name: &str, work: StepWork) {
+    assert!(work.completed > 0);
+    assert_eq!(work.unknown_calls, 0);
+    match name {
+        "halting-adaptive" => assert_eq!(work.halting_gates, work.completed),
+        "feedback-delayed" => assert!(work.feedback_projections >= work.completed),
+        "feedback-correction" => {
+            assert_eq!(work.feedback_projections, 2 * work.completed);
+            assert_eq!(work.block_tokens, 7 * work.completed);
+        }
+        "mix-previous-and-current" => {
+            assert!(work.extra_qkv_rows > 0);
+            assert!(work.mix_blend_ops > 0);
+        }
+        "mix-gated" => {
+            assert!(work.extra_qkv_rows > 0);
+            assert!(work.mix_blend_ops > 0);
+            assert!(work.mix_gate_mean_ops > 0);
+            assert!(work.mix_gate_sigmoids > 0);
+        }
+        _ => assert!(work.block_tokens >= 3 * work.completed),
     }
 }
 
-fn compare(reference: &mut Run<'_>, candidate: &mut Run<'_>) {
-    reference.binding.compare(candidate.binding).unwrap();
-    require_serial(&reference.work).unwrap();
-    assert_eq!(reference.ids, candidate.ids);
-    assert_eq!(reference.bytes, candidate.bytes);
-    same_slots(&reference.slot, &candidate.slot);
-    for run in [&*reference, &*candidate] {
-        assert_eq!(run.prefill.attempted, run.binding.workload.prompt.len());
-        assert_eq!(run.prefill.completed, run.prefill.attempted);
-        assert_eq!(run.work.committed, run.ids.len());
-        assert_eq!(run.work.attempts, run.batches.len());
-        assert_eq!(run.work.verification.target.completed, run.ids.len());
-        assert_eq!(run.work.verification.target.attempted, run.ids.len());
-        assert_eq!(run.work.failed, 0);
-    }
-    assert_eq!(reference.prefill.block_tokens, candidate.prefill.block_tokens);
-    assert_eq!(
-        reference.work.verification.target.block_tokens,
-        candidate.work.verification.target.block_tokens
-    );
-    probe_continuation(&mut reference.slot, &mut candidate.slot);
-}
-
-fn probe_continuation(reference: &mut Slot<'_>, candidate: &mut Slot<'_>) {
-    let serial = reference.begin(&reference.revision()).unwrap();
-    let draft = candidate.begin(&candidate.revision()).unwrap();
-    assert_eq!(reference.serial(&serial, 1).unwrap(), candidate.serial(&draft, 1).unwrap());
-    same_prefixes(reference.pending(&serial).unwrap(), candidate.pending(&draft).unwrap());
-    reference.cancel(&serial).unwrap();
-    candidate.cancel(&draft).unwrap();
-    same_slots(reference, candidate);
-}
-
-fn step_report(work: StepWork) -> Value {
-    json!({
-        "attempted": work.attempted, "completed": work.completed, "block_tokens": work.block_tokens,
-        "failed_calls": work.attempted - work.completed,
-        "readouts": work.readouts, "halting_gates": work.halting_gates,
-        "feedback_projections": work.feedback_projections, "extra_qkv_rows": work.extra_qkv_rows,
-        "target_call_ns": work.elapsed.as_nanos(),
-    })
-}
-
-fn print_run(run: &Run<'_>, arm: Arm<'_>) {
-    let work = run.work;
-    let batches = run
-        .batches
-        .iter()
-        .map(|published| {
-            json!({
-                "ids": published.batch.tokens,
-                "accepted": published.batch.accepted,
-                "corrected": published.batch.corrected,
-                "bonus": published.batch.bonus,
-                "end": format!("{:?}", published.batch.end),
-                "path": format!("{:?}", published.path),
-            })
-        })
-        .collect::<Vec<_>>();
-    println!(
-        "{}",
-        json!({
-            "schema": "cursus-draft-replay/1",
-            "status": "complete",
-            "attempted_requests": 1,
-            "completed_requests": 1,
-            "binding": run.binding.report(), "arm": arm.report(),
-            "prefill": step_report(run.prefill), "decode_target": step_report(work.verification.target),
-            "ids": run.ids, "decoded_bytes": run.bytes, "batches": batches,
-            "decode_attempts": work.attempts, "failed_decode_attempts": work.failed,
-            "head_starts": work.head_starts, "head_scores": work.head_scores,
-            "head_transitions": work.head_transitions, "proposed": work.proposed,
-            "examined": work.verification.examined, "invalid_head": work.invalid_head,
-            "committed": work.committed, "accepted": work.accepted, "corrections": work.corrections,
-            "bonuses": work.bonuses, "prefill_ns": run.prefill_elapsed.as_nanos(),
-            "head_ns": work.head_elapsed.as_nanos(), "verification_ns": work.verification_elapsed.as_nanos(),
-            "decode_ns": work.elapsed.as_nanos(), "end_to_end_ns": run.elapsed.as_nanos(),
-        })
-    );
-}
-
-fn compare_arms(
+fn check_pair(
     shape: &Shape<'_>,
     workload: Workload,
     sampling: Sampling,
     device: &Device,
     report: bool,
-) {
-    let mut baseline = run(shape, workload, sampling, Arm::Absent);
-    if report {
-        print_run(&baseline, Arm::Absent);
+) -> PairMeasurement {
+    let head = head(device, if workload.name == "rejection-heavy" { ZERO } else { FULL });
+    let measured = pair(shape, workload, sampling, &head);
+    let receipt = record(shape, "paired-request", &measured, report);
+    measured.validate().unwrap();
+    for arm in &measured.arms {
+        require_observed_shape_costs(shape.name, arm.prefill);
+        require_observed_shape_costs(shape.name, arm.decode.verification.target);
     }
-    let ranking = if workload.name == "rejection-heavy" { ZERO } else { FULL };
-    let head = super::fixture::head(device, ranking);
-    for arm in [Arm::Off(&head), Arm::Enabled(&head)] {
-        let mut candidate = run(shape, workload, sampling, arm);
-        compare(&mut baseline, &mut candidate);
-        match (arm, sampling) {
-            (Arm::Enabled(_), Sampling::Greedy) => {
-                assert!(candidate.work.head_scores > 0);
-                if workload.name == "rejection-heavy" {
-                    assert!(
-                        candidate
-                            .batches
-                            .iter()
-                            .any(|published| published.path == DecodePath::RejectionSerial)
-                    );
-                }
-            }
-            _ => require_serial(&candidate.work).unwrap(),
-        }
-        if report {
-            print_run(&candidate, arm);
-        }
+    if workload.name == "rejection-heavy" && sampling == Sampling::Greedy {
+        assert!(
+            measured.arms[2].batches.iter().any(|batch| batch.path == DecodePath::RejectionSerial)
+        );
     }
+    assert_eq!(receipt["measurement"]["arms"].as_array().unwrap().len(), 3);
+    assert_eq!(receipt["measurement"]["binding"]["identity"]["target"], shape.name);
+    measured
 }
 
-fn failure_receipts(shape: &Shape<'_>, report: bool) {
-    let request = request(Sampling::Greedy);
-    let control = || Control::new(all(), None, None);
-    let mut failed_prefill = StepWork::default();
-    let start = Instant::now();
-    let result = Slot::new_metered(
-        shape.target(),
-        request,
-        Some(control()),
-        &[A, usize::MAX],
-        &mut failed_prefill,
-    );
-    let elapsed = start.elapsed();
-    assert!(result.is_err());
-    assert_eq!((failed_prefill.attempted, failed_prefill.completed), (2, 1));
-    if report {
-        println!(
-            "{}",
-            json!({
-                "schema": "cursus-draft-replay/1",
-                "status": "expected-prefill-failure",
-                "target": shape.name, "attempted_requests": 1, "completed_requests": 0,
-                "committed": 0, "prefill": step_report(failed_prefill),
-                "end_to_end_ns": elapsed.as_nanos(),
-            })
-        );
-    }
-
-    let mut reference = Slot::new(shape.target(), request, Some(control()), &PROMPT).unwrap();
-    let id = serial(&mut reference, 1).tokens[0];
-    for (status, proposals) in [
-        ("expected-verification-failure", &[id, usize::MAX][..]),
-        ("expected-cancellation", &[id][..]),
+fn check_branch_controls(shape: &Shape<'_>, reference: &PairMeasurement, report: bool) {
+    let bound = &reference.binding;
+    let case = Case {
+        target: shape.target(),
+        identity: &bound.identity,
+        request: bound.request,
+        control: &bound.control,
+        prompt: &bound.prompt,
+        output: options(2, false),
+    };
+    let first = reference.arms[0].ids[0];
+    let cancelled = measure_cancelled_branch(case, &[first]);
+    let failed = measure_cancelled_branch(case, &[first, usize::MAX]);
+    let failed_prompt = measure_cancelled_branch(Case { prompt: &[A, usize::MAX], ..case }, &[]);
+    assert_eq!(cancelled.outcome, Outcome::Cancelled);
+    assert!(matches!(failed.outcome, Outcome::DecodeFailed(_)));
+    assert!(matches!(failed_prompt.outcome, Outcome::PrefillFailed(_)));
+    assert_eq!(failed_prompt.prefill.attempted, 2);
+    assert_eq!(failed_prompt.prefill.completed, 1);
+    assert_eq!(failed_prompt.prefill.unknown_calls, 1);
+    assert_eq!(failed_prompt.verify.target.attempted, 0);
+    assert!(!failed_prompt.rollback_checked);
+    for (kind, measurement) in [
+        ("cancelled-branch", &cancelled),
+        ("failed-branch", &failed),
+        ("failed-prefill", &failed_prompt),
     ] {
-        let mut prefill = StepWork::default();
-        let start = Instant::now();
-        let mut slot =
-            Slot::new_metered(shape.target(), request, Some(control()), &PROMPT, &mut prefill)
-                .unwrap();
-        let branch = slot.begin(&slot.revision()).unwrap();
-        let mut work = VerifyWork::default();
-        let staged = slot.verify_metered(&branch, proposals, options(2, false), &mut work);
-        if proposals.len() == 1 {
-            assert_eq!(staged.unwrap().tokens, [id]);
-            slot.cancel(&branch).unwrap();
-        } else {
-            assert!(matches!(staged, Err(crate::verification::Error::Token(usize::MAX))));
-        }
-        let elapsed = start.elapsed();
-        assert_eq!(slot.state().position(), PROMPT.len());
-        assert_eq!(
-            (work.examined, work.target.attempted, work.target.completed),
-            (proposals.len(), 1, 1)
-        );
-        if report {
-            println!(
-                "{}",
-                json!({
-                    "schema": "cursus-draft-replay/1",
-                    "status": status,
-                    "target": shape.name, "attempted_requests": 1, "completed_requests": 0,
-                    "committed": 0, "prefill": step_report(prefill), "decode_target": step_report(work.target),
-                    "examined": work.examined, "end_to_end_ns": elapsed.as_nanos(),
-                })
-            );
-        }
-        assert_eq!(serial(&mut slot, 1).tokens, [id]);
-        same_slots(&slot, &reference);
+        let value = record(shape, kind, measurement, report);
+        assert_eq!(value["measurement"]["binding"]["identity"]["target"], shape.name);
+        assert_eq!(value["measurement"]["prefill"]["attempted"], measurement.prefill.attempted);
     }
+    assert_eq!(cancelled.staged.unwrap().tokens, [first]);
+    assert!(failed.staged.is_none());
+    assert_eq!((cancelled.verify.examined, failed.verify.examined), (1, 2));
+    for measurement in [cancelled.verify, failed.verify] {
+        assert_eq!(measurement.target.completed, 1);
+        require_observed_shape_costs(shape.name, measurement.target);
+    }
+    assert!(cancelled.rollback_checked && failed.rollback_checked);
 }
 
 fn matrix(report: bool) {
@@ -379,10 +175,12 @@ fn matrix(report: bool) {
     let untied = model(&device, MiddleWeights::Untied);
     let shapes = shapes::shapes(&shared, &untied, &device);
     for shape in &shapes {
-        for workload in CASES {
-            compare_arms(shape, workload, Sampling::Greedy, &device, report);
+        let reference = check_pair(shape, CASES[0], Sampling::Greedy, &device, report);
+        check_branch_controls(shape, &reference, report);
+        for workload in CASES.into_iter().skip(1) {
+            check_pair(shape, workload, Sampling::Greedy, &device, report);
         }
-        compare_arms(
+        check_pair(
             shape,
             CASES[4],
             Sampling::Serial(RandomStream { seed: 92, counter: 0 }),
@@ -390,7 +188,7 @@ fn matrix(report: bool) {
             report,
         );
     }
-    failure_receipts(&shapes[0], report);
+    check_internal_failure(&untied, &device, report);
 }
 
 #[test]
@@ -406,27 +204,151 @@ fn report_cpu_matrix() {
 }
 
 #[test]
-fn pairing_rejects_each_mismatched_identity_and_drafting_controls() {
+fn rejects_missing_duplicate_and_inactive_treatments() {
     let device = Device::flex();
     let shared = model(&device, MiddleWeights::Shared);
     let untied = model(&device, MiddleWeights::Untied);
     let shapes = shapes::shapes(&shared, &untied, &device);
-    let seed = Binding::new(&shapes[0], CASES[0], Sampling::Greedy);
+    let valid = head(&device, FULL);
+    let mut evidence = pair(&shapes[0], CASES[0], Sampling::Greedy, &valid);
+    assert_eq!(evidence.validate(), Ok(()));
+    let off = evidence.arms.remove(1);
+    assert_eq!(evidence.validate(), Err(PairError::Arms));
+    evidence.arms.insert(1, evidence.arms[1].clone());
+    assert_eq!(evidence.validate(), Err(PairError::Arms));
+    evidence.arms[1] = off;
+    evidence.arms[1].decode.invalid_head = 1;
+    assert_eq!(evidence.validate(), Err(PairError::Treatment));
 
-    let wrong_tokenizer = ["wrong"; VOCAB];
-    let wrong_weights = Parameters::default();
-    assert_eq!(seed.compare(Binding { target: shapes[1].name, ..seed }), Err("target"));
-    assert_eq!(seed.compare(Binding { model: untied.config(), ..seed }), Err("model"));
-    assert_eq!(seed.compare(Binding { tokenizer: &wrong_tokenizer, ..seed }), Err("tokenizer"));
-    assert_eq!(
-        seed.compare(Binding {
-            sampling: Sampling::Serial(RandomStream { seed: 92, counter: 0 }),
-            ..seed
-        }),
-        Err("sampler")
-    );
-    assert_eq!(seed.compare(Binding { layers: &shapes[4].layers, ..seed }), Err("layers"));
-    assert_eq!(seed.compare(Binding { parameters: &wrong_weights, ..seed }), Err("parameters"));
-    assert_eq!(seed.compare(Binding { workload: CASES[1], ..seed }), Err("workload"));
-    assert!(require_serial(&DecodeWork { head_scores: 1, ..DecodeWork::default() }).is_err());
+    for broken in [
+        head(&device, [f32::NAN; VOCAB]),
+        DraftHead::new(DraftConfig { target_width: 1, state_width: 1, vocab: VOCAB }, &device)
+            .unwrap(),
+    ] {
+        let evidence = pair(&shapes[0], CASES[0], Sampling::Greedy, &broken);
+        assert_eq!(evidence.arms[2].outcome, Outcome::Complete);
+        assert_eq!(evidence.arms[2].ids, evidence.arms[0].ids);
+        assert!(evidence.arms[2].decode.invalid_head > 0);
+        assert!(
+            evidence.arms[2]
+                .batches
+                .iter()
+                .all(|batch| batch.path == DecodePath::InvalidHeadSerial)
+        );
+        assert!(evidence.validate().is_err());
+    }
+}
+
+#[test]
+fn rejects_each_changed_binding_identity() {
+    let device = Device::flex();
+    let shared = model(&device, MiddleWeights::Shared);
+    let untied = model(&device, MiddleWeights::Untied);
+    let shapes = shapes::shapes(&shared, &untied, &device);
+    let head = head(&device, FULL);
+    let mut evidence = pair(&shapes[0], CASES[0], Sampling::Greedy, &head);
+    let original = evidence.binding.clone();
+    assert_eq!(evidence.validate_against(&original), Ok(()));
+    let changes: [fn(&mut Identity); 7] = [
+        |id| id.target.push('!'),
+        |id: &mut Identity| id.model.push('!'),
+        |id: &mut Identity| id.layers.push('!'),
+        |id: &mut Identity| id.target_parameters.push('!'),
+        |id: &mut Identity| id.tokenizer.push('!'),
+        |id: &mut Identity| id.head_parameters.push('!'),
+        |id: &mut Identity| id.workload.push('!'),
+    ];
+    for change in changes {
+        let mut changed = original.clone();
+        change(&mut changed.identity);
+        assert_eq!(evidence.validate_against(&changed), Err(PairError::Identity));
+    }
+    let mut changed = original.clone();
+    changed.request.sampling = Sampling::Serial(RandomStream { seed: 9, counter: 0 });
+    assert_eq!(evidence.validate_against(&changed), Err(PairError::Identity));
+    changed = original.clone();
+    changed.prompt[0] += 1;
+    assert_eq!(evidence.validate_against(&changed), Err(PairError::Identity));
+    let off = evidence.arms.iter_mut().find(|arm| arm.arm == Arm::HeadOff).unwrap();
+    off.head.as_mut().unwrap().parameters.push('!');
+    assert_eq!(evidence.validate(), Err(PairError::Identity));
+}
+
+#[test]
+fn rejects_underreported_draft_corrections_bonus_and_prefill() {
+    let device = Device::flex();
+    let shared = model(&device, MiddleWeights::Shared);
+    let untied = model(&device, MiddleWeights::Untied);
+    let shapes = shapes::shapes(&shared, &untied, &device);
+    let zero = head(&device, ZERO);
+    let mut rejected = pair(&shapes[0], CASES[5], Sampling::Greedy, &zero);
+    assert_eq!(rejected.validate(), Ok(()));
+    assert!(rejected.arms[2].decode.corrections > 0);
+    rejected.arms[2].decode.corrections -= 1;
+    assert_eq!(rejected.validate(), Err(PairError::Cost));
+
+    let full = head(&device, FULL);
+    let mut accepted = pair(&shapes[0], CASES[1], Sampling::Greedy, &full);
+    assert_eq!(accepted.validate(), Ok(()));
+    assert!(accepted.arms[2].decode.bonuses > 0);
+    assert!(accepted.arms[2].decode.proposed > 0);
+    accepted.arms[2].decode.bonuses -= 1;
+    assert_eq!(accepted.validate(), Err(PairError::Cost));
+    accepted.arms[2].decode.bonuses += 1;
+    accepted.arms[2].decode.proposed -= 1;
+    assert_eq!(accepted.validate(), Err(PairError::Cost));
+    accepted.arms[2].decode.proposed += 1;
+    accepted.arms[2].prefill.completed -= 1;
+    assert_eq!(accepted.validate(), Err(PairError::Incomplete));
+}
+
+#[test]
+fn rejects_dropped_active_arm_operations() {
+    let device = Device::flex();
+    let shared = model(&device, MiddleWeights::Shared);
+    let untied = model(&device, MiddleWeights::Untied);
+    let shapes = shapes::shapes(&shared, &untied, &device);
+    let head = head(&device, FULL);
+    let controls: [(&str, fn(&mut StepWork)); 3] = [
+        ("halting-adaptive", |work| work.halting_gates = 0),
+        ("mix-gated", |work| work.extra_qkv_rows = 0),
+        ("feedback-correction", |work| work.feedback_projections = 0),
+    ];
+    for (name, remove) in controls {
+        let shape = shapes.iter().find(|shape| shape.name == name).unwrap();
+        let mut observed = pair(shape, CASES[0], Sampling::Greedy, &head);
+        assert_eq!(observed.validate(), Ok(()));
+        require_observed_shape_costs(name, observed.arms[2].decode.verification.target);
+        remove(&mut observed.arms[2].decode.verification.target);
+        assert_eq!(observed.validate(), Err(PairError::Cost));
+    }
+}
+
+fn check_internal_failure(model: &crate::looped::LoopLm, device: &Device, report: bool) {
+    let shape = shapes::failing_feedback(model, device);
+    let head = head(device, FULL);
+    let identity = identity(&shape, CASES[0], &head);
+    let control = Control::new(mask(&[B]), None, None);
+    let case = Case {
+        target: shape.target(),
+        identity: &identity,
+        request: request(Sampling::Greedy),
+        control: &control,
+        prompt: &[A],
+        output: options(2, false),
+    };
+    let measurement = measure_pair(case, &head, POLICY, decode_bytes).unwrap();
+    let value = record(&shape, "failed-paired-request", &measurement, report);
+    assert_eq!(value["measurement"]["arms"].as_array().unwrap().len(), 3);
+    assert_eq!(measurement.validate(), Err(PairError::Incomplete));
+    for arm in measurement.arms {
+        assert!(matches!(arm.outcome, Outcome::DecodeFailed(_)));
+        assert_eq!(arm.prefill.completed, 1);
+        assert_eq!(arm.decode.attempts, 1);
+        assert_eq!(arm.decode.failed, 1);
+        assert_eq!(arm.decode.committed, 0);
+        assert_eq!(arm.decode.verification.target.attempted, 1);
+        assert_eq!(arm.decode.verification.target.unknown_calls, 1);
+        assert!(arm.ids.is_empty());
+    }
 }

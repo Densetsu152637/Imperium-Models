@@ -7,6 +7,8 @@
 
 mod decode;
 mod head;
+pub mod measurement;
+mod parity;
 mod training;
 
 pub use decode::{DecodePath, DecodeWork, Drafting, Inference, Published, decode};
