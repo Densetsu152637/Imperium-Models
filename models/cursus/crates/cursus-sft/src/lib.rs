@@ -5,6 +5,7 @@
 pub mod convert;
 pub mod format;
 pub mod message;
+pub mod pilot;
 pub mod pipeline;
 pub mod qwen;
 pub use cursus_model::refusal;

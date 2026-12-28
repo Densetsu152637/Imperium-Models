@@ -2340,7 +2340,9 @@ name = "cursus-sft"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "cursus-data",
  "cursus-model",
+ "cursus-train",
  "serde",
  "serde_json",
  "sha2",

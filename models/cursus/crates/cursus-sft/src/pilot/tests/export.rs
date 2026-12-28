@@ -1,0 +1,177 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+
+use cursus_data::long_context::Checkpoint;
+use cursus_train::manifest::{InputManifest, Partition, sha256};
+use serde_json::{Value, json};
+
+use super::fixture::Fixture;
+use super::wire::Wire;
+
+const SCHEMA: &str = "princeps-pilot-fixture/1";
+const POSITIONS: &str = "princeps-pilot-positions/1";
+const SCRATCH: &str = "CURSUS_PILOT_SYNTHETIC_SCRATCH";
+
+fn bundle() -> Vec<u8> {
+    let fixture = Fixture::new(true);
+    let pilot = fixture.build().unwrap();
+    let mut wire = Wire::new(&pilot);
+    let checkpoint = pilot.into_private_checkpoint();
+    let positions = positions(&wire, &checkpoint);
+    let positions_sha256 = sha256(positions.as_bytes());
+    let preregistration = json!({
+        "version": "princeps-pilot-fixture-preregistration/1",
+        "checked_input_sha256": wire.checked_pin,
+        "positions_sha256": positions_sha256,
+        "grant_ids": ["fictional-grant"],
+    })
+    .to_string();
+    wire.preregistration_sha256 = sha256(preregistration.as_bytes());
+    let plan = wire.plan().unwrap();
+    let pins = wire.pins(&plan);
+    let grant = wire.grant_bytes(&pins);
+    let open_text = pins.open_text.as_ref().unwrap();
+    let staged_objects = plan
+        .input()
+        .token_shards
+        .iter()
+        .zip(&checkpoint.token_shards)
+        .map(|(shard, bytes)| json!({"sha256": shard.sha256, "bytes": bytes}))
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&json!({
+        "schema": SCHEMA,
+        "now_unix": 10,
+        "run_json": String::from_utf8(wire.run_bytes()).unwrap(),
+        "input_json": String::from_utf8(wire.input_bytes()).unwrap(),
+        "receipt_json": String::from_utf8(wire.receipt_bytes()).unwrap(),
+        "preregistration_json": preregistration,
+        "positions_json": positions,
+        "grant_json": String::from_utf8(grant.clone()).unwrap(),
+        "staged_objects": staged_objects,
+        "pins": {
+            "run_sha256": pins.run_sha256,
+            "protocol_sha256": pins.protocol_sha256,
+            "exclusion_sha256": pins.exclusion_sha256,
+            "preregistration_sha256": pins.preregistration_sha256,
+            "receipt_sha256": pins.receipt_sha256,
+            "evidence_sha256": pins.evidence_sha256,
+            "checker_revision": pins.checker_revision,
+            "code_revision": pins.code_revision,
+            "control_sha256": pins.control_sha256,
+            "input_sha256": pins.input_sha256,
+            "checked_input_sha256": pins.checked_input_sha256,
+            "open_text": {
+                "grant_sha256": open_text.grant_sha256,
+                "tokenizer_binding_sha256": open_text.tokenizer_binding_sha256,
+            },
+            "grant_sha256": sha256(&grant),
+            "positions_sha256": positions_sha256,
+        },
+    }))
+    .unwrap()
+}
+
+fn positions(wire: &Wire, checkpoint: &Checkpoint) -> String {
+    let input = InputManifest::parse(&wire.input_bytes()).unwrap();
+    let packed: Value = serde_json::from_slice(&checkpoint.manifest).unwrap();
+    let train = input
+        .token_shards
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| spec.partition == Partition::Train)
+        .map(|(index, shard)| {
+            let records = packed["shards"][index]["records"].as_array().unwrap();
+            let starts = records
+                .iter()
+                .skip(1)
+                .map(|record| usize::try_from(record["first_token"].as_u64().unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            let count = (shard.range.end - shard.range.start) / 4;
+            let mut observed = vec![true; count - 1];
+            for &start in &starts {
+                observed[start - 1] = false;
+            }
+            // Drop one distinct target inside the first document, in addition to its boundary.
+            if index == 0 {
+                assert!(starts[0] > 2);
+                observed[1] = false;
+            }
+            json!({
+                "shard_index": index, "object_sha256": shard.sha256, "range": shard.range,
+                "tokens": count, "segment_starts": starts, "observed": observed,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "version": POSITIONS, "input_sha256": sha256(&wire.input_bytes()),
+        "checked_input_sha256": wire.checked_pin, "evidence_sha256": wire.receipt["receipt"],
+        "train": train,
+    })
+    .to_string()
+}
+
+#[test]
+fn pilot_fixture_bundle_reproduces_exact_bytes_and_binds_positions() {
+    let bytes = bundle();
+    assert_eq!(bytes, bundle());
+    let artifact: Value = serde_json::from_slice(&bytes).unwrap();
+    let position_bytes = artifact["positions_json"].as_str().unwrap();
+    let preregistration: Value =
+        serde_json::from_str(artifact["preregistration_json"].as_str().unwrap()).unwrap();
+    assert_eq!(sha256(position_bytes.as_bytes()), artifact["pins"]["positions_sha256"]);
+    assert_eq!(preregistration["positions_sha256"], artifact["pins"]["positions_sha256"]);
+    assert_eq!(
+        sha256(artifact["preregistration_json"].as_str().unwrap().as_bytes()),
+        artifact["pins"]["preregistration_sha256"]
+    );
+    let positions: Value = serde_json::from_str(position_bytes).unwrap();
+    let train = positions["train"].as_array().unwrap();
+    assert_eq!(train.len(), 2);
+    assert_ne!(train[0]["tokens"], train[1]["tokens"]);
+    let boundary = train[0]["segment_starts"][0].as_u64().unwrap() as usize;
+    assert_eq!(train[0]["observed"][1].as_bool(), Some(false));
+    assert_eq!(train[0]["observed"][boundary - 1].as_bool(), Some(false));
+    assert_ne!(eligible_count(&train[0]), eligible_count(&train[1]));
+
+    let mut changed_boundary = positions.clone();
+    changed_boundary["train"][0]["segment_starts"][0] = json!(boundary + 1);
+    let mut changed_mask = positions;
+    changed_mask["train"][0]["observed"][1] = json!(true);
+    for substituted in [changed_boundary, changed_mask] {
+        assert_ne!(
+            sha256(substituted.to_string().as_bytes()),
+            artifact["pins"]["positions_sha256"]
+        );
+    }
+}
+
+fn eligible_count(shard: &Value) -> usize {
+    shard["observed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|value| value.as_bool() == Some(true))
+        .count()
+}
+
+#[test]
+#[ignore = "explicit synthetic fixture export into a fresh scratch directory for hosted integration"]
+fn export_pilot_fixture_bundle() {
+    let name = std::env::var(SCRATCH).expect("set the explicit scratch directory name");
+    let suffix =
+        name.strip_prefix("princeps-pilot-").expect("expected the synthetic scratch prefix");
+    assert!(
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "expected a single synthetic scratch directory name"
+    );
+    let bytes = bundle();
+    let directory = std::env::temp_dir().canonicalize().unwrap().join(name);
+    fs::create_dir(&directory).expect("the scratch directory must be new");
+    let path = directory.join("bundle.json");
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
+    println!("princeps pilot fixture sha256={} path={}", sha256(&bytes), path.display());
+}
