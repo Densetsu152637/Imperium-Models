@@ -80,8 +80,10 @@ impl PairTable {
             return Err(Error::Invalid("N-PAIR table digest differs"));
         }
         let dictionary: Vec<_> = body
-            .chunks_exact(4)
-            .map(|word| f64::from(f32::from_le_bytes([word[0], word[1], word[2], word[3]])) * 0.25)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&word| f64::from(f32::from_le_bytes(word)) * 0.25)
             .collect();
         if dictionary.iter().any(|value| !value.is_finite()) {
             return Err(Error::Invalid("nonfinite N-PAIR dictionary"));

@@ -91,7 +91,7 @@ impl<'a> Arm<'a> {
             .ok_or(Error::Invalid("missing tied embedding"))?
             .reshape([config.vocab, config.width]);
         let basis = table.map(|_| span::basis());
-        for (index, text) in text_positions.chunks_exact(SPAN).enumerate() {
+        for (index, text) in text_positions.as_chunks::<SPAN>().0.iter().enumerate() {
             let close = (index + 1) * SPAN - 1;
             let positions = &text_positions[close..text_positions.len().min(close + SPAN)];
             let span = std::array::from_fn(|offset| committed[text[offset]]);
