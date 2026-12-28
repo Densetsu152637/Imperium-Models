@@ -224,8 +224,10 @@ impl VerifiedFit {
         let Some(approval) = &self.0.selected else {
             return Err(Error::Admission("independent selected FIT authority is absent"));
         };
-        if current(plan, authority, Purpose::Train)?.grants != approval.grants_sha256 {
-            return Err(Error::Admission("selected evidence grant set differs"));
+        if plan.selected.as_ref().is_none_or(|selected| selected.binding != approval.selection)
+            || current(plan, authority, Purpose::Train)?.grants != approval.grants_sha256
+        {
+            return Err(Error::Admission("selected evidence identity or grant set differs"));
         }
         Ok(())
     }
