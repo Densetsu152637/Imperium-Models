@@ -313,7 +313,7 @@ fn tensor_from_bits(values: Vec<u32>, device: &Device) -> Result<Tensor<1>> {
 fn bits(value: &Tensor<1>) -> Result<Vec<u32>> {
     value
         .to_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map(|values| values.into_iter().map(f32::to_bits).collect())
         .map_err(|_| Error::Invalid("checkpoint precision differs"))
 }

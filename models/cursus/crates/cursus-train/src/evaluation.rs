@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    admission::{Authority, Purpose, StagedShards},
+    admission::{AuthorityProvider, Purpose, StagedShards},
     trainer::Trainer,
 };
 
@@ -47,7 +47,7 @@ pub fn decode(
             .step(&mut state, token, schedule)?
             .logits
             .to_data()
-            .to_vec::<f32>()
+            .try_to_vec::<f32>()
             .map_err(|_| Error::Invalid("decode precision differs"))?;
         let (best, score) = best_finite(&logits)?;
         next = best;
@@ -90,7 +90,7 @@ impl Trainer {
     /// Decodes from an expressly admitted development shard using a request-local cache.
     pub fn evaluate(
         &self,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         staged: &StagedShards,
         shard: usize,
         steps: usize,

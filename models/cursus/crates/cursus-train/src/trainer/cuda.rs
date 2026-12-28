@@ -10,7 +10,7 @@ use cursus_guard::{
 use super::{StopReason, Trainer};
 use crate::{
     Error, Result,
-    admission::{Authority, Plan},
+    admission::{AuthorityProvider, Plan},
     checkpoint::{Checkpoint, unfinished_cost},
     device::{FitCheck, FitRequest, authorize_device},
     ledger::MemoryLedger,
@@ -22,7 +22,7 @@ impl Trainer {
     /// stock-clock and memory telemetry. Resume reuses this same boundary.
     pub fn start_cuda(
         plan: &Plan,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         arm: ArmId,
         request: &FitRequest<'_>,
         fit: Option<&dyn FitCheck>,

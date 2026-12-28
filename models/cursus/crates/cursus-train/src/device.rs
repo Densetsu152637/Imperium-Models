@@ -3,7 +3,7 @@ use serde::Serialize;
 #[cfg(any(test, feature = "cuda"))]
 use crate::{
     Error,
-    admission::{Authority, Plan, Purpose},
+    admission::{AuthorityProvider, Plan, Purpose},
     manifest::is_digest,
 };
 
@@ -54,7 +54,7 @@ pub trait FitCheck {
 #[cfg(test)]
 pub(crate) fn prepare_device<T>(
     plan: &Plan,
-    authority: &Authority<'_>,
+    authority: &dyn AuthorityProvider,
     arm: ArmId,
     request: &FitRequest<'_>,
     fit: Option<&dyn FitCheck>,
@@ -68,7 +68,7 @@ pub(crate) fn prepare_device<T>(
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) fn authorize_device(
     plan: &Plan,
-    authority: &Authority<'_>,
+    authority: &dyn AuthorityProvider,
     arm: ArmId,
     request: &FitRequest<'_>,
     fit: Option<&dyn FitCheck>,
@@ -76,7 +76,7 @@ pub(crate) fn authorize_device(
 ) -> Result<(MemoryLedger, FitApproval)> {
     plan.authorize(authority, Purpose::Train)?;
     let memory = MemoryLedger::calculate(plan.run().arm(arm), request.batch, request.tokens)?
-        .with_input(plan.training_bytes()?)?;
+        .with_input(plan.input_residency()?)?;
     write_ledger(&memory)?;
     let budget = plan.run().budget(arm);
     if request.invocation.trim().is_empty() || !memory.fits(budget) {
@@ -87,7 +87,7 @@ pub(crate) fn authorize_device(
     let approval = fit.ok_or(Error::Admission("device fit check is absent"))?.admit(&invocation)?;
     if !is_digest(&approval.fingerprint)
         || approval.fingerprint != invocation.fingerprint()?
-        || approval.expires_unix <= authority.now_unix
+        || approval.expires_unix <= authority.current()?.time(plan.run().stage)?
         || approval.device_limit < memory.device_peak
         || approval.device_limit > budget.device_bytes
     {

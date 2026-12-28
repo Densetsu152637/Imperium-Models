@@ -28,13 +28,20 @@
       "source_ids": [
         "example-open-corpus"
       ],
-      "bytes": 16
+      "bytes": 16,
+      "record_ids": [
+        "fixture-record"
+      ]
     }
   ],
   "partitions": [
     {
       "partition": "train",
       "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "partition": "development",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
     }
   ],
   "token_shards": [
@@ -52,5 +59,6 @@
       "tokenizer_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
       "builder_revision": "builder-1"
     }
-  ]
+  ],
+  "lineage_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 }

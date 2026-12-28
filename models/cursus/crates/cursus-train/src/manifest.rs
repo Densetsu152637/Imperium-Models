@@ -160,6 +160,7 @@ pub struct RunManifest {
     pub checker_revision: String,
     pub input_sha256: String,
     pub receipt_sha256: String,
+    pub evidence_sha256: String,
     pub shards: Vec<TokenShard>,
     pub tokenizer: Tokenizer,
     pub control_sha256: String,
@@ -205,6 +206,7 @@ impl RunManifest {
             &self.preregistration_sha256,
             &self.input_sha256,
             &self.receipt_sha256,
+            &self.evidence_sha256,
             &self.control_sha256,
         ];
         if self.version != 1

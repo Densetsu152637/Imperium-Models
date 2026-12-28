@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    admission::{Authority, Plan, Purpose, StagedShards},
+    admission::{AuthorityProvider, Plan, Purpose, StagedShards},
     checkpoint::{Checkpoint, append_attempt, lock_step, unfinished_cost},
     ledger::{Cost, MemoryLedger, Work},
     manifest::{ArmId, RunManifest, Stage},
@@ -139,7 +139,7 @@ pub struct Trainer {
 
 impl Trainer {
     /// Explicit CPU baseline. Authority is checked before creating the model.
-    pub fn start_cpu(plan: &Plan, authority: &Authority<'_>, arm: ArmId) -> Result<Self> {
+    pub fn start_cpu(plan: &Plan, authority: &dyn AuthorityProvider, arm: ArmId) -> Result<Self> {
         plan.authorize(authority, Purpose::Train)?;
         let capacity = cpu_capacity(plan);
         let ledger = check_capacity(plan, arm, capacity)?;
@@ -149,7 +149,7 @@ impl Trainer {
     /// Rechecks current authority before opening and validating the previous frame.
     pub fn resume_cpu(
         plan: &Plan,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         arm: ArmId,
         path: &Path,
     ) -> Result<Self> {
@@ -229,7 +229,7 @@ impl Trainer {
     /// A failed attempt stops the trainer instance. A new invocation must re-establish authority.
     pub fn step(
         &mut self,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         staged: &StagedShards,
         path: &Path,
         mut observe: impl FnMut() -> Observation,
@@ -291,7 +291,7 @@ impl Trainer {
 
     fn step_inner(
         &mut self,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         staged: &StagedShards,
         path: &Path,
         observe: &mut impl FnMut() -> Observation,
@@ -350,7 +350,7 @@ impl Trainer {
 
     fn accumulate(
         &self,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         staged: &StagedShards,
         observe: &mut impl FnMut() -> Observation,
         attempt: &mut AttemptRecord,
@@ -385,7 +385,7 @@ impl Trainer {
 
     fn sample(
         &self,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         staged: &StagedShards,
         state: &mut State,
     ) -> Result<Vec<Vec<usize>>> {
@@ -477,7 +477,7 @@ fn cpu_capacity(plan: &Plan) -> [usize; 2] {
 
 fn check_capacity(plan: &Plan, arm: ArmId, [batch, tokens]: [usize; 2]) -> Result<MemoryLedger> {
     let ledger = MemoryLedger::calculate(plan.run().arm(arm), batch, tokens)?
-        .with_input(plan.training_bytes()?)?;
+        .with_input(plan.input_residency()?)?;
     if !ledger.fits(plan.run().budget(arm)) {
         return Err(Error::Stop(StopReason::Resource));
     }

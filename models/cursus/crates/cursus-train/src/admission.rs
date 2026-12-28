@@ -1,13 +1,19 @@
 use std::collections::BTreeSet;
+use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    manifest::{
-        InputManifest, Partition, PartitionPin, RecordShard, RunManifest, Source, Stage, sha256,
-    },
+    manifest::{ArmId, InputManifest, Origin, Partition, RunManifest, Source, Stage, sha256},
 };
+
+mod receipt;
+mod staging;
+
+use receipt::EvidenceReceipt;
+pub use receipt::OpenTextPins;
 
 /// Independent pins supplied by the operator rather than the presented run.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -17,10 +23,12 @@ pub struct ManifestPins {
     pub exclusion_sha256: String,
     pub preregistration_sha256: String,
     pub receipt_sha256: String,
+    pub evidence_sha256: String,
     pub checker_revision: String,
     pub code_revision: String,
     pub control_sha256: String,
     pub input_sha256: String,
+    pub open_text: Option<OpenTextPins>,
 }
 
 /// The receipt's expected digest is provided by the independent clearance store.
@@ -30,7 +38,7 @@ pub struct TrustedGrant<'a> {
     pub expected_sha256: &'a str,
 }
 
-/// Current authority. Obtain a fresh view before each admission or sample delivery.
+/// A borrowed snapshot obtained from the independently operated authority provider.
 #[derive(Clone, Copy)]
 pub struct Authority<'a> {
     pub pins: &'a ManifestPins,
@@ -38,6 +46,32 @@ pub struct Authority<'a> {
     pub now_unix: u64,
 }
 
+/// Provides fresh independent approvals and revocations without touching input or device state.
+pub trait AuthorityProvider {
+    /// Returns a fresh snapshot. Any resolution error refuses the operation.
+    fn current(&self) -> Result<Authority<'_>>;
+}
+
+#[cfg(test)]
+impl AuthorityProvider for Authority<'_> {
+    fn current(&self) -> Result<Authority<'_>> {
+        Ok(*self)
+    }
+}
+
+impl Authority<'_> {
+    pub(crate) fn time(self, stage: Stage) -> Result<u64> {
+        if stage == Stage::Synthetic && cfg!(test) {
+            return Ok(self.now_unix);
+        }
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Admission("invalid trusted clock"))?;
+        Ok(self.now_unix.max(wall.as_secs()))
+    }
+}
+
+/// Separately granted use and its sealed partition.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
@@ -72,21 +106,11 @@ pub struct GrantRecord {
     pub stage: Stage,
     pub expires_unix: u64,
     pub receipt_sha256: String,
+    pub evidence_sha256: String,
     pub exclusion_sha256: String,
     pub input_sha256: String,
     pub sources: Vec<Source>,
     pub uses: Vec<GrantUse>,
-}
-
-/// The externally pinned collision/exclusion receipt covers records and partitions.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvidenceReceipt {
-    pub version: u32,
-    pub checker_revision: String,
-    pub exclusion_sha256: String,
-    pub record_shards: Vec<RecordShard>,
-    pub partitions: Vec<PartitionPin>,
 }
 
 /// A matched run, input and receipt; selection and sampling also require current authority.
@@ -95,6 +119,7 @@ pub struct Plan {
     run: RunManifest,
     input: InputManifest,
     digest: String,
+    open_text: Option<OpenTextPins>,
 }
 
 /// In-memory immutable staging. Trainer reads serve only the verified bytes of selected ranges.
@@ -105,6 +130,7 @@ pub struct StagedShards {
 }
 
 impl Plan {
+    /// Parses and cross-checks the exact N-EVIDENCE receipt against its run and shard manifest.
     pub fn parse(run_bytes: &[u8], input_bytes: &[u8], receipt_bytes: &[u8]) -> Result<Self> {
         let run = RunManifest::parse(run_bytes)?;
         let input = InputManifest::parse(input_bytes)?;
@@ -117,15 +143,8 @@ impl Plan {
         {
             return Err(Error::Admission("run and input identities differ"));
         }
-        if receipt.version != 1
-            || receipt.checker_revision != run.checker_revision
-            || receipt.exclusion_sha256 != run.exclusion_sha256
-            || receipt.record_shards != input.record_shards
-            || receipt.partitions != input.partitions
-        {
-            return Err(Error::Admission("evidence receipt does not cover the input"));
-        }
-        Ok(Self { run, input, digest: sha256(run_bytes) })
+        let open_text = receipt.check(&run, &input)?;
+        Ok(Self { run, input, digest: sha256(run_bytes), open_text })
     }
 
     pub fn run(&self) -> &RunManifest {
@@ -139,22 +158,23 @@ impl Plan {
     }
 
     /// Validates all presented grant IDs and the exact stage, ancestry and intended use.
-    pub fn authorize(&self, authority: &Authority<'_>, purpose: Purpose) -> Result<()> {
+    pub fn authorize(&self, authority: &dyn AuthorityProvider, purpose: Purpose) -> Result<()> {
+        let authority = authority.current()?;
         self.check_pins(authority.pins)?;
-        if self.run.stage == Stage::Synthetic && !cfg!(test) {
+        if (self.run.stage == Stage::Synthetic && !cfg!(test))
+            || (self.run.stage != Stage::Synthetic
+                && self
+                    .input
+                    .sources
+                    .iter()
+                    .any(|source| source.origin == Origin::IndependentSynthetic))
+        {
             return Err(Error::Admission("synthetic grants are restricted to test builds"));
         }
         if !self.input.token_shards.iter().any(|shard| shard.partition == purpose.partition()) {
             return Err(Error::Admission("no shard for the requested partition"));
         }
-        let now = if self.run.stage == Stage::Synthetic {
-            authority.now_unix
-        } else {
-            let wall = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| Error::Admission("invalid trusted clock"))?;
-            authority.now_unix.max(wall.as_secs())
-        };
+        let now = authority.time(self.run.stage)?;
         let mut seen = BTreeSet::new();
         let mut allows_use = false;
         for candidate in authority.grants {
@@ -183,6 +203,8 @@ impl Plan {
             || pins.input_sha256 != run.input_sha256
             || pins.exclusion_sha256 != run.exclusion_sha256
             || pins.receipt_sha256 != run.receipt_sha256
+            || pins.evidence_sha256 != run.evidence_sha256
+            || pins.open_text != self.open_text
             || pins.preregistration_sha256 != run.preregistration_sha256
             || pins.checker_revision != run.checker_revision
             || pins.control_sha256 != run.control_sha256
@@ -198,6 +220,7 @@ impl Plan {
             || grant.stage != self.run.stage
             || grant.expires_unix <= now
             || grant.receipt_sha256 != self.run.receipt_sha256
+            || grant.evidence_sha256 != self.run.evidence_sha256
             || grant.exclusion_sha256 != self.run.exclusion_sha256
             || grant.input_sha256 != self.run.input_sha256
             || grant.sources != self.input.sources
@@ -213,24 +236,32 @@ impl Plan {
     /// Authorizes metadata before calling a separately approved, content-addressed staging reader.
     /// The reader supplies a complete immutable object by digest. It resolves no paths from the
     /// manifest. The trainer verifies the object before exposing any sample bytes.
-    pub fn stage(
+    pub fn stage<R: Read>(
         &self,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         purpose: Purpose,
-        mut read: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
+        mut open: impl FnMut(&str, usize) -> std::io::Result<R>,
     ) -> Result<StagedShards> {
         self.authorize(authority, purpose)?;
+        let chosen =
+            || self.input.token_shards.iter().filter(|s| s.partition == purpose.partition());
+        let resident = staging::resident_bytes(chosen())?;
+        if ArmId::ALL.into_iter().any(|arm| {
+            let budget = self.run.budget(arm);
+            resident > budget.host_bytes || chosen().any(|s| s.bytes as u64 > budget.ssd_bytes)
+        }) {
+            return Err(Error::Admission("input staging exceeds an arm resource ceiling"));
+        }
         let mut shards = Vec::with_capacity(self.input.token_shards.len());
         for shard in &self.input.token_shards {
             if shard.partition != purpose.partition() {
                 shards.push(None);
                 continue;
             }
-            let bytes = read(&shard.sha256)?;
-            if bytes.len() != shard.bytes || sha256(&bytes) != shard.sha256 {
-                return Err(Error::Admission("staged object identity differs"));
-            }
-            shards.push(Some(bytes[shard.range.start..shard.range.end].into()));
+            self.authorize(authority, purpose)?;
+            let reader = open(&shard.sha256, shard.bytes)?;
+            let bytes = staging::retain(shard, reader, || self.authorize(authority, purpose))?;
+            shards.push(Some(bytes));
         }
         Ok(StagedShards { plan_sha256: self.digest.clone(), purpose, shards })
     }
@@ -238,7 +269,7 @@ impl Plan {
     /// Rechecks independent identity and use before releasing one exact range.
     pub fn sample<T>(
         &self,
-        authority: &Authority<'_>,
+        authority: &dyn AuthorityProvider,
         purpose: Purpose,
         staged: &StagedShards,
         index: usize,
@@ -256,13 +287,8 @@ impl Plan {
         Ok(read(bytes))
     }
 
-    pub(crate) fn training_bytes(&self) -> Result<u64> {
-        self.training_shards().try_fold(0u64, |total, index| {
-            let range = self.input.token_shards[index].range;
-            total
-                .checked_add((range.end - range.start) as u64)
-                .ok_or(Error::Invalid("input residency overflow"))
-        })
+    pub(crate) fn input_residency(&self) -> Result<u64> {
+        staging::resident_bytes(self.input.token_shards.iter())
     }
 
     pub(crate) fn training_shards(&self) -> impl Iterator<Item = usize> + '_ {

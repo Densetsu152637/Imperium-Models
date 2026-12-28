@@ -17,6 +17,7 @@ pub enum Partition {
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     OpenHumanWritten,
+    IndependentSynthetic,
     OpenModelWritten,
 }
 
@@ -70,6 +71,7 @@ pub struct RecordShard {
     pub sha256: String,
     pub partition: Partition,
     pub source_ids: Vec<String>,
+    pub record_ids: Vec<String>,
     pub bytes: usize,
 }
 
@@ -98,6 +100,7 @@ pub struct TokenShard {
 pub struct InputManifest {
     pub version: u32,
     pub control_sha256: String,
+    pub lineage_sha256: String,
     pub builder_revision: String,
     pub sources: Vec<Source>,
     pub tokenizer: Tokenizer,
@@ -111,6 +114,7 @@ impl InputManifest {
         let input: Self = serde_json::from_slice(bytes)?;
         if input.version != 1
             || !is_digest(&input.control_sha256)
+            || !is_digest(&input.lineage_sha256)
             || input.builder_revision.trim().is_empty()
         {
             return Err(Error::Invalid("input version, control or builder"));
@@ -126,15 +130,22 @@ impl InputManifest {
         let records = inventory(&self.record_shards, |shard| &shard.sha256)?;
         inventory(&self.token_shards, |shard| &shard.sha256)?;
         let partitions: BTreeSet<_> = self.partitions.iter().map(|pin| pin.partition).collect();
-        if partitions.len() != self.partitions.len()
+        if partitions.len() != 2
+            || partitions.len() != self.partitions.len()
             || self.partitions.iter().any(|pin| !is_digest(&pin.sha256))
         {
             return Err(Error::Invalid("partition inventory"));
         }
+        let mut identifiers = BTreeSet::new();
         for record in &self.record_shards {
             if !is_digest(&record.sha256)
                 || record.bytes == 0
                 || !partitions.contains(&record.partition)
+                || record.record_ids.is_empty()
+                || record
+                    .record_ids
+                    .iter()
+                    .any(|id| id.trim().is_empty() || !identifiers.insert(id))
                 || record.source_ids.is_empty()
                 || !unique(&record.source_ids)
                 || record.source_ids.iter().any(|id| !sources.contains_key(id.as_str()))

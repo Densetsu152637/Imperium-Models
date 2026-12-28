@@ -1,0 +1,66 @@
+[
+  {
+    "id": "kiln",
+    "family": "family-kiln",
+    "ancestry": [
+      "root-kiln"
+    ],
+    "category": "independent_synthetic",
+    "content": "New glaze dried slowly inside the copper kiln.",
+    "ops": [
+      [
+        "step",
+        "read-kiln"
+      ]
+    ],
+    "edges": []
+  },
+  {
+    "id": "current",
+    "family": "family-current",
+    "ancestry": [
+      "root-current"
+    ],
+    "category": "independent_synthetic",
+    "content": "A silver tide carried sea foam beneath the harbour jetty.",
+    "ops": [
+      [
+        "step",
+        "read-current"
+      ]
+    ],
+    "edges": []
+  },
+  {
+    "id": "notebook",
+    "family": "family-notebook",
+    "ancestry": [
+      "root-notebook"
+    ],
+    "category": "independent_synthetic",
+    "content": "The notebook had blank pages between blue divider cards.",
+    "ops": [
+      [
+        "step",
+        "read-notebook"
+      ]
+    ],
+    "edges": []
+  },
+  {
+    "id": "orchard",
+    "family": "family-orchard",
+    "ancestry": [
+      "root-orchard"
+    ],
+    "category": "independent_synthetic",
+    "content": "Maple branches hid a nest above the orchard gate.",
+    "ops": [
+      [
+        "step",
+        "read-orchard"
+      ]
+    ],
+    "edges": []
+  }
+]

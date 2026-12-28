@@ -45,15 +45,18 @@ fn gradients(shared: bool, dropped_lane: bool) -> (bool, bool) {
         + scalar_reference(right.clone(), SECOND, &[true, true], &device);
     let left_len = FIRST.len() * model.config().vocab;
     let right_len = SECOND.len() * model.config().vocab;
-    let all = actual.logits.to_data().to_vec::<f32>().unwrap();
-    assert_close(&all[..left_len], &left.to_data().to_vec::<f32>().unwrap());
-    assert_close(&all[left_len..left_len + right_len], &right.to_data().to_vec::<f32>().unwrap());
+    let all = actual.logits.to_data().try_to_vec::<f32>().unwrap();
+    assert_close(&all[..left_len], &left.to_data().try_to_vec::<f32>().unwrap());
+    assert_close(
+        &all[left_len..left_len + right_len],
+        &right.to_data().try_to_vec::<f32>().unwrap(),
+    );
     let actual = grads(&model, &actual.loss_sum.backward()).unwrap();
     let expected = grads(&model, &expected_loss.backward()).unwrap();
     assert_eq!(actual.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
     let equal = actual.iter().all(|(name, value)| {
-        let a = value.to_data().to_vec::<f32>().unwrap();
-        let b = expected[name].to_data().to_vec::<f32>().unwrap();
+        let a = value.to_data().try_to_vec::<f32>().unwrap();
+        let b = expected[name].to_data().try_to_vec::<f32>().unwrap();
         a.iter().zip(b).all(|(left, right)| (left - right).abs() <= 1e-4)
     });
     (equal, actual.contains_key("emb.weight"))
@@ -89,10 +92,10 @@ fn ordinary_update_reference() {
     assert_eq!(stats.target_tokens, 2);
     let after = weights(&next).unwrap();
     for (name, initial) in &before {
-        let initial = initial.to_data().to_vec::<f32>().unwrap();
-        let grad = explicit[name].to_data().to_vec::<f32>().unwrap();
+        let initial = initial.to_data().try_to_vec::<f32>().unwrap();
+        let grad = explicit[name].to_data().try_to_vec::<f32>().unwrap();
         let expected: Vec<_> = initial.iter().zip(grad).map(|(w, g)| w - 0.005 * g).collect();
-        assert_close(&after[name].to_data().to_vec::<f32>().unwrap(), &expected);
+        assert_close(&after[name].to_data().try_to_vec::<f32>().unwrap(), &expected);
     }
     let no_targets = TrainingLane::single(FIRST, &[false; 3]);
     assert!(TrainingBatch::new(model.config(), &[no_targets]).is_err());
