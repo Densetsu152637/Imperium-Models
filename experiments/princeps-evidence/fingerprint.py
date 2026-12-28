@@ -9,7 +9,25 @@ declarations cover that case.
 import hashlib
 import json
 import re
+import sys
 from itertools import combinations, permutations
+from pathlib import Path
+from types import CodeType
+
+
+def imported_source(code: CodeType, filename: str, snapshot: str | None) -> bytes:
+    """Capture the source for a loaded checker module or refuse stale bytecode."""
+    if snapshot is not None:
+        return snapshot.encode("utf-8")
+    origin = Path(filename)
+    source = origin.read_bytes()
+    compiled = compile(source, code.co_filename, "exec", dont_inherit=True)
+    if compiled != code:
+        raise ValueError(f"checker module {origin.name} code differs from source")
+    return source
+
+
+_LOADED_SOURCE = imported_source(sys._getframe().f_code, __file__, globals().get("_PINNED_SOURCE"))
 
 KEYWORDS = frozenset({
     "def", "return", "if", "else", "elif", "for", "while", "in", "and", "or", "not", "print",
@@ -54,6 +72,9 @@ def lines(text: str) -> frozenset[str]:
     if not meaningful:
         whole = tuple(token for part in parts for token in part)
         meaningful = [whole] if whole else []
+    if not meaningful and text.strip():
+        # Exact coverage still applies to scripts the lexical tokenizer cannot describe.
+        return frozenset({digest(["exact-utf8", hashlib.sha256(text.encode()).hexdigest()])})
     return frozenset(digest(list(part)) for part in meaningful)
 
 

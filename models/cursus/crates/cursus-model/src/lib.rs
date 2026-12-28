@@ -35,6 +35,7 @@ pub mod retrieval;
 pub mod rope_fused;
 #[cfg(feature = "cuda")]
 pub mod sample;
+pub mod verification;
 pub mod weights;
 
 pub use cache::{KvCache, LayerCache};

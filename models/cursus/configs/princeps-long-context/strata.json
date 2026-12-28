@@ -1,0 +1,27 @@
+{
+  "version": "princeps-long-context-strata/1",
+  "source": "experiments/princeps-context/pins.json",
+  "case_definitions": "experiments/princeps-context/cases.py",
+  "case_families": [
+    "multi_recall",
+    "distant_reasoning",
+    "similar_distractors",
+    "late_correction",
+    "code_edit",
+    "exact_retention"
+  ],
+  "minimum_tokens": {
+    "below_short_2k": 0,
+    "short_2k": 2048,
+    "short_16k": 16384,
+    "long_128k": 131072,
+    "native_1m": 1000000
+  },
+  "allocation": {
+    "short_2k": "Protect the 2,048-token short-context controls across the six N-CONTEXT case families.",
+    "short_16k": "Protect the 16,384-token short-context controls across the same families.",
+    "long_128k": "Count observed document coverage for the distant-evidence and distractor cases at 131,072 tokens.",
+    "native_1m": "Track measured coverage for the six N-CONTEXT deployment cases at one million input tokens.",
+    "rule": "Sum actual token counts and count-weight products per family. Report realized lengths in the shared case strata. Sampling weights remain explicit plan inputs. Allocate no fixed number of tokens and do not pad records to a stratum."
+  }
+}
