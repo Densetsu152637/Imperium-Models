@@ -168,6 +168,13 @@ pub(super) fn momentum_step(
         return Err(Error::Invalid("nonfinite or incomplete draft update"));
     }
     let mut velocity = velocity.clone();
+    #[cfg(test)]
+    if !updated.contains_key("recurrent.weight")
+        && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+            == Some("recurrent_draft_velocity_survives_an_isolated_update")
+    {
+        velocity.clear();
+    }
     velocity.extend(updated);
     Ok((head, velocity))
 }

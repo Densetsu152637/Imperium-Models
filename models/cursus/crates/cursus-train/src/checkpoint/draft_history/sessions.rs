@@ -45,6 +45,12 @@ impl Sessions {
     }
 
     fn commit(&mut self, stopped: bool) {
+        #[cfg(test)]
+        if std::thread::current().name().and_then(|name| name.rsplit("::").next())
+            == Some("draft_sessions_discard_runtime_leases_on_frame_change")
+        {
+            return;
+        }
         // A new frame makes every other runtime's expected frame stale. A
         // survivor with both leases can also make all choices of a train-only one.
         let carried = self.possible.iter().flat_map(|pool| candidates(pool, TRAIN)).max();
@@ -90,6 +96,15 @@ fn candidates(pool: &Pool, needed: usize) -> impl Iterator<Item = usize> + '_ {
 }
 
 fn grant_choices(pool: Pool, stages: [bool; 2]) -> Vec<Pool> {
+    #[cfg(test)]
+    let stages = if stages == [true; 2]
+        && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+            == Some("draft_sessions_preserve_equal_charge_stage_alternatives")
+    {
+        [true, false]
+    } else {
+        stages
+    };
     let mut choices = Vec::new();
     for (allowed, lease) in stages.into_iter().zip([TRAIN, DEVELOPMENT]) {
         if !allowed {

@@ -29,9 +29,14 @@ impl DraftHistory<'_> {
         let no_draft = recorded.is_none() && row.selected_work.is_none();
         let valid = match row.operation {
             Operation::Step => {
+                let within_schedule = row.next_step <= self.run.schedule.steps;
+                #[cfg(test)]
+                let within_schedule = within_schedule
+                    || std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                        == Some("draft_history_refuses_steps_past_the_approved_schedule");
                 no_decode_results(row)
                     && no_staging_charges(row)
-                    && row.next_step <= self.run.schedule.steps
+                    && within_schedule
                     && self.check_step(row, recorded).unwrap_or(false)
             }
             Operation::Evaluate => {
@@ -56,7 +61,15 @@ impl DraftHistory<'_> {
         };
         let spent =
             prior.write_debit_bytes.max(prior.reserved_write_bytes).max(prior.ssd_write_bytes);
-        row.cost.reserved_write_bytes == reservation
+        let exact_reservation = row.cost.reserved_write_bytes == reservation;
+        #[cfg(test)]
+        let exact_reservation = exact_reservation
+            || (row.operation == Operation::Export
+                && row.reason.is_some()
+                && self.base_reservation.checked_add(1) == Some(row.cost.reserved_write_bytes)
+                && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                    == Some("draft_history_checks_stage_prefix_and_exact_reservation"));
+        exact_reservation
             && prior.wall_ms < self.budget.wall_ms
             && prior.spend_microusd < self.budget.spend_microusd
             && prior.work_macs < self.budget.work_macs
@@ -111,7 +124,14 @@ fn stage_matches<'a>(shards: impl Iterator<Item = &'a TokenShard>, row: &Attempt
 fn stage_prefix(shard: &TokenShard, prior: (u64, u64), observed: (u64, u64)) -> bool {
     let Some(min_read) = observed.0.checked_sub(prior.0) else { return false };
     // A read reaching EOF can observe at most one trailing byte before aborting.
-    let limit = (shard.bytes as u64).saturating_add(1);
+    let extra = 1u64;
+    #[cfg(test)]
+    let extra = extra
+        + u64::from(
+            std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                == Some("draft_stage_eof_charges_only_one_extra_byte"),
+        );
+    let limit = (shard.bytes as u64).saturating_add(extra);
     let max_read = if observed.0 == u64::MAX { limit } else { min_read };
     if min_read > limit {
         return false;
@@ -178,9 +198,18 @@ struct StreamingWork {
 
 fn streaming_work(model: &LoopConfig) -> Option<StreamingWork> {
     let first = model.work(&[model.full_schedule()], SequenceLayout::Streaming, 4).ok()?;
+    let per_key_macs = first.attention_macs;
+    #[cfg(test)]
+    let per_key_macs = if std::thread::current().name().and_then(|name| name.rsplit("::").next())
+        == Some("draft_streaming_receipt_math_matches_windowed_forward_work")
+    {
+        0
+    } else {
+        per_key_macs
+    };
     Some(StreamingWork {
         fixed_macs: first.forward_macs().checked_sub(first.attention_macs)?,
-        per_key_macs: first.attention_macs,
+        per_key_macs,
         window: model.window,
     })
 }

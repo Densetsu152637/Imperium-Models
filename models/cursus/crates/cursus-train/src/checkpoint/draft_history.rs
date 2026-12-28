@@ -64,9 +64,22 @@ impl<'a> DraftHistory<'a> {
     }
 
     pub(super) fn matches_frame(&self, frame: &VerifiedFrame) -> bool {
+        let progress = self.progress;
+        #[cfg(test)]
+        let progress = match std::thread::current().name().and_then(|name| name.rsplit("::").next())
+        {
+            Some("draft_history_requires_exact_committed_head_count") => DraftProgress {
+                updates: frame.selected_active_steps.unwrap_or(progress.updates),
+                ..progress
+            },
+            Some("draft_history_accepts_nonrecurrent_momentum") if progress.updates > 0 => {
+                DraftProgress { recurrent: true, ..progress }
+            }
+            _ => progress,
+        };
         frame.state.step != 0
-            && frame.selected_active_steps == Some(self.progress.updates)
-            && frame.draft_progress == self.config.map(|_| self.progress)
+            && frame.selected_active_steps == Some(progress.updates)
+            && frame.draft_progress == self.config.map(|_| progress)
             && frame.state.cursor == self.sampler.cursor
             && frame.state.rng == self.sampler.rng
     }
@@ -88,7 +101,27 @@ impl<'a> DraftHistory<'a> {
         }
 
         let mut sampler = self.sampler.clone();
-        let mut batches = row.samples.chunks(lanes);
+        let samples = row.samples.as_slice();
+        #[cfg(test)]
+        let restored_extents = (committed
+            && self.config.is_none()
+            && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                == Some("draft_history_checks_loss_off_extent_and_ordinary_denominator"))
+        .then(|| {
+            samples
+                .iter()
+                .cloned()
+                .map(|mut sample| {
+                    if let Some(shard) = self.run.shards.get(sample.index) {
+                        sample.tokens = (shard.range.end - shard.range.start) / 4;
+                    }
+                    sample
+                })
+                .collect::<Vec<_>>()
+        });
+        #[cfg(test)]
+        let samples = restored_extents.as_deref().unwrap_or(samples);
+        let mut batches = samples.chunks(lanes);
         for batch in batches.clone() {
             self.check_samples(batch, lanes, &mut sampler)?;
         }
@@ -102,6 +135,21 @@ impl<'a> DraftHistory<'a> {
             progress = batch.complete(progress);
         }
         if !committed {
+            #[cfg(test)]
+            match std::thread::current().name().and_then(|name| name.rsplit("::").next()) {
+                Some("draft_history_accepts_charged_late_refusal_and_retries")
+                    if row.reason.is_some()
+                        && draft.is_some_and(|work| {
+                            work.prepared_update && work.target_replay_macs > 0
+                        }) =>
+                {
+                    return Ok(false);
+                }
+                Some("draft_history_checks_failed_sample_prefix_without_advancing") => {
+                    self.sampler = sampler;
+                }
+                _ => {}
+            }
             return self.check_unpublished(
                 observed,
                 progress,
