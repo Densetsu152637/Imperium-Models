@@ -116,7 +116,8 @@ fn known_readout(route: &AdmittedRoute, arm: Arm, probe: &Probe) -> Vec<f32> {
     let output = match probe.rgb.as_ref().filter(|_| arm.has_image()) {
         Some(rgb) => {
             let mut expected = Vec::new();
-            for pixel in rgb.chunks_exact(3) {
+            let (pixels, _) = rgb.as_chunks::<3>();
+            for pixel in pixels {
                 for channel in 0..8 {
                     let source = channel % 3;
                     let scaled = f32::from(pixel[source]) / 255.0;

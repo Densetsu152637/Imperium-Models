@@ -43,10 +43,8 @@ struct Projection {
 
 impl Projection {
     fn load(bytes: &[u8], columns: usize) -> Result<Self, VisionError> {
-        let weights = bytes
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-            .collect::<Vec<_>>();
+        let (words, _) = bytes.as_chunks::<4>();
+        let weights = words.iter().copied().map(f32::from_le_bytes).collect::<Vec<_>>();
         if weights.iter().any(|weight| !weight.is_finite()) {
             return Err(VisionError::Incompatible("nonfinite projection"));
         }
