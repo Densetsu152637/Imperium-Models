@@ -142,8 +142,16 @@ class PairVerification(unittest.TestCase):
         fork.push(text[32])
         shown = (prefix.position, prefix.span.save())
         copied = copy(prefix)
+        self.assertEqual((copied.position, copied.span.save()), shown)
+        self.assertEqual(copied.limit, prefix.limit)
+        copied.push(text[32])
+        copied_after_push = (shown[0] + 1, [*shown[1], text[32]])
+        self.assertEqual((copied.position, copied.span.save()), copied_after_push)
+        self.assertEqual((prefix.position, prefix.span.save()), shown)
         with self.assertRaisesRegex(ValueError, "verification rewind"):
             copied.restore(current)
+        self.assertEqual((copied.position, copied.span.save()), copied_after_push)
+        self.assertEqual((prefix.position, prefix.span.save()), shown)
         for invalid in (stale, PairSnapshot(), fork.snapshot(), other.snapshot()):
             with self.assertRaisesRegex(ValueError, "verification rewind"):
                 prefix.restore(invalid)

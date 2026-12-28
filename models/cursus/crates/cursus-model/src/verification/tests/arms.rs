@@ -125,6 +125,8 @@ fn replay_cut(target: Target<'_>, cut: usize, correct_ids: &[usize], legal: &[bo
     compare_state(pending.state, &reference);
     compare_readout(pending, &last);
     assert_eq!(slot.commit(&branch).unwrap(), [batch]);
+    compare_readout(slot.prefix(), &last);
+    compare_state(slot.state(), &reference);
 
     for _ in 0..2 {
         let branch = slot.begin(&slot.revision()).unwrap();

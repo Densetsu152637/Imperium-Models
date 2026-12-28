@@ -1,6 +1,5 @@
 """Serial verification fixture for the actual N-PAIR causal model and SpanState."""
 
-from copy import copy
 from dataclasses import dataclass
 from weakref import ReferenceType, ref
 
@@ -61,10 +60,16 @@ class PairPrefix:
         self._span.commit([token])
         self._position += 1
 
+    def __copy__(self) -> "PairPrefix":
+        """Give ordinary copies the same isolation as explicit forks."""
+        return self.fork()
+
     def fork(self) -> "PairPrefix":
         """Isolate the cursor and order state, with no inherited rewind handle."""
-        branch = copy(self)
+        branch = object.__new__(PairPrefix)
         branch._span = self._span.fork()
+        branch._position = self._position
+        branch._limit = self._limit
         branch._checkpoint = None
         return branch
 
