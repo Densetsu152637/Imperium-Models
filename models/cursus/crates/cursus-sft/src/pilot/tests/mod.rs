@@ -14,7 +14,7 @@ use fixture::{
 };
 use wire::{Wire, assert_round_trip};
 
-const GOLDEN: &str = "52ec93f25e284e16c8d59838b8992a222ce72b39c212d02db78231f017146344";
+const GOLDEN: &str = "150c38c4015779f4a76a236e0366dd86841566c6e9aea18ba4869e7e0cd38c2b";
 
 #[test]
 fn pilot_manifest_accepted_by_trainer() {
@@ -35,17 +35,9 @@ fn pilot_manifest_accepted_by_trainer() {
             "ordinary": origins == Origins::Human, "exclusion": fixture.exclusion,
             "exclusion_sha256": fixture.exclusion_sha256,
         }));
+        assert_canonical_golden(verified["golden"].as_str());
         assert_eq!(verified["tokenizer"], wire.input["tokenizer"]);
         assert_eq!(verified["checked"].as_str(), Some(wire.checked_pin.as_str()));
-        assert_eq!(verified["golden"], GOLDEN);
-        assert_eq!(
-            projection::canonical_digest(&json!({
-                "z": {"b": 2, "a": 1}, "input": {"a": ["é", "🦀", "\u{7f}"]},
-                "evidence_sha256": "fictional",
-            }))
-            .unwrap(),
-            GOLDEN
-        );
 
         let permit = fixture.permit(Operation::Resume, Some(&checkpoint));
         let resumed = fixture.resume(&checkpoint, &permit).unwrap();
@@ -70,6 +62,22 @@ fn pilot_manifest_accepted_by_trainer() {
             assert_round_trip(&wire, &resumed);
         }
     }
+}
+
+fn assert_canonical_golden(python_digest: Option<&str>) {
+    let escaped =
+        br#"{"evidence_sha256":"fictional","input":{"a":["\u00e9","\ud83e\udd80","\u007f"]},"z":{"a":1,"b":2}}"#;
+    let exact_digest = sha256(escaped);
+    let rust_digest = projection::canonical_digest(&json!({
+        "z": {"b": 2, "a": 1}, "input": {"a": ["é", "🦀", "\u{7f}"]},
+        "evidence_sha256": "fictional",
+    }))
+    .unwrap();
+    assert_eq!(
+        (exact_digest.as_str(), rust_digest.as_str(), python_digest),
+        (GOLDEN, GOLDEN, Some(GOLDEN)),
+        "golden digests from the exact escaped bytes, Rust, and Python, in that order"
+    );
 }
 
 fn assert_scoped_projection(wire: &Wire, origins: Origins) {
