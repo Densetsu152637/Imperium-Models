@@ -68,7 +68,10 @@ pub fn training_loss(
         return Err(Error::LossWeight);
     }
     batch.validate(head)?;
-    if base.dims() != [1] || base.device() != batch.hidden.device() {
+    if base.dims() != [1]
+        || base.device() != batch.hidden.device()
+        || base.dtype() != batch.hidden.dtype()
+    {
         return Err(Error::Shape);
     }
     let (sum, labels) = rollout(head, &batch, horizon)?;

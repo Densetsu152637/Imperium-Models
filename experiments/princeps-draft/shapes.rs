@@ -54,9 +54,26 @@ impl<'a> Shape<'a> {
     }
 
     fn halting(name: &'static str, model: &'a LoopLm, mode: HaltingMode) -> Self {
-        let layers = json!({"halting": format!("{mode:?}")});
+        let (layers, extra) = match &mode {
+            HaltingMode::Disabled => (json!({"halting": "disabled"}), Parameters::default()),
+            HaltingMode::Fixed(depth) => {
+                (json!({"halting": "fixed", "depth": depth}), Parameters::default())
+            }
+            HaltingMode::Adaptive(policy) => (
+                json!({
+                    "halting": "adaptive",
+                    "probe": policy.bounds.probe,
+                    "fallback": policy.bounds.fallback,
+                    "continuation": policy.bounds.continuation,
+                    "estimator": format!("{:?}", policy.rule.estimator),
+                    "state_weight": policy.rule.state_weight,
+                    "price_per_pass": policy.rule.price_per_pass,
+                }),
+                Parameters::halting(&policy.scorer),
+            ),
+        };
         let arm = HaltingArm::new(model, mode).unwrap();
-        Self::new(name, model, layers, Parameters::default(), Engine::Halting(arm))
+        Self::new(name, model, layers, extra, Engine::Halting(arm))
     }
 
     fn feedback(name: &'static str, model: &'a LoopLm, mode: FeedbackMode) -> Self {
@@ -146,6 +163,24 @@ impl Parameters {
         visitor.result
     }
 
+    fn halting(scorer: &FrozenScorer) -> Self {
+        let tensors = [
+            ("signed", &scorer.signed),
+            ("repair", &scorer.repair),
+            ("damage", &scorer.damage),
+            ("later", &scorer.later),
+        ]
+        .into_iter()
+        .map(|(name, score)| TensorIdentity {
+            name: format!("halting.{name}"),
+            shape: vec![score.weights.len() + 1],
+            dtype: "f64",
+            values: score.weights.iter().copied().chain([score.bias]).map(f64::to_bits).collect(),
+        })
+        .collect();
+        Self { tensors }
+    }
+
     fn feedback(weights: &FeedbackWeights) -> Self {
         let tensors = [
             TensorIdentity::new("feedback.down".into(), &weights.down),
@@ -163,7 +198,8 @@ impl Parameters {
 struct TensorIdentity {
     name: String,
     shape: Vec<usize>,
-    values: Vec<u32>,
+    dtype: &'static str,
+    values: Vec<u64>,
 }
 
 impl TensorIdentity {
@@ -171,7 +207,8 @@ impl TensorIdentity {
         Self {
             name,
             shape: tensor.dims().to_vec(),
-            values: values(tensor).into_iter().map(f32::to_bits).collect(),
+            dtype: "f32",
+            values: values(tensor).into_iter().map(|value| u64::from(value.to_bits())).collect(),
         }
     }
 }

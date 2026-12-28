@@ -332,30 +332,45 @@ fn failure_receipts(shape: &Shape<'_>, report: bool) {
 
     let mut reference = Slot::new(shape.target(), request, Some(control()), &PROMPT).unwrap();
     let id = serial(&mut reference, 1).tokens[0];
-    let mut prefill = StepWork::default();
-    let start = Instant::now();
-    let mut slot =
-        Slot::new_metered(shape.target(), request, Some(control()), &PROMPT, &mut prefill).unwrap();
-    let branch = slot.begin(&slot.revision()).unwrap();
-    let mut work = VerifyWork::default();
-    assert!(slot.verify_metered(&branch, &[id, usize::MAX], options(2, false), &mut work).is_err());
-    let elapsed = start.elapsed();
-    assert_eq!(slot.state().position(), PROMPT.len());
-    assert_eq!((work.examined, work.target.attempted, work.target.completed), (2, 1, 1));
-    if report {
-        println!(
-            "{}",
-            json!({
-                "schema": "cursus-draft-replay/1",
-                "status": "expected-verification-failure",
-                "target": shape.name, "attempted_requests": 1, "completed_requests": 0,
-                "committed": 0, "prefill": step_report(prefill), "decode_target": step_report(work.target),
-                "examined": work.examined, "end_to_end_ns": elapsed.as_nanos(),
-            })
+    for (status, proposals) in [
+        ("expected-verification-failure", &[id, usize::MAX][..]),
+        ("expected-cancellation", &[id][..]),
+    ] {
+        let mut prefill = StepWork::default();
+        let start = Instant::now();
+        let mut slot =
+            Slot::new_metered(shape.target(), request, Some(control()), &PROMPT, &mut prefill)
+                .unwrap();
+        let branch = slot.begin(&slot.revision()).unwrap();
+        let mut work = VerifyWork::default();
+        let staged = slot.verify_metered(&branch, proposals, options(2, false), &mut work);
+        if proposals.len() == 1 {
+            assert_eq!(staged.unwrap().tokens, [id]);
+            slot.cancel(&branch).unwrap();
+        } else {
+            assert!(matches!(staged, Err(crate::verification::Error::Token(usize::MAX))));
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(slot.state().position(), PROMPT.len());
+        assert_eq!(
+            (work.examined, work.target.attempted, work.target.completed),
+            (proposals.len(), 1, 1)
         );
+        if report {
+            println!(
+                "{}",
+                json!({
+                    "schema": "cursus-draft-replay/1",
+                    "status": status,
+                    "target": shape.name, "attempted_requests": 1, "completed_requests": 0,
+                    "committed": 0, "prefill": step_report(prefill), "decode_target": step_report(work.target),
+                    "examined": work.examined, "end_to_end_ns": elapsed.as_nanos(),
+                })
+            );
+        }
+        assert_eq!(serial(&mut slot, 1).tokens, [id]);
+        same_slots(&slot, &reference);
     }
-    assert_eq!(serial(&mut slot, 1).tokens, [id]);
-    same_slots(&slot, &reference);
 }
 
 fn matrix(report: bool) {

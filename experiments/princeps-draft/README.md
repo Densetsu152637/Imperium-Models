@@ -52,7 +52,8 @@ draft, and sampled serial fallback. Separate fixtures exercise free code, constr
 code, prose, structured output, and multilingual bytes. The constrained fixtures supply
 a fixed legal set for each position.
 
-The receipt records all prefill and decode requests, including controlled failures. The
+The receipt records all prefill and decode requests, including controlled failures and
+a cancelled branch with performed target work. The
 target counters distinguish invoked calls from calls returning a work trace. Completed
 work includes feedback's provisional block applications, halting gate calls and extra
 depth-mix projection rows as applicable. An internally failing target call contributes
