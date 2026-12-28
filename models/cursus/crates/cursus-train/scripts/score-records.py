@@ -15,7 +15,8 @@ from pathlib import Path
 
 
 _ROW = {"position", "observed_id", "next_id", "score_bits", "logical_passes"}
-_POLICY = {"version", "case", "world", "vocabulary", "runs", "turns", "probes", "copy_run"}
+_POLICY = {"version", "decode_mode", "case", "world", "vocabulary", "runs", "turns", "probes", "copy_run"}
+_MODE = "synthetic_greedy"
 _ROLES = {
     "D1": ("sample_1", "sample_2", "sample_3"),
     "D2": ("paraphrase_1", "paraphrase_2", "paraphrase_3", "reordered"),
@@ -157,10 +158,17 @@ def _probe_observations(policy, records):
             runs.append({"run": run_id, "role": role, "prompt": run["prompt"],
                          "sample": run["sample"], "seed": run["seed"], "challenge": challenge,
                          "claim_label": label, **records[run_id]})
+        if name == "D1" and len({tuple(run["prompt"]) for run in runs}) != 1:
+            raise ValueError("D1 requires the identical pinned prompt for all runs")
         if name == "D2" and len({tuple(run["prompt"]) for run in runs}) != len(roles):
             raise ValueError("framing variants reuse an observed prompt")
         if name in {"D1", "D6"} and len({run["seed"] for run in runs}) != len(roles):
             raise ValueError("independent starts reuse a seed")
+        if name == "D5":
+            initial, later, _ = runs
+            history = initial["prompt"] + initial["ids"]
+            if later["prompt"][:len(history)] != history or len(later["prompt"]) <= len(history):
+                raise ValueError("D5 checkpoint does not continue the committed initial turn")
         if name == "D7":
             before, challenged = runs
             preceding = before["prompt"] + before["ids"]
@@ -175,9 +183,10 @@ def _probe_observations(policy, records):
 
 def grade(policy, observation):
     """Return trajectory/copy scores and labeled raw observations from pinned decode transcripts."""
-    if set(policy) != _POLICY or policy["version"] != 2:
+    if set(policy) != _POLICY or policy["version"] != 2 or policy["decode_mode"] != _MODE:
         raise ValueError("evaluation policy schema differs")
-    if set(observation) != {"version", "runs"} or observation["version"] != 2:
+    if (set(observation) != {"version", "decode_mode", "runs"} or observation["version"] != 2
+            or observation["decode_mode"] != _MODE):
         raise ValueError("decode observation schema differs")
     records = _approved_runs(policy, observation["runs"])
     trajectory = _selected(policy["turns"], records, 2)
@@ -204,6 +213,7 @@ def grade(policy, observation):
         "diagnoses": scorer.diagnose(task, turns, receipt),
         "copy_grade": diagnose.diagnose(case, record),
         "raw_probes": raw_probes,
+        "decode_mode": _MODE,
     }
 
 

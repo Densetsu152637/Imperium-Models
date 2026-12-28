@@ -171,6 +171,9 @@ impl Trainer {
                     pending.record.work.forward_macs = executed;
                     pending.record.cost.work_macs = pending.record.cost.work_macs.max(executed);
                 }
+                if let Ok(decoded) = &result {
+                    pending.record.evaluation_tokens = Some(decoded.generated.len());
+                }
                 result
             },
         )

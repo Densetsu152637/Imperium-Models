@@ -5,6 +5,7 @@ use crate::Result;
 
 pub(crate) const HEADER_LIMIT: u64 = 256 << 10;
 pub(crate) const JOURNAL_LIMIT: u64 = 1 << 20;
+pub(crate) const JOURNAL_TRAILER_BYTES: usize = 41;
 const PILOT_VOCAB: usize = 32_000;
 const NATIVE_INPUT_TOKENS: usize = 1_000_000;
 const ANSWER_TOKENS: usize = 32_768;
@@ -19,11 +20,25 @@ pub struct Cost {
     pub spend_microusd: u64,
     pub ssd_write_bytes: u64,
     pub reserved_write_bytes: u64,
+    /// Durable cumulative debit after accounting for writes outside the last observation.
+    pub write_debit_bytes: u64,
     pub input_read_bytes: u64,
     pub staged_bytes: u64,
 }
 
 impl Cost {
+    pub(crate) fn covered_by(self, settled: Self) -> bool {
+        self.wall_ms <= settled.wall_ms
+            && self.allocation_ms <= settled.allocation_ms
+            && self.work_macs <= settled.work_macs
+            && self.spend_microusd <= settled.spend_microusd
+            && self.ssd_write_bytes <= settled.ssd_write_bytes
+            && self.reserved_write_bytes == settled.reserved_write_bytes
+            && self.write_debit_bytes <= settled.write_debit_bytes
+            && self.input_read_bytes <= settled.input_read_bytes
+            && self.staged_bytes <= settled.staged_bytes
+    }
+
     pub(crate) fn total(self, next: Self) -> Self {
         Self {
             wall_ms: self.wall_ms.saturating_add(next.wall_ms),
@@ -31,6 +46,7 @@ impl Cost {
             work_macs: self.work_macs.saturating_add(next.work_macs),
             spend_microusd: self.spend_microusd.saturating_add(next.spend_microusd),
             ssd_write_bytes: self.ssd_write_bytes.saturating_add(next.ssd_write_bytes),
+            write_debit_bytes: self.write_debit_bytes.saturating_add(next.write_debit_bytes),
             input_read_bytes: self.input_read_bytes.saturating_add(next.input_read_bytes),
             staged_bytes: self.staged_bytes.saturating_add(next.staged_bytes),
             reserved_write_bytes: self

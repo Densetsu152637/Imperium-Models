@@ -116,8 +116,9 @@ impl State {
             || self.cost.work_macs > budget.work_macs
             || self.cost.wall_ms > budget.wall_ms
             || self.cost.spend_microusd > budget.spend_microusd
-            || self.cost.ssd_write_bytes.max(self.cost.reserved_write_bytes)
-                > budget.ssd_write_bytes
+            || self.cost.write_debit_bytes
+                < self.cost.ssd_write_bytes.max(self.cost.reserved_write_bytes)
+            || self.cost.write_debit_bytes > budget.ssd_write_bytes
         {
             return Err(Error::Invalid("checkpoint counters, sampling shape, RNG or budget"));
         }
@@ -134,6 +135,51 @@ pub struct SampleUse {
     pub tokens: usize,
 }
 
+/// Provenance class of a checked native control.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeOrigin {
+    /// Fictional initialized control.
+    Initialized,
+    /// N-SOURCE pretrained control.
+    Pretrained,
+}
+
+/// Native result with the input and prefill actually used by the invocation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NativeReceipt {
+    /// No checked source was supplied. No input or device work was performed.
+    Absent,
+    /// The checked artifact did not match the native arm configuration.
+    Incompatible { origin: NativeOrigin, input_bytes: usize, input_tokens: usize },
+    /// The checked control performed a completed replay.
+    Replayed {
+        origin: NativeOrigin,
+        input_bytes: usize,
+        input_tokens: usize,
+        prefill_tokens: usize,
+        answer_tokens: usize,
+    },
+}
+
+impl NativeReceipt {
+    pub(crate) fn valid(&self) -> bool {
+        match *self {
+            Self::Absent => true,
+            Self::Incompatible { input_bytes, input_tokens, .. } => {
+                input_bytes > 0 && input_tokens > 0
+            }
+            Self::Replayed { input_bytes, input_tokens, prefill_tokens, answer_tokens, .. } => {
+                input_bytes > 0
+                    && input_tokens > 0
+                    && prefill_tokens == input_tokens
+                    && answer_tokens > 0
+            }
+        }
+    }
+}
+
 /// One attempt, including unsuccessful work. Its sequence is unique within the run and arm.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -147,6 +193,12 @@ pub struct AttemptRecord {
     pub operation: Operation,
     /// Number of prompt tokens when decoding actually began.
     pub prefill_tokens: Option<usize>,
+    /// The operation's contribution anchored in the checkpoint before frame publication.
+    pub frame_cost: Option<Cost>,
+    /// Number of answer tokens returned by the completed evaluation operation.
+    pub evaluation_tokens: Option<usize>,
+    /// Settled native outcome from a separate replay journal.
+    pub native: Option<NativeReceipt>,
 }
 
 impl AttemptRecord {
@@ -160,6 +212,9 @@ impl AttemptRecord {
             samples: Vec::new(),
             operation,
             prefill_tokens: None,
+            frame_cost: None,
+            evaluation_tokens: None,
+            native: None,
         }
     }
 
@@ -169,6 +224,9 @@ impl AttemptRecord {
 
     pub(crate) fn roll_back(&mut self, reason: StopReason) {
         self.reason = Some(reason);
+        self.frame_cost = None;
+        self.evaluation_tokens = None;
+        self.native = None;
         self.work.skipped_steps = u128::from(self.operation == Operation::Step);
         self.work.optimizer_steps = 0;
         self.work.changed_values = 0;

@@ -5,7 +5,7 @@ use serde_json::json;
 use crate::{
     ledger::{
         Cell, Cost,
-        evidence::{Assignment, AttemptLog, CreditMap, SubmittedCell, reconcile_logs},
+        evidence::{Assignment, AttemptLog, Completion, CreditMap, SubmittedCell, reconcile_logs},
     },
     manifest::{ArmId, sha256},
     state::{Observation, StopReason},
@@ -74,6 +74,7 @@ fn durable_rows_charge_failure_without_crediting_it() {
             cell: cell.clone(),
             run_sha256: plan.digest().into(),
             attempt_sha256: Some(log.fingerprint().into()),
+            completion: Completion::OptimizerTarget,
         }];
         let submitted = BTreeMap::from([(
             cell.clone(),
@@ -96,6 +97,7 @@ fn durable_rows_charge_failure_without_crediting_it() {
             cell: wrong_key.clone(),
             run_sha256: plan.digest().into(),
             attempt_sha256: Some(log.fingerprint().into()),
+            completion: Completion::OptimizerTarget,
         }];
         let wrong_row = BTreeMap::from([(
             wrong_key,
@@ -109,11 +111,13 @@ fn durable_rows_charge_failure_without_crediting_it() {
                 cell: cell.clone(),
                 run_sha256: plan.digest().into(),
                 attempt_sha256: Some(log.fingerprint().into()),
+                completion: Completion::OptimizerTarget,
             },
             Assignment {
                 cell: second.clone(),
                 run_sha256: plan.digest().into(),
                 attempt_sha256: Some(log.fingerprint().into()),
+                completion: Completion::OptimizerTarget,
             },
         ];
         let reused = BTreeMap::from([
@@ -139,5 +143,88 @@ fn durable_rows_charge_failure_without_crediting_it() {
         assert!(reconcile_logs(&duplicate, &reused).is_err());
         let omitted = BTreeMap::from([(cell, SubmittedCell::Unrun { reason: "omitted".into() })]);
         assert!(reconcile_logs(&assigned, &omitted).is_err());
+    });
+}
+
+#[test]
+fn assignment_completion_requires_its_exact_event_even_after_reopen() {
+    use super::life::{no_cost, resume};
+    use crate::admission::Purpose;
+
+    let mut data = fixture();
+    data.run["schedule"]["steps"] = json!(1);
+    let arm = ArmId::FixedSharedMiddle;
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut trainer = start(&plan, &auth, arm, &path).unwrap();
+        trainer.step(&auth, &staged, &mut no_cost).unwrap();
+        let development = trainer
+            .stage(&auth, Purpose::Evaluate, |id, len| data.read(id, len), &mut no_cost)
+            .unwrap();
+        assert!(
+            trainer
+                .evaluate(
+                    &auth,
+                    &development,
+                    3,
+                    2,
+                    None,
+                    &mut signal(|| Observation {
+                        stop: Some(StopReason::Cancelled),
+                        cost: Cost { spend_microusd: 9, ..Cost::default() },
+                        ..Observation::default()
+                    })
+                )
+                .is_err()
+        );
+
+        let claims = serde_json::to_vec(&json!({
+            "version":1,"plan_sha256":plan.digest(),"tokenizer_sha256":plan.input().tokenizer.sha256,
+            "spans":[]
+        })).unwrap();
+        let credit = CreditMap::parse(&plan, &claims, &sha256(&claims)).unwrap();
+        let trial = &plan.run().trial;
+        let cell = Cell {
+            arm,
+            task: trial.task.clone(),
+            length: trial.length,
+            source: trial.source.clone(),
+            seed: plan.run().seeds.data,
+            repeat: trial.repeat,
+        };
+        let report = |completion| {
+            let log = AttemptLog::read(&plan, &auth, arm, [2, 8], &path).unwrap();
+            let assigned = [Assignment {
+                cell: cell.clone(),
+                run_sha256: plan.digest().into(),
+                attempt_sha256: Some(log.fingerprint().into()),
+                completion,
+            }];
+            let rows = BTreeMap::from([(
+                cell.clone(),
+                SubmittedCell::Attempted {
+                    plan: &plan,
+                    log: &log,
+                    credit: &credit,
+                    telemetry: None,
+                },
+            )]);
+            reconcile_logs(&assigned, &rows).unwrap()
+        };
+
+        let evaluation = Completion::Development { shard: 3, answer_tokens: 2 };
+        assert_eq!(report(evaluation).denominators.completed, 0);
+        assert_eq!(report(Completion::OptimizerTarget).denominators.completed, 1);
+        let mut reopened = resume(&plan, &auth, arm, &path).unwrap();
+        reopened.checkpoint(&auth, &mut no_cost).unwrap();
+        assert_eq!(report(evaluation).denominators.completed, 0);
+        reopened.evaluate(&auth, &development, 3, 1, None, &mut no_cost).unwrap();
+        assert_eq!(report(evaluation).denominators.completed, 0);
+        reopened.evaluate(&auth, &development, 3, 2, None, &mut no_cost).unwrap();
+        reopened.checkpoint(&auth, &mut no_cost).unwrap();
+        let accepted = report(evaluation);
+        assert_eq!(accepted.denominators.completed, 1);
+        assert_eq!(accepted.denominators.cost_per_success_microusd, Some(9.0));
     });
 }

@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 
 use crate::{
     manifest::{ArmId, sha256},
-    native::{NativeOutcome, NativeRequest, NativeSource, ReferenceTokenizer, compare},
+    native::{
+        NativeLaunch, NativeOutcome, NativeRequest, NativeSource, ReferenceTokenizer, compare,
+    },
+    state::{NativeOrigin, NativeReceipt},
 };
 
 use super::{
@@ -154,8 +157,26 @@ fn checked_native_and_reference_process_the_same_bytes() {
         assert_eq!(result.unchanged, expected);
         let log = crate::ledger::evidence::AttemptLog::read_native(&plan, &authority, arm, &path)
             .unwrap();
-        assert_eq!(log.records().len(), 1);
-        assert!(log.records()[0].cost.work_macs > 0);
+        assert_eq!(log.records().len(), 2);
+        assert_eq!(log.records()[0].cost.work_macs, 0);
+        assert!(log.records()[1].cost.work_macs > 0);
+        assert_eq!(
+            log.receipts().cloned().collect::<Vec<_>>(),
+            [
+                NativeReceipt::Absent,
+                NativeReceipt::Replayed {
+                    origin: NativeOrigin::Initialized,
+                    input_bytes: 3,
+                    input_tokens: 3,
+                    prefill_tokens: 3,
+                    answer_tokens: 2,
+                }
+            ],
+        );
+        assert!(
+            crate::ledger::evidence::AttemptLog::read(&plan, &authority, arm, [1, 8], &path)
+                .is_err()
+        );
         assert!(
             compare(
                 &plan,
@@ -173,5 +194,48 @@ fn checked_native_and_reference_process_the_same_bytes() {
             })
             .is_err()
         );
+    });
+    fixture.run["arms"][2]["model"]["ff"] = json!(baseline.config().ff + 4);
+    with_plan(&fixture, |plan, authority, _| {
+        let arm = ArmId::FixedSharedMiddle;
+        let path = dir.path().join("incompatible");
+        let source = NativeSource::check(&plan, &authority, &manifest, || {
+            Ok((checkpoint.clone(), tokenizer.clone()))
+        })
+        .unwrap();
+        let result = compare(
+            &plan,
+            &authority,
+            Some(source),
+            NativeRequest {
+                source_id: "source-orchard",
+                sample: source_bytes,
+                steps: 2,
+                reference: ReferenceTokenizer::Fixture {
+                    path: &reference_path,
+                    expected_sha256: &digest,
+                },
+            },
+            NativeLaunch {
+                arm,
+                fit: &FixtureFit,
+                io: crate::trainer::RunIo { checkpoint: &path, observe: &mut super::life::no_cost },
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(matches!(result, NativeOutcome::Unavailable));
+        let log = crate::ledger::evidence::AttemptLog::read_native(&plan, &authority, arm, &path)
+            .unwrap();
+        assert_eq!(
+            log.receipts().next(),
+            Some(&NativeReceipt::Incompatible {
+                origin: NativeOrigin::Initialized,
+                input_bytes: 3,
+                input_tokens: 3,
+            })
+        );
+        assert_eq!(log.records()[0].prefill_tokens, None);
+        assert_eq!(log.records()[0].cost.work_macs, 0);
     });
 }

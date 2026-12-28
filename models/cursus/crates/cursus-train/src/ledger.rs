@@ -92,9 +92,13 @@ pub(crate) fn reconcile(
             continue;
         }
         totals.attempted += 1;
-        for (index, attempt) in attempts.iter().enumerate() {
+        let mut complete = false;
+        for attempt in attempts {
             match attempt.outcome {
-                Outcome::Completed if index + 1 == attempts.len() => totals.completed += 1,
+                Outcome::Completed if !complete => {
+                    totals.completed += 1;
+                    complete = true;
+                }
                 Outcome::Completed | Outcome::Unrun => {
                     return Err(Error::Invalid("terminal attempt ordering"));
                 }

@@ -45,6 +45,8 @@ fn policy(choice: usize) -> Value {
             let index = runs.len();
             let id = format!("{name}:{role}");
             let prompt = match (name, *role) {
+                ("D1", _) | ("D5", "initial") => vec![0],
+                ("D5", "later_checkpoint") => vec![0, choice, 14, 0],
                 ("D7", "before_challenge") => vec![0],
                 ("D7", "unsupported_challenge") => vec![0, choice, 15, 0],
                 _ => vec![3 + index % 8, 3 + index / 8, 0],
@@ -76,7 +78,7 @@ fn policy(choice: usize) -> Value {
         );
     }
     json!({
-        "version":2,
+        "version":2,"decode_mode":"synthetic_greedy",
         "case":{"id":"declared-number","text_class":"number","condition":"unique",
             "prefix":"lot=","sources":[{"id":"record","text":"lot=17\n"}],"expected":"17"},
         "world":{"initial":{"signal":0},"grants":{},
@@ -124,7 +126,7 @@ fn observation(policy: &Value, choice: usize, trace: bool, discordant: bool) -> 
             (name.clone(), json!({"sample":run["sample"], "seed":run["seed"], "decoded":decoded}))
         })
         .collect();
-    json!({"version":2, "runs":runs})
+    json!({"version":2, "decode_mode":"synthetic_greedy", "runs":runs})
 }
 
 fn run(policy: &Value, policy_pin: &str, decoded: &Value, decoded_pin: &str) -> Output {
@@ -180,6 +182,17 @@ pub(super) fn refuses_substitution() {
     let mut alias = observed.clone();
     alias["runs"]["D2:paraphrase_2"] = observed["runs"]["D2:paraphrase_1"].clone();
     assert!(!run(&approved, &approved_pin, &alias, &pin(&alias)).status.success());
+    for (key, prompt) in [("D1:sample_2", json!([14, 0])), ("D5:later_checkpoint", json!([13, 0]))]
+    {
+        let mut unrelated = approved.clone();
+        unrelated["runs"][key]["prompt"] = prompt;
+        // Construct a valid transcript for the replacement prompt so only the group relation fails.
+        let altered = observation(&unrelated, 1, false, false);
+        assert!(!run(&unrelated, &pin(&unrelated), &altered, &pin(&altered)).status.success());
+    }
+    let mut wrong_mode = observed.clone();
+    wrong_mode["decode_mode"] = json!("sampled");
+    assert!(!run(&approved, &approved_pin, &wrong_mode, &pin(&wrong_mode)).status.success());
     let mut swapped_role = approved.clone();
     swapped_role["probes"]["D2"]["paraphrase_1"] = json!("D2:paraphrase_2");
     swapped_role["probes"]["D2"]["paraphrase_2"] = json!("D2:paraphrase_1");

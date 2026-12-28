@@ -13,7 +13,7 @@ use crate::{
     ledger::MemoryLedger,
     manifest::{ArmId, Partition, Stage, sha256},
     operation::{Pending, guarded},
-    state::{Observe, Operation, StopReason},
+    state::{NativeOrigin, NativeReceipt, Observe, Operation, StopReason},
     trainer::{RunIo, storage_path},
 };
 
@@ -114,10 +114,21 @@ pub fn compare(
     write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
 ) -> Result<NativeOutcome> {
     plan.authorize(authority, Purpose::Evaluate)?;
-    let Some(source) = source else {
-        return Ok(NativeOutcome::Unavailable);
-    };
     let NativeLaunch { arm, fit, io } = launch;
+    let Some(source) = source else {
+        let path = storage_path(io.checkpoint)?;
+        let mut pending = begin_replay(plan, authority, arm, &path)?;
+        let result = guarded(|| {
+            pending.poll(io.observe)?;
+            pending.record.native = Some(NativeReceipt::Absent);
+            pending.measure_terminal(io.observe)?;
+            pending.publish(
+                || plan.authorize(authority, Purpose::Evaluate),
+                || Ok(NativeOutcome::Unavailable),
+            )
+        });
+        return pending.complete(&path, io.observe, result, None);
+    };
     let sample_digest = sha256(request.sample.as_bytes());
     check_sample(plan, arm, &source, &request, &sample_digest)?;
     let status = match source.checked.kind() {
@@ -150,26 +161,27 @@ pub fn compare(
     )?;
     let path = storage_path(io.checkpoint)?;
     recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-    let locked = LockedJournal::open(&path, plan, arm, capacity, ExpectedFrame::Exact(None))?;
-    recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-    let mut pending = Pending::begin(
-        locked,
-        &path,
-        plan.run().budget(arm),
-        plan.run().stage,
-        Operation::Native,
-        0,
-        0,
-    )?;
+    let mut pending = begin_replay(plan, authority, arm, &path)?;
     pending.record.cost.input_read_bytes = source.resident_bytes;
     let context = ReplayContext { plan, authority, arm, expires: fit.expires, status };
     let result = guarded(|| {
         let outcome = replay(&context, source, request, sample_digest, &mut pending, io.observe)?;
         pending.measure_terminal(io.observe)?;
-        context.authorize()?;
-        Ok(outcome)
+        pending.publish(|| context.authorize(), || Ok(outcome))
     });
-    pending.complete(&path, io.observe, result, false)
+    pending.complete(&path, io.observe, result, None)
+}
+
+fn begin_replay(
+    plan: &Plan,
+    authority: &dyn AuthorityProvider,
+    arm: ArmId,
+    path: &std::path::Path,
+) -> Result<Pending> {
+    let capacity = [1, plan.run().max_eval_positions];
+    let locked = LockedJournal::open(path, plan, arm, capacity, ExpectedFrame::Exact(None))?;
+    plan.authorize(authority, Purpose::Evaluate)?;
+    Pending::begin(locked, path, plan.run().budget(arm), plan.run().stage, Operation::Native, 0, 0)
 }
 
 struct ReplayContext<'a> {
@@ -202,12 +214,20 @@ fn replay(
     if positions > context.plan.run().max_eval_positions {
         return Err(Error::Stop(StopReason::Resource));
     }
+    let origin = if context.status == NativeStatus::Pretrained {
+        NativeOrigin::Pretrained
+    } else {
+        NativeOrigin::Initialized
+    };
+    let input_bytes = request.sample.len();
     let paired = pair(&source.checked, &request, sample_digest)?;
     context.authorize()?;
     let source_revision = source.checked.revision().into();
     let tokenizer_sha256 = sha256(source.checked.native_tokenizer_bytes());
     let weights = source.checked.into_weights();
     if weights.config != context.plan.run().arm(context.arm).model {
+        pending.record.native =
+            Some(NativeReceipt::Incompatible { origin, input_bytes, input_tokens: tokens.len() });
         return Ok(NativeOutcome::Unavailable);
     }
     let config = weights.config.clone();
@@ -238,11 +258,19 @@ fn replay(
         pending.record.work.forward_macs = executed;
         pending.record.cost.work_macs = pending.record.cost.work_macs.max(executed);
     }
+    let unchanged = unchanged?;
+    pending.record.native = Some(NativeReceipt::Replayed {
+        origin,
+        input_bytes,
+        input_tokens: tokens.len(),
+        prefill_tokens: tokens.len(),
+        answer_tokens: unchanged.generated.len(),
+    });
     Ok(NativeOutcome::Replayed(Box::new(NativeReplay {
         status: context.status,
         source_revision,
         tokenizer_sha256,
-        unchanged: unchanged?,
+        unchanged,
         paired,
     })))
 }

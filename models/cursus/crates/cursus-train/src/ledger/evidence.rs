@@ -9,7 +9,7 @@ use crate::{
     admission::{AuthorityProvider, Plan, Purpose},
     checkpoint::{ExpectedFrame, LockedJournal},
     manifest::{ArmId, is_digest, sha256},
-    state::{AttemptRecord, Operation, StopReason},
+    state::{AttemptRecord, NativeReceipt, Operation, StopReason},
 };
 
 use super::{
@@ -43,7 +43,7 @@ impl AttemptLog {
         authority: &dyn AuthorityProvider,
         arm: ArmId,
         path: &Path,
-    ) -> Result<Self> {
+    ) -> Result<NativeReport> {
         Self::read_for(
             plan,
             authority,
@@ -52,6 +52,7 @@ impl AttemptLog {
             path,
             Purpose::Evaluate,
         )
+        .map(|log| NativeReport { log })
     }
 
     fn read_for(
@@ -84,6 +85,28 @@ impl AttemptLog {
     /// Physical operations in durable order, including evaluation and failed attempts.
     pub fn records(&self) -> &[AttemptRecord] {
         &self.records
+    }
+}
+
+/// Durable native replay evidence, including refused and unavailable invocations.
+pub struct NativeReport {
+    log: AttemptLog,
+}
+
+impl NativeReport {
+    /// Fingerprint of the complete native history.
+    pub fn fingerprint(&self) -> &str {
+        self.log.fingerprint()
+    }
+
+    /// All metered native operations, in chronological order.
+    pub fn records(&self) -> &[AttemptRecord] {
+        self.log.records()
+    }
+
+    /// Settled native results, including unavailable controls.
+    pub fn receipts(&self) -> impl Iterator<Item = &NativeReceipt> {
+        self.records().iter().filter_map(|row| row.native.as_ref())
     }
 }
 
@@ -231,12 +254,23 @@ impl MeasurementEvidence {
     }
 }
 
+/// The independently assigned event that can complete a training trial.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Completion {
+    /// Commit the last scheduled optimizer step.
+    OptimizerTarget,
+    /// Complete this exact development decode after reaching the optimizer target.
+    Development { shard: usize, answer_tokens: usize },
+}
+
 /// Independently assigned cell and exact run identity. The receipt pin is held outside the
 /// presented evidence and includes failed as well as successful attempts.
 pub struct Assignment {
     pub cell: Cell,
     pub run_sha256: String,
     pub attempt_sha256: Option<String>,
+    /// Evidence event required to complete the assignment.
+    pub completion: Completion,
 }
 
 /// One represented cell. Unrun/refused cells retain their explanatory outcome.
@@ -300,7 +334,7 @@ pub fn reconcile_logs(
                         "run, arm, credit or complete attempt evidence differs",
                     ));
                 }
-                let mut report = derive(plan, cell, log, credit)?;
+                let mut report = derive(plan, cell, log, credit, assignment.completion)?;
                 if let Some(evidence) = telemetry {
                     if evidence.attempt_sha256 != log.digest
                         || plan.run().stage == crate::manifest::Stage::Synthetic
@@ -352,15 +386,33 @@ struct Derived {
     resource: ResourceRecord,
 }
 
-fn derive(plan: &Plan, cell: &Cell, log: &AttemptLog, credit: &CreditMap) -> Result<Derived> {
+fn derive(
+    plan: &Plan,
+    cell: &Cell,
+    log: &AttemptLog,
+    credit: &CreditMap,
+    completion: Completion,
+) -> Result<Derived> {
+    if let Completion::Development { shard, answer_tokens } = completion
+        && (answer_tokens == 0
+            || answer_tokens > plan.run().max_decode_tokens
+            || plan
+                .input()
+                .token_shards
+                .get(shard)
+                .is_none_or(|range| range.partition != crate::manifest::Partition::Development))
+    {
+        return Err(Error::Admission("assigned development completion is outside the plan"));
+    }
     let mut total_work = Work::default();
     let mut lengths = Vec::new();
     let mut batches = Vec::new();
     let mut samples = BTreeSet::new();
-    let mut completed = 0;
+    let mut steps = 0;
+    let mut credited = false;
     let mut attempts = Vec::new();
     let mut last_failed = false;
-    for (index, attempt) in log.records().iter().enumerate() {
+    for attempt in log.records() {
         total_work.add(attempt.work);
         for sample in &attempt.samples {
             let shard = plan
@@ -377,10 +429,20 @@ fn derive(plan: &Plan, cell: &Cell, log: &AttemptLog, credit: &CreditMap) -> Res
             }
         }
         batches.extend(batches_for(attempt));
-        completed += u64::from(attempt.commits_step());
+        steps += u64::from(attempt.commits_step());
+        let qualified = steps == plan.run().schedule.steps
+            && match completion {
+                Completion::OptimizerTarget => attempt.commits_step(),
+                Completion::Development { shard, answer_tokens } => {
+                    attempt.operation == Operation::Evaluate
+                        && attempt.evaluation_tokens == Some(answer_tokens)
+                        && attempt.samples.first().is_some_and(|sample| sample.index == shard)
+                }
+            };
         let (outcome, reason) = if let Some(reason) = attempt.reason {
             (outcome(reason), format!("{:?}: {reason:?}", attempt.operation))
-        } else if completed == plan.run().schedule.steps && index + 1 == log.records().len() {
+        } else if qualified && !credited {
+            credited = true;
             (Outcome::Completed, String::new())
         } else if last_failed
             && matches!(attempt.operation, Operation::Start | Operation::Resume | Operation::Step)

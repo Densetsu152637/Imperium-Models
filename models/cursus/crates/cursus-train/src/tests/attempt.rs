@@ -358,7 +358,7 @@ fn payload_and_well_formed_history_edits_fail_under_the_run_lock() {
         std::fs::write(&path, old).unwrap();
 
         let bytes = std::fs::read(&journal).unwrap();
-        let index = bytes.len() - 32;
+        let index = bytes.len() - crate::accounting::JOURNAL_TRAILER_BYTES;
         let mut document: serde_json::Value = serde_json::from_slice(&bytes[..index]).unwrap();
         document["history"][0]["cost"]["reserved_write_bytes"] = json!(1);
         let mut edited = serde_json::to_vec(&document).unwrap();
@@ -376,7 +376,7 @@ fn observed_writes_are_reserved_before_any_new_journal_write() {
 
     let mut data = fixture();
     data.run["ceilings"]["fixed_shared_middle"]["ssd_write_bytes"] =
-        json!(18 * JOURNAL_LIMIT + 300_000);
+        json!(23 * JOURNAL_LIMIT + 600_000);
     with_plan(&data, |plan, auth, staged| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
@@ -419,7 +419,9 @@ fn withdrawal_after_prepare_preserves_the_prior_frame_and_final_charge() {
             let mut grants: &[TrustedGrant<'_>] = self.base.grants;
             if self.terminal_seen.get() {
                 let bytes = std::fs::read(&self.journal)?;
-                let body: serde_json::Value = serde_json::from_slice(&bytes[..bytes.len() - 32])?;
+                let body: serde_json::Value = serde_json::from_slice(
+                    &bytes[..bytes.len() - crate::accounting::JOURNAL_TRAILER_BYTES],
+                )?;
                 if body["prepared"]["attempt"]["next_step"] == json!(2) {
                     self.refused.set(true);
                     grants = &[];
@@ -480,5 +482,203 @@ fn export_reserves_writes_before_device_capture() {
         ));
         assert!(!target.exists());
         assert_eq!(std::fs::read(&path).unwrap(), initial);
+    });
+}
+
+#[test]
+fn last_authority_callback_can_cross_the_publish_deadline() {
+    use crate::admission::AuthorityProvider;
+    use crate::state::ObservationPhase;
+    use std::rc::Rc;
+
+    struct ClockAdvance<'a> {
+        authority: Authority<'a>,
+        journal: std::path::PathBuf,
+        armed: &'a Cell<bool>,
+        clock: Rc<Cell<u64>>,
+        tick: u64,
+    }
+    impl AuthorityProvider for ClockAdvance<'_> {
+        fn current(&self) -> crate::Result<Authority<'_>> {
+            if self.armed.get() {
+                let bytes = std::fs::read(&self.journal)?;
+                let body: serde_json::Value = serde_json::from_slice(
+                    &bytes[..bytes.len() - crate::accounting::JOURNAL_TRAILER_BYTES],
+                )?;
+                if body["prepared"]["attempt"]["next_step"] == json!(2) {
+                    self.clock.set(self.tick);
+                }
+            }
+            Ok(self.authority)
+        }
+    }
+
+    let mut data = fixture();
+    data.run["ceilings"]["fixed_shared_middle"]["wall_ms"] = json!(100);
+    for tick in [17, 101] {
+        with_plan(&data, |plan, auth, staged| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state");
+            let mut train = start(&plan, &auth, ARM, &path).unwrap();
+            plain(&mut train, &auth, &staged).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let armed = Cell::new(false);
+            let clock = Rc::new(Cell::new(0));
+            train.test_clock = Some(Rc::clone(&clock));
+            let provider = ClockAdvance {
+                authority: auth,
+                journal: dir.path().join("state.attempts.json"),
+                armed: &armed,
+                clock: Rc::clone(&clock),
+                tick,
+            };
+            let result = train.step(&provider, &staged, &mut |phase| {
+                armed.set(phase == ObservationPhase::Terminal);
+                no_cost(phase)
+            });
+            assert_eq!(clock.get(), tick);
+            let log = crate::ledger::evidence::AttemptLog::read(&plan, &auth, ARM, [2, 8], &path)
+                .unwrap();
+            assert_eq!(log.records().last().unwrap().cost.wall_ms, tick);
+            if tick > 100 {
+                assert!(matches!(result, Err(Error::Stop(StopReason::Wall))));
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert_eq!(train.state().step, 1);
+                assert!(train.checkpoint(&auth, &mut no_cost).is_err());
+                assert!(matches!(
+                    resume(&plan, &auth, ARM, &path),
+                    Err(Error::Stop(StopReason::Wall))
+                ));
+            } else {
+                result.unwrap();
+                let mut reopened = resume(&plan, &auth, ARM, &path).unwrap();
+                assert_eq!(reopened.state().step, 2);
+                plain(&mut reopened, &auth, &staged).unwrap();
+                assert_eq!(reopened.state().cost.wall_ms, tick);
+            }
+        });
+    }
+}
+
+#[test]
+fn settled_tail_is_debited_before_a_second_intent_after_restart() {
+    use super::life::FixtureFit;
+    use crate::accounting::JOURNAL_LIMIT as J;
+    use crate::state::ObservationPhase;
+    use crate::trainer::RunIo;
+
+    for (ceiling, admits_second) in [(11 * J + 32, false), (12 * J + 32, true)] {
+        let mut data = fixture();
+        data.run["ceilings"]["fixed_shared_middle"]["ssd_write_bytes"] = json!(ceiling);
+        with_plan(&data, |plan, auth, _| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state");
+            let mut observer = |phase| {
+                Ok(Observation {
+                    cost: Cost {
+                        ssd_write_bytes: if phase == ObservationPhase::Terminal {
+                            8 * J
+                        } else {
+                            0
+                        },
+                        ..Cost::default()
+                    },
+                    ..Observation::default()
+                })
+            };
+            let first = Trainer::start_cpu(
+                &plan,
+                &auth,
+                ARM,
+                &FixtureFit,
+                RunIo { checkpoint: &path, observe: &mut observer },
+                |_| Ok(()),
+            )
+            .unwrap();
+            drop(first);
+            let log = crate::ledger::evidence::AttemptLog::read(&plan, &auth, ARM, [2, 8], &path)
+                .unwrap();
+            assert_eq!(log.records()[0].cost.ssd_write_bytes, 8 * J);
+            assert_eq!(log.records()[0].cost.reserved_write_bytes, 3 * J + 32);
+            assert_eq!(log.records()[0].cost.write_debit_bytes, 9 * J);
+            let journal = dir.path().join("state.attempts.json");
+            let before = std::fs::read(&journal).unwrap();
+            let calls = Cell::new(0);
+            let next = Trainer::start_cpu(
+                &plan,
+                &auth,
+                ARM,
+                &FixtureFit,
+                RunIo {
+                    checkpoint: &path,
+                    observe: &mut |phase| {
+                        calls.set(calls.get() + 1);
+                        no_cost(phase)
+                    },
+                },
+                |_| Ok(()),
+            );
+            if admits_second {
+                next.unwrap();
+                let log =
+                    crate::ledger::evidence::AttemptLog::read(&plan, &auth, ARM, [2, 8], &path)
+                        .unwrap();
+                assert_eq!(
+                    log.records().iter().map(|row| row.cost.write_debit_bytes).sum::<u64>(),
+                    ceiling
+                );
+            } else {
+                assert!(matches!(next, Err(Error::Stop(StopReason::Resource))));
+                assert_eq!(calls.get(), 0);
+                assert_eq!(std::fs::read(&journal).unwrap(), before);
+            }
+        });
+    }
+}
+
+#[test]
+fn export_rechecks_the_deadline_after_its_last_authority_callback() {
+    use crate::admission::AuthorityProvider;
+    use crate::state::ObservationPhase;
+    use std::rc::Rc;
+
+    struct Advance<'a> {
+        auth: Authority<'a>,
+        armed: &'a Cell<bool>,
+        clock: Rc<Cell<u64>>,
+    }
+    impl AuthorityProvider for Advance<'_> {
+        fn current(&self) -> crate::Result<Authority<'_>> {
+            if self.armed.get() {
+                self.clock.set(101);
+            }
+            Ok(self.auth)
+        }
+    }
+    let mut data = fixture();
+    data.run["ceilings"]["fixed_shared_middle"]["wall_ms"] = json!(100);
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("state");
+        let export = dir.path().join("export.safetensors");
+        let mut train = start(&plan, &auth, ARM, &frame).unwrap();
+        plain(&mut train, &auth, &staged).unwrap();
+        let original = std::fs::read(&frame).unwrap();
+        let armed = Cell::new(false);
+        let clock = Rc::new(Cell::new(0));
+        train.test_clock = Some(Rc::clone(&clock));
+        let authority = Advance { auth, armed: &armed, clock };
+        let result = train.export_weights(&authority, &export, &mut |phase| {
+            armed.set(phase == ObservationPhase::Terminal);
+            no_cost(phase)
+        });
+        assert!(matches!(result, Err(Error::Stop(StopReason::Wall))));
+        assert!(!export.exists());
+        assert_eq!(std::fs::read(&frame).unwrap(), original);
+        let log =
+            crate::ledger::evidence::AttemptLog::read(&plan, &auth, ARM, [2, 8], &frame).unwrap();
+        let last = log.records().last().unwrap();
+        assert_eq!(last.reason, Some(StopReason::Wall));
+        assert_eq!(last.cost.wall_ms, 101);
     });
 }

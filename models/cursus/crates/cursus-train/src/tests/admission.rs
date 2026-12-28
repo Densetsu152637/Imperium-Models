@@ -194,7 +194,6 @@ fn permissions_are_separate() {
 }
 
 #[test]
-#[test]
 fn scoped_model_text_requires_both_independent_pins() {
     use super::fixtures::scoped_fixture;
     use super::life::{no_cost, resume, start};

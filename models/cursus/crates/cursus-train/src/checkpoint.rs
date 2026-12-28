@@ -22,7 +22,7 @@ mod journal;
 
 pub use atomic::Durability;
 pub(crate) use atomic::publish_export;
-pub(crate) use journal::{ExpectedFrame, LockedJournal};
+pub(crate) use journal::{ExpectedFrame, LockedJournal, Settlement};
 
 const MAGIC: &[u8; 8] = b"CURCKP02";
 const TRAILER: u64 = 40;

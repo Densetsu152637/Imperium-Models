@@ -52,6 +52,8 @@ pub struct Trainer {
     stage_leases: [Weak<()>; 2],
     #[cfg(test)]
     pub(crate) fault: Option<TestFault>,
+    #[cfg(test)]
+    pub(crate) test_clock: Option<std::rc::Rc<std::cell::Cell<u64>>>,
     #[cfg(feature = "cuda")]
     guard: Option<cursus_guard::training::Guard>,
 }
@@ -152,10 +154,10 @@ impl Trainer {
             };
             let trainer = Self::make(&launch, path.clone(), frame, checkpoint, make_device)?;
             operation.measure_terminal(io.observe)?;
-            trainer.live(authority, Purpose::Train)?;
+            operation.publish(|| trainer.live(authority, Purpose::Train), || Ok(()))?;
             Ok(trainer)
         });
-        operation.complete(&path, io.observe, result, false)
+        operation.complete(&path, io.observe, result, None)
     }
 
     fn make(
@@ -203,6 +205,8 @@ impl Trainer {
             stage_leases: [Weak::new(), Weak::new()],
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            test_clock: None,
             #[cfg(feature = "cuda")]
             guard: None,
         })
@@ -350,11 +354,12 @@ impl Trainer {
                 actual.sync_all()?;
                 drop(actual);
                 pending.measure_terminal(observe)?;
-                trainer.live(authority, Purpose::Train)?;
-                pending.before_write(crate::accounting::JOURNAL_LIMIT)?;
-                if crate::checkpoint::publish_export(staged, &target)?
-                    == Durability::DirectoryUnconfirmed
-                {
+                pending.debit_tail(crate::accounting::JOURNAL_LIMIT)?;
+                let durability = pending.publish(
+                    || trainer.live(authority, Purpose::Train),
+                    || Ok(crate::checkpoint::publish_export(staged, &target)?),
+                )?;
+                if durability == Durability::DirectoryUnconfirmed {
                     return Err(Error::Stop(StopReason::Checkpoint));
                 }
                 Ok(())
@@ -378,11 +383,11 @@ impl Trainer {
             let value = work(self, &mut pending, observe)?;
             if kind != Operation::Export {
                 pending.measure_terminal(observe)?;
-                self.live(authority, purpose)?;
+                pending.publish(|| self.live(authority, purpose), || Ok(()))?;
             }
             Ok(value)
         });
-        let result = pending.complete(&self.path, observe, result, false);
+        let result = pending.complete(&self.path, observe, result, None);
         if result.is_err() {
             self.stop();
         }
@@ -420,6 +425,11 @@ impl Trainer {
         if result.is_err() {
             self.stop();
         }
+        #[cfg(test)]
+        let result = result.map(|mut pending| {
+            pending.test_clock = self.test_clock.clone();
+            pending
+        });
         result
     }
 

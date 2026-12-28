@@ -62,9 +62,10 @@ and Adam moments, before header and journal bytes.
 
 The storage budget has both a peak residency limit and a cumulative write limit. The
 operation reserves for its payload and up to three journal replacements against the
-larger of previously reserved and observed cumulative writes. A late write also checks
-remaining space against current telemetry. These reservations are conservative write
-charges. The independently observed physical bytes have a separate counter.
+previously settled cumulative write debit. Each operation debits the larger of its
+reservation or the independently observed physical writes plus the bounded writes after
+that observation. Physical observations, initial reservations, and settled debits are
+tracked separately. A late write also checks remaining headroom before it begins.
 
 The journal records an intent before production work. Supply operation-local observations
 through `Observe`, including a final receipt even when work fails. A zero-valued final
@@ -74,12 +75,18 @@ payload, plus the frame's original state and counters. In-flight cost reconcilia
 external evidence before further work can proceed. Keep that evidence in the independent
 operator's durable metering system.
 
-For an optimizer update, the prepared journal binds the old frame and the exact candidate
-after payload flush and terminal metering. Recovery accepts the candidate if it is the
-published frame and charges rollback if the old frame remains. A directory sync failure
-after replacement stops the live trainer with the committed boundary retained. Export
-uses separately approved new destinations and publishes trained cursus-loop-v1 bytes
-without clobbering any existing file. It uses the same run's cumulative write budget.
+For an optimizer update, the prepared journal binds the old frame, candidate and
+the checkpoint's cost anchor. The monotonic deadline is checked after the last external
+authority callback and before replacing the frame or publishing a new export destination.
+A deadline crossed before publication preserves the old frame. Settlement records wall
+time through the operation's output publication and staging and syncing its receipt body.
+The final 41-byte authenticated footer, sync and journal replacement are administrative
+settlement. This bounded tail has a write debit and no further device work or callbacks.
+Wall time is sampled before that footer. Failed footer or journal replacement leaves no
+usable settlement. Recovery requires a verified frame and a matching settled journal;
+a prepared but unsettled frame requires external reconciliation, even if it was published.
+A directory sync failure after frame replacement stops the live trainer. Export publishes
+trained cursus-loop-v1 bytes to a new destination under the same run's write budget.
 
 ## Evaluation and evidence
 
@@ -88,16 +95,22 @@ and answer lengths, keeps weights, optimizer, cursor and RNG intact, and checks 
 across tokens and at the terminal boundary. Its costs persist in the run journal, including
 when it is the last operation. Native CPU replay holds a separate metered invocation,
 requires exact N-SOURCE clearance and compares the same development bytes with the pinned
-32k reference. A missing compatible native source is recorded as unavailable.
+32k reference. Native history reports absent, incompatible and completed controls, with
+origin and actual input and prefill extents where applicable. Read it through
+`AttemptLog::read_native` under development authority. It has no training trial credit.
 
 The existing trajectory and literal-copy scorers use the pinned policy and observation files
 in `scripts/score-records.py`. The adapter joins actual committed IDs with explicitly assigned
-raw D1–D7 roles, prompt variants, sample identities and scripted challenge evidence. Synthetic
-greedy witnesses exercise this wire contract. They provide no sampling benchmark or
-independently trained validator.
+raw D1–D7 roles, prompt variants, sample identities and scripted challenge evidence. D1
+requires a common prompt and D5 requires the later checkpoint to continue the committed
+initial turn. The scorecard identifies the synthetic greedy decoder explicitly and makes
+no sampling or independently trained validator claims.
 
 The ledger requires one row per independently assigned run and cell, verifies complete
 attempt fingerprints, retains outcomes and exclusion reasons, and measures delivered
-microbatches and prefill where present. Credit maps attribute literal source ranges once.
+microbatches and prefill where present. The independently assigned completion event is the
+last scheduled optimizer step or the exact development shard and answer length after that
+step. Reopen, capture and other administrative operations contribute costs without creating
+a completion. Credit maps attribute literal source ranges once.
 Fixture records are initialized and unmeasured. Seeded timing pairs retain chronological
 outcomes and use explicit allocation, RNG, cache and state reset receipts.

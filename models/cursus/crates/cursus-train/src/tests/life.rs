@@ -267,6 +267,7 @@ fn resume_parity() {
         let mut uninterrupted = continuous.checkpoint(&auth, &mut no_cost).unwrap();
         let extra_setup = 3 * crate::accounting::JOURNAL_LIMIT + 32;
         uninterrupted.header.state.cost.reserved_write_bytes += extra_setup;
+        uninterrupted.header.state.cost.write_debit_bytes += extra_setup;
         assert_eq!(split, uninterrupted);
         let actual: Vec<_> = first
             .attempts()
@@ -369,6 +370,7 @@ fn trace_replay() {
     let positive = scored(1, true, false);
     assert_eq!(positive, scored(1, false, false));
     assert_eq!(positive["grade"]["final"], true);
+    assert_eq!(positive["decode_mode"], "synthetic_greedy");
     assert_eq!(positive["copy_grade"]["verdict"], "correct");
     let lost = scored(2, false, false);
     assert_eq!(lost["grade"]["final"], false);

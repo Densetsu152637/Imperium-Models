@@ -43,7 +43,7 @@ impl Trainer {
         let mut pending =
             self.begin(authority, Purpose::Train, Operation::Step, self.ledger.save, max_samples)?;
         let result = guarded(|| self.step_inner(authority, staged, observe, &mut pending));
-        let published = result.is_ok();
+        let published = if result.is_ok() { self.frame.as_deref() } else { None };
         let result = pending.complete(&self.path, observe, result, published);
         if result.is_err() || self.durability == Durability::DirectoryUnconfirmed {
             self.stop();
@@ -107,16 +107,18 @@ impl Trainer {
         pending.measure_terminal(observe)?;
         self.live(authority, Purpose::Train)?;
         pending
-            .before_write(crate::accounting::HEADER_LIMIT.saturating_add(2 * JOURNAL_LIMIT + 40))?;
+            .debit_tail(crate::accounting::HEADER_LIMIT.saturating_add(2 * JOURNAL_LIMIT + 40))?;
+        pending.record.frame_cost = Some(pending.record.cost);
         next.cost = pending.projected();
         checkpoint.header.state = next.clone();
         let frame =
             frame.seal(checkpoint.header).map_err(|_| Error::Stop(StopReason::Checkpoint))?;
         pending.prepare(&self.path, &frame.digest)?;
-        self.live(authority, Purpose::Train)?;
         let digest = frame.digest.clone();
-        let durability =
-            frame.publish(&self.path).map_err(|_| Error::Stop(StopReason::Checkpoint))?;
+        let durability = pending.publish(
+            || self.live(authority, Purpose::Train),
+            || frame.publish(&self.path).map_err(|_| Error::Stop(StopReason::Checkpoint)),
+        )?;
         self.model = model;
         self.optimizer = optimizer;
         self.state = next;
