@@ -2,11 +2,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    accounting::JOURNAL_LIMIT,
     admission::Plan,
-    checkpoint::LockedJournal,
+    checkpoint::{Checkpoint, LockedJournal},
     ledger::MemoryLedger,
-    manifest::Budget,
+    manifest::{ArmId, Budget},
+    operation::write_reservation,
     state::{AttemptRecord, Operation},
 };
 
@@ -27,76 +27,104 @@ impl ScheduleLimits {
     pub(super) fn check(
         self,
         plan: &Plan,
-        batch: usize,
+        arm: ArmId,
+        capacity: [usize; 2],
         ledger: &MemoryLedger,
         budget: Budget,
     ) -> Result<()> {
-        let steps = add(plan.run().schedule.steps, self.failed_steps)?;
-        let aux = [1, self.resumes, self.stages, self.evaluations, self.captures, self.exports]
-            .into_iter()
-            .try_fold(0, add)?;
-        let samples_per_step = batch
+        Checkpoint::check_header_bound(plan, arm, capacity)?;
+        let limits = self.operations(plan)?;
+        let rows = limits.iter().map(|&(_, count)| count).try_fold(0, add)?;
+        let samples_per_step = capacity[0]
             .min(plan.training_shards().count())
             .checked_mul(plan.run().accumulation)
-            .ok_or(Error::Admission("unbounded step sample inventory"))?;
-        let samples = mul(steps, samples_per_step as u64)?;
-        let entries = add(steps, aux)?;
-        let samples = add(samples, self.evaluations)?;
-        let transient_samples = samples_per_step
-            .max(1)
-            .try_into()
-            .map_err(|_| Error::Admission("unbounded transient sample inventory"))?;
-        LockedJournal::planned_bytes(entries, samples, transient_samples)?;
-        let writes = add(
-            mul(steps, ledger.step_write_reservation()?)?,
-            add(mul(aux, 3 * JOURNAL_LIMIT + 32)?, mul(self.exports, ledger.save)?)?,
-        )?;
-        if writes > budget.ssd_write_bytes {
-            return Err(Error::Admission("schedule exceeds cumulative storage writes"));
-        }
-        Ok(())
+            .ok_or(Error::Admission("unbounded step sample inventory"))?
+            as u64;
+        let samples = add(mul(self.steps(plan)?, samples_per_step)?, self.evaluations)?;
+        LockedJournal::planned_bytes(rows, samples, samples_per_step.max(1))?;
+        reserve_remaining(&limits, &[], ledger.save, 0, budget)
     }
 
-    pub(crate) fn permit(self, locked: &LockedJournal, plan: &Plan, next: Operation) -> Result<()> {
+    pub(crate) fn permit(
+        self,
+        locked: &LockedJournal,
+        plan: &Plan,
+        next: Operation,
+        frame_write_bound: u64,
+        budget: Budget,
+    ) -> Result<()> {
         let history = locked.journal.history();
-        let used =
-            |operation| history.iter().filter(|row| row.operation == operation).count() as u64;
-        let failed_steps = history.iter().filter(|row| failed_step(row)).count() as u64;
-        if used(Operation::Start) > 1
-            || used(Operation::Resume) > self.resumes
-            || used(Operation::Stage) > self.stages
-            || used(Operation::Evaluate) > self.evaluations
-            || used(Operation::Capture) > self.captures
-            || used(Operation::Export) > self.exports
-            || used(Operation::Native) != 0
-            || failed_steps > self.failed_steps
-        {
+        let limits = self.operations(plan)?;
+        if history.iter().any(|row| row.operation == Operation::Native) {
             return Err(Error::Admission("existing attempt history exceeds fit schedule"));
         }
-        let (count, limit) = match next {
-            Operation::Start => (used(next), 1),
-            Operation::Resume => (used(next), self.resumes),
-            Operation::Stage => (used(next), self.stages),
-            Operation::Evaluate => (used(next), self.evaluations),
-            Operation::Capture => (used(next), self.captures),
-            Operation::Export => (used(next), self.exports),
-            Operation::Step => {
-                if failed_steps != 0 && failed_steps >= self.failed_steps {
-                    return Err(Error::Admission("failed optimizer attempt allowance exhausted"));
-                }
-                (used(next), add(plan.run().schedule.steps, self.failed_steps)?)
-            }
-            Operation::Native => (0, 0),
-        };
-        if count >= limit {
+        let failures = history
+            .iter()
+            .filter(|row| row.operation == Operation::Step && !row.commits_step())
+            .count() as u64;
+        if failures > self.failed_steps
+            || (next == Operation::Step && failures != 0 && failures == self.failed_steps)
+        {
+            return Err(Error::Admission("failed optimizer attempt allowance exhausted"));
+        }
+        let limit = limits
+            .iter()
+            .find_map(|&(kind, limit)| (kind == next).then_some(limit))
+            .ok_or(Error::Admission("operation is outside the approved fit schedule"))?;
+        if count_ops(history, next) >= limit {
             return Err(Error::Admission("operation is outside the approved fit schedule"));
         }
-        Ok(())
+        reserve_remaining(
+            &limits,
+            history,
+            frame_write_bound,
+            locked.journal.cost().write_debit_bytes,
+            budget,
+        )
+    }
+
+    fn steps(self, plan: &Plan) -> Result<u64> {
+        add(plan.run().schedule.steps, self.failed_steps)
+    }
+
+    fn operations(self, plan: &Plan) -> Result<[(Operation, u64); 7]> {
+        Ok([
+            (Operation::Start, 1),
+            (Operation::Resume, self.resumes),
+            (Operation::Stage, self.stages),
+            (Operation::Evaluate, self.evaluations),
+            (Operation::Capture, self.captures),
+            (Operation::Export, self.exports),
+            (Operation::Step, self.steps(plan)?),
+        ])
     }
 }
 
-fn failed_step(row: &AttemptRecord) -> bool {
-    row.operation == Operation::Step && !row.commits_step()
+fn reserve_remaining(
+    limits: &[(Operation, u64)],
+    history: &[AttemptRecord],
+    frame: u64,
+    prior_write_debit: u64,
+    budget: Budget,
+) -> Result<()> {
+    let writes = limits.iter().try_fold(prior_write_debit, |spent, &(operation, limit)| {
+        let remaining = limit
+            .checked_sub(count_ops(history, operation))
+            .ok_or(Error::Admission("existing attempt history exceeds fit schedule"))?;
+        let payload =
+            if matches!(operation, Operation::Step | Operation::Export) { frame } else { 0 };
+        add(spent, mul(remaining, write_reservation(payload)?)?)
+    })?;
+    if writes > budget.ssd_write_bytes {
+        return Err(Error::Admission(
+            "settled and remaining schedule exceed cumulative storage writes",
+        ));
+    }
+    Ok(())
+}
+
+fn count_ops(history: &[AttemptRecord], operation: Operation) -> u64 {
+    history.iter().filter(|row| row.operation == operation).count() as u64
 }
 
 fn add(left: u64, right: u64) -> Result<u64> {

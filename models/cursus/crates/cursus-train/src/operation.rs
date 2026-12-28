@@ -34,6 +34,10 @@ enum Terminal {
     Unknown,
 }
 
+pub(crate) fn write_reservation(payload: u64) -> Result<u64> {
+    payload.checked_add(3 * JOURNAL_LIMIT + 32).ok_or(Error::Stop(StopReason::Resource))
+}
+
 impl Pending {
     pub(crate) fn begin(
         mut journal: LockedJournal,
@@ -56,9 +60,7 @@ impl Pending {
         let prior = journal.journal.cost();
         // Intent, prepared publication, possible late failure. The extra bytes cover the first
         // lock marker. Logical payload charges and reported physical writes are kept separately.
-        let reservation = payload_write_bound
-            .checked_add(3 * JOURNAL_LIMIT + 32)
-            .ok_or(Error::Stop(StopReason::Resource))?;
+        let reservation = write_reservation(payload_write_bound)?;
         permit_write(prior, reservation, budget)?;
         let started = journal.opened;
         let preflight_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -180,6 +182,20 @@ impl Pending {
                 result = Err(error);
             }
         }
+        let device_lost = matches!(&result, Err(Error::Stop(StopReason::DeviceLost)));
+        let settled = self.settle(path, result, published_frame);
+        if device_lost {
+            return Err(Error::Stop(StopReason::DeviceLost));
+        }
+        settled
+    }
+
+    fn settle<T>(
+        &mut self,
+        path: &Path,
+        mut result: Result<T>,
+        published_frame: Option<&str>,
+    ) -> Result<T> {
         // Account through the side-effect publication, or through the last callback if
         // there is no side effect. A crash before the settled row leaves the intent open.
         let wall = self.wall_boundary();

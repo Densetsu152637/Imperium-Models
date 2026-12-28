@@ -2,7 +2,10 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
@@ -122,9 +125,26 @@ pub(super) fn steps(
         .collect()
 }
 
+#[derive(Clone)]
+pub(super) struct Clock(Arc<AtomicU64>);
+
+impl Clock {
+    fn new(seconds: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(seconds)))
+    }
+
+    pub(super) fn set(&self, seconds: u64) {
+        self.0.store(seconds, Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 pub(super) struct Source<'a> {
     snapshot: Authority<'a>,
-    pub now: Cell<u64>,
+    pub now: Clock,
     pub withdrew: Cell<bool>,
 }
 
@@ -146,7 +166,7 @@ pub(super) fn with_plan<T>(data: &Fixture, f: impl FnOnce(&Plan, &Source<'_>) ->
     let grants = [TrustedGrant { bytes: &grant, expected_sha256: &digest }];
     let authority = Source {
         snapshot: Authority { pins: &pins, grants: &grants, now_unix: 5 },
-        now: Cell::new(5),
+        now: Clock::new(5),
         withdrew: Cell::new(false),
     };
     f(&plan, &authority)
@@ -224,6 +244,9 @@ pub(super) fn monitor() -> Arc<Sim> {
         phases: vec![],
         faults: None,
         after_warmup: None,
+        warmup_ms: 1,
+        crossing: None,
+        loss_at: None,
         audit: vec![],
         last: None,
         replay: false,
@@ -284,6 +307,9 @@ pub(super) struct Events {
     pub phases: Vec<ProbePhase>,
     pub faults: Option<StopReason>,
     pub after_warmup: Option<Bytes>,
+    pub warmup_ms: u64,
+    pub crossing: Option<(Boundary, Clock, u64, bool)>,
+    pub loss_at: Option<Boundary>,
     pub audit: Vec<Audit>,
     pub last: Option<Binding>,
     pub replay: bool,
@@ -294,10 +320,21 @@ pub(super) struct Events {
 }
 
 impl Monitor for Sim {
-    fn survey(&self, _: &Binding, _: Boundary) -> Result<Live> {
+    fn survey(&self, _: &Binding, boundary: Boundary) -> Result<Live> {
         Ok(self.edit(|state| {
             let mut live = state.live.clone();
-            live.device_lost |= state.poisoned.is_some();
+            live.device_lost |= state.poisoned.is_some() || state.loss_at == Some(boundary);
+            if state.loss_at == Some(boundary) {
+                state.loss_at = None;
+            }
+            if state.crossing.as_ref().is_some_and(|(at, ..)| *at == boundary) {
+                let (_, clock, now, refresh) = state.crossing.take().unwrap();
+                clock.set(now);
+                if refresh {
+                    live.observed_unix = now;
+                    state.live.observed_unix = now;
+                }
+            }
             live
         }))
     }
@@ -310,7 +347,12 @@ impl Monitor for Sim {
                 return Err(Error::Admission("failed shape or consumed invocation"));
             }
             if let Some(step) = &binding.trial_step
-                && state.completed.get(&step.series_sha256).copied().unwrap_or(0) != step.index
+                && state
+                    .completed
+                    .get(binding.series_scope_sha256.as_ref().unwrap())
+                    .copied()
+                    .unwrap_or(0)
+                    != step.index
             {
                 return Err(Error::Admission("previous probe has not completed"));
             }
@@ -334,7 +376,7 @@ impl Monitor for Sim {
         });
     }
 
-    fn probe(&self, _: &Binding, phase: ProbePhase) -> Result<ProbeObservation> {
+    fn probe(&self, _: &Binding, phase: ProbePhase, _: u64, _: u64) -> Result<ProbeObservation> {
         Ok(self.edit(|state| {
             state.phases.push(phase);
             if phase == ProbePhase::Warmup
@@ -346,7 +388,7 @@ impl Monitor for Sim {
                 device_peak: 1,
                 host_peak: 1,
                 storage_peak: 1,
-                elapsed_ms: 1,
+                elapsed_ms: if phase == ProbePhase::Warmup { state.warmup_ms } else { 1 },
                 spilled: false,
                 stop: state.faults.take(),
             }
@@ -355,8 +397,10 @@ impl Monitor for Sim {
 
     fn complete_probe(&self, binding: &Binding) -> Result<()> {
         self.edit(|state| {
-            let step = binding.trial_step.as_ref().unwrap();
-            *state.completed.entry(step.series_sha256.clone()).or_default() += 1;
+            *state
+                .completed
+                .entry(binding.series_scope_sha256.as_ref().unwrap().clone())
+                .or_default() += 1;
         });
         Ok(())
     }
@@ -367,6 +411,21 @@ impl Monitor for Sim {
     }
 }
 
-pub(super) fn exported(name: &str, expected: bool, code: &str) -> Value {
-    json!({ "version": 1, "case": name, "allowed": expected, "boundary": code })
+pub(super) fn exported<T>(
+    name: &str,
+    boundary: &str,
+    presented: Value,
+    result: &Result<T>,
+    audit: &[Audit],
+    effects: Value,
+) {
+    println!(
+        "{}",
+        json!({
+            "version": 1, "record": "princeps_fit_case", "case": name, "boundary": boundary,
+            "presented": presented,
+            "observed": { "allowed": result.is_ok(), "refusal": result.as_ref().err().map(ToString::to_string) },
+            "receipts": audit, "effects": effects,
+        })
+    );
 }

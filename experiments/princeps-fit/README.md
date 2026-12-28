@@ -44,7 +44,9 @@ pressure, observed peaks, required-state spill, clock offsets, cancellation, wit
 status of the verified exclusive
 lease. Use fresh surveys at every boundary. An optimizer update additionally needs permission
 for that step. Probe and completion replies identify the challenged phase and actual supervised
-operation. A poisoned CUDA process must be replaced after independent recovery and verification
+operation. Each probe request carries a shrinking phase budget and absolute permit expiry.
+The series is pinned to the run, arm, backend and device. Supply an explicit stop value in
+each phase reply, using null for successful work. A poisoned CUDA process must be replaced after independent recovery and verification
 of a new lease. A disconnected supervisor leaves its issued work unresolved for reconciliation.
 
 The crate supplies the receiver and wire checks. No real operator, trust anchor, grant, probe
@@ -53,4 +55,4 @@ inside unit tests.
 
 ## Replay
 
-[cases-v1.json](cases-v1.json) lists the expected CPU fixture verdicts. The workspace tests exercise fit arithmetic, launch, resume and ordered probes with fictional authority and fault observations. Research can replay the versioned reference substitutions using the hosted workspace's `dense_reference_substitution` filter. With output enabled the case prints JSON records identifying accepted and refused launch, resume and increase cases. These fixtures provide no measurements of an actual accelerator, training shape or hardware reserve.
+[cases-v1.json](cases-v1.json) lists the expected CPU fixture verdicts. The workspace tests exercise fit arithmetic, launch, resume and ordered probes with fictional authority and fault observations. Hosted checks run the exact `dense_reference_substitution` filter with success output. It prints JSON records with synthetic inputs, raw reference bytes, actual verdicts, refusal receipts and effect counts for launch, resume and increase. Malformed reference inventories are refused before warm-up, while well-formed substitutions isolate the increase boundary. These fixtures provide no measurements of an actual accelerator, training shape or hardware reserve.

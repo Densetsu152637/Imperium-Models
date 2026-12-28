@@ -57,19 +57,23 @@ pub(super) struct Saving {
 pub(super) fn check_savings(
     controls: &[Saving],
     enabled: &[Method],
-    reference: &str,
-) -> Result<()> {
+    control_identity: &str,
+    work_identity: &str,
+) -> Result<(Bytes, Bytes)> {
     if controls.len() != enabled.len() {
         return Err(Error::Admission("an enabled memory policy lacks its paired control"));
     }
     let mut previous = None;
+    let mut observed_floor = Bytes::default();
+    let mut overhead = Bytes::default();
     for (control, method) in controls.iter().zip(enabled) {
         if previous.is_some_and(|previous| previous >= *method)
             || control.method != *method
             || [control.control.control_sha256.as_str(), &control.modified.control_sha256]
-                != [reference, reference]
-            || !is_digest(&control.control.same_work_sha256)
-            || control.control.same_work_sha256 != control.modified.same_work_sha256
+                != [control_identity, control_identity]
+            || !is_digest(work_identity)
+            || control.control.same_work_sha256 != work_identity
+            || control.modified.same_work_sha256 != work_identity
             || !observed(&control.control)
             || !observed(&control.modified)
             || !control.quality.valid()
@@ -79,10 +83,13 @@ pub(super) fn check_savings(
         }
         // Validate the incremental scope and accounting. The admission calculation still charges
         // the full trainer peak; an observation alone is not a demonstrated allocation bound.
-        control.modified.observed_peak.checked_add(control.extra.total()?)?;
+        observed_floor = observed_floor
+            .maximum(control.control.observed_peak)
+            .maximum(control.modified.observed_peak);
+        overhead = overhead.checked_add(control.extra.total()?)?;
         previous = Some(*method);
     }
-    Ok(())
+    Ok((observed_floor, overhead))
 }
 
 fn observed(measurement: &Measurement) -> bool {

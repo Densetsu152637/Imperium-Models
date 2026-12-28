@@ -88,6 +88,7 @@ pub(super) struct Binding {
     pub backend: Backend,
     pub wall_budget_ms: u64,
     pub trial_step: Option<TrialStep>,
+    pub series_scope_sha256: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -97,11 +98,14 @@ pub(super) struct Permit {
     pub expires_unix: u64,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Boundary {
+pub(crate) enum Boundary {
     Preflight,
     Use,
+    Allocation,
+    Sample,
+    Publication,
     Update { step: u64 },
 }
 
@@ -110,7 +114,13 @@ pub(super) trait Monitor: Send + Sync {
     fn consume(&self, binding: &Binding) -> Result<Permit>;
     fn journal(&self, result: Audit) -> Result<()>;
     fn failed(&self, binding: &Binding, poison: bool);
-    fn probe(&self, binding: &Binding, phase: ProbePhase) -> Result<ProbeObservation>;
+    fn probe(
+        &self,
+        binding: &Binding,
+        phase: ProbePhase,
+        remaining_ms: u64,
+        expires_unix: u64,
+    ) -> Result<ProbeObservation>;
     fn complete_probe(&self, binding: &Binding) -> Result<()>;
     #[cfg(test)]
     fn allocate(&self) -> Result<()>;
@@ -154,7 +164,7 @@ impl VerifiedFit {
                 .ok_or(Error::Admission("deployment internal residency overflow"))?;
             return MemoryLedger::deployment(
                 weights,
-                geometry.cache_bytes(request.batch)?,
+                geometry.conservative_cache(request.batch)?,
                 workspace,
             );
         }
@@ -208,16 +218,22 @@ impl VerifiedFit {
             Reference::actual(plan, invocation, route, policy.driver.clone(), &policy.workload)?;
         let reference =
             ReferenceSet::verify(&policy.references, &plan.run().preregistration_sha256, &actual)?;
-        check_savings(&policy.savings, &policy.enabled, &actual.control_sha256)?;
+        let (observed_floor, overhead) =
+            check_savings(&policy.savings, &policy.enabled, &actual.control_sha256, &reference)?;
         let now = current(plan, authority, invocation.request.purpose)?;
-        let mut peak = policy.workload.peak(invocation.memory, invocation.request.batch)?;
+        let mut peak = policy
+            .workload
+            .peak(invocation.memory, invocation.request.batch)?
+            .maximum(observed_floor)
+            .checked_add(overhead)?;
         if invocation.request.device_index != 0 {
             return Err(Error::Admission("device index is outside the verified window"));
         }
         if route == FitRoute::Train {
             policy.schedule.check(
                 plan,
-                invocation.request.batch,
+                invocation.arm,
+                [invocation.request.batch, invocation.request.tokens],
                 invocation.memory,
                 invocation.budget,
             )?;
@@ -228,42 +244,27 @@ impl VerifiedFit {
                 .ok_or(Error::Admission("unbounded retained export files"))?;
             peak = peak.checked_add(Bytes { storage: outputs, ..Bytes::default() })?;
         }
-        let binding = Binding {
-            invocation: fingerprint,
-            configuration: configuration(&actual, &policy.workload, &policy.window)?,
-            reference,
-            grants: now.grants,
-            checked_input: now.checked_input,
-            manifest_sha256: plan.digest().into(),
-            executable_sha256: actual.driver.executable_sha256.clone(),
-            storage_sha256: invocation.storage_sha256.clone(),
-            scoped_work: canonical(&(
-                &actual,
-                invocation.request,
-                invocation.budget,
-                invocation.memory,
-                peak,
-            ))?,
-            memory_policy: canonical(&(
-                &policy.workload,
-                policy.reserve,
-                policy.ceiling,
-                policy.schedule,
-                &policy.enabled,
-                &policy.savings,
-            ))?,
-            window: policy.window.clone(),
-            route,
-            backend: invocation.backend,
-            wall_budget_ms: invocation.budget.wall_ms,
-            trial_step: invocation.trial_step.clone(),
-        };
-        policy.check_live(&binding, Boundary::Preflight, now.unix, peak, invocation.budget)?;
-        let permit = policy.monitor.consume(&binding)?;
+        let earliest_unix = now.unix;
+        let binding = policy.binding(invocation, &actual, reference, now, peak, fingerprint)?;
+        let observation = policy.survey(&binding, Boundary::Preflight)?;
+        let preflight = current(plan, authority, invocation.request.purpose)?;
+        check_current(&binding, &preflight, earliest_unix, binding.window.ends_unix)?;
+        policy.check_live(
+            &observation,
+            Boundary::Preflight,
+            preflight.unix,
+            peak,
+            invocation.budget,
+        )?;
+        let permit = policy
+            .monitor
+            .consume(&binding)
+            .inspect_err(|error| policy.monitor.failed(&binding, device_lost(error)))?;
         if permit.binding != binding
-            || permit.expires_unix <= now.unix
+            || permit.expires_unix <= preflight.unix
             || permit.expires_unix > binding.window.ends_unix
         {
+            policy.monitor.failed(&binding, false);
             return Err(Error::Admission("fit permit is stale or refers to another invocation"));
         }
         let session = Session {
@@ -271,11 +272,14 @@ impl VerifiedFit {
             binding,
             peak,
             budget: invocation.budget,
+            frame_write_bound: invocation.memory.save,
             expires_unix: permit.expires_unix,
-            last_unix: Mutex::new(now.unix),
+            last_unix: Mutex::new(preflight.unix),
             stopped: AtomicBool::new(false),
         };
-        session.check(plan, authority, invocation.request.purpose)?;
+        session
+            .check(plan, authority, invocation.request.purpose)
+            .inspect_err(|error| session.failed(error))?;
         Ok(session)
     }
 }
@@ -298,6 +302,7 @@ pub(crate) struct Session {
     binding: Binding,
     peak: Bytes,
     budget: Budget,
+    frame_write_bound: u64,
     expires_unix: u64,
     last_unix: Mutex<u64>,
     stopped: AtomicBool,
@@ -322,7 +327,7 @@ impl Session {
         self.check_boundary(plan, authority, Purpose::Train, Boundary::Update { step })
     }
 
-    fn check_boundary(
+    pub(crate) fn check_boundary(
         &self,
         plan: &Plan,
         authority: &dyn AuthorityProvider,
@@ -332,13 +337,13 @@ impl Session {
         if self.stopped.load(Ordering::Acquire) {
             return Err(Error::Stop(StopReason::Cancelled));
         }
-        let now = current(plan, authority, purpose)?;
         let mut last =
             self.last_unix.lock().map_err(|_| Error::Admission("fit clock unavailable"))?;
-        if now.unix < *last || now.unix >= self.expires_unix || now.grants != self.binding.grants {
-            return Err(Error::Admission("fit window, clock or grants changed"));
-        }
-        self.fit.0.check_live(&self.binding, boundary, now.unix, self.peak, self.budget)?;
+        let policy = &self.fit.0;
+        let observation = policy.survey(&self.binding, boundary)?;
+        let now = current(plan, authority, purpose)?;
+        check_current(&self.binding, &now, *last, self.expires_unix)?;
+        policy.check_live(&observation, boundary, now.unix, self.peak, self.budget)?;
         *last = now.unix;
         Ok(())
     }
@@ -349,7 +354,7 @@ impl Session {
         plan: &Plan,
         next: Operation,
     ) -> Result<()> {
-        self.fit.0.schedule.permit(locked, plan, next)
+        self.fit.0.schedule.permit(locked, plan, next, self.frame_write_bound, self.budget)
     }
 
     pub(crate) fn failed(&self, error: &Error) {
@@ -362,8 +367,28 @@ impl Session {
         }
     }
 
-    pub(super) fn probe(&self, phase: ProbePhase) -> Result<ProbeObservation> {
-        self.fit.0.monitor.probe(&self.binding, phase).inspect_err(|_| self.mark_failure(true))
+    pub(super) fn probe(
+        &self,
+        phase: ProbePhase,
+        wall_remaining_ms: u64,
+    ) -> Result<ProbeObservation> {
+        let last = self.last_unix.lock().map_err(|_| Error::Admission("fit clock unavailable"))?;
+        let expires = self.expires_unix.min(self.binding.window.ends_unix);
+        let lease_remaining = expires.saturating_sub(*last).saturating_mul(1_000);
+        let remaining_ms = wall_remaining_ms.min(lease_remaining);
+        if remaining_ms == 0 {
+            return Err(Error::Stop(StopReason::Wall));
+        }
+        drop(last);
+        self.fit.0.monitor.probe(&self.binding, phase, remaining_ms, expires).inspect_err(|error| {
+            if !matches!(error, Error::Stop(StopReason::Wall)) {
+                self.mark_failure(true);
+            }
+        })
+    }
+
+    pub(super) fn wall_budget_ms(&self) -> u64 {
+        self.budget.wall_ms
     }
 
     #[cfg(test)]
@@ -399,6 +424,60 @@ impl Session {
 }
 
 impl Policy {
+    fn binding(
+        &self,
+        invocation: &FitInvocation<'_>,
+        actual: &Reference,
+        reference: String,
+        now: Current,
+        peak: Bytes,
+        fingerprint: String,
+    ) -> Result<Binding> {
+        Ok(Binding {
+            invocation: fingerprint,
+            configuration: configuration(actual, &self.workload, &self.window)?,
+            reference,
+            grants: now.grants,
+            checked_input: now.checked_input,
+            manifest_sha256: invocation.manifest_sha256.into(),
+            executable_sha256: actual.driver.executable_sha256.clone(),
+            storage_sha256: invocation.storage_sha256.clone(),
+            scoped_work: canonical(&(
+                actual,
+                invocation.request,
+                invocation.budget,
+                invocation.memory,
+                peak,
+            ))?,
+            memory_policy: canonical(&(
+                &self.workload,
+                self.reserve,
+                self.ceiling,
+                self.schedule,
+                &self.enabled,
+                &self.savings,
+            ))?,
+            window: self.window.clone(),
+            route: invocation.route,
+            backend: invocation.backend,
+            wall_budget_ms: invocation.budget.wall_ms,
+            trial_step: invocation.trial_step.clone(),
+            series_scope_sha256: invocation
+                .trial_step
+                .as_ref()
+                .map(|step| {
+                    canonical(&(
+                        &step.series_sha256,
+                        invocation.manifest_sha256,
+                        invocation.arm,
+                        invocation.backend,
+                        &self.window.device_sha256,
+                    ))
+                })
+                .transpose()?,
+        })
+    }
+
     fn verify_route(&self, route: FitRoute, invocation: &FitInvocation<'_>) -> Result<()> {
         if !matches!(
             (&self.workload, route),
@@ -407,6 +486,9 @@ impl Policy {
                 | (Workload::Deployment { .. }, FitRoute::DeploymentProbe)
         ) {
             return Err(Error::Admission("clearance does not cover this workload"));
+        }
+        if matches!(self.workload, Workload::Sparse(_)) && invocation.backend == Backend::Cpu {
+            return Err(Error::Admission("CPU sparse probe residency is unsupported"));
         }
         if let Workload::Deployment { geometry, .. } = &self.workload
             && (geometry.prompt_tokens.checked_add(geometry.answer_tokens)
@@ -418,18 +500,23 @@ impl Policy {
         Ok(())
     }
 
+    fn survey(&self, binding: &Binding, boundary: Boundary) -> Result<Live> {
+        let observation = self.monitor.survey(binding, boundary)?;
+        if observation.device_lost {
+            self.monitor.failed(binding, true);
+            return Err(Error::Stop(StopReason::DeviceLost));
+        }
+        Ok(observation)
+    }
+
     fn check_live(
         &self,
-        binding: &Binding,
+        observation: &Live,
         boundary: Boundary,
         now: u64,
         peak: Bytes,
         budget: Budget,
     ) -> Result<()> {
-        let observation = self.monitor.survey(binding, boundary)?;
-        if observation.device_lost {
-            return Err(Error::Stop(StopReason::DeviceLost));
-        }
         if observation.cancelled {
             return Err(Error::Stop(StopReason::Cancelled));
         }
@@ -480,6 +567,21 @@ impl Policy {
                 .ok_or(Error::Admission("simultaneous pressure is unknown"))?,
         )
     }
+}
+
+fn check_current(binding: &Binding, time: &Current, last: u64, expires: u64) -> Result<()> {
+    if time.unix < last
+        || time.unix >= expires
+        || time.grants != binding.grants
+        || time.checked_input != binding.checked_input
+    {
+        return Err(Error::Admission("fit window, clock or grants changed"));
+    }
+    Ok(())
+}
+
+fn device_lost(error: &Error) -> bool {
+    matches!(error, Error::Stop(StopReason::DeviceLost))
 }
 
 struct Current {

@@ -170,6 +170,7 @@ struct Receiver {
 #[derive(Default)]
 struct Faults {
     failed_shapes: BTreeSet<String>,
+    reported: BTreeSet<String>,
     consumed: BTreeSet<String>,
     lost: bool,
 }
@@ -231,7 +232,11 @@ impl Monitor for Receiver {
                 return Err(Error::Admission("failed fit configuration is withheld"));
             }
         }
-        self.call(Action::Survey, (binding, boundary))
+        let live: Live = self.call(Action::Survey, (binding, boundary))?;
+        if live.device_lost && binding.backend == Backend::Cuda {
+            CUDA_POISONED.store(true, Ordering::Release);
+        }
+        Ok(live)
     }
 
     fn consume(&self, binding: &Binding) -> Result<Permit> {
@@ -258,20 +263,33 @@ impl Monitor for Receiver {
         if let Ok(mut unresolved) = self.unresolved.lock() {
             unresolved.failed_shapes.insert(binding.configuration.clone());
             unresolved.lost |= poison;
+            if !unresolved.reported.insert(binding.invocation.clone()) {
+                return;
+            }
         }
         // The verifier must retain the consumed grant as unresolved if this report cannot arrive.
         // Never turn a reporting error into permission, or obscure the original device error.
         let _reported = self.acknowledge(Action::Failed, (binding, poison));
     }
 
-    fn probe(&self, binding: &Binding, phase: ProbePhase) -> Result<ProbeObservation> {
-        let window_remaining = binding.window.ends_unix.saturating_sub(wall_time()?);
-        let deadline = Duration::from_millis(binding.wall_budget_ms)
-            .min(Duration::from_secs(window_remaining));
-        if deadline.is_zero() {
-            return Err(Error::Admission("fit probe window expired"));
+    fn probe(
+        &self,
+        binding: &Binding,
+        phase: ProbePhase,
+        remaining_ms: u64,
+        expires_unix: u64,
+    ) -> Result<ProbeObservation> {
+        let expires = expires_unix.min(binding.window.ends_unix);
+        let remaining = UNIX_EPOCH
+            .checked_add(Duration::from_secs(expires))
+            .and_then(|deadline| deadline.duration_since(SystemTime::now()).ok())
+            .ok_or(Error::Stop(StopReason::Wall))?;
+        let deadline = remaining.min(Duration::from_millis(remaining_ms));
+        let phase_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        if phase_ms == 0 {
+            return Err(Error::Stop(StopReason::Wall));
         }
-        self.call_with_deadline(Action::Probe, (binding, phase), deadline)
+        self.call_with_deadline(Action::Probe, (binding, phase, phase_ms, expires), deadline)
     }
 
     fn complete_probe(&self, binding: &Binding) -> Result<()> {

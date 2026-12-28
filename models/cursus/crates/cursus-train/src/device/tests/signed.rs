@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     super::{
-        Backend, FitReply, FitRoute, FitTransport,
+        Backend, FitReply, FitRoute, FitTransport, ProbeShape, TrialPlan,
         policy::{Binding, Live},
         receiver::{Configuration, connect_pinned},
         resources::Workload,
@@ -28,6 +28,7 @@ enum Fault {
     Disconnected,
     ReplayPermit,
     Withdrawn,
+    LostAtUse,
     DeniedUpdate,
 }
 
@@ -79,6 +80,7 @@ impl FitTransport for AuthorityFixture {
                 }
                 let mut telemetry = self.telemetry.clone();
                 telemetry.withdrawn = matches!(mode.fault, Fault::Withdrawn) && value[1] == "use";
+                telemetry.device_lost = matches!(mode.fault, Fault::LostAtUse) && value[1] == "use";
                 telemetry.update_allowed = !matches!(mode.fault, Fault::DeniedUpdate);
                 serde_json::to_value(telemetry).unwrap()
             }
@@ -123,7 +125,14 @@ impl FitTransport for AuthorityFixture {
 
 fn issuer(fixture: &mut crate::tests::fixtures::Fixture) -> Arc<AuthorityFixture> {
     let start = reference(fixture, FitRoute::Train, Backend::Cpu, TRAIN, false, &Workload::Dense);
-    let references = install(fixture, &[start]);
+    build_issuer(fixture, &[start])
+}
+
+fn build_issuer(
+    fixture: &mut crate::tests::fixtures::Fixture,
+    approved: &[super::super::reference::Reference],
+) -> Arc<AuthorityFixture> {
+    let references = install(fixture, approved);
     let sim = monitor();
     let configuration = policy(&sim, references, Workload::Dense);
     let telemetry = sim.edit(|events| events.live.clone());
@@ -170,21 +179,23 @@ fn signed_fit_receiver_controls_real_start_and_update() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("signed");
     let refused_path = dir.path().join("denied");
+    let denied_fit = connect_pinned(D4, service.clone(), service.anchor()).unwrap();
+    let replay_fit = connect_pinned(D4, service.clone(), service.anchor()).unwrap();
     with_plan(&fixture, |plan, auth| {
-        let denied = || {
+        let denied = |isolated: &super::super::VerifiedFit| {
             Trainer::start_cpu(
                 plan,
                 auth,
                 ARM,
-                &fit,
+                isolated,
                 RunIo { checkpoint: &refused_path, observe: &mut |_| panic!("performed startup") },
                 |_| panic!("wrote ledger before signed approval"),
             )
         };
         service.fault(Fault::Disconnected);
-        assert!(denied().is_err());
+        assert!(denied(&denied_fit).is_err());
         service.fault(Fault::Withdrawn);
-        assert!(denied().is_err());
+        assert!(denied(&denied_fit).is_err());
         assert!(!refused_path.exists());
         service.fault(Fault::None);
         let mut trainer = Trainer::start_cpu(
@@ -203,7 +214,7 @@ fn signed_fit_receiver_controls_real_start_and_update() {
         assert_eq!(trainer.state().step, 1);
         service.fault(Fault::ReplayPermit);
         assert!(matches!(
-            denied(),
+            denied(&replay_fit),
             Err(Error::Admission("fit permit is stale or refers to another invocation"))
         ));
         service.fault(Fault::DeniedUpdate);
@@ -214,5 +225,35 @@ fn signed_fit_receiver_controls_real_start_and_update() {
         assert_eq!(trainer.state().step, 1);
         assert!(trainer.attempts().last().unwrap().samples.is_empty());
         assert!(trainer.model().is_err());
+    });
+}
+
+#[test]
+fn signed_cuda_survey_loss_poisoned_before_warmup() {
+    use crate::state::StopReason;
+    let mut fixture = data();
+    let route = FitRoute::DenseProbe;
+    let shape = ProbeShape { batch: 1, tokens: 8 };
+    let approved = super::support::steps(&fixture, route, &[shape], &Workload::Dense);
+    let service = build_issuer(&mut fixture, &approved);
+    let fit = connect_pinned(D4, service.clone(), service.anchor()).unwrap();
+    with_plan(&fixture, |plan, auth| {
+        let mut first = TrialPlan::new(route, vec![shape]).unwrap();
+        service.fault(Fault::LostAtUse);
+        assert!(matches!(
+            first.probe(plan, auth, ARM, Backend::Cuda, &fit, shape),
+            Err(Error::Stop(StopReason::DeviceLost))
+        ));
+        assert!(first.verdicts()[0].warmup.is_none());
+        assert_eq!(service.mode.lock().unwrap().grants, 1);
+        service.fault(Fault::None);
+        let fresh = connect_pinned(D4, service.clone(), service.anchor()).unwrap();
+        let mut denied = TrialPlan::new(route, vec![shape]).unwrap();
+        assert!(matches!(
+            denied.probe(plan, auth, ARM, Backend::Cuda, &fresh, shape),
+            Err(Error::Stop(StopReason::DeviceLost))
+        ));
+        assert!(denied.verdicts()[0].warmup.is_none());
+        assert_eq!(service.mode.lock().unwrap().grants, 1);
     });
 }

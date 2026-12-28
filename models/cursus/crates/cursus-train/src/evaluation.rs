@@ -142,7 +142,7 @@ impl Trainer {
                     config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs();
                 pending.forecast(forecast)?;
                 let ids: Vec<_> =
-                    trainer.plan.sample(authority, Purpose::Evaluate, staged, shard, |bytes| {
+                    trainer.read_sample(authority, Purpose::Evaluate, staged, shard, |bytes| {
                         bytes
                             .as_chunks::<4>()
                             .0

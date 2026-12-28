@@ -6,6 +6,7 @@ use crate::{
     accounting::JOURNAL_LIMIT,
     admission::{AuthorityProvider, Purpose, StagedShards},
     checkpoint::{Checkpoint, Durability},
+    device::FitBoundary,
     operation::{Pending, guarded},
     state::{Observe, Operation, State, StopReason},
     step::{Accumulated, apply},
@@ -55,9 +56,7 @@ impl Trainer {
         {
             pending.test_settlement_wall_ms = Some(wall_ms);
         }
-        let device_lost = matches!(&result, Err(Error::Stop(StopReason::DeviceLost)));
         let result = pending.complete(&self.path, observe, result, published);
-        let result = if device_lost { Err(Error::Stop(StopReason::DeviceLost)) } else { result };
         if let Err(error) = &result {
             self.stop(error);
         } else if self.durability == Durability::DirectoryUnconfirmed {
@@ -137,7 +136,7 @@ impl Trainer {
         pending.prepare(&self.path, &frame.digest)?;
         let digest = frame.digest.clone();
         let durability = pending.publish(
-            || self.live(authority, Purpose::Train),
+            || self.live_at(authority, Purpose::Train, FitBoundary::Publication),
             || frame.publish(&self.path).map_err(|_| Error::Stop(StopReason::Checkpoint)),
         )?;
         // The live guards above verified the runtime and nothing can stop it through the

@@ -80,6 +80,11 @@ fn expert_union_pressure() {
     let monitor = monitor();
     let fit = seal(policy(&monitor, bytes, workload));
     with_plan(&fixture, |plan, auth| {
+        let mut refused = TrialPlan::new(route, vec![shape]).unwrap();
+        assert!(matches!(
+            refused.probe(plan, auth, ARM, Backend::Cpu, &fit, shape),
+            Err(crate::Error::Admission("CPU sparse probe residency is unsupported"))
+        ));
         let mut trials = TrialPlan::new(route, vec![shape]).unwrap();
         trials.probe(plan, auth, ARM, Backend::Cuda, &fit, shape).unwrap();
         assert!(trials.verdicts()[0].allowed);
@@ -135,7 +140,7 @@ fn deployment_probe(overflow: u64, expected: bool) {
         element_bytes: 2,
         internal_state: 1,
         workspace: 2,
-        shared_weights: DEPLOYMENT_DEVICE_BYTES + overflow - 512 - 1 - 2 - 23 - RESERVE.device,
+        shared_weights: DEPLOYMENT_DEVICE_BYTES + overflow - 1_024 - 1 - 2 - 23 - RESERVE.device,
         required_state_on_host: false,
     };
     let experts = Experts { bytes: vec![23], routes: vec![vec![0]], active_on_host: false };
@@ -186,14 +191,25 @@ fn savings_need_evidence() {
             recovery_demonstrated: true,
             quality: Quality::Parity { max_error: 0.0, tolerance: 1e-6 },
         };
-        assert!(check_savings(std::slice::from_ref(&saving), &[method], D4).is_ok());
-        assert!(check_savings(&[], &[method], D4).is_err());
+        assert!(check_savings(std::slice::from_ref(&saving), &[method], D4, D4).is_ok());
+        assert!(check_savings(&[], &[method], D4, D4).is_err());
         for changed in [
             Saving { quality: Quality::Declared { deviation: 0.2, bound: 0.1 }, ..saving.clone() },
             Saving { recovery_demonstrated: false, ..saving.clone() },
+            Saving {
+                control: Measurement {
+                    same_work_sha256: super::support::D5.into(),
+                    ..saving.control.clone()
+                },
+                modified: Measurement {
+                    same_work_sha256: super::support::D5.into(),
+                    ..saving.modified.clone()
+                },
+                ..saving.clone()
+            },
             Saving { modified: Measurement { elapsed_ms: 0, ..saving.modified.clone() }, ..saving },
         ] {
-            assert!(check_savings(&[changed], &[method], D4).is_err());
+            assert!(check_savings(&[changed], &[method], D4, D4).is_err());
         }
     }
 }
@@ -215,14 +231,105 @@ fn journal_capacity_bound() {
     };
     let check = |plan: &crate::admission::Plan| {
         let ledger = MemoryLedger::calculate(plan.run().arm(ARM), 2, 8).unwrap();
-        limits.check(plan, 2, &ledger, plan.run().budget(ARM))
+        limits.check(plan, ARM, [2, 8], &ledger, plan.run().budget(ARM))
     };
     with_plan(&fixture, |plan, _| assert!(check(plan).is_ok()));
+    let mut too_many = data();
+    too_many.run["arms"][0]["model"]["middle_passes"] = serde_json::json!(2_048);
+    with_plan(&too_many, |plan, _| {
+        use crate::{checkpoint::Checkpoint, manifest::ArmId};
+        assert!(matches!(
+            Checkpoint::check_header_bound(plan, ArmId::UntiedEqualWeights, [2, 8]),
+            Err(crate::Error::Invalid("checkpoint header exceeds its encoding bound"))
+        ));
+    });
+    remaining_reservation_after_reopen();
     fixture.run["schedule"]["steps"] = serde_json::json!(1_243);
     with_plan(&fixture, |plan, _| {
         assert!(matches!(
             check(plan),
             Err(crate::Error::Admission("schedule cannot fit in the bounded journal"))
         ));
+    });
+}
+
+fn remaining_reservation_after_reopen() {
+    use crate::{
+        checkpoint::{ExpectedFrame, Settlement},
+        operation::write_reservation,
+        state::Operation,
+    };
+    with_plan(&data(), |plan, _| {
+        let limits = ScheduleLimits {
+            resumes: 1,
+            stages: 0,
+            evaluations: 0,
+            captures: 0,
+            exports: 0,
+            failed_steps: 0,
+        };
+        let budget = plan.run().budget(ARM);
+        let ledger = MemoryLedger::calculate(plan.run().arm(ARM), 2, 8).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debit");
+        let open =
+            || LockedJournal::open(&path, plan, ARM, [2, 8], ExpectedFrame::Exact(None)).unwrap();
+        let mut locked = open();
+        let reserved = write_reservation(0).unwrap();
+        let mut row = locked.begin(&path, Operation::Start, reserved, 0).unwrap();
+        let prior = budget.ssd_write_bytes - reserved - 1;
+        row.cost.ssd_write_bytes = prior;
+        row.cost.write_debit_bytes = prior;
+        locked.journal.finish_settled(&path, row, None, Settlement::default).unwrap();
+        drop(locked);
+        let reopened = open();
+        assert_eq!(reopened.journal.cost().write_debit_bytes, prior);
+        assert!(matches!(
+            limits.permit(&reopened, plan, Operation::Resume, ledger.save, budget),
+            Err(crate::Error::Admission(
+                "settled and remaining schedule exceed cumulative storage writes"
+            ))
+        ));
+    });
+}
+
+#[test]
+fn measured_saving_overheads_apply_at_admission() {
+    use super::super::{Backend, FitRoute};
+    use super::support::{TRAIN, open, reference};
+    let mut fixture = data();
+    let control =
+        reference(&fixture, FitRoute::Train, Backend::Cpu, TRAIN, false, &Workload::Dense);
+    let identity = control.digest().unwrap();
+    let approved = install(&mut fixture, std::slice::from_ref(&control));
+    with_plan(&fixture, |plan, auth| {
+        let room = 7_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        for over in [0, 1] {
+            let sim = monitor();
+            let mut policy = policy(&sim, approved.clone(), Workload::Dense);
+            policy.ceiling.host = room;
+            let control_measurement = Measurement {
+                control_sha256: control.control_sha256.clone(),
+                same_work_sha256: identity.clone(),
+                observed_peak: Bytes { device: 1, host: room - RESERVE.host - 2, storage: 1 },
+                elapsed_ms: 1,
+            };
+            let mut extra = pressure();
+            extra.pinned_buffers.host = 2 + over;
+            policy.enabled = vec![Method::Precision];
+            policy.savings = vec![Saving {
+                method: Method::Precision,
+                control: control_measurement.clone(),
+                modified: control_measurement,
+                extra,
+                recovery_demonstrated: true,
+                quality: Quality::Parity { max_error: 0.0, tolerance: 0.0 },
+            }];
+            let fit = seal(policy);
+            let result = open(plan, auth, &fit, &dir.path().join(format!("over-{over}")), false);
+            assert_eq!(result.is_ok(), over == 0);
+            assert_eq!(sim.edit(|events| events.allocations), if over == 0 { 1 } else { 0 });
+        }
     });
 }

@@ -217,6 +217,9 @@ fn trainer_fit_boundaries() {
         assert_eq!(sim.edit(|events| events.allocations), 2);
     });
     pressure_interrupts_increase();
+    clock_crosses_live_boundary();
+    loss_before_allocation();
+    series_scope_and_deadline();
 }
 
 fn pressure_interrupts_increase() {
@@ -237,6 +240,115 @@ fn pressure_interrupts_increase() {
     });
 }
 
+fn clock_crosses_live_boundary() {
+    use super::super::FitBoundary;
+    let mut fixture = data();
+    let launch = reference(&fixture, FitRoute::Train, Backend::Cpu, TRAIN, false, &Workload::Dense);
+    let bytes = install(&mut fixture, &[launch]);
+    let dir = tempfile::tempdir().unwrap();
+    with_plan(&fixture, |plan, auth| {
+        let sim = monitor();
+        let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+        sim.edit(|events| {
+            events.crossing = Some((FitBoundary::Allocation, auth.now.clone(), 24, true))
+        });
+        let denied = open(plan, auth, &fit, &dir.path().join("alloc"), false);
+        assert!(matches!(denied, Err(Error::Admission("fit window, clock or grants changed"))));
+        assert_eq!(sim.edit(|events| events.allocations), 0);
+        for (index, boundary) in
+            [FitBoundary::Sample, FitBoundary::Update { step: 1 }, FitBoundary::Publication]
+                .into_iter()
+                .enumerate()
+        {
+            auth.now.set(5);
+            let sim = monitor();
+            let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+            // A fresh observation produced during a survey is valid at the post-survey time.
+            sim.edit(|events| {
+                events.crossing = Some((FitBoundary::Allocation, auth.now.clone(), 6, true))
+            });
+            let path = dir.path().join(format!("cross-{index}"));
+            let mut trainer = open(plan, auth, &fit, &path, false).unwrap();
+            let staged = trainer
+                .stage(auth, Purpose::Train, |digest, len| fixture.read(digest, len), &mut no_cost)
+                .unwrap();
+            sim.edit(|events| events.crossing = Some((boundary, auth.now.clone(), 24, true)));
+            if boundary == FitBoundary::Sample {
+                let calls = Cell::new(0);
+                let result = trainer
+                    .read_sample(auth, Purpose::Train, &staged, 0, |_| calls.set(calls.get() + 1));
+                assert!(result.is_err());
+                assert_eq!(calls.get(), 0);
+            } else {
+                assert!(trainer.step(auth, &staged, &mut no_cost).is_err());
+                if matches!(boundary, FitBoundary::Update { .. }) {
+                    assert!(trainer.attempts().last().unwrap().samples.is_empty());
+                }
+            }
+            assert_eq!(trainer.state().step, 0);
+            assert!(!path.exists(), "{boundary:?}");
+        }
+    });
+}
+
+fn loss_before_allocation() {
+    use super::super::FitBoundary;
+    let mut fixture = data();
+    let launch = reference(&fixture, FitRoute::Train, Backend::Cpu, TRAIN, false, &Workload::Dense);
+    let bytes = install(&mut fixture, &[launch]);
+    let sim = monitor();
+    let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+    sim.edit(|events| events.loss_at = Some(FitBoundary::Allocation));
+    let dir = tempfile::tempdir().unwrap();
+    with_plan(&fixture, |plan, auth| {
+        let refused = open(plan, auth, &fit, &dir.path().join("lost"), false);
+        assert!(matches!(refused, Err(Error::Stop(StopReason::DeviceLost))));
+        let fresh = seal(policy(&sim, bytes, Workload::Dense));
+        let retried = open(plan, auth, &fresh, &dir.path().join("fresh"), false);
+        assert!(matches!(retried, Err(Error::Stop(StopReason::DeviceLost))));
+        assert_eq!(sim.edit(|events| events.allocations), 0);
+    });
+}
+
+fn series_scope_and_deadline() {
+    let mut fixture = data();
+    let route = FitRoute::DenseProbe;
+    let shapes = [SMALL, NEXT];
+    let refs = steps(&fixture, route, &shapes, &Workload::Dense);
+    let bytes = install(&mut fixture, &refs);
+    with_plan(&fixture, |plan, auth| {
+        let sim = monitor();
+        let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+        let mut series = TrialPlan::new(route, shapes.to_vec()).unwrap();
+        series.probe(plan, auth, ARM, Backend::Cuda, &fit, SMALL).unwrap();
+        let crossed = series.probe(
+            plan,
+            auth,
+            crate::manifest::ArmId::UntiedEqualWeights,
+            Backend::Cuda,
+            &fit,
+            NEXT,
+        );
+        assert!(matches!(
+            crossed,
+            Err(Error::Admission("probe series cannot change its run, arm or backend"))
+        ));
+        assert_eq!(sim.edit(|events| events.phases.len()), 2);
+
+        let sim = monitor();
+        sim.edit(|events| events.warmup_ms = plan.run().budget(ARM).wall_ms);
+        let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+        let mut series = TrialPlan::new(route, shapes.to_vec()).unwrap();
+        let stopped = series.probe(plan, auth, ARM, Backend::Cuda, &fit, SMALL);
+        assert!(matches!(stopped, Err(Error::Stop(StopReason::Wall))));
+        assert!(series.verdicts()[0].measured.is_none());
+        assert_eq!(sim.edit(|events| events.phases.clone()), vec![ProbePhase::Warmup]);
+    });
+    let incomplete =
+        json!({"device_peak":1,"host_peak":1,"storage_peak":1,"elapsed_ms":1,"spilled":false});
+    assert!(serde_json::from_value::<super::super::ProbeObservation>(incomplete).is_err());
+}
+
 type Reference = super::super::reference::Reference;
 
 fn resume_reference(launch: &Reference) -> Reference {
@@ -249,23 +361,82 @@ fn dense_reference_substitution() {
     let start = reference(&fixture, FitRoute::Train, Backend::Cpu, TRAIN, false, &Workload::Dense);
     let resume = resume_reference(&start);
     let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("reference");
-    let file2 = directory.path().join("denied");
-    let approved = install(&mut fixture, &[start.clone(), resume.clone()]);
+    let approved_path = directory.path().join("reference");
+    let denied_path = directory.path().join("denied");
+    positive_train_cases(&mut fixture, &start, &resume, &approved_path);
+    deny_mutations(&mut fixture, &start, &denied_path);
+    deny_mutations(&mut fixture, &resume, &denied_path);
+    replay_probe_cases();
+    println!("{}", json!({"version":1,"record":"princeps_fit_replay_complete"}));
+}
+
+fn material(fixture: &crate::tests::fixtures::Fixture) {
+    println!(
+        "{}",
+        json!({"version":1,"record":"princeps_fit_material",
+            "input_manifest":fixture.input, "evidence_receipt":fixture.receipt,
+            "trainer_grant":serde_json::from_slice::<Value>(&fixture.grant_bytes()).unwrap()
+        })
+    );
+}
+
+fn presented(fixture: &crate::tests::fixtures::Fixture, reference_set: &Value) -> Value {
+    json!({
+        "run_manifest": serde_json::from_slice::<Value>(&fixture.run_bytes()).unwrap(),
+        "approved_reference_wire": serde_json::to_string(reference_set).unwrap(),
+    })
+}
+
+fn positive_train_cases(
+    fixture: &mut crate::tests::fixtures::Fixture,
+    start: &Reference,
+    resume: &Reference,
+    file: &Path,
+) {
+    let refs = json!({"version":1,"cases":[start,resume]});
+    let approved = serde_json::to_vec(&refs).unwrap();
+    pin(fixture, &approved);
+    material(fixture);
     let sim = monitor();
     let fit = seal(policy(&sim, approved, Workload::Dense));
-    with_plan(&fixture, |plan, auth| {
-        let mut trainer = open(plan, auth, &fit, &file, false).unwrap();
-        let shards = trainer
-            .stage(auth, Purpose::Train, |digest, size| fixture.read(digest, size), &mut no_cost)
+    with_plan(fixture, |plan, auth| {
+        let launch = open(plan, auth, &fit, file, false);
+        sim.edit(|events| {
+            assert_eq!(events.allocations, 1);
+            exported(
+                "matched_reference",
+                "launch",
+                presented(fixture, &refs),
+                &launch,
+                &events.audit,
+                json!({"allocations":events.allocations,"probes":events.phases.len(),
+                    "input_opens":0,"updates":0}),
+            );
+        });
+        let mut trainer = launch.unwrap();
+        let opens = Cell::new(0);
+        let staged = trainer
+            .stage(
+                auth,
+                Purpose::Train,
+                |digest, size| {
+                    opens.set(opens.get() + 1);
+                    fixture.read(digest, size)
+                },
+                &mut no_cost,
+            )
             .unwrap();
-        trainer.step(auth, &shards, &mut no_cost).unwrap();
-        assert!(open(plan, auth, &fit, &file, true).is_ok());
+        trainer.step(auth, &staged, &mut no_cost).unwrap();
+        assert_eq!(trainer.state().step, 1);
+        let resumed = open(plan, auth, &fit, file, true);
+        assert_eq!(resumed.as_ref().unwrap().state().step, 1);
+        sim.edit(|events| {
+            assert_eq!(events.allocations, 2);
+            exported("matched_reference", "resume", presented(fixture, &refs), &resumed,
+                &events.audit[1..], json!({"allocations":events.allocations,"probes":events.phases.len(),
+                    "input_opens":opens.get(),"updates":trainer.state().step, "counts":"cumulative"}));
+        });
     });
-    println!("{}", exported("matched_reference", true, "launch_resume"));
-    deny_mutations(&mut fixture, &start, &file2);
-    deny_mutations(&mut fixture, &resume, &file2);
-    deny_changed_increase();
 }
 
 fn deny_mutations(
@@ -273,56 +444,155 @@ fn deny_mutations(
     candidate: &Reference,
     file: &Path,
 ) {
+    let boundary = if candidate.resume { "resume" } else { "launch" };
     for (field, changed) in mutations(candidate) {
-        let bytes = serde_json::to_vec(&json!({"version":1,"cases":[changed]})).unwrap();
+        let refs = json!({"version":1,"cases":[changed]});
+        let bytes = serde_json::to_vec(&refs).unwrap();
         pin(fixture, &bytes);
         let sim = monitor();
         let fit = seal(policy(&sim, bytes, Workload::Dense));
         with_plan(fixture, |plan, auth| {
-            let unreachable_io =
-                RunIo { checkpoint: file, observe: &mut |_| panic!("startup performed work") };
+            let input_opens = Cell::new(0);
+            let updates = Cell::new(0);
+            let starting_polls = Cell::new(0);
+            let ledger_writes = Cell::new(0);
+            let mut observer = |phase| {
+                starting_polls.set(starting_polls.get() + 1);
+                no_cost(phase)
+            };
+            let io = RunIo { checkpoint: file, observe: &mut observer };
             let ledger = |_: &crate::ledger::MemoryLedger| {
-                panic!("wrote ledger before validating reference")
+                ledger_writes.set(ledger_writes.get() + 1);
+                Ok(())
             };
-            let rejected = if candidate.resume {
-                Trainer::resume_cpu(plan, auth, ARM, &fit, unreachable_io, ledger)
+            let opened = if candidate.resume {
+                Trainer::resume_cpu(plan, auth, ARM, &fit, io, ledger)
             } else {
-                Trainer::start_cpu(plan, auth, ARM, &fit, unreachable_io, ledger)
+                Trainer::start_cpu(plan, auth, ARM, &fit, io, ledger)
             };
-            assert_rejected(&rejected, &field);
+            let result = opened.and_then(|mut trainer| {
+                let staged = trainer.stage(
+                    auth,
+                    Purpose::Train,
+                    |digest, size| {
+                        input_opens.set(input_opens.get() + 1);
+                        fixture.read(digest, size)
+                    },
+                    &mut no_cost,
+                )?;
+                trainer.step(auth, &staged, &mut no_cost)?;
+                updates.set(trainer.state().step);
+                Ok(())
+            });
+            assert_rejected(&result, &field);
+            assert_eq!(
+                (input_opens.get(), updates.get(), starting_polls.get(), ledger_writes.get()),
+                (0, 0, 0, 0),
+                "{field}"
+            );
             sim.edit(|events| {
                 assert_eq!(events.allocations, 0, "{field}");
                 assert!(events.phases.is_empty(), "{field}");
                 assert_eq!(events.audit.len(), 1, "{field}");
                 assert!(!events.audit[0].allowed, "{field}");
+                exported(
+                    &field,
+                    boundary,
+                    presented(fixture, &refs),
+                    &result,
+                    &events.audit,
+                    json!({"allocations":events.allocations,"probes":events.phases.len(),
+                        "input_opens":input_opens.get(),"updates":updates.get(),
+                        "startup_polls":starting_polls.get(),"ledger_writes":ledger_writes.get()}),
+                );
             });
         });
-        println!("{}", exported(&field, false, if candidate.resume { "resume" } else { "launch" }));
     }
 }
 
-fn deny_changed_increase() {
+#[derive(Clone, Copy)]
+enum ProbeOutcome {
+    Allowed,
+    Malformed,
+    Mismatch,
+}
+
+fn replay_probe_cases() {
     let mut fixture = data();
-    let route = FitRoute::DenseProbe;
+    material(&fixture);
     let shapes = [SMALL, NEXT];
-    let refs = steps(&fixture, route, &shapes, &Workload::Dense);
+    let refs = steps(&fixture, FitRoute::DenseProbe, &shapes, &Workload::Dense);
+    replay_probe(
+        &mut fixture,
+        json!([refs[0], refs[1]]),
+        "matched_increase",
+        ProbeOutcome::Allowed,
+    );
+    replay_probe(&mut fixture, json!([refs[0]]), "absent_next_reference", ProbeOutcome::Mismatch);
     for (field, changed) in mutations(&refs[1]) {
-        let bytes = serde_json::to_vec(&json!({"version":1,"cases":[refs[0], changed]})).unwrap();
-        pin(&mut fixture, &bytes);
-        let sim = monitor();
-        let fit = seal(policy(&sim, bytes, Workload::Dense));
-        with_plan(&fixture, |plan, auth| {
-            let mut series = TrialPlan::new(route, shapes.to_vec()).unwrap();
-            series.probe(plan, auth, ARM, Backend::Cuda, &fit, SMALL).unwrap();
-            assert_rejected(&series.probe(plan, auth, ARM, Backend::Cuda, &fit, NEXT), &field);
-            sim.edit(|events| {
-                assert_eq!(events.phases.len(), 2, "{field}");
-                assert_eq!(events.allocations, 0, "{field}");
-                assert!(!events.audit[1].allowed, "{field}");
-            });
-        });
-        println!("{}", exported(&field, false, "increase"));
+        let expected = if serde_json::from_value::<Reference>(changed.clone()).is_ok() {
+            ProbeOutcome::Mismatch
+        } else {
+            ProbeOutcome::Malformed
+        };
+        replay_probe(&mut fixture, json!([refs[0], changed]), &field, expected);
     }
+}
+
+fn replay_probe(
+    fixture: &mut crate::tests::fixtures::Fixture,
+    cases: Value,
+    name: &str,
+    expected: ProbeOutcome,
+) {
+    let refs = json!({"version":1,"cases":cases});
+    let bytes = serde_json::to_vec(&refs).unwrap();
+    pin(fixture, &bytes);
+    let sim = monitor();
+    let fit = seal(policy(&sim, bytes, Workload::Dense));
+    with_plan(fixture, |plan, auth| {
+        let mut series = TrialPlan::new(FitRoute::DenseProbe, vec![SMALL, NEXT]).unwrap();
+        let first = series.probe(plan, auth, ARM, Backend::Cuda, &fit, SMALL);
+        let (result, phases, receipt) = match expected {
+            ProbeOutcome::Malformed => {
+                assert!(
+                    matches!(
+                        &first,
+                        Err(Error::Admission("independent pilot reference is missing a field"))
+                    ),
+                    "{name}"
+                );
+                (first, 0, 0)
+            }
+            ProbeOutcome::Allowed | ProbeOutcome::Mismatch => {
+                first.unwrap();
+                let next = series.probe(plan, auth, ARM, Backend::Cuda, &fit, NEXT);
+                if matches!(expected, ProbeOutcome::Allowed) {
+                    assert!(next.is_ok(), "{name}");
+                    (next, 4, 1)
+                } else {
+                    assert!(
+                        matches!(
+                            &next,
+                            Err(Error::Admission("independent pilot reference differs"))
+                        ),
+                        "{name}"
+                    );
+                    (next, 2, 1)
+                }
+            }
+        };
+        sim.edit(|events| {
+            assert_eq!(events.phases.len(), phases, "{name}");
+            assert_eq!(events.allocations, 0, "{name}");
+            assert_eq!(events.audit.len(), receipt + 1, "{name}");
+            assert_eq!(events.audit[receipt].allowed, result.is_ok(), "{name}");
+            exported(name, if receipt == 0 { "inventory" } else { "increase" },
+                presented(fixture, &refs), &result, &events.audit,
+                json!({"allocations":events.allocations,"phases":events.phases,"input_opens":0,"updates":0,
+                    "probe_verdicts":series.verdicts()}));
+        });
+    });
 }
 
 fn assert_rejected<T>(result: &Result<T>, field: &str) {

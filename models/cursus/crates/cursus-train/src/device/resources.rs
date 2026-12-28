@@ -43,6 +43,14 @@ impl Bytes {
         }
     }
 
+    pub(super) fn maximum(self, other: Self) -> Self {
+        Self {
+            device: self.device.max(other.device),
+            host: self.host.max(other.host),
+            storage: self.storage.max(other.storage),
+        }
+    }
+
     pub(super) fn within(self, limit: Self) -> bool {
         self.device <= limit.device && self.host <= limit.host && self.storage <= limit.storage
     }
@@ -130,7 +138,16 @@ pub(super) struct Deployment {
 }
 
 impl Deployment {
+    #[cfg(test)]
     pub(super) fn cache_bytes(&self, batch: usize) -> Result<u64> {
+        self.cache_bytes_at(batch, self.element_bytes)
+    }
+
+    pub(super) fn conservative_cache(&self, batch: usize) -> Result<u64> {
+        self.cache_bytes_at(batch, self.element_bytes.max(4))
+    }
+
+    fn cache_bytes_at(&self, batch: usize, element_bytes: u64) -> Result<u64> {
         if self.prompt_tokens == 0
             || self.answer_tokens == 0
             || self.internal_state == 0
@@ -150,7 +167,7 @@ impl Deployment {
             self.logical_depth,
             self.kv_heads,
             self.head_width,
-            self.element_bytes,
+            element_bytes,
             2,
         ]
         .into_iter()

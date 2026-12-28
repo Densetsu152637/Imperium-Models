@@ -10,8 +10,8 @@ use crate::{
     admission::{AuthorityProvider, Plan, Purpose, StagedShards},
     checkpoint::{Checkpoint, Durability, ExpectedFrame, LockedJournal},
     device::{
-        AdmittedFit, Backend, DeviceAdmission, FitCheck, FitRequest, FitRoute, FitSession,
-        authorize_device, check_session,
+        AdmittedFit, Backend, DeviceAdmission, FitBoundary, FitCheck, FitRequest, FitRoute,
+        FitSession, authorize_device, check_session,
     },
     ledger::MemoryLedger,
     manifest::{ArmId, Partition},
@@ -191,20 +191,18 @@ impl Trainer {
             };
             let trainer = Self::make(launch, path.clone(), frame, checkpoint, make_device)?;
             operation.measure_terminal(io.observe)?;
-            operation.publish(|| fit.check(plan, authority, Purpose::Train), || Ok(()))?;
+            operation.publish(
+                || fit.check_at(plan, authority, Purpose::Train, FitBoundary::Publication),
+                || Ok(()),
+            )?;
             Ok(trainer)
         });
-        let device_lost = matches!(&result, Err(Error::Stop(StopReason::DeviceLost)));
         if let Err(error) = &result
             && let Some(session) = &fit.session
         {
             session.failed(error);
         }
-        let settled = operation.complete(&path, io.observe, result, None);
-        if device_lost {
-            return Err(Error::Stop(StopReason::DeviceLost));
-        }
-        settled
+        operation.complete(&path, io.observe, result, None)
     }
 
     fn make(
@@ -220,6 +218,7 @@ impl Trainer {
         let lock =
             INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
         fit.check(plan, authority, Purpose::Train)?;
+        fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
         #[cfg(test)]
         if let Some(session) = &fit.session {
             session.allocate()?;
@@ -301,6 +300,38 @@ impl Trainer {
         )
     }
 
+    pub(crate) fn live_at(
+        &self,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+        boundary: FitBoundary,
+    ) -> Result<()> {
+        self.runtime()?;
+        if let Some(session) = &self.fit_session {
+            session.check_boundary(&self.plan, authority, purpose, boundary)
+        } else {
+            self.live(authority, purpose)
+        }
+    }
+
+    pub(crate) fn read_sample<T>(
+        &self,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+        staged: &StagedShards,
+        index: usize,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
+        self.plan.sample_metered(
+            authority,
+            purpose,
+            staged,
+            index,
+            || self.live_at(authority, purpose, FitBoundary::Sample),
+            read,
+        )
+    }
+
     pub(crate) fn stop(&mut self, error: &Error) {
         #[cfg(feature = "cuda")]
         drop(self.guard.take());
@@ -340,7 +371,7 @@ impl Trainer {
                     match event {
                         StageEvent::Boundary => {
                             pending.poll(observe)?;
-                            trainer.live(authority, purpose)?;
+                            trainer.live_at(authority, purpose, FitBoundary::Sample)?;
                         }
                         StageEvent::Read(bytes) => {
                             pending.record.cost.input_read_bytes =
@@ -418,7 +449,7 @@ impl Trainer {
                 pending.measure_terminal(observe)?;
                 pending.debit_tail(crate::accounting::JOURNAL_LIMIT)?;
                 let durability = pending.publish(
-                    || trainer.live(authority, Purpose::Train),
+                    || trainer.live_at(authority, Purpose::Train, FitBoundary::Publication),
                     || Ok(crate::checkpoint::publish_export(staged, &target)?),
                 )?;
                 if durability == Durability::DirectoryUnconfirmed {
@@ -445,7 +476,10 @@ impl Trainer {
             let value = work(self, &mut pending, observe)?;
             if kind != Operation::Export {
                 pending.measure_terminal(observe)?;
-                pending.publish(|| self.live(authority, purpose), || Ok(()))?;
+                pending.publish(
+                    || self.live_at(authority, purpose, FitBoundary::Publication),
+                    || Ok(()),
+                )?;
             }
             Ok(value)
         });
@@ -520,7 +554,7 @@ impl Trainer {
             self.live(authority, Purpose::Train)?;
             let index = indices[(start as usize + offset) % indices.len()];
             let ids: Vec<usize> =
-                self.plan.sample(authority, Purpose::Train, staged, index, |bytes| {
+                self.read_sample(authority, Purpose::Train, staged, index, |bytes| {
                     if bytes.len() / 4 > self.capacity[1] {
                         return Err(Error::Stop(StopReason::Resource));
                     }

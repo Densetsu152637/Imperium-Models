@@ -125,6 +125,26 @@ impl AdmittedFit {
         check_session(plan, authority, purpose, self.expires, self.session.as_ref())
     }
 
+    pub(crate) fn check_at(
+        &self,
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+        boundary: FitBoundary,
+    ) -> Result<()> {
+        if let Some(session) = &self.session {
+            session.check_boundary(plan, authority, purpose, boundary)
+        } else {
+            self.check(plan, authority, purpose)
+        }
+    }
+
+    pub(crate) fn failed(&self, error: &Error) {
+        if let Some(session) = &self.session {
+            session.failed(error);
+        }
+    }
+
     pub(crate) fn expiry(&self) -> u64 {
         self.expires
     }
@@ -146,7 +166,7 @@ pub(crate) fn check_session(
     Ok(())
 }
 
-pub(crate) use policy::Session as FitSession;
+pub(crate) use policy::{Boundary as FitBoundary, Session as FitSession};
 
 pub(crate) struct DeviceAdmission<'a> {
     pub plan: &'a Plan,

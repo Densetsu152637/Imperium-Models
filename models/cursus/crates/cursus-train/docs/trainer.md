@@ -61,7 +61,9 @@ the same checkpoint path already bound to the session.
 The checkpoint path, lock marker and checksummed attempt history form one run. Give each
 independently assigned trial its own path in an approved directory. The journal holds up to
 1 MiB and reserves the maximum sample inventory before starting an optimizer attempt.
-A successful step replaces the full checkpoint, including a header of up to 256 KiB.
+Admission verifies the full tensor directory with the largest possible checkpoint counters.
+Opening a bound history checks all settled write debits plus every remaining reservation
+before a device is constructed. A successful step replaces the full checkpoint, including a header of up to 256 KiB.
 A fully trainable 250-million-parameter f32 model writes roughly 3 GB per update for weights
 and Adam moments, before header and journal bytes.
 

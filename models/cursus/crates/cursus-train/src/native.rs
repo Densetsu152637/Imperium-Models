@@ -9,7 +9,8 @@ use crate::{
     admission::{AuthorityProvider, Plan, Purpose},
     checkpoint::{ExpectedFrame, LockedJournal},
     device::{
-        AdmittedFit, Backend, DeviceAdmission, FitCheck, FitRequest, FitRoute, authorize_device,
+        AdmittedFit, Backend, DeviceAdmission, FitBoundary, FitCheck, FitRequest, FitRoute,
+        authorize_device,
     },
     evaluation::Decoded,
     ledger::MemoryLedger,
@@ -166,16 +167,31 @@ pub fn compare(
         },
         write_ledger,
     )?;
-    let path = fit.storage.as_ref().ok_or(Error::Admission("approved replay path is absent"))?;
-    fit.check(plan, authority, Purpose::Evaluate)?;
-    let mut pending = begin_replay(plan, authority, arm, path)?;
-    pending.record.cost.input_read_bytes = source.resident_bytes;
     let context = ReplayContext { plan, authority, arm, fit: &fit, status };
+    replay_admitted(context, source, request, sample_digest, io)
+        .inspect_err(|error| fit.failed(error))
+}
+
+fn replay_admitted(
+    context: ReplayContext<'_>,
+    source: NativeSource,
+    request: NativeRequest<'_>,
+    sample_digest: String,
+    io: RunIo<'_>,
+) -> Result<NativeOutcome> {
+    let fit = context.fit;
+    let path = fit.storage.as_ref().ok_or(Error::Admission("approved replay path is absent"))?;
+    context.authorize()?;
+    let mut pending = begin_replay(context.plan, context.authority, context.arm, path)?;
+    pending.record.cost.input_read_bytes = source.resident_bytes;
     let result = guarded(|| {
         let outcome = replay(&context, source, request, sample_digest, &mut pending, io.observe)?;
         pending.measure_terminal(io.observe)?;
-        pending.publish(|| context.authorize(), || Ok(outcome))
+        pending.publish(|| context.authorize_at(FitBoundary::Publication), || Ok(outcome))
     });
+    if let Err(error) = &result {
+        fit.failed(error);
+    }
     pending.complete(path, io.observe, result, None)
 }
 
@@ -201,7 +217,11 @@ struct ReplayContext<'a> {
 
 impl ReplayContext<'_> {
     fn authorize(&self) -> Result<()> {
-        self.fit.check(self.plan, self.authority, Purpose::Evaluate)
+        self.authorize_at(FitBoundary::Use)
+    }
+
+    fn authorize_at(&self, boundary: FitBoundary) -> Result<()> {
+        self.fit.check_at(self.plan, self.authority, Purpose::Evaluate, boundary)
     }
 }
 
@@ -244,7 +264,7 @@ fn replay(
     pending.forecast(forecast)?;
     let mut attempted = 0;
     let unchanged = guarded(|| {
-        context.authorize()?;
+        context.authorize_at(FitBoundary::Allocation)?;
         let imported = NativeControl::restore(config.clone(), weights, &Device::flex())?;
         pending.record.prefill_tokens = Some(tokens.len());
         crate::evaluation::decode_checked(
