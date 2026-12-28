@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use burn::tensor::{Device, Int, Tensor, TensorData, activation::log_softmax};
 use cursus_model::{
     halting::{
@@ -23,7 +25,7 @@ pub struct FrozenPolicy {
     pub policy: AdaptivePolicy,
     pub horizon: usize,
     pub input_sha256: String,
-    pub sidecar_sha256: String,
+    pub fit_scope_sha256: String,
     pub training_sha256: String,
     pub development_sha256: String,
     pub sha256: String,
@@ -36,7 +38,7 @@ impl FrozenPolicy {
             &self.policy,
             self.horizon,
             &self.input_sha256,
-            &self.sidecar_sha256,
+            &self.fit_scope_sha256,
             &self.training_sha256,
             &self.development_sha256,
         ))?))
@@ -82,7 +84,7 @@ pub fn fit_synthetic_policy(
     }
     let train_examples = super::manifest::examples_digest(training.batch)?;
     let dev_examples = super::manifest::examples_digest(development.batch)?;
-    if train_examples == dev_examples {
+    if !source_identities(training.batch)?.is_disjoint(&source_identities(development.batch)?) {
         return Err(Error::Admission("development and training example inventory coincide"));
     }
     let train = collect(model, training.batch, &settings)?;
@@ -130,7 +132,7 @@ pub fn fit_synthetic_policy(
         policy,
         horizon: settings.horizon,
         input_sha256: run.input_sha256.clone(),
-        sidecar_sha256: manifest.sidecar_sha256().unwrap_or_default().into(),
+        fit_scope_sha256: manifest.fit_scope_sha256()?,
         training_sha256: sha256(&serde_json::to_vec(&(train_examples, &train))?),
         development_sha256: sha256(&serde_json::to_vec(&(dev_examples, &dev))?),
         sha256: String::new(),
@@ -138,6 +140,19 @@ pub fn fit_synthetic_policy(
     result.sha256 = result.digest()?;
     result.validate(model.config(), manifest)?;
     Ok(result)
+}
+
+fn source_identities(batch: &ArmTrainingBatch<'_>) -> Result<BTreeSet<String>> {
+    let mut lanes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut identities = BTreeSet::new();
+    for segment in batch.segments() {
+        identities.insert(sha256(&serde_json::to_vec(segment.tokens)?));
+        lanes.entry(segment.lane).or_default().extend_from_slice(segment.tokens);
+    }
+    for tokens in lanes.into_values() {
+        identities.insert(sha256(&serde_json::to_vec(&tokens)?));
+    }
+    Ok(identities)
 }
 
 fn collect(

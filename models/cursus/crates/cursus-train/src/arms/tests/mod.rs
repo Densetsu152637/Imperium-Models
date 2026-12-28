@@ -50,9 +50,19 @@ fn sidecar(baseline: &[u8]) -> Value {
     })
 }
 
-fn manifest() -> ArmManifest {
+fn unpinned_manifest() -> ArmManifest {
     let bytes = fixture().run_bytes();
     ArmManifest::parse(&bytes, Some(&serde_json::to_vec(&sidecar(&bytes)).unwrap())).unwrap()
+}
+
+fn manifest_with_policy(frozen: &FrozenPolicy) -> ArmManifest {
+    let unpinned = unpinned_manifest();
+    let pinned = unpinned.pin_halting_policy(frozen).unwrap();
+    ArmManifest::parse(&fixture().run_bytes(), Some(&pinned)).unwrap()
+}
+
+fn manifest() -> ArmManifest {
+    manifest_with_policy(&policy(&unpinned_manifest(), true))
 }
 
 fn policy(m: &ArmManifest, stop: bool) -> FrozenPolicy {
@@ -75,7 +85,7 @@ fn policy(m: &ArmManifest, stop: bool) -> FrozenPolicy {
         },
         horizon: 1,
         input_sha256: m.baseline().input_sha256.clone(),
-        sidecar_sha256: m.sidecar_sha256().unwrap().into(),
+        fit_scope_sha256: m.fit_scope_sha256().unwrap(),
         training_sha256: sha256(b"synthetic training fixture"),
         development_sha256: sha256(b"synthetic development fixture"),
         sha256: String::new(),
@@ -88,7 +98,7 @@ fn spec(m: &ArmManifest, arm: Mechanism, control: Option<Control>) -> ArmSpec {
     let options = match arm {
         Mechanism::AdaptiveHalting => ArmOptions::AdaptiveHalting {
             policy: Box::new(policy(m, true)),
-            matched_depth: (control == Some(Control::WorkMatchedFixedDepth)).then_some(2),
+            matched_depth: (control == Some(Control::WorkMatchedFixedDepth)).then_some(1),
         },
         Mechanism::DelayedFeedback => ArmOptions::DelayedFeedback { bottleneck: 2 },
         Mechanism::OneCorrection => ArmOptions::OneCorrection { bottleneck: 2 },

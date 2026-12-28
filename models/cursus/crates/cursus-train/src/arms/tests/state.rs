@@ -82,6 +82,7 @@ fn serial_composition_all_cuts() {
         let reference = decode(arm.evaluator().unwrap(), &IDS, IDS.len());
         for cut in 0..=IDS.len() {
             let observed = decode(arm.evaluator().unwrap(), &IDS, cut);
+            assert_eq!(observed.len(), reference.len());
             assert!(
                 observed.iter().zip(&reference).all(|(a, b)| close(a, b)),
                 "{mechanism:?} {cut}"
@@ -133,7 +134,7 @@ fn arm_export_round_trip() {
         let m = manifest();
         let loaded = LoadedArm::load_cpu(&m, spec(&m, mechanism, None), &bytes).unwrap();
         let actual = decode(loaded.evaluator().unwrap(), &IDS, 2);
-        assert!(expected.iter().zip(actual).all(|(a, b)| close(a, &b)));
+        assert_eq!(expected, actual, "{mechanism:?} exported logits differ");
         let mut corrupt = bytes.clone();
         corrupt[0] = b'X';
         assert!(LoadedArm::load_cpu(&m, spec(&m, mechanism, None), &corrupt).is_err());

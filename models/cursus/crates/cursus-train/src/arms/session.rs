@@ -58,10 +58,12 @@ impl SyntheticArm {
         })
     }
 
+    /// Global committed synthetic update count.
     pub fn checkpoint_step(&self) -> u64 {
         self.step
     }
 
+    /// The preflight logical payload bounds for this padded capacity.
     pub fn peaks(&self) -> ArmPeaks {
         self.peaks
     }
@@ -79,7 +81,12 @@ impl SyntheticArm {
         } else {
             ModelArm::bind(&self.model, &self.spec, &self.side.detached())?
         };
-        evaluator.forward(&self.model, batch, &self.manifest.baseline().trial.task)
+        evaluator.forward(
+            &self.model,
+            batch,
+            &self.manifest.baseline().trial.task,
+            self.spec.control,
+        )
     }
 
     /// Samples within bounded, caller-supplied synthetic lanes and commits one Adam update.

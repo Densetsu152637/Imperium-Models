@@ -52,7 +52,7 @@ pub enum Decision {
 }
 
 /// Predictions made before continuation, all on the same population of candidate positions.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PredictedGains {
     /// Signed change in current-token correctness, in [-1, 1].
     pub signed: f64,

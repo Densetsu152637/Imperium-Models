@@ -19,6 +19,8 @@ pub use config::{LoopConfig, LoopError, MiddleWeights, Schedule, WeightCounts};
 pub use model::{LoopLm, SequenceOutput};
 pub use state::{CachedToken, Depth, KvRow, LoopState, ReadOrigin, RowPass, RowTag, StateSnapshot};
 pub use stream::{BlockTrace, DepthFork, TokenTrace};
+#[cfg(test)]
+pub(crate) use training::assert_named_gradients;
 pub use training::{
     ArmBatchOutput, ArmSegment, ArmTrainingBatch, TrainingBatch, TrainingLane, TrainingOutput,
 };

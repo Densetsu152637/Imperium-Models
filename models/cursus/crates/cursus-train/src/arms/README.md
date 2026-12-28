@@ -18,7 +18,10 @@ summary. Restoring a different request or an earlier reset epoch fails.
 
 Adaptive replay uses the policy from the detached probe objective. The objective
 fits signed gain, repair or damage events, and paired later probability.
-The frozen policy links training and development evidence by digest. Only the
+The synthetic fit rejects segment-content overlap between training and
+development even when lanes or masks are rearranged. Pin the frozen policy
+digest in the sidecar before using it. The policy binds the fit scope with
+its own pin omitted, so fitting and pinning cannot create a hash cycle. Only the
 selected dense path contributes the language-model gradient. The hard decision
 and its fallback remain outside autodiff.
 
@@ -29,6 +32,7 @@ a parameter's gradient preserve its existing counters.
 
 The synthetic CPU runner exercises forward, accumulation, Adam, exact checkpoint
 resume and arm export through bounded in-memory fixtures. Its checkpoint contains
+the global update counter, a shared conditional side Adam update count,
 exact f32 bits, per-name moments, seeds, switches and selector identity. The
 versioned arm export extends the dense loop descriptor and restores the
 corresponding reference model for decode. Production stage, sample, fit,
@@ -38,3 +42,11 @@ independent authority.
 Work receipts separate actual loop applications, gate and skipped work, feedback
 projections and mixing work. Shape-derived optimizer, accumulation, workspace
 and evaluation payload estimates are separate from hardware measurements.
+
+An initialized comparison receipt binds the actual segmented examples, starting
+weights, selector and treatment to the forward result. The matched adaptive
+control executes the same frozen scorer at its prescribed fixed depth and
+discards the decision. The ordinary fixed shared-middle control does not run
+the scorer. An exact work match is required for the matched control and
+unmatchable schedules are refused. Discarded branches contribute forward
+work without being charged as retained backward paths.

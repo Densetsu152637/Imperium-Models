@@ -319,6 +319,54 @@ pub struct ArmBatchOutput<T> {
 }
 
 #[cfg(test)]
+pub(crate) fn assert_named_gradients(
+    model: &LoopLm,
+    actual: &burn::tensor::Gradients,
+    oracle: &burn::tensor::Gradients,
+) {
+    use burn::module::{Module, ModuleVisitor, Param};
+
+    struct Compare<'a> {
+        path: Vec<String>,
+        actual: &'a burn::tensor::Gradients,
+        oracle: &'a burn::tensor::Gradients,
+    }
+
+    impl ModuleVisitor for Compare<'_> {
+        fn enter_module(&mut self, name: &str, _: &str) {
+            self.path.push(name.to_owned());
+        }
+
+        fn exit_module(&mut self, _: &str, _: &str) {
+            self.path.pop();
+        }
+
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            let name = self.path.join(".");
+            let value = param.val();
+            let read = |gradients| {
+                value
+                    .grad(gradients)
+                    .unwrap_or_else(|| panic!("missing gradient for {name}"))
+                    .into_data()
+                    .try_into_vec::<f32>()
+                    .unwrap()
+            };
+            let (actual, oracle) = (read(self.actual), read(self.oracle));
+            assert_eq!(actual.len(), oracle.len(), "{name}");
+            for (index, (actual, oracle)) in actual.into_iter().zip(oracle).enumerate() {
+                assert!(
+                    (actual - oracle).abs() <= 1e-4,
+                    "{name}[{index}]: {actual} versus {oracle}"
+                );
+            }
+        }
+    }
+
+    model.visit(&mut Compare { path: Vec::new(), actual, oracle });
+}
+
+#[cfg(test)]
 mod arm_oracles {
     use burn::tensor::activation::sigmoid;
 
@@ -375,32 +423,47 @@ mod arm_oracles {
         (output, current)
     }
 
-    fn explicit_exit(model: &LoopLm, ids: &[usize], depths: &[usize]) -> Tensor<3> {
+    fn explicit_exit(
+        model: &LoopLm,
+        ids: &[usize],
+        policy: &AdaptivePolicy,
+    ) -> (Tensor<3>, Vec<usize>) {
         let device = model.embedding_weight().device();
         let mut tape: Vec<Vec<Row>> = Vec::new();
         let mut logits = Vec::new();
-        for (position, (&id, &depth)) in ids.iter().zip(depths).enumerate() {
+        let mut depths = Vec::new();
+        for (position, &id) in ids.iter().enumerate() {
             let last = position.saturating_sub(1);
             let history = &tape[last..];
             let rope = model.rope(position, 1, &device);
             let embed = model.embed(&[id], &device);
             let (stem, lead) =
                 apply(&model.lead, embed, &rope, history.iter().map(|rows| rows[0].clone()));
-            let mut rows = vec![lead];
-            let mut residual = stem;
-            for pass in 1..=depth {
-                let sources = history.iter().map(|rows| rows[pass.min(rows.len() - 2)].clone());
-                let (next, source) = apply(model.middle(pass), residual, &rope, sources);
-                residual = next;
-                rows.push(source);
-            }
+            let sources = history.iter().map(|rows| rows[1].clone());
+            let (probe, row) = apply(model.middle(1), stem, &rope, sources);
+            let mut rows = vec![lead, row];
+            let features = probe.to_data().try_into_vec::<f32>().unwrap();
+            let head = &policy.scorer.signed;
+            let signed = features
+                .iter()
+                .zip(&head.weights)
+                .fold(head.bias, |sum, (&x, &w)| sum + f64::from(x) * w);
+            let (residual, depth) = if signed > 0.0 {
+                let sources = history.iter().map(|rows| rows[2.min(rows.len() - 2)].clone());
+                let (deep, row) = apply(model.middle(2), probe, &rope, sources);
+                rows.push(row);
+                (deep, 2)
+            } else {
+                (probe, 1)
+            };
+            depths.push(depth);
             let sources = history.iter().map(|rows| rows.last().unwrap().clone());
             let (tail, row) = apply(&model.tail, residual, &rope, sources);
             rows.push(row);
             tape.push(rows);
             logits.push(model.readout(tail).1);
         }
-        Tensor::cat(logits, 1)
+        (Tensor::cat(logits, 1), depths)
     }
 
     fn split_policy(model: &LoopLm, ids: &[usize]) -> AdaptivePolicy {
@@ -442,21 +505,44 @@ mod arm_oracles {
         let cfg = config(true);
         let model = LoopLm::new(cfg.clone(), &device).unwrap();
         let ids = [1, 3, 7, 2];
-        let lanes = [TrainingLane::single(&ids, &[true; 3])];
+        let lanes = [TrainingLane::single(&ids, &[true, false, true])];
         let batch = ArmTrainingBatch::new(&cfg, &lanes).unwrap();
         let policy = split_policy(&model, &ids);
-        let arm = HaltingArm::new(&model, HaltingMode::Adaptive(policy)).unwrap();
+        let arm = HaltingArm::new(&model, HaltingMode::Adaptive(policy.clone())).unwrap();
         let native = arm.forward_training(&batch).unwrap();
         let depths: Vec<_> = native.segments[0].iter().map(|exit| exit.depth).collect();
         assert_eq!(depths[..2], [1, 2]);
-        let expected = explicit_exit(&model, &ids, &depths);
+        let (expected, independent_depths) = explicit_exit(&model, &ids, &policy);
+        assert_eq!(depths, independent_depths);
         matches(&native.training.logits, &expected);
-        let expected = batch.dense().with_loss(expected, &device);
-        let embedding = model.embedding_weight();
-        matches(
-            &embedding.grad(&native.training.loss_sum.backward()).unwrap(),
-            &embedding.grad(&expected.loss_sum.backward()).unwrap(),
-        );
+        let native_grad = native.training.loss_sum.backward();
+        let expected_grad = masked_oracle(expected.clone(), &ids).backward();
+        assert_named_gradients(&model, &native_grad, &expected_grad);
+        for cut in 0..=ids.len() {
+            let mut state = arm.new_state(10, ids.len() + 1).unwrap();
+            let first = arm.prefill(&mut state, &ids[..cut]).unwrap();
+            let prefix = state.snapshot();
+            arm.step(&mut state, 5).unwrap();
+            state.restore(&prefix).unwrap();
+            let last = arm.prefill(&mut state, &ids[cut..]).unwrap();
+            let rows = first.into_iter().chain(last).map(|out| out.token.logits).collect();
+            matches(&Tensor::cat(rows, 1), &expected);
+        }
+    }
+
+    fn masked_oracle(logits: Tensor<3>, ids: &[usize]) -> Tensor<1> {
+        let device = logits.device();
+        [0, 2]
+            .into_iter()
+            .map(|query| {
+                let label = Tensor::from_data(
+                    TensorData::new(vec![ids[query + 1] as i32], [1, 1, 1]),
+                    &device,
+                );
+                -log_softmax(logits.clone().narrow(1, query, 1), 2).gather(2, label).sum()
+            })
+            .reduce(|a, b| a + b)
+            .unwrap()
     }
 
     fn explicit_mix(model: &LoopLm, ids: &[usize], scale: Tensor<1>) -> Tensor<3> {
@@ -490,7 +576,7 @@ mod arm_oracles {
         let cfg = config(false);
         let model = LoopLm::new(cfg.clone(), &device).unwrap();
         let ids = [1, 3, 7, 2];
-        let lanes = [TrainingLane::single(&ids, &[true; 3])];
+        let lanes = [TrainingLane::single(&ids, &[true, false, true])];
         let batch = ArmTrainingBatch::new(&cfg, &lanes).unwrap();
         let primary = Tensor::full([1], 1.25, &device).require_grad();
         let independent = Tensor::full([1], 1.25, &device).require_grad();
@@ -498,10 +584,22 @@ mod arm_oracles {
         let native = mix.forward_training(&batch).unwrap();
         let expected = explicit_mix(&model, &ids, independent.clone());
         matches(&native.training.logits, &expected);
-        let expected = batch.dense().with_loss(expected, &device);
-        let actual_grad = primary.grad(&native.training.loss_sum.backward()).unwrap();
-        let reference_grad = independent.grad(&expected.loss_sum.backward()).unwrap();
+        let actual = native.training.loss_sum.backward();
+        let oracle = masked_oracle(expected.clone(), &ids).backward();
+        assert_named_gradients(&model, &actual, &oracle);
+        let actual_grad = primary.grad(&actual).unwrap();
+        let reference_grad = independent.grad(&oracle).unwrap();
         matches(&actual_grad, &reference_grad);
         assert!(reference_grad.into_scalar::<f32>().abs() > 0.0);
+        for cut in 0..=ids.len() {
+            let mut state = mix.new_state(10, ids.len() + 1).unwrap();
+            let first = mix.prefill(&mut state, &ids[..cut]).unwrap();
+            let prefix = state.snapshot();
+            mix.step(&mut state, 5).unwrap();
+            state.restore(&prefix).unwrap();
+            let last = mix.prefill(&mut state, &ids[cut..]).unwrap();
+            let rows = first.into_iter().chain(last).map(|out| out.output.logits).collect();
+            matches(&Tensor::cat(rows, 1), &expected);
+        }
     }
 }

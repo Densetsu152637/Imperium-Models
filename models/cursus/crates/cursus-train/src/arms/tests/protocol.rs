@@ -30,6 +30,45 @@ fn halting_fit_and_accounting() {
     )
     .unwrap();
     assert_eq!(result.sha256, result.digest().unwrap());
+    assert_eq!(m.halting_policy_sha256(), Some(preselected.sha256.as_str()));
+    let selected = ArmSpec {
+        options: ArmOptions::AdaptiveHalting {
+            policy: Box::new(result.clone()),
+            matched_depth: None,
+        },
+        control: None,
+    };
+    assert!(selected.validate(&m).is_err());
+    let admitted = manifest_with_policy(&result);
+    let mut fitted = SyntheticArm::start(admitted, selected.clone(), CAPACITY).unwrap();
+    let fixture_lanes = lanes();
+    fitted.step(&[&fixture_lanes]).unwrap();
+    let bytes = fitted.export_bytes().unwrap();
+    let admitted = manifest_with_policy(&result);
+    assert!(LoadedArm::load_cpu(&admitted, selected, &bytes).is_ok());
+
+    // The same source segments in a different lane order or with a different mask
+    // are still training examples and cannot freeze a development result.
+    let train_dupes =
+        [TrainingLane::single(&IDS, &[true; 5]), TrainingLane::single(&SHORT, &[true; 2])];
+    let dev_dupes =
+        [TrainingLane::single(&SHORT, &[true, false]), TrainingLane::single(&IDS, &[true; 5])];
+    assert!(
+        fit_synthetic_policy(
+            &model,
+            &m,
+            FitPartition {
+                partition: Partition::Train,
+                batch: &batch(model.config(), &train_dupes)
+            },
+            FitPartition {
+                partition: Partition::Development,
+                batch: &batch(model.config(), &dev_dupes)
+            },
+            settings(),
+        )
+        .is_err()
+    );
     assert!(result.policy.scorer.repair.bias != 0.0 || result.policy.scorer.damage.bias != 0.0);
     assert!(
         fit_synthetic_policy(
@@ -70,54 +109,165 @@ fn halting_fit_and_accounting() {
 
 #[test]
 fn negative_controls_matched() {
+    let examples = lanes();
     for mechanism in [Mechanism::DelayedFeedback, Mechanism::OneCorrection, Mechanism::DepthMixing]
     {
-        let arm = start(mechanism, None);
-        let examples = lanes();
-        let selected = arm.forward(&batch(arm.model.config(), &examples)).unwrap();
-        for &control in arm.manifest.controls(mechanism) {
-            // Compare against identical initial backbone and projection bytes.
-            let m = manifest();
-            let variant = spec(&m, mechanism, Some(control));
-            let mut runner = SyntheticArm::start(m, variant, CAPACITY).unwrap();
-            runner.model = arm.model.clone();
-            runner.side = arm.side.clone();
-            let fixed = runner.forward(&batch(runner.model.config(), &examples)).unwrap();
-            assert_eq!(
-                fixed.work.dense.forward_macs, selected.work.dense.forward_macs,
-                "{mechanism:?} {control:?}"
-            );
+        let active = start(mechanism, None);
+        let first = active.compare_initial(&batch(active.model.config(), &examples)).unwrap();
+        for &control in active.manifest.controls(mechanism) {
+            let runner = start(mechanism, Some(control));
+            let control_run =
+                runner.compare_initial(&batch(runner.model.config(), &examples)).unwrap();
+            first.validate_work(&control_run, control).unwrap();
+            let fixed = control_run.forward();
+            let selected = first.forward();
             assert_eq!(fixed.work.dense.applied_blocks, selected.work.dense.applied_blocks);
             assert_ne!(values(&fixed.output.logits), values(&selected.output.logits));
+            if matches!(control, Control::ComputeAndDiscard | Control::ZeroInjection) {
+                assert!(fixed.work.dense.backward_macs < selected.work.dense.backward_macs);
+            }
         }
     }
-    let baseline = start(Mechanism::AdaptiveHalting, Some(Control::FixedSharedMiddle));
-    let matched = start(Mechanism::AdaptiveHalting, Some(Control::WorkMatchedFixedDepth));
-    let examples = lanes();
-    let ordinary = baseline.forward(&batch(baseline.model.config(), &examples)).unwrap();
-    let fixed = matched.forward(&batch(matched.model.config(), &examples)).unwrap();
-    assert_eq!(ordinary.work.dense.forward_macs, fixed.work.dense.forward_macs);
-    assert_eq!(baseline.manifest.dense_controls(), ArmId::ALL);
+
+    let active = start(Mechanism::AdaptiveHalting, None);
+    let prepared = batch(active.model.config(), &examples);
+    let chosen = active.compare_initial(&prepared).unwrap();
+    let fixed = start(Mechanism::AdaptiveHalting, Some(Control::WorkMatchedFixedDepth));
+    let prepared = batch(fixed.model.config(), &examples);
+    let mut matched = fixed.compare_initial(&prepared).unwrap();
+    chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).unwrap();
+    assert_eq!(chosen.forward().work.dense.forward_macs, 16_608);
+    assert_eq!(matched.forward().work.dense.forward_macs, 16_608);
+    assert_eq!(matched.forward().work.gate_macs, 288);
+    assert_eq!(matched.forward().work.dense.backward_macs, 31_344);
+    let bare = HaltingArm::new(&fixed.model, HaltingMode::Fixed(1))
+        .unwrap()
+        .forward_training(&prepared)
+        .unwrap();
+    assert_eq!(values(&bare.training.logits), values(&matched.forward().output.logits));
+    let grad = crate::parameters::grads(&fixed.model, &bare.training.loss_sum.backward()).unwrap();
+    let checked = crate::parameters::grads(
+        &fixed.model,
+        &matched.forward().output.loss_sum.clone().backward(),
+    )
+    .unwrap();
+    assert!(grad.iter().all(|(name, value)| close(&values(value), &values(&checked[name]))));
+
+    let ArmOptions::AdaptiveHalting { policy, .. } = &fixed.spec.options else { unreachable!() };
+    for (segment, receipts) in prepared.segments().zip(
+        matched.forward().work.exits.chunks_by(|a, b| (a.lane, a.segment) == (b.lane, b.segment)),
+    ) {
+        let mut prefix = fixed
+            .model
+            .new_segment_state(segment.lane as u64, segment.segment, segment.tokens.len())
+            .unwrap();
+        for (&id, exit) in segment.tokens.iter().zip(receipts) {
+            let stage = fixed.model.stage(&prefix, id, 1).unwrap();
+            let row = values(&stage.traces().last().unwrap().activation);
+            let p = &policy.policy.scorer;
+            let [signed, repair, damage, later] =
+                [&p.signed, &p.repair, &p.damage, &p.later].map(|head| {
+                    row.iter().zip(&head.weights).map(|(&x, &w)| f64::from(x) * w).sum::<f64>()
+                        + head.bias
+                });
+            let [repair, damage] = [repair.exp(), damage.exp()];
+            let denominator = 1.0 + repair + damage;
+            let reported = exit.predictions.unwrap();
+            assert_eq!(exit.gate_evaluations, 1);
+            for (actual, expected) in [
+                (reported.signed, signed.tanh()),
+                (reported.later, later.tanh()),
+                (reported.repair, repair / denominator),
+                (reported.damage, damage / denominator),
+            ] {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+            (prefix, _) = fixed.model.finish(stage, 1).unwrap();
+        }
+    }
+    matched.omit_probe_for_test();
+    assert_eq!(matched.forward().work.dense.forward_macs, 16_608);
+    assert!(chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).is_err());
+
+    let continued = policy(&unpinned_manifest(), false);
+    let control = |kind| {
+        let m = manifest_with_policy(&continued);
+        let selector = ArmSpec {
+            control: kind,
+            options: ArmOptions::AdaptiveHalting {
+                policy: Box::new(continued.clone()),
+                matched_depth: (kind == Some(Control::WorkMatchedFixedDepth)).then_some(1),
+            },
+        };
+        let runner = SyntheticArm::start(m, selector, CAPACITY).unwrap();
+        runner.compare_initial(&batch(runner.model.config(), &examples)).unwrap()
+    };
+    let deep = control(None);
+    let shallow = control(Some(Control::WorkMatchedFixedDepth));
+    assert_eq!(deep.forward().work.dense.forward_macs, 21_664);
+    assert!(deep.validate_work(&shallow, Control::WorkMatchedFixedDepth).is_err());
+    let ordinary = control(Some(Control::FixedSharedMiddle));
+    assert_eq!(ordinary.forward().work.dense.forward_macs, 21_376);
+    assert_eq!(ordinary.forward().work.gate_macs, 0);
+
+    // Run the retained dense constructions on the same shifted targets.
+    let m = manifest();
+    for dense in [ArmId::FixedSharedMiddle, ArmId::UntiedEqualWeights, ArmId::UntiedEqualWork] {
+        let cfg = &m.baseline().arm(dense).model;
+        let model = crate::parameters::seeded_model(
+            cfg,
+            &Device::flex().autodiff(),
+            m.baseline().seeds.weights,
+        )
+        .unwrap();
+        let examples = batch(cfg, &examples);
+        let mut update = crate::step::Accumulated::default();
+        update.add(&model, examples.dense()).unwrap();
+        assert_eq!(update.work.target_tokens, 6);
+        assert_eq!(update.work.applied_blocks, 12 * (cfg.middle_passes + 2) as u128);
+        assert!(
+            crate::step::apply(
+                &model,
+                &crate::step::Optimizer::new(),
+                update,
+                m.baseline().optimizer,
+                m.baseline().schedule.learning_rate,
+                &m.baseline().arm(dense).mask.selection
+            )
+            .is_ok()
+        );
+    }
 }
 
 #[test]
 fn confounded_comparison_refused() {
-    let m = manifest();
-    let arm = Mechanism::DepthMixing;
-    let model = &m.baseline().arm(m.baseline_arm(arm, None).unwrap()).model;
-    let records = sha256(b"same sequence, segments and observed targets");
-    let pair = Comparison {
-        manifest_sha256: m.baseline_sha256(),
-        input_sha256: &m.baseline().input_sha256,
-        examples_sha256: &records,
-        model,
-    };
-    assert!(pair.validate(pair, &m, arm).is_ok());
-    let mut depth = model.clone();
-    depth.middle_passes += 1;
-    assert!(pair.validate(Comparison { model: &depth, ..pair }, &m, arm).is_err());
-    let edited = sha256(b"same input, boundary moved");
-    assert!(pair.validate(Comparison { examples_sha256: &edited, ..pair }, &m, arm).is_err());
+    let examples = lanes();
+    let selected = start(Mechanism::DepthMixing, None);
+    let active = selected.compare_initial(&batch(selected.model.config(), &examples)).unwrap();
+    let control = start(Mechanism::DepthMixing, Some(Control::Identity));
+    let correct = control.compare_initial(&batch(control.model.config(), &examples)).unwrap();
+    assert!(active.validate_work(&correct, Control::Identity).is_ok());
+    assert!(active.validate_work(&active, Control::Identity).is_err());
+    let labels = [
+        TrainingLane {
+            tokens: &IDS,
+            observed: &[true, false, false, true, true],
+            segment_starts: &[2],
+        },
+        TrainingLane::single(&SHORT, &[true, true]),
+    ];
+    let edited = control.compare_initial(&batch(control.model.config(), &labels)).unwrap();
+    assert!(active.validate_work(&edited, Control::Identity).is_err());
+
+    let mut source = fixture();
+    source.run["arms"][1]["model"]["middle_passes"] = json!(3);
+    let base = source.run_bytes();
+    let bound =
+        ArmManifest::parse(&base, Some(&serde_json::to_vec(&sidecar(&base)).unwrap())).unwrap();
+    let spec = spec(&bound, Mechanism::DepthMixing, Some(Control::Identity));
+    let control = SyntheticArm::start(bound, spec, CAPACITY).unwrap();
+    let changed = control.compare_initial(&batch(control.model.config(), &examples)).unwrap();
+    assert!(active.validate_work(&changed, Control::Identity).is_err());
 }
 
 #[test]

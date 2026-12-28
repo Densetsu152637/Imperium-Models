@@ -28,15 +28,18 @@ impl<'a> ModelArm<'a> {
     pub(super) fn bind(model: &'a LoopLm, spec: &ArmSpec, weights: &ArmWeights) -> Result<Self> {
         match &spec.options {
             ArmOptions::AdaptiveHalting { policy, matched_depth } => {
-                let mode = match spec.control {
-                    Some(Control::FixedSharedMiddle) => HaltingMode::Disabled,
-                    Some(Control::WorkMatchedFixedDepth) => HaltingMode::Fixed(
+                let arm = match spec.control {
+                    Some(Control::FixedSharedMiddle) => {
+                        HaltingArm::new(model, HaltingMode::Disabled)
+                    }
+                    Some(Control::WorkMatchedFixedDepth) => HaltingArm::new_fixed_probe(
+                        model,
                         matched_depth.ok_or(Error::Invalid("missing matched fixed depth"))?,
+                        policy.policy.clone(),
                     ),
-                    _ => HaltingMode::Adaptive(policy.policy.clone()),
-                };
-                let arm = HaltingArm::new(model, mode)
-                    .map_err(|_| Error::Invalid("halting model binding"))?;
+                    _ => HaltingArm::new(model, HaltingMode::Adaptive(policy.policy.clone())),
+                }
+                .map_err(|_| Error::Invalid("halting model binding"))?;
                 Ok(Self::Halting(arm))
             }
             ArmOptions::DelayedFeedback { bottleneck } => {
@@ -70,6 +73,7 @@ impl<'a> ModelArm<'a> {
         model: &LoopLm,
         batch: &ArmTrainingBatch<'_>,
         stratum: &str,
+        control: Option<Control>,
     ) -> Result<ArmForward> {
         let mut work = ArmWork::default();
         let cfg = model.config();
@@ -83,8 +87,14 @@ impl<'a> ModelArm<'a> {
             Self::Delayed(arm) | Self::Correction(arm) => {
                 let report =
                     arm.forward_training(batch).map_err(|_| Error::Invalid("feedback forward"))?;
-                for token_work in report.segments.into_iter().flatten() {
-                    work.feedback(token_work);
+                let discarded =
+                    matches!(control, Some(Control::ZeroInjection | Control::ComputeAndDiscard));
+                for segment in report.segments {
+                    let len = segment.len();
+                    for (index, receipt) in segment.into_iter().enumerate() {
+                        let final_delayed = matches!(self, Self::Delayed(_)) && index + 1 == len;
+                        work.feedback(receipt, discarded, final_delayed);
+                    }
                 }
                 report.training
             }
@@ -96,7 +106,7 @@ impl<'a> ModelArm<'a> {
                         SequenceLayout::Uncached,
                         4,
                     )?);
-                    work.mixing(receipt);
+                    work.mixing(receipt, control == Some(Control::ComputeAndDiscard));
                 }
                 report.training
             }

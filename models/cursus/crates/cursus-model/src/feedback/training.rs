@@ -59,7 +59,8 @@ mod tests {
                 oracle::Arm::Delayed => FeedbackMode::Delayed(from(&native)),
                 oracle::Arm::Correction => FeedbackMode::SingleCorrection(from(&native)),
             };
-            let forward = Feedback::new(&model, mode).unwrap().forward_training(&batch).unwrap();
+            let replay = Feedback::new(&model, mode).unwrap();
+            let forward = replay.forward_training(&batch).unwrap();
             let mut losses = Vec::new();
             for segment in batch.segments() {
                 let mapping =
@@ -87,8 +88,41 @@ mod tests {
                     }
                 }
             }
+            let ids = [2, 11, 5, 7];
+            let mapping = (0..ids.len()).map(|_| from(&reference)).collect::<Vec<_>>();
+            let explicit = oracle::unroll(&model, None, mechanism, &mapping, &ids);
+            for cut in 0..=ids.len() {
+                let mut state = replay.new_state(10, ids.len() + 1).unwrap();
+                let first = replay.prefill(&mut state, &ids[..cut]).unwrap();
+                let snapshot = state.snapshot();
+                let edit = replay.step(&mut state, 1).unwrap();
+                let mut edited = ids[..cut].to_vec();
+                edited.push(1);
+                let mapping = (0..edited.len()).map(|_| from(&reference)).collect::<Vec<_>>();
+                let alternative = oracle::unroll(&model, None, mechanism, &mapping, &edited);
+                fixture::close(
+                    &fixture::values(&edit.trace.logits),
+                    &fixture::values(&alternative.last().unwrap().logits),
+                    1e-4,
+                    0.0,
+                    "edited feedback",
+                );
+                state.restore(&snapshot).unwrap();
+                let rest = replay.prefill(&mut state, &ids[cut..]).unwrap();
+                assert_eq!(first.len() + rest.len(), explicit.len());
+                for (actual, expected) in first.into_iter().chain(rest).zip(&explicit) {
+                    fixture::close(
+                        &fixture::values(&actual.trace.logits),
+                        &fixture::values(&expected.logits),
+                        1e-4,
+                        0.0,
+                        "restored feedback",
+                    );
+                }
+            }
             let actual = forward.training.loss_sum.backward();
             let reference_sum = losses.into_iter().reduce(|a, b| a + b).unwrap().backward();
+            crate::looped::assert_named_gradients(&model, &actual, &reference_sum);
             for (arm_param, oracle_param) in
                 [(&native.up, &reference.up), (&native.down, &reference.down)]
             {

@@ -1,5 +1,5 @@
 use cursus_model::{
-    halting::{ExitWork, Route},
+    halting::{ExitWork, PredictedGains, Route},
     looped::{
         ArmSegment, LoopConfig, Schedule, SequenceLayout, WorkLedger, depth_mix::MixWork, feedback,
     },
@@ -87,6 +87,10 @@ pub struct Exit {
     pub stratum: String,
     pub depth: usize,
     pub route: Route,
+    /// Predictions actually read for this depth, including compute-and-discard controls.
+    pub predictions: Option<PredictedGains>,
+    /// Number of observed scorer evaluations for this position.
+    pub gate_evaluations: usize,
 }
 
 /// Observed matrix and scalar counts from the actual forward.
@@ -161,10 +165,27 @@ impl ArmWork {
             stratum: stratum.into(),
             depth: exit.depth,
             route: exit.route,
+            predictions: exit.predictions,
+            gate_evaluations: exit.work.gate_evaluations,
         });
     }
 
-    pub(super) fn feedback(&mut self, work: feedback::TokenWork) {
+    pub(super) fn feedback(
+        &mut self,
+        work: feedback::TokenWork,
+        discarded: bool,
+        last_delayed: bool,
+    ) {
+        let dropped_matrix = if discarded {
+            work.provisional_macs + work.feedback_macs
+        } else if last_delayed {
+            work.feedback_macs
+                .checked_div((work.compressions + work.expansions) as u128)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let dropped_rotation = if discarded { work.provisional_rotation_macs } else { 0 };
         self.feedback_macs += work.feedback_macs;
         self.feedback_provisional_blocks += work.provisional_blocks as u128;
         self.feedback_control_ops += work.control_element_ops;
@@ -175,16 +196,19 @@ impl ArmWork {
             executed_attention_slots: work.score_slots,
             projection_macs: work.projection_macs,
             forward_macs: work.forward_macs(),
-            backward_macs: 2 * work.forward_macs() - work.rotation_macs,
+            backward_macs: 2 * (work.forward_macs() - dropped_matrix)
+                - (work.rotation_macs - dropped_rotation),
             ..Work::default()
         });
     }
 
-    pub(super) fn mixing(&mut self, work: MixWork) {
+    pub(super) fn mixing(&mut self, work: MixWork, discarded: bool) {
         let macs = work.extra_qkv_macs + work.extra_rope_macs;
         self.mix_macs += macs;
         self.dense.forward_macs += macs;
-        self.dense.backward_macs += 2 * work.extra_qkv_macs + work.extra_rope_macs;
+        if !discarded {
+            self.dense.backward_macs += 2 * work.extra_qkv_macs + work.extra_rope_macs;
+        }
         self.mix_element_ops += work.mix_element_ops + work.gate_mean_ops + work.gate_sigmoids;
     }
 

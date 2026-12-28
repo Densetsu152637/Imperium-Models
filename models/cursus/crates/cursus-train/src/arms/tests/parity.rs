@@ -123,6 +123,9 @@ fn arm_training_parity() {
         let altered = arm.forward(&batch(arm.model.config(), &wrong)).unwrap().output;
         let original = arm.forward(&input).unwrap().output;
         assert!(!close(&values(&original.loss_sum), &values(&altered.loss_sum)));
+        let full = grads(&arm.model, &original.loss_sum.backward()).unwrap();
+        let missing = grads(&arm.model, &altered.loss_sum.backward()).unwrap();
+        assert!(full.iter().any(|(name, value)| !close(&values(value), &values(&missing[name]))));
     }
 }
 
@@ -130,22 +133,40 @@ fn arm_training_parity() {
 fn arm_causal_isolation() {
     for mechanism in Mechanism::ALL {
         let arm = start(mechanism, None);
-        let normal = lanes();
-        let alternate = [1, 4, 7, 3, 6, 5];
-        let changed = [
-            TrainingLane { tokens: &alternate, observed: &MASK, segment_starts: &[2] },
-            TrainingLane::single(&[12, 4, 1, 8], &[true, true, true]),
-        ];
         let forward = |data| arm.forward(&batch(arm.model.config(), data)).unwrap().output.logits;
-        let normal = forward(&normal);
-        let changed = forward(&changed);
-        assert!(close(
-            &values(&normal.clone().narrow(0, 0, 1).narrow(1, 0, 5)),
-            &values(&changed.clone().narrow(0, 0, 1).narrow(1, 0, 5))
-        ));
-        assert!(!close(
-            &values(&normal.narrow(0, 0, 1).narrow(1, 5, 1)),
-            &values(&changed.narrow(0, 0, 1).narrow(1, 5, 1))
-        ));
+        let examples = lanes();
+        let original = forward(&examples);
+
+        let future = [
+            TrainingLane { tokens: &[1, 4, 7, 3, 6, 5], ..lanes()[0] },
+            TrainingLane::single(&SHORT, &[true, true]),
+        ];
+        let future = forward(&future);
+        let rows = |logits: &Tensor<3>, lane, start, len| {
+            values(&logits.clone().narrow(0, lane, 1).narrow(1, start, len))
+        };
+        assert!(close(&rows(&original, 0, 0, 5), &rows(&future, 0, 0, 5)));
+        assert_ne!(rows(&original, 0, 5, 1), rows(&future, 0, 5, 1));
+
+        let neighbor =
+            [lanes().into_iter().next().unwrap(), TrainingLane::single(&[12, 4, 8], &[true, true])];
+        assert!(close(&rows(&original, 0, 0, 6), &rows(&forward(&neighbor), 0, 0, 6)));
+
+        let segment = [
+            TrainingLane { tokens: &[12, 4, 7, 3, 6, 2], ..lanes()[0] },
+            TrainingLane::single(&SHORT, &[true, true]),
+        ];
+        let segment = forward(&segment);
+        assert_ne!(rows(&original, 0, 0, 2), rows(&segment, 0, 0, 2));
+        assert!(close(&rows(&original, 0, 2, 4), &rows(&segment, 0, 2, 4)));
+
+        let less_padding = [
+            TrainingLane { tokens: &IDS[..5], observed: &MASK[..4], segment_starts: &[2] },
+            TrainingLane::single(&SHORT, &[true, true]),
+        ];
+        let less_padding = forward(&less_padding);
+        assert_eq!(original.dims()[1], 6);
+        assert_eq!(less_padding.dims()[1], 5);
+        assert!(close(&rows(&original, 1, 0, 3), &rows(&less_padding, 1, 0, 3)));
     }
 }

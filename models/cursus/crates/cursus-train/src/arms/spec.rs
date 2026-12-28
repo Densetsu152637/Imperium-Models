@@ -26,6 +26,7 @@ pub enum ArmOptions {
 }
 
 impl ArmOptions {
+    /// The independent pilot mechanism selected by this configuration.
     pub fn mechanism(&self) -> Mechanism {
         match self {
             Self::AdaptiveHalting { .. } => Mechanism::AdaptiveHalting,
@@ -51,8 +52,16 @@ impl ArmSpec {
         match &self.options {
             ArmOptions::AdaptiveHalting { policy, matched_depth } => {
                 policy.validate(cfg, manifest)?;
+                if manifest.halting_policy_sha256() != Some(policy.sha256.as_str()) {
+                    return Err(Error::Admission(
+                        "halting policy is not pinned by the arm sidecar",
+                    ));
+                }
                 if (self.control == Some(Control::WorkMatchedFixedDepth)) != matched_depth.is_some()
-                    || matched_depth.is_some_and(|depth| depth == 0 || depth > cfg.middle_passes)
+                    || matched_depth.is_some_and(|depth| {
+                        depth != policy.policy.bounds.probe
+                            || depth >= policy.policy.bounds.continuation
+                    })
                 {
                     return Err(Error::Invalid("fixed-depth control geometry"));
                 }
@@ -101,7 +110,7 @@ impl super::FrozenPolicy {
     ) -> Result<()> {
         let AdaptivePolicy { bounds, rule, scorer } = &self.policy;
         if self.input_sha256 != manifest.baseline().input_sha256
-            || self.sidecar_sha256.as_str() != manifest.sidecar_sha256().unwrap_or_default()
+            || self.fit_scope_sha256 != manifest.fit_scope_sha256()?
             || self.digest()? != self.sha256
             || !is_digest(&self.training_sha256)
             || !is_digest(&self.development_sha256)

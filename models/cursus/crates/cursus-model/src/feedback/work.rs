@@ -13,6 +13,10 @@ pub struct TokenWork {
     pub block_tokens: usize,
     /// Block applications that are executed again in the final pass.
     pub provisional_blocks: usize,
+    /// Matrix work of the provisional suffix, which may be disconnected from the loss.
+    pub provisional_macs: u128,
+    /// Fixed rotations within the provisional suffix.
+    pub provisional_rotation_macs: u128,
     /// Number of final vocabulary reads.
     pub readouts: usize,
     /// Executed compressions, including a delayed summary written after the final token.
@@ -87,14 +91,19 @@ impl TokenWork {
         self.block_tokens += 1;
         self.legal_pairs += visible * cfg.heads as u128;
         self.score_slots += scores;
-        self.projection_macs += width * (2 * width + 2 * kv_width + 3 * cfg.ff as u128);
-        self.rotation_macs += (cfg.heads + cfg.kv_heads) as u128 * (cfg.head_dim as u128).pow(2);
-        self.attention_macs += scores * 2 * cfg.head_dim as u128;
+        let projection = width * (2 * width + 2 * kv_width + 3 * cfg.ff as u128);
+        let rotation = (cfg.heads + cfg.kv_heads) as u128 * (cfg.head_dim as u128).pow(2);
+        let attention = scores * 2 * cfg.head_dim as u128;
+        self.projection_macs += projection;
+        self.rotation_macs += rotation;
+        self.attention_macs += attention;
         self.cache_read_bytes += (keys - 1) * row_bytes;
         self.score_scratch_bytes = self.score_scratch_bytes.max(scores * self.scalar_bytes);
         self.kv_scratch_bytes = self.kv_scratch_bytes.max(keys * row_bytes);
         if provisional {
             self.provisional_blocks += 1;
+            self.provisional_macs += projection + rotation + attention;
+            self.provisional_rotation_macs += rotation;
             self.provisional_kv_bytes += row_bytes;
             self.provisional_residual_bytes += width * self.scalar_bytes;
         }

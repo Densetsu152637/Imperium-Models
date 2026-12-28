@@ -2,13 +2,15 @@ use burn::tensor::Tensor;
 
 use crate::looped::{ArmBatchOutput, ArmTrainingBatch};
 
-use super::{HaltingArm, HaltingError, Route, TokenWork};
+use super::{HaltingArm, HaltingError, PredictedGains, Route, TokenWork};
 
 /// Selected depth, route and work at one real training position.
 #[derive(Clone, Copy, Debug)]
 pub struct ExitWork {
     pub route: Route,
     pub depth: usize,
+    /// Observed gate prediction, if the scorer completed successfully.
+    pub predictions: Option<PredictedGains>,
     pub work: TokenWork,
 }
 
@@ -28,6 +30,7 @@ impl HaltingArm<'_> {
                     let entry = ExitWork {
                         route: trace.route,
                         depth: trace.token.schedule.executed,
+                        predictions: trace.predictions,
                         work: trace.work,
                     };
                     (trace.token.logits, entry)
