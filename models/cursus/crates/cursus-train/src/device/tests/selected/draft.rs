@@ -11,7 +11,7 @@ use cursus_model::{
 };
 use serde_json::{Value, json};
 
-use super::{Case, connect, no_cost};
+use super::{Case, Fault, connect, no_cost};
 use crate::{
     Error,
     admission::Purpose,
@@ -19,7 +19,7 @@ use crate::{
     ledger::evidence::SelectedAttemptLog,
     manifest::sha256,
     optional::draft::{DraftTrial, TrainConfig, decode as draft_decode},
-    state::StopReason,
+    state::{ObservationPhase, StopReason},
     trainer::{RunIo, TestFault, Trainer},
 };
 
@@ -57,6 +57,7 @@ fn frozen_producer_draft_transaction() {
     let expected = frame_head(&continuous);
     assert_eq!(expected.progress, (4, 1_596));
     assert_eq!(expected, frame_head(&restarted));
+    withdraw_between_draft_phases(&on, directory.path());
     assert!(f64::from_bits(restarted.header.state.work.auxiliary_loss_bits) > 0.0);
 
     println!(
@@ -400,4 +401,44 @@ fn replay_exported_head(
     assert_eq!(active.decode.verification.examined, 1);
     assert_eq!(active.decode.accepted + active.decode.corrections, 1);
     assert_eq!(active.replay.committed.target.completed, 1);
+}
+
+fn withdraw_between_draft_phases(case: &Case, directory: &Path) {
+    // The poll before replaying document two comes after the first document's
+    // replay, head forward and backward. The optimizer poll follows all three
+    // documents and dense Adam, before a head optimizer candidate is created.
+    for (phase, polls, replay_macs, scores) in
+        [("document", 8, 401_856, 191), ("head-optimizer", 15, 779_952, 399)]
+    {
+        let path = directory.join(phase);
+        let grants = [case.grant()];
+        let auth = case.authority(&grants);
+        let issuer = case.issuer();
+        let fit = connect(&issuer).unwrap();
+        let mut trainer = case.launch(&auth, &fit, &path, false).unwrap();
+        let staged = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
+        trainer.step(&auth, &staged, &mut no_cost).unwrap();
+        assert_step(&trainer, 0, true);
+        let prior = trainer.state().clone();
+        let committed = fs::read(&path).unwrap();
+        let mut live_polls = 0;
+        let refused = trainer.step(&auth, &staged, &mut |phase| {
+            if phase == ObservationPhase::Live {
+                live_polls += 1;
+                if live_polls == polls {
+                    issuer.fault(Fault::Withdrawn);
+                }
+            }
+            no_cost(phase)
+        });
+        assert!(matches!(refused, Err(Error::Admission(_)) | Err(Error::Stop(_))));
+        let attempt = trainer.attempts().last().unwrap();
+        assert!(!attempt.commits_step());
+        let draft = attempt.selected_work.as_ref().unwrap().draft_training.unwrap();
+        assert_eq!((draft.target_replay_macs, draft.head_scores), (replay_macs, scores));
+        assert!(!draft.prepared_update);
+        assert!(attempt.cost.work_macs >= attempt.work.macs());
+        assert_eq!(trainer.state(), &prior);
+        assert_eq!(fs::read(&path).unwrap(), committed);
+    }
 }

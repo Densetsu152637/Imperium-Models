@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    arms::{ArmOptions, SelectedInputs, selected::SelectedRun},
+    arms::{SelectedInputs, selected::SelectedRun},
     manifest::{ArmId, InputManifest, Origin, Partition, RunManifest, Source, Stage, sha256},
 };
 
@@ -195,9 +195,10 @@ impl Plan {
 
     pub(crate) fn step_receipt_units(&self, [batch, tokens]: [usize; 2]) -> Result<usize> {
         let lanes = batch.min(self.training_shards().count());
-        let adaptive = self.selected.as_ref().is_some_and(|select| {
-            matches!(select.spec.options, ArmOptions::AdaptiveHalting { .. })
-        });
+        let adaptive = match &self.selected {
+            Some(selected) => selected.has_adaptive_receipts()?,
+            None => false,
+        };
         // Each adaptive exit has at most a 256-byte compact JSON representation.
         let units_per_lane =
             if adaptive { tokens.checked_mul(2).and_then(|n| n.checked_add(1)) } else { Some(1) };

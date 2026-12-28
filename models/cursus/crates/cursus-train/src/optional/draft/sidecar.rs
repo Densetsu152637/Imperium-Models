@@ -94,10 +94,23 @@ impl DraftTrial {
         config: TrainConfig,
         device: &Device,
     ) -> Result<Self> {
+        Self::resume_checked(bytes, sidecar_sha256, baseline_sha256, config, device, || Ok(()))
+    }
+
+    pub(super) fn resume_checked(
+        bytes: &[u8],
+        sidecar_sha256: &str,
+        baseline_sha256: &str,
+        config: TrainConfig,
+        device: &Device,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
         let CheckedFrame { header, weights, state } =
             check_frame(bytes, sidecar_sha256, baseline_sha256, config)?;
         let inventory = Inventory::new(config.head);
+        check()?;
         let velocity = decode_velocity(config, &header.momentum, state, device)?;
+        check()?;
         let head = DraftHead::restore_weights(
             config.head,
             DraftWeights {

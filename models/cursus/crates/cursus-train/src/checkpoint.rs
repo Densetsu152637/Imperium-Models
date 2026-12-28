@@ -294,6 +294,7 @@ impl Checkpoint {
         model: LoopLm,
         device: &Device,
         selected: Option<&SelectedRun>,
+        mut check: impl FnMut() -> Result<()>,
     ) -> Result<DenseState> {
         let (dense, side) = match (selected, &self.header.selected) {
             (None, None) => (self.tensors, None),
@@ -315,6 +316,7 @@ impl Checkpoint {
                         &selected.digest,
                         train,
                         device,
+                        &mut check,
                     )?),
                     (None, None, None) => None,
                     _ => return Err(Error::Admission("draft frame or restore recipe differs")),

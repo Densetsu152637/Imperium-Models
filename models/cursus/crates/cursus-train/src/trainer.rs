@@ -243,12 +243,16 @@ impl Trainer {
                 } else {
                     fit.check(plan, authority, Purpose::Train)?;
                 }
-                checkpoint.restore(model, &device, plan.selected.as_deref())?
+                checkpoint.restore(model, &device, plan.selected.as_deref(), || {
+                    fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)
+                })?
             }
             None => {
                 let selected = if let Some(selected) = &plan.selected {
                     fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
-                    Some(ArmRuntime::initialize(selected, model.config(), &device)?)
+                    Some(ArmRuntime::initialize(selected, model.config(), &device, || {
+                        fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)
+                    })?)
                 } else {
                     None
                 };

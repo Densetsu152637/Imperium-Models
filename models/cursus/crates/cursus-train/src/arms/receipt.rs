@@ -35,6 +35,13 @@ pub struct DraftTrainingWork {
     pub head_transitions: usize,
     pub head_forward_macs: u128,
     pub head_backward_bound: u128,
+    /// The head optimizer produced a candidate, including attempts that later rolled back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prepared_update: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// An actual selected exit, indexed by sampled shard and position before padding.

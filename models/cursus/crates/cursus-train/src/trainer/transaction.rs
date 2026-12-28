@@ -88,22 +88,8 @@ impl Trainer {
             cuda::check_guard(guard.begin_step(pending.record.next_step))?;
         }
         let mut next = self.state.clone();
-        let (accumulated, extension) = match &self.plan.selected {
-            Some(selected) if selected.draft.is_some() => {
-                let DraftUpdate { target, head } =
-                    self.accumulate_draft(authority, staged, observe, pending, &mut next)?;
-                (target, ExtensionUpdate::Draft(head))
-            }
-            Some(_) => {
-                let (target, gradients) =
-                    self.accumulate_selected(authority, staged, observe, pending, &mut next)?;
-                (target, ExtensionUpdate::Arm(gradients))
-            }
-            None => (
-                self.accumulate(authority, staged, observe, pending, &mut next)?,
-                ExtensionUpdate::Dense,
-            ),
-        };
+        let (accumulated, extension) =
+            self.accumulate_extension(authority, staged, observe, pending, &mut next)?;
         self.live(authority, Purpose::Train)?;
         if let Some(session) = &self.fit_session {
             session.check_update(&self.plan, authority, pending.record.next_step)?;
@@ -120,7 +106,23 @@ impl Trainer {
         let side = match extension {
             ExtensionUpdate::Dense => None,
             ExtensionUpdate::Arm(gradients) => self.update_selected(gradients, &mut work)?,
-            ExtensionUpdate::Draft(head) => Some(self.update_draft(head)?),
+            ExtensionUpdate::Draft(head) => Some(self.update_draft(head, |prepared| {
+                if prepared
+                    && let Some(draft) = pending
+                        .record
+                        .selected_work
+                        .as_mut()
+                        .and_then(|selected| selected.draft_training.as_mut())
+                {
+                    draft.prepared_update = true;
+                }
+                pending.poll(observe)?;
+                self.live(authority, Purpose::Train)?;
+                if let Some(session) = &self.fit_session {
+                    session.check_update(&self.plan, authority, pending.record.next_step)?;
+                }
+                Ok(())
+            })?),
         };
         self.sync_update()?;
         #[cfg(feature = "cuda")]
@@ -183,6 +185,32 @@ impl Trainer {
             self.durability = Durability::DirectoryUnconfirmed;
         }
         Ok(())
+    }
+
+    fn accumulate_extension(
+        &self,
+        authority: &dyn AuthorityProvider,
+        staged: &StagedShards,
+        observe: &mut Observe<'_>,
+        pending: &mut Pending,
+        next: &mut State,
+    ) -> Result<(Accumulated, ExtensionUpdate)> {
+        match &self.plan.selected {
+            Some(selected) if selected.draft.is_some() => {
+                let DraftUpdate { target, head } =
+                    self.accumulate_draft(authority, staged, observe, pending, next)?;
+                Ok((target, ExtensionUpdate::Draft(head)))
+            }
+            Some(_) => {
+                let (target, gradients) =
+                    self.accumulate_selected(authority, staged, observe, pending, next)?;
+                Ok((target, ExtensionUpdate::Arm(gradients)))
+            }
+            None => Ok((
+                self.accumulate(authority, staged, observe, pending, next)?,
+                ExtensionUpdate::Dense,
+            )),
+        }
     }
 
     fn sync_update(&self) -> Result<()> {

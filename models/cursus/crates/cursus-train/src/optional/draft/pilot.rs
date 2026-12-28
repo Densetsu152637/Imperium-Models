@@ -90,13 +90,16 @@ impl DraftRuntime {
         recipe: DraftSelection,
         selection: &str,
         device: &Device,
+        check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Option<Self>> {
         let Some(config) = recipe.training else { return Ok(None) };
         let _lock = MODEL_INITIALIZE
             .lock()
             .map_err(|_| Error::Invalid("model initialization is poisoned"))?;
+        check()?;
         device.seed(recipe.head_seed);
         let trial = DraftTrial::new(config, device)?;
+        check()?;
         Ok(Some(Self::seal(trial, selection)?))
     }
 
@@ -112,11 +115,13 @@ impl DraftRuntime {
         selection: &str,
         config: TrainConfig,
         device: &Device,
+        check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let _lock = MODEL_INITIALIZE
             .lock()
             .map_err(|_| Error::Invalid("model initialization is poisoned"))?;
-        let trial = DraftTrial::resume(&bytes, digest, selection, config, device)?;
+        check()?;
+        let trial = DraftTrial::resume_checked(&bytes, digest, selection, config, device, check)?;
         Ok(Self { trial, bytes })
     }
 }

@@ -61,23 +61,23 @@ impl Trainer {
             pending.forecast(forecast.max(pending.record.cost.work_macs))?;
             pending.poll(observe)?;
             pending.forecast(forecast.max(pending.record.cost.work_macs))?;
-            self.live(authority, Purpose::Train)?;
-            let dense = guarded(|| update.target.add(model, &batch));
+            let dense = guarded(|| {
+                update.target.add_checked(model, &batch, || {
+                    pending.poll(observe)?;
+                    self.live(authority, Purpose::Train)
+                })
+            });
             self.record_draft(pending, &update.target.work, work, recipe);
-            if let Err(error) = dense {
-                pending.record.cost.work_macs =
-                    pending.record.cost.work_macs.max(forecast.saturating_sub(extra));
-                return Err(error);
-            }
+            dense?;
             if let Some(head) = &side.draft {
-                self.live(authority, Purpose::Train)?;
-                let result =
-                    guarded(|| update.head.accumulate(model, &head.trial, &lanes, &mut work));
+                let result = guarded(|| {
+                    update.head.accumulate_checked(model, &head.trial, &lanes, &mut work, || {
+                        pending.poll(observe)?;
+                        self.live(authority, Purpose::Train)
+                    })
+                });
                 self.record_draft(pending, &update.target.work, work, recipe);
-                if let Err(error) = result {
-                    pending.record.cost.work_macs = pending.record.cost.work_macs.max(forecast);
-                    return Err(error);
-                }
+                result?;
             }
             pending.poll(observe)?;
         }
@@ -113,19 +113,30 @@ impl Trainer {
             head_transitions: draft.head_transitions,
             head_forward_macs: draft.head_forward_macs,
             head_backward_bound: draft.head_backward_macs,
+            prepared_update: false,
         });
     }
 
-    pub(super) fn update_draft(&self, objective: DraftAccumulator) -> Result<ArmRuntime> {
+    pub(super) fn update_draft(
+        &self,
+        objective: DraftAccumulator,
+        mut check: impl FnMut(bool) -> Result<()>,
+    ) -> Result<ArmRuntime> {
         let selected =
             self.plan.selected.as_ref().ok_or(Error::Invalid("draft selection missing"))?;
         let side =
             self.runtime()?.selected.as_ref().ok_or(Error::Invalid("draft runtime missing"))?;
         let draft = match &side.draft {
-            Some(current) => Some(match current.trial.next(objective)? {
-                Some(candidate) => DraftRuntime::seal(candidate, &selected.digest)?,
-                None => current.clone(),
-            }),
+            Some(current) => {
+                check(false)?;
+                Some(match current.trial.next(objective)? {
+                    Some(candidate) => {
+                        check(true)?;
+                        DraftRuntime::seal(candidate, &selected.digest)?
+                    }
+                    None => current.clone(),
+                })
+            }
             None => None,
         };
         let step = draft.as_ref().map_or(0, |draft| draft.trial.progress().0);

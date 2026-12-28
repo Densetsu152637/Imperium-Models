@@ -46,6 +46,17 @@ impl Objective {
         lanes: &[TrainingLane<'_>],
         work: &mut DraftWork,
     ) -> Result<()> {
+        self.accumulate_checked(model, trial, lanes, work, || Ok(()))
+    }
+
+    pub(crate) fn accumulate_checked(
+        &mut self,
+        model: &LoopLm,
+        trial: &DraftTrial,
+        lanes: &[TrainingLane<'_>],
+        work: &mut DraftWork,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let frozen = model.clone().no_grad();
         let inventory = Inventory::new(trial.head.config());
         for lane in lanes {
@@ -54,7 +65,13 @@ impl Objective {
             {
                 // TrainingBatch has already checked offsets and boundary observations.
                 let observed = &lane.observed[start..end - 1];
-                self.segment(&frozen, trial, &inventory, &lane.tokens[start..end], observed, work)?;
+                self.segment(
+                    (&frozen, trial, &inventory),
+                    &lane.tokens[start..end],
+                    observed,
+                    work,
+                    &mut check,
+                )?;
                 start = end;
             }
         }
@@ -63,12 +80,11 @@ impl Objective {
 
     fn segment(
         &mut self,
-        target: &LoopLm,
-        trial: &DraftTrial,
-        inventory: &Inventory,
+        (target, trial, inventory): (&LoopLm, &DraftTrial, &Inventory),
         ids: &[usize],
         observed: &[bool],
         work: &mut DraftWork,
+        check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let labels = SegmentLabels::new(ids, observed, trial.config.horizon)?;
         let counts = &labels.counts;
@@ -78,11 +94,13 @@ impl Objective {
         let len = labels.eligible.len();
         let ids = &ids[..len];
         let config = target.config();
+        check()?;
         work.target_replay_macs = work.target_replay_macs.saturating_add(replay_cost(config, len)?);
         let hidden = target.forward(ids)?.hidden.detach();
         if hidden.dtype() != DType::F32 {
             return Err(Error::Invalid("draft training requires f32 target readout"));
         }
+        check()?;
         let mut starts = vec![false; len];
         starts[0] = true;
         let zero = Tensor::zeros([1], &hidden.device());
@@ -107,6 +125,7 @@ impl Objective {
             return Err(Error::Invalid("nonfinite draft loss"));
         }
         work.loss_sum += f64::from(sum.clone().into_scalar::<f32>());
+        check()?;
         work.head_backward_macs =
             work.head_backward_macs.saturating_add(counts.backward(trial.head.config()));
         let gradients = inventory.gradients(&trial.head, &sum.backward(), counts.recurrent)?;

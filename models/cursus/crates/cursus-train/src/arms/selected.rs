@@ -159,6 +159,13 @@ impl SelectedRun {
         })
     }
 
+    pub fn has_adaptive_receipts(&self) -> Result<bool> {
+        if self.draft.is_some() {
+            return Ok(false);
+        }
+        Ok(matches!(self.arm_spec()?.options, super::ArmOptions::AdaptiveHalting { .. }))
+    }
+
     pub fn arm_spec(&self) -> Result<&ArmSpec> {
         self.spec.as_ref().ok_or(Error::Invalid("selected recipe is not an architecture arm"))
     }

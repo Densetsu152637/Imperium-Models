@@ -24,9 +24,10 @@ impl ArmRuntime {
         selected: &SelectedRun,
         config: &LoopConfig,
         device: &Device,
+        mut check: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let draft = if let Some(recipe) = selected.draft {
-            DraftRuntime::initialize(recipe, &selected.digest, device)?
+            DraftRuntime::initialize(recipe, &selected.digest, device, &mut check)?
         } else {
             None
         };
