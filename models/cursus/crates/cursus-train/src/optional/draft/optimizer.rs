@@ -113,8 +113,11 @@ impl ModuleVisitor for ReadGradients<'_> {
                 self.values.insert(name, grad.flatten(0, D - 1));
             }
             (false, None) => {}
-            (false, Some(grad))
-                if grad.equal_elem(0.0).all().into_data().iter::<bool>().all(|zero| zero) => {}
+            (false, Some(grad)) => {
+                if !grad.equal_elem(0.0).all().into_data().iter::<bool>().all(|zero| zero) {
+                    self.error = Some(Error::Invalid("nonfinite or undeclared draft gradient"));
+                }
+            }
             (true, None) => self.error = Some(Error::Invalid("missing active draft gradient")),
             _ => self.error = Some(Error::Invalid("nonfinite or undeclared draft gradient")),
         }
