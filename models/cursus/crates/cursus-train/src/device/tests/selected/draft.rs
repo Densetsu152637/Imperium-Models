@@ -269,12 +269,14 @@ fn frozen_host_ceiling(case: &Case) -> u64 {
         .map(|shard| (shard.range.end - shard.range.start) as u64)
         .sum();
     let inputs = case.inputs();
-    let metadata: u64 =
+    let raw_metadata: u64 =
         [inputs.arm_manifest, inputs.arm_spec, inputs.preregistration, inputs.positions]
             .into_iter()
             .map(|bytes| bytes.len() as u64)
             .sum();
-    FIXED_HOST_BYTES + ranges + metadata + RESERVE.host
+    // Include the selected metadata parser growth and the fixed parser allowance.
+    let metadata_bound = 16 * raw_metadata + 4_096;
+    FIXED_HOST_BYTES + ranges + metadata_bound + RESERVE.host
 }
 
 fn reject_short_host_ceiling(case: &Case, directory: &Path, host_ceiling: u64) {
