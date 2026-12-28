@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -20,12 +20,13 @@ use crate::{
 };
 
 use super::{
-    Backend, ProbeObservation, ProbePhase, VerifiedFit,
+    Backend, ProbePhase, VerifiedFit,
     policy::{Audit, Binding, Boundary, Live, Monitor, Permit, Policy, Window},
     reference::Driver,
     resources::{Bytes, Workload},
     savings::{Method, Saving},
     schedule::ScheduleLimits,
+    trials::PhaseReceipt,
 };
 
 const VERSION: u32 = 1;
@@ -170,21 +171,25 @@ struct Receiver {
 #[derive(Default)]
 struct Faults {
     failed_shapes: BTreeSet<String>,
-    reported: BTreeSet<String>,
+    reported: BTreeMap<String, bool>,
     consumed: BTreeSet<String>,
     lost: bool,
 }
 
 impl Receiver {
     fn call<T: Serialize, R: DeserializeOwned>(&self, operation: Action, payload: T) -> Result<R> {
-        self.call_with_deadline(operation, payload, Duration::from_secs(MAX_AGE_SECONDS))
+        let started = Instant::now();
+        let reply = self.exchange(operation, payload)?;
+        if started.elapsed() > Duration::from_secs(MAX_AGE_SECONDS) {
+            return Err(Error::Admission("fit challenge timed out"));
+        }
+        Ok(reply)
     }
 
-    fn call_with_deadline<T: Serialize, R: DeserializeOwned>(
+    fn exchange<T: Serialize, R: DeserializeOwned>(
         &self,
         operation: Action,
         payload: T,
-        deadline: Duration,
     ) -> Result<R> {
         let challenge = fresh_challenge()?;
         let sent = serde_json::to_vec(&Request {
@@ -198,11 +203,7 @@ impl Receiver {
         if sent.len() > MAX_MESSAGE_BYTES {
             return Err(Error::Admission("fit challenge exceeds its wire bound"));
         }
-        let started = Instant::now();
         let reply = self.transport.exchange(&sent)?;
-        if started.elapsed() > deadline {
-            return Err(Error::Admission("fit challenge timed out"));
-        }
         verify_reply(&self.anchor, &challenge, &sent, reply)
     }
 
@@ -232,9 +233,14 @@ impl Monitor for Receiver {
                 return Err(Error::Admission("failed fit configuration is withheld"));
             }
         }
-        let live: Live = self.call(Action::Survey, (binding, boundary))?;
-        if live.device_lost && binding.backend == Backend::Cuda {
-            CUDA_POISONED.store(true, Ordering::Release);
+        let started = Instant::now();
+        let live: Live = self.exchange(Action::Survey, (binding, boundary))?;
+        if live.device_lost {
+            if binding.backend == Backend::Cuda {
+                CUDA_POISONED.store(true, Ordering::Release);
+            }
+        } else if started.elapsed() > Duration::from_secs(MAX_AGE_SECONDS) {
+            return Err(Error::Admission("fit challenge timed out"));
         }
         Ok(live)
     }
@@ -263,9 +269,11 @@ impl Monitor for Receiver {
         if let Ok(mut unresolved) = self.unresolved.lock() {
             unresolved.failed_shapes.insert(binding.configuration.clone());
             unresolved.lost |= poison;
-            if !unresolved.reported.insert(binding.invocation.clone()) {
+            let sent = unresolved.reported.get(&binding.invocation);
+            if sent.is_some_and(|&lost| lost || !poison) {
                 return;
             }
+            unresolved.reported.insert(binding.invocation.clone(), poison);
         }
         // The verifier must retain the consumed grant as unresolved if this report cannot arrive.
         // Never turn a reporting error into permission, or obscure the original device error.
@@ -278,7 +286,8 @@ impl Monitor for Receiver {
         phase: ProbePhase,
         remaining_ms: u64,
         expires_unix: u64,
-    ) -> Result<ProbeObservation> {
+    ) -> Result<PhaseReceipt> {
+        let started = Instant::now();
         let expires = expires_unix.min(binding.window.ends_unix);
         let remaining = UNIX_EPOCH
             .checked_add(Duration::from_secs(expires))
@@ -289,7 +298,12 @@ impl Monitor for Receiver {
         if phase_ms == 0 {
             return Err(Error::Stop(StopReason::Wall));
         }
-        self.call_with_deadline(Action::Probe, (binding, phase, phase_ms, expires), deadline)
+        let observed = self.exchange(Action::Probe, (binding, phase, phase_ms, expires))?;
+        Ok(PhaseReceipt {
+            observed,
+            sent_ms: phase_ms,
+            timed_out: started.elapsed() > Duration::from_millis(phase_ms),
+        })
     }
 
     fn complete_probe(&self, binding: &Binding) -> Result<()> {

@@ -139,10 +139,9 @@ impl MemoryLedger {
         Ok(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn step_write_reservation(&self) -> Result<u64> {
-        self.save
-            .checked_add(3 * JOURNAL_LIMIT + 32)
-            .ok_or(Error::Invalid("checkpoint and journal write bound overflow"))
+        crate::operation::write_reservation(self.save)
     }
 
     pub(crate) fn on_host(mut self) -> Result<Self> {

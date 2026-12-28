@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ use super::{
     resources::{Bytes, Pressure, Workload},
     savings::{Method, Saving, check_savings},
     schedule::ScheduleLimits,
-    trials::TrialStep,
+    trials::{PhaseReceipt, TrialStep},
 };
 
 /// Opaque fit authority. Carries independent reference, issuance and monitoring together.
@@ -120,7 +120,7 @@ pub(super) trait Monitor: Send + Sync {
         phase: ProbePhase,
         remaining_ms: u64,
         expires_unix: u64,
-    ) -> Result<ProbeObservation>;
+    ) -> Result<PhaseReceipt>;
     fn complete_probe(&self, binding: &Binding) -> Result<()>;
     #[cfg(test)]
     fn allocate(&self) -> Result<()>;
@@ -275,7 +275,7 @@ impl VerifiedFit {
             frame_write_bound: invocation.memory.save,
             expires_unix: permit.expires_unix,
             last_unix: Mutex::new(preflight.unix),
-            stopped: AtomicBool::new(false),
+            failure_level: AtomicU8::new(0),
         };
         session
             .check(plan, authority, invocation.request.purpose)
@@ -305,7 +305,7 @@ pub(crate) struct Session {
     frame_write_bound: u64,
     expires_unix: u64,
     last_unix: Mutex<u64>,
-    stopped: AtomicBool,
+    failure_level: AtomicU8,
 }
 
 impl Session {
@@ -334,7 +334,7 @@ impl Session {
         purpose: Purpose,
         boundary: Boundary,
     ) -> Result<()> {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.failure_level.load(Ordering::Acquire) != 0 {
             return Err(Error::Stop(StopReason::Cancelled));
         }
         let mut last =
@@ -362,16 +362,14 @@ impl Session {
     }
 
     fn mark_failure(&self, poison: bool) {
-        if !self.stopped.swap(true, Ordering::AcqRel) {
+        // Loss may arrive at terminal settlement after the first stop notification.
+        let level = if poison { 2 } else { 1 };
+        if self.failure_level.fetch_max(level, Ordering::AcqRel) < level {
             self.fit.0.monitor.failed(&self.binding, poison);
         }
     }
 
-    pub(super) fn probe(
-        &self,
-        phase: ProbePhase,
-        wall_remaining_ms: u64,
-    ) -> Result<ProbeObservation> {
+    pub(super) fn probe(&self, phase: ProbePhase, wall_remaining_ms: u64) -> Result<PhaseReceipt> {
         let last = self.last_unix.lock().map_err(|_| Error::Admission("fit clock unavailable"))?;
         let expires = self.expires_unix.min(self.binding.window.ends_unix);
         let lease_remaining = expires.saturating_sub(*last).saturating_mul(1_000);

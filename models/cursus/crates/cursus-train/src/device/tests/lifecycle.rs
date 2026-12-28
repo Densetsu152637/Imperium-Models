@@ -220,6 +220,7 @@ fn trainer_fit_boundaries() {
     clock_crosses_live_boundary();
     loss_before_allocation();
     series_scope_and_deadline();
+    lease_caps_both_probe_phases();
 }
 
 fn pressure_interrupts_increase() {
@@ -347,6 +348,94 @@ fn series_scope_and_deadline() {
     let incomplete =
         json!({"device_peak":1,"host_peak":1,"storage_peak":1,"elapsed_ms":1,"spilled":false});
     assert!(serde_json::from_value::<super::super::ProbeObservation>(incomplete).is_err());
+}
+
+fn lease_caps_both_probe_phases() {
+    let mut fixture = data();
+    let route = FitRoute::DenseProbe;
+    let refs = steps(&fixture, route, &[SMALL], &Workload::Dense);
+    let bytes = install(&mut fixture, &refs);
+    with_plan(&fixture, |plan, auth| {
+        auth.now.set(23);
+        for (warmup_ms, wire_cap_ms, allowed) in
+            [(1_001, None, false), (1_000, None, false), (1, None, true), (101, Some(100), false)]
+        {
+            let sim = monitor();
+            sim.edit(|events| {
+                events.live.observed_unix = 23;
+                events.warmup_ms = warmup_ms;
+                events.wire_cap_ms = wire_cap_ms;
+            });
+            let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+            let mut series = TrialPlan::new(route, vec![SMALL]).unwrap();
+            let result = series.probe(plan, auth, ARM, Backend::Cuda, &fit, SMALL);
+            assert_eq!(result.is_ok(), allowed, "{warmup_ms} ms");
+            let verdict = &series.verdicts()[0];
+            assert_eq!(verdict.warmup.unwrap().elapsed_ms, warmup_ms);
+            assert_eq!(verdict.warmup_limit_ms, Some(wire_cap_ms.unwrap_or(1_000)));
+            assert_eq!(verdict.measured.is_some(), allowed);
+            assert_eq!(sim.edit(|events| events.phases.len()), if allowed { 2 } else { 1 });
+            if !allowed {
+                assert!(matches!(result, Err(Error::Stop(StopReason::Wall))));
+            }
+        }
+    });
+}
+
+#[test]
+fn late_device_loss_upgrades_a_stopped_session() {
+    use crate::{
+        accounting::Cost,
+        trainer::{Observation, ObservationPhase},
+    };
+    let mut fixture = data();
+    let launch = reference(&fixture, FitRoute::Train, Backend::Cpu, TRAIN, false, &Workload::Dense);
+    let bytes = install(&mut fixture, &[launch]);
+    with_plan(&fixture, |plan, auth| {
+        let directory = tempfile::tempdir().unwrap();
+        for simultaneous in [false, true] {
+            let sim = monitor();
+            let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+            let path = directory.path().join(format!("lost-{simultaneous}"));
+            let mut trainer = open(plan, auth, &fit, &path, false).unwrap();
+            let shards = trainer
+                .stage(auth, Purpose::Train, |digest, len| fixture.read(digest, len), &mut no_cost)
+                .unwrap();
+            let result = trainer.step(auth, &shards, &mut |phase| {
+                let terminal = phase == ObservationPhase::Terminal;
+                Ok(Observation {
+                    stop: Some(if terminal || simultaneous {
+                        StopReason::DeviceLost
+                    } else {
+                        StopReason::Cancelled
+                    }),
+                    host_bytes: if simultaneous { u64::MAX } else { 0 },
+                    cost: Cost {
+                        spend_microusd: if terminal { 14 } else { 0 },
+                        wall_ms: if simultaneous { 10_001 } else { 0 },
+                        ..Cost::default()
+                    },
+                    ..Observation::default()
+                })
+            });
+            assert!(matches!(result, Err(Error::Stop(StopReason::DeviceLost))));
+            assert_eq!(StopReason::DeviceLost.exit_code(), 88);
+            assert_eq!(trainer.attempts().last().unwrap().reason, Some(StopReason::DeviceLost));
+            assert_eq!(trainer.attempts().last().unwrap().cost.spend_microusd, 14);
+            assert!(!path.exists());
+            assert_eq!(trainer.state().step, 0);
+            assert_eq!(
+                sim.edit(|events| events.failure_signals.clone()),
+                if simultaneous { vec![true] } else { vec![false, true] }
+            );
+            let fresh = seal(policy(&sim, bytes.clone(), Workload::Dense));
+            assert!(matches!(
+                open(plan, auth, &fresh, &path, false),
+                Err(Error::Stop(StopReason::DeviceLost))
+            ));
+            assert_eq!(sim.edit(|events| events.allocations), 1);
+        }
+    });
 }
 
 type Reference = super::super::reference::Reference;

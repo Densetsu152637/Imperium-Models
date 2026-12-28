@@ -177,7 +177,7 @@ impl Pending {
         if self.terminal == Terminal::Awaiting {
             let measured = self.measure_terminal(observe);
             if let Err(error) = measured
-                && result.is_ok()
+                && (result.is_ok() || matches!(&error, Error::Stop(StopReason::DeviceLost)))
             {
                 result = Err(error);
             }
@@ -257,7 +257,9 @@ impl Pending {
         cost.ssd_write_bytes = cost.ssd_write_bytes.max(actual.ssd_write_bytes);
         let projected = self.projected();
         let budget = self.budget;
-        let reason = if projected.wall_ms > budget.wall_ms
+        let reason = if observation.stop == Some(StopReason::DeviceLost) {
+            Some(StopReason::DeviceLost)
+        } else if projected.wall_ms > budget.wall_ms
             || (self.stage != Stage::Synthetic
                 && self.prior.wall_ms.saturating_add(elapsed) > budget.wall_ms)
         {

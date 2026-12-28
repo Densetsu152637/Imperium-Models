@@ -56,6 +56,12 @@ fn explicit_stop<'de, D: serde::Deserializer<'de>>(
     Option::deserialize(decoder)
 }
 
+pub(super) struct PhaseReceipt {
+    pub observed: ProbeObservation,
+    pub sent_ms: u64,
+    pub timed_out: bool,
+}
+
 /// Recorded outcome of requesting the next series member.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ProbeVerdict {
@@ -63,6 +69,8 @@ pub struct ProbeVerdict {
     pub allowed: bool,
     pub warmup: Option<ProbeObservation>,
     pub measured: Option<ProbeObservation>,
+    pub warmup_limit_ms: Option<u64>,
+    pub measured_limit_ms: Option<u64>,
     pub stop: Option<StopReason>,
 }
 
@@ -117,8 +125,15 @@ impl TrialPlan {
         if self.stopped {
             return Err(Error::Admission("probe series is stopped"));
         }
-        let mut verdict =
-            ProbeVerdict { shape, allowed: false, warmup: None, measured: None, stop: None };
+        let mut verdict = ProbeVerdict {
+            shape,
+            allowed: false,
+            warmup: None,
+            measured: None,
+            stop: None,
+            warmup_limit_ms: None,
+            measured_limit_ms: None,
+        };
         let requested_scope = canonical(&(plan.digest(), arm, backend))?;
         let scope = self.workload_scope.get_or_insert_with(|| requested_scope.clone());
         let result = if *scope != requested_scope {
@@ -178,21 +193,35 @@ impl TrialPlan {
             session.check(plan, authority, Purpose::Train)?;
             let first = remaining(started, session.wall_budget_ms(), 0)?;
             let warmup_start = Instant::now();
-            let warmup_ms = run_phase(session, ProbePhase::Warmup, first, &mut verdict.warmup)?;
-            let warmup_extra = warmup_ms.saturating_sub(elapsed_ms(warmup_start));
+            let warmup = run_phase(
+                session,
+                ProbePhase::Warmup,
+                first,
+                &mut verdict.warmup,
+                &mut verdict.warmup_limit_ms,
+            )?;
+            let warmup_extra = warmup.observed.elapsed_ms.saturating_sub(elapsed_ms(warmup_start));
             session.check(plan, authority, Purpose::Train)?;
-            let second = remaining(started, session.wall_budget_ms(), warmup_extra)?;
+            let wall_remaining = remaining(started, session.wall_budget_ms(), warmup_extra)?;
+            let lease_remaining = remaining(warmup_start, warmup.sent_ms, warmup_extra)?;
             let measured_start = Instant::now();
-            let measured_ms =
-                run_phase(session, ProbePhase::Measured, second, &mut verdict.measured)?;
-            let measured_extra = measured_ms.saturating_sub(elapsed_ms(measured_start));
+            let measured = run_phase(
+                session,
+                ProbePhase::Measured,
+                wall_remaining.min(lease_remaining),
+                &mut verdict.measured,
+                &mut verdict.measured_limit_ms,
+            )?;
+            let extra = warmup_extra.saturating_add(
+                measured.observed.elapsed_ms.saturating_sub(elapsed_ms(measured_start)),
+            );
             session.check(plan, authority, Purpose::Train)?;
-            if elapsed_ms(started).saturating_add(warmup_extra).saturating_add(measured_extra)
-                > session.wall_budget_ms()
+            if elapsed_ms(started).saturating_add(extra) > session.wall_budget_ms()
+                || elapsed_ms(warmup_start).saturating_add(extra) > warmup.sent_ms
             {
                 return Err(Error::Stop(StopReason::Wall));
             }
-            session.complete_probe(warmup_ms, measured_ms)
+            session.complete_probe(warmup.observed.elapsed_ms, measured.observed.elapsed_ms)
         })();
         result.inspect_err(|error| session.failed(error))
     }
@@ -214,15 +243,17 @@ fn run_phase(
     phase: ProbePhase,
     remaining_ms: u64,
     observation: &mut Option<ProbeObservation>,
-) -> Result<u64> {
-    let measured = session.probe(phase, remaining_ms)?;
-    *observation = Some(measured);
-    if let Some(stop) = measured.stop {
+    limit: &mut Option<u64>,
+) -> Result<PhaseReceipt> {
+    let receipt = session.probe(phase, remaining_ms)?;
+    *observation = Some(receipt.observed);
+    *limit = Some(receipt.sent_ms);
+    if let Some(stop) = receipt.observed.stop {
         return Err(Error::Stop(stop));
     }
-    if measured.elapsed_ms > remaining_ms {
+    if receipt.timed_out || receipt.observed.elapsed_ms > receipt.sent_ms.min(remaining_ms) {
         return Err(Error::Stop(StopReason::Wall));
     }
-    session.verify_probe(measured)?;
-    Ok(measured.elapsed_ms)
+    session.verify_probe(receipt.observed)?;
+    Ok(receipt)
 }

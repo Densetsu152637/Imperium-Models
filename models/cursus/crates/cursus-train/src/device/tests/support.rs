@@ -26,7 +26,7 @@ use super::super::{
     reference::{Driver, Reference, ReferenceSet, canonical},
     resources::{Bytes, Pressure, Workload},
     schedule::ScheduleLimits,
-    trials::TrialStep,
+    trials::{PhaseReceipt, TrialStep},
 };
 
 pub(super) const ARM: ArmId = ArmId::FixedSharedMiddle;
@@ -243,6 +243,8 @@ pub(super) fn monitor() -> Arc<Sim> {
         allocations: 0,
         phases: vec![],
         faults: None,
+        failure_signals: vec![],
+        wire_cap_ms: None,
         after_warmup: None,
         warmup_ms: 1,
         crossing: None,
@@ -306,6 +308,8 @@ pub(super) struct Events {
     pub allocations: usize,
     pub phases: Vec<ProbePhase>,
     pub faults: Option<StopReason>,
+    pub failure_signals: Vec<bool>,
+    pub wire_cap_ms: Option<u64>,
     pub after_warmup: Option<Bytes>,
     pub warmup_ms: u64,
     pub crossing: Option<(Boundary, Clock, u64, bool)>,
@@ -370,13 +374,14 @@ impl Monitor for Sim {
     fn failed(&self, binding: &Binding, poison: bool) {
         self.edit(|state| {
             state.failed.insert(binding.configuration.clone());
+            state.failure_signals.push(poison);
             if poison {
                 state.poisoned = Some(binding.window.generation);
             }
         });
     }
 
-    fn probe(&self, _: &Binding, phase: ProbePhase, _: u64, _: u64) -> Result<ProbeObservation> {
+    fn probe(&self, _: &Binding, phase: ProbePhase, sent_ms: u64, _: u64) -> Result<PhaseReceipt> {
         Ok(self.edit(|state| {
             state.phases.push(phase);
             if phase == ProbePhase::Warmup
@@ -384,14 +389,16 @@ impl Monitor for Sim {
             {
                 state.live.available = Some(available);
             }
-            ProbeObservation {
+            let observed = ProbeObservation {
                 device_peak: 1,
                 host_peak: 1,
                 storage_peak: 1,
                 elapsed_ms: if phase == ProbePhase::Warmup { state.warmup_ms } else { 1 },
                 spilled: false,
                 stop: state.faults.take(),
-            }
+            };
+            let sent_ms = sent_ms.min(state.wire_cap_ms.unwrap_or(u64::MAX));
+            PhaseReceipt { observed, sent_ms, timed_out: false }
         }))
     }
 

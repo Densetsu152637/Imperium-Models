@@ -45,8 +45,10 @@ status of the verified exclusive
 lease. Use fresh surveys at every boundary. An optimizer update additionally needs permission
 for that step. Probe and completion replies identify the challenged phase and actual supervised
 operation. Each probe request carries a shrinking phase budget and absolute permit expiry.
-The series is pinned to the run, arm, backend and device. Supply an explicit stop value in
-each phase reply, using null for successful work. A poisoned CUDA process must be replaced after independent recovery and verification
+The series is pinned to the run, arm, backend and device. The trainer retains the first
+transmitted phase limit and debits elapsed time from that shared allowance. A receipt exceeding
+the actual wire limit stops the series. Supply an explicit stop value in each phase reply,
+using null for successful work. A poisoned CUDA process must be replaced after independent recovery and verification
 of a new lease. A disconnected supervisor leaves its issued work unresolved for reconciliation.
 
 The crate supplies the receiver and wire checks. No real operator, trust anchor, grant, probe

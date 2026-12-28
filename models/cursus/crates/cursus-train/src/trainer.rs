@@ -335,10 +335,8 @@ impl Trainer {
     pub(crate) fn stop(&mut self, error: &Error) {
         #[cfg(feature = "cuda")]
         drop(self.guard.take());
-        let runtime = self.runtime.take();
-        let had_runtime = runtime.is_some();
-        drop(runtime);
-        if had_runtime && let Some(session) = &self.fit_session {
+        drop(self.runtime.take());
+        if let Some(session) = &self.fit_session {
             session.failed(error);
         }
     }
@@ -483,12 +481,11 @@ impl Trainer {
             }
             Ok(value)
         });
-        let stopped = result.as_ref().err().is_some();
         if let Err(error) = &result {
             self.stop(error);
         }
         let result = pending.complete(&self.path, observe, result, None);
-        if !stopped && let Err(error) = &result {
+        if let Err(error) = &result {
             self.stop(error);
         }
         result

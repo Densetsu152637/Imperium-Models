@@ -32,7 +32,9 @@ receipts. The Python and Rust wire cases include array order and escaped Unicode
 
 Each token object is a sequence of little-endian u32 IDs. `Trainer::stage` opens a bounded,
 content-addressed reader after fit and authority approval, streams the whole object to
-verify its digest, and retains the exact approved range. Drop a staged handle to release its
+verify its digest, and retains the exact approved range. Retained bytes can only be released
+inside a live trainer operation. The public `Plan::sample` shortcut has been withdrawn.
+Drop a staged handle to release its
 partition's slot before staging a replacement. The operation charges bytes read and retained
 even when a later error prevents delivery. Training, tuning, tokenizer and development
 evaluation each need explicit grants. Confirmation and final partitions remain sealed.
