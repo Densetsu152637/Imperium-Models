@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::io;
 
 use burn::tensor::Device;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::budget::estimate_host_bytes;
@@ -37,9 +38,13 @@ impl RouteKind {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Component {
+    /// Checkpoint tensors for the sole Princeps reasoner.
     Reasoner,
+    /// Native tokenizer used by both modalities.
     Tokenizer,
+    /// Local patch projection for this route.
     Encoder,
+    /// Separately reviewed projection into Princeps residual width.
     Adapter,
 }
 
@@ -47,39 +52,57 @@ pub enum Component {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    /// Initialized local correctness fixtures.
     Correctness,
+    /// Reviewed pretrained artifacts for an independently authorized control.
     PretrainedControl,
 }
 
+/// Provenance of an artifact selected for a reviewed route.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
+    /// Weights or tokenizer generated for fixture correctness.
     Initialized,
+    /// Artifact inherited from a pretrained source.
     Pretrained,
 }
 
+/// Known teacher or distillation exposure for an artifact.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TeacherExposure {
+    /// Initialization without prior teacher exposure.
     Initialized,
+    /// Available provenance leaves teacher exposure unknown.
     Unknown,
+    /// The reviewed record discloses no known distillation.
     NoKnownDistillation,
+    /// The record discloses logit distillation, making the artifact ineligible.
     KnownDistilled,
 }
 
+/// Known benchmark exposure inherited from the source.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkExposure {
+    /// The fixture has no inherited benchmark exposure.
     Initialized,
+    /// Exposure is unknown from available records.
     Unknown,
+    /// The reviewed provenance documents exposure.
     Documented,
 }
 
+/// Reviewed limits on redistribution of source artifacts.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Redistribution {
+    /// The reviewed source allows redistribution within its terms.
     Permitted,
+    /// Additional conditions limit redistribution.
     Restricted,
+    /// The reviewed source grants no redistribution rights.
     Denied,
 }
 
@@ -87,19 +110,33 @@ pub enum Redistribution {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentSource {
+    /// Canonical source identifier.
     pub source: String,
+    /// Immutable lowercase hexadecimal source revision.
     pub revision: String,
+    /// Reviewed rights license.
     pub license: String,
+    /// Whether the reviewed rights permit the selected local use.
     pub local_use: bool,
+    /// Recorded distribution rights. The route does not distribute artifacts.
     pub redistribution: Redistribution,
+    /// Evidence for origin and attribution.
     pub provenance: String,
+    /// Documented unknowns and limits.
     pub known_limits: String,
+    /// Initialized or inherited source.
     pub kind: SourceKind,
+    /// Reviewed teacher-exposure category.
     pub teacher: TeacherExposure,
+    /// Reviewed benchmark-exposure category.
     pub benchmark: BenchmarkExposure,
+    /// An unsupported teacher-free claim causes refusal.
     pub claims_teacher_free: bool,
+    /// Stage for which this component is independently approved.
     pub stage: Stage,
+    /// Exact allowed local payload size in bytes.
     pub byte_count: usize,
+    /// SHA-256 of the exact allowed payload.
     pub sha256: [u8; 32],
 }
 
@@ -137,14 +174,25 @@ impl ComponentSource {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteManifest {
+    /// Wire version of the supported route descriptor.
     pub version: u32,
+    /// Native multimodal or separate encoder and adapter topology.
     pub route: RouteKind,
+    /// Authorization stage for all listed components.
     pub stage: Stage,
+    /// Expected independent Cursus checkpoint configuration.
     pub reasoner: LoopConfig,
+    /// Number of features per patch at the encoder output.
     pub encoder_width: usize,
+    /// Expected independently stored native tokenizer inventory.
+    pub tokenizer: TokenizerSpec,
+    /// Exactly one independently approved entry per required artifact role.
     pub components: BTreeMap<Component, ComponentSource>,
+    /// Canonical local input preprocessing.
     pub preprocess: Preprocess,
+    /// Absolute sequence layout, patch interval and request limits.
     pub layout: Layout,
+    /// True is ineligible. All inference stays in the local Princeps reasoner.
     pub external_reasoning: bool,
 }
 
@@ -174,7 +222,20 @@ pub fn admit(
     device: &Device,
     mut read_local: impl FnMut(Component, usize) -> io::Result<Vec<u8>>,
 ) -> Result<AdmittedRoute, VisionError> {
-    let (manifest, estimated_host_bytes) = check_manifest(manifest_bytes, approval)?;
+    let manifest = check_manifest(manifest_bytes, approval)?;
+    if manifest.stage == Stage::PretrainedControl {
+        return Err(VisionError::Unavailable(Component::Tokenizer));
+    }
+    if let Some((role, _)) =
+        manifest.components.iter().find(|(_, source)| source.kind != SourceKind::Initialized)
+    {
+        return Err(VisionError::Unavailable(*role));
+    }
+    manifest.tokenizer.validate(manifest.reasoner.vocab)?;
+    let estimated_host_bytes = estimate_host_bytes(&manifest)?;
+    if estimated_host_bytes > approval.max_host_bytes {
+        return Err(VisionError::Bounds);
+    }
     let mut read = |role| {
         let source = &manifest.components[&role];
         let bytes =
@@ -191,13 +252,10 @@ pub fn admit(
         RouteKind::Native => None,
         RouteKind::Adapter => Some(read(Component::Adapter)?),
     };
-    let tokenizer = Tokenizer::check(&tokenizer_bytes, manifest.reasoner.vocab)?;
+    let tokenizer =
+        Tokenizer::check(&tokenizer_bytes, &manifest.tokenizer, manifest.reasoner.vocab)?;
     let extractor = Extractor::load(&manifest, &encoder, adapter.as_deref())?;
-    let weights = LoopWeights {
-        version: LOOP_WEIGHTS_VERSION,
-        config: manifest.reasoner.clone(),
-        tensors: checkpoint,
-    };
+    let weights = check_checkpoint(checkpoint, &manifest.reasoner)?;
     let reasoner = LoopLm::restore_weights(manifest.reasoner.clone(), weights, device)
         .map_err(|_| VisionError::Incompatible("reasoner checkpoint"))?;
     Ok(AdmittedRoute {
@@ -210,10 +268,10 @@ pub fn admit(
     })
 }
 
-fn check_manifest(
+pub(super) fn check_manifest(
     bytes: &[u8],
     approval: &Approval,
-) -> Result<(RouteManifest, usize), VisionError> {
+) -> Result<RouteManifest, VisionError> {
     if bytes.len() > MANIFEST_BYTES || digest(bytes) != approval.manifest {
         return Err(VisionError::Denied("manifest approval"));
     }
@@ -238,31 +296,204 @@ fn check_manifest(
         }
         source.check(approval.stage)?;
     }
-    let bytes = estimate_host_bytes(&manifest)?;
-    if bytes > approval.max_host_bytes {
-        return Err(VisionError::Bounds);
+    Ok(manifest)
+}
+
+/// Literal UTF-8 fixture tokenizer, with the special inventory pinned independently.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenizerSpec {
+    /// The first literal byte ID; the restricted v1 fixture format starts at zero.
+    pub byte_offset: usize,
+    /// The padding ID, which never occupies an active position.
+    pub pad_id: usize,
+    /// The three reserved IDs following the 256 byte IDs.
+    pub special_ids: BTreeMap<String, usize>,
+}
+
+impl TokenizerSpec {
+    fn validate(&self, vocab: usize) -> Result<(), VisionError> {
+        if self.byte_offset != 0
+            || vocab != 259
+            || self.special_ids.len() != 3
+            || self.special_ids.get("pad") != Some(&self.pad_id)
+            || !self.special_ids.contains_key("bos")
+            || !self.special_ids.contains_key("eos")
+        {
+            return Err(VisionError::Incompatible("fixture tokenizer inventory"));
+        }
+        let mut ids = self.special_ids.values().copied().collect::<Vec<_>>();
+        ids.sort_unstable();
+        if ids != [256, 257, 258] {
+            return Err(VisionError::Incompatible("overlapping fixture tokenizer IDs"));
+        }
+        Ok(())
     }
-    Ok((manifest, bytes))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Tokenizer {
     version: u32,
-    byte_offset: usize,
+    spec: TokenizerSpec,
 }
 
 impl Tokenizer {
-    fn check(bytes: &[u8], vocab: usize) -> Result<Self, VisionError> {
+    fn check(bytes: &[u8], expected: &TokenizerSpec, vocab: usize) -> Result<Self, VisionError> {
         let tokenizer: Self = serde_json::from_slice(bytes)
-            .map_err(|_| VisionError::Incompatible("native byte tokenizer"))?;
-        if tokenizer.version != 1 || tokenizer.byte_offset.saturating_add(256) > vocab {
-            return Err(VisionError::Incompatible("native byte tokenizer vocabulary"));
+            .map_err(|_| VisionError::Incompatible("fixture byte tokenizer"))?;
+        if tokenizer.version != 1 || &tokenizer.spec != expected {
+            return Err(VisionError::Incompatible("fixture tokenizer descriptor"));
         }
+        tokenizer.spec.validate(vocab)?;
         Ok(tokenizer)
     }
 
-    pub(super) fn encode(&self, text: &str) -> Vec<usize> {
-        text.bytes().map(|byte| self.byte_offset + usize::from(byte)).collect()
+    pub(super) fn is_literal(&self, token: usize) -> bool {
+        token.checked_sub(self.spec.byte_offset).is_some_and(|token| token < 256)
     }
+
+    pub(super) fn encode(&self, text: &str) -> Vec<usize> {
+        text.bytes().map(|byte| self.spec.byte_offset + usize::from(byte)).collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct EmbeddedDescriptor {
+    cursus_format: String,
+    cursus_config: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TensorEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [usize; 2],
+}
+
+#[derive(Default)]
+struct TensorHeader {
+    descriptor: Option<EmbeddedDescriptor>,
+    tensors: BTreeMap<String, TensorEntry>,
+}
+
+impl<'de> Deserialize<'de> for TensorHeader {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueEntries;
+
+        impl<'de> Visitor<'de> for UniqueEntries {
+            type Value = TensorHeader;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("unique checkpoint metadata and tensor names")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut entries: M,
+            ) -> Result<TensorHeader, M::Error> {
+                let mut header = TensorHeader::default();
+                while let Some(name) = entries.next_key::<String>()? {
+                    if name == "__metadata__" {
+                        if header.descriptor.is_some() {
+                            return Err(M::Error::duplicate_field("__metadata__"));
+                        }
+                        header.descriptor = Some(entries.next_value()?);
+                    } else if header.tensors.insert(name, entries.next_value()?).is_some() {
+                        return Err(M::Error::custom("duplicate checkpoint tensor"));
+                    }
+                }
+                Ok(header)
+            }
+        }
+
+        deserializer.deserialize_map(UniqueEntries)
+    }
+}
+
+fn check_checkpoint(bytes: Vec<u8>, expected: &LoopConfig) -> Result<LoopWeights, VisionError> {
+    let size = bytes.first_chunk::<8>().ok_or(VisionError::Incompatible("checkpoint header"))?;
+    let size = usize::try_from(u64::from_le_bytes(*size))
+        .ok()
+        .filter(|size| *size <= 1024 * 1024)
+        .ok_or(VisionError::Incompatible("checkpoint header bound"))?;
+    let end = 8 + size;
+    let encoded =
+        bytes.get(8..end).ok_or(VisionError::Incompatible("truncated checkpoint header"))?;
+    let header: TensorHeader = serde_json::from_slice(encoded)
+        .map_err(|_| VisionError::Incompatible("malformed or duplicate checkpoint entries"))?;
+    let descriptor = header.descriptor.ok_or(VisionError::Incompatible("checkpoint descriptor"))?;
+    if descriptor.cursus_format != format!("cursus-loop-v{LOOP_WEIGHTS_VERSION}") {
+        return Err(VisionError::Incompatible("checkpoint version"));
+    }
+    let config: LoopConfig = serde_json::from_str(&descriptor.cursus_config)
+        .map_err(|_| VisionError::Incompatible("stored decoder configuration"))?;
+    if &config != expected {
+        return Err(VisionError::Incompatible("stored decoder configuration"));
+    }
+    check_tensors(&header.tensors, &config, bytes.len() - end)?;
+    Ok(LoopWeights { version: LOOP_WEIGHTS_VERSION, config, tensors: bytes })
+}
+
+fn check_tensors(
+    tensors: &BTreeMap<String, TensorEntry>,
+    config: &LoopConfig,
+    payload: usize,
+) -> Result<(), VisionError> {
+    let expected = tensor_shapes(config)?;
+    if tensors.len() != expected.len() {
+        return Err(VisionError::Incompatible("native tensor inventory"));
+    }
+    let mut ranges = Vec::with_capacity(tensors.len());
+    for (name, shape) in expected {
+        let tensor = tensors.get(&name).ok_or(VisionError::Incompatible("native tensor name"))?;
+        let extent = shape
+            .iter()
+            .try_fold(4usize, |bytes, dimension| bytes.checked_mul(*dimension))
+            .ok_or(VisionError::Incompatible("native tensor size overflow"))?;
+        let [start, end] = tensor.data_offsets;
+        if tensor.shape != shape || tensor.dtype != "F32" || end.checked_sub(start) != Some(extent)
+        {
+            return Err(VisionError::Incompatible("native tensor shape, type or extent"));
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        if start != cursor || end > payload {
+            return Err(VisionError::Incompatible("native tensor data ranges"));
+        }
+        cursor = end;
+    }
+    if cursor != payload {
+        return Err(VisionError::Incompatible("unclaimed native tensor bytes"));
+    }
+    Ok(())
+}
+
+fn tensor_shapes(config: &LoopConfig) -> Result<BTreeMap<String, Vec<usize>>, VisionError> {
+    let counts = config.weights()?;
+    let LoopConfig { vocab, width, kv_heads, head_dim, ff, .. } = *config;
+    let mut inventory = BTreeMap::from([
+        ("emb.weight".into(), vec![vocab, width]),
+        ("norm.gamma".into(), vec![width]),
+    ]);
+    let blocks = ["lead".to_owned(), "tail".to_owned()]
+        .into_iter()
+        .chain((0..counts.stored_blocks - 2).map(|index| format!("middle.{index}")));
+    for block in blocks {
+        let tensors = [
+            ("n1.gamma", vec![width]),
+            ("n2.gamma", vec![width]),
+            ("attn.qkv.weight", vec![width, width + 2 * kv_heads * head_dim]),
+            ("attn.o.weight", vec![width, width]),
+            ("mlp.gate_up.weight", vec![width, 2 * ff]),
+            ("mlp.down.weight", vec![ff, width]),
+        ];
+        inventory
+            .extend(tensors.into_iter().map(|(name, shape)| (format!("{block}.{name}"), shape)));
+    }
+    Ok(inventory)
 }

@@ -12,28 +12,38 @@ use crate::looped::SequenceOutput;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    /// Absolute index of the first visual feature row.
     pub image_start: usize,
+    /// Maximum positions in one sequence, including all visual rows.
     pub max_positions: usize,
+    /// Maximum number of isolated requests in one execute call.
     pub max_batch: usize,
 }
 
 /// Slot index is the decoder position. A region index refers to row-major patch order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Slot {
+    /// One active literal tokenizer ID.
     Text(usize),
+    /// One row-major patch index.
     Region(usize),
 }
 
 /// An explicit text arm or approved image pixels. Every image declares canonical RGB8 input.
 pub enum Input<'a> {
+    /// A text-only sequence with no image cache.
     Text,
+    /// An image sequence with canonical pixels and an optional matching cache.
     Image { rgb: &'a [u8], cache: Option<&'a VisualCache> },
 }
 
 /// One sequence. IDs must be unique within an execution and reused only for the same request.
 pub struct Request<'a> {
+    /// ID unique within this batch execution.
     pub id: u64,
+    /// Ordered text and patch positions.
     pub slots: &'a [Slot],
+    /// Explicit modality and its corresponding input.
     pub input: Input<'a>,
 }
 
@@ -49,12 +59,19 @@ pub struct VisualCache {
 
 /// Local output and timing for one request.
 pub struct Observation {
+    /// Dense Princeps output over the validated causal positions.
     pub output: SequenceOutput,
+    /// Digest of the admitted and served route.
     pub served: [u8; 32],
+    /// Digest of the exact canonical decoded pixels when present.
     pub image: Option<[u8; 32]>,
+    /// Number of visual positions passed into the decoder.
     pub image_tokens: usize,
+    /// Immutable feature reuse for the same scoped visual request.
     pub cache: Option<VisualCache>,
+    /// Time spent extracting new features. Cached and text-only calls use zero.
     pub extraction: Duration,
+    /// Elapsed local decoder and extraction time through synchronized readout.
     pub elapsed: Duration,
 }
 
@@ -133,7 +150,7 @@ impl<'a> Batch<'a> {
             let expected_region =
                 image.as_ref().and(position.checked_sub(start)).filter(|&index| index < regions);
             match (slot, expected_region) {
-                (Slot::Text(token), None) if *token < manifest.reasoner.vocab => {
+                (Slot::Text(token), None) if self.route.tokenizer.is_literal(*token) => {
                     tokens.push(*token)
                 }
                 (Slot::Region(index), Some(expected)) if *index == expected => {}

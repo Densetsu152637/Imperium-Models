@@ -17,14 +17,18 @@ mod tests;
 
 pub use admission::{
     Approval, BenchmarkExposure, Component, ComponentSource, Redistribution, RouteKind,
-    RouteManifest, SourceKind, Stage, TeacherExposure, admit, digest,
+    RouteManifest, SourceKind, Stage, TeacherExposure, TokenizerSpec, admit, digest,
 };
-pub use driver::{Arm, MatchedCell, MatchedRequest, RouteFailure, run_matched, run_matched_arm};
+pub use driver::{
+    Arm, Comparison, MatchedCell, MatchedRequest, PcLimits, RegisteredRoute, RouteFailure,
+    run_matched, run_matched_arm,
+};
 pub use features::Preprocess;
 pub use panel::{Panel, PanelCase, Partition, RatioWorkflow, TrainingSource, Variant};
 pub use request::{Batch, Input, Layout, Observation, Request, Slot, VisualCache};
 pub use score::{
-    Answer, Box2d, Claim, Counts, Judgement, Metering, Outcome, Score, ScoredCell, score,
+    Answer, Box2d, Claim, Counts, Judgement, MeterBasis, Metering, Outcome, Score, ScoredCell,
+    score,
 };
 
 use crate::looped::{LoopError, LoopLm};

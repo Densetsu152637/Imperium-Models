@@ -7,8 +7,11 @@ use super::{RouteManifest, VisionError};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preprocess {
+    /// Width in decoded source pixels.
     pub width: usize,
+    /// Height in decoded source pixels.
     pub height: usize,
+    /// Side length of a nonoverlapping square patch in pixels.
     pub patch: usize,
 }
 

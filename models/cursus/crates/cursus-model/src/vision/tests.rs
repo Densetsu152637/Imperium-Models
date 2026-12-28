@@ -2,12 +2,15 @@ use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
 
 use burn::module::{Module, ModuleMapper, Param};
+use burn::store::{ModuleSnapshot, SafetensorsStore};
 use burn::tensor::{Device, Tensor, TensorData};
 
-use crate::looped::{LoopConfig, LoopLm, MiddleWeights};
+use crate::looped::{LOOP_WEIGHTS_VERSION, LoopConfig, LoopLm, MiddleWeights};
 
-use super::admission::{BenchmarkExposure, ComponentSource, Redistribution, TeacherExposure};
 use super::*;
+
+const VOCAB: usize = 259;
+pub(super) const MACHINE_HOST_BYTES: usize = 32 * 1024 * 1024;
 
 struct FixedWeights<'a> {
     device: &'a Device,
@@ -38,7 +41,7 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn new(route: RouteKind) -> Self {
         let config = LoopConfig {
-            vocab: 256,
+            vocab: VOCAB,
             width: 8,
             heads: 2,
             kv_heads: 1,
@@ -52,17 +55,32 @@ impl Fixture {
             norm_eps: 1e-5,
         };
         let device = Device::flex();
-        let checkpoint = LoopLm::new(config.clone(), &device)
+        let model = LoopLm::new(config.clone(), &device)
             .unwrap()
-            .map(&mut FixedWeights { device: &device, offset: 0 })
-            .save_weights()
-            .unwrap();
+            .map(&mut FixedWeights { device: &device, offset: 0 });
+        let mut store = SafetensorsStore::from_bytes(None)
+            .metadata("cursus_format", format!("cursus-loop-v{LOOP_WEIGHTS_VERSION}"))
+            .metadata("cursus_config", serde_json::to_string(&config).unwrap());
+        model.save_into(&mut store).unwrap();
+        let tokenizer = TokenizerSpec {
+            byte_offset: 0,
+            pad_id: 258,
+            special_ids: BTreeMap::from([
+                ("bos".into(), 256),
+                ("eos".into(), 257),
+                ("pad".into(), 258),
+            ]),
+        };
+        let tokenizer_bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "spec": &tokenizer,
+        }))
+        .unwrap();
         let encoder_width = if route == RouteKind::Native { 8 } else { 3 };
-        let encoder = projection_bytes(encoder_width, 3);
         let mut blobs = BTreeMap::from([
-            (Component::Reasoner, checkpoint.tensors),
-            (Component::Tokenizer, br#"{"version":1,"byte_offset":0}"#.to_vec()),
-            (Component::Encoder, encoder),
+            (Component::Reasoner, store.get_bytes().unwrap()),
+            (Component::Tokenizer, tokenizer_bytes),
+            (Component::Encoder, projection_bytes(encoder_width, 3)),
         ]);
         if route == RouteKind::Adapter {
             blobs.insert(Component::Adapter, projection_bytes(8, encoder_width));
@@ -97,6 +115,7 @@ impl Fixture {
             stage: Stage::Correctness,
             reasoner: config,
             encoder_width,
+            tokenizer,
             components,
             preprocess: Preprocess { width: 2, height: 1, patch: 1 },
             layout: Layout { image_start: 1, max_positions: 8, max_batch: 2 },
@@ -105,7 +124,7 @@ impl Fixture {
         Self { manifest, blobs }
     }
 
-    fn signed(&self) -> (Vec<u8>, Approval) {
+    pub(super) fn signed(&self) -> (Vec<u8>, Approval) {
         let bytes = serde_json::to_vec(&self.manifest).unwrap();
         let components = self
             .manifest
@@ -117,9 +136,27 @@ impl Fixture {
             manifest: digest(&bytes),
             components,
             stage: self.manifest.stage,
-            max_host_bytes: 4 * 1024 * 1024,
+            max_host_bytes: MACHINE_HOST_BYTES,
         };
         (bytes, approval)
+    }
+
+    pub(super) fn for_panel(kind: RouteKind) -> Self {
+        let mut fixture = Self::new(kind);
+        fixture.manifest.layout.max_positions = 128;
+        fixture
+    }
+
+    pub(super) fn registration(&self) -> RegisteredRoute {
+        let (bytes, approval) = self.signed();
+        RegisteredRoute::open(&bytes, &approval).unwrap()
+    }
+
+    fn replace(&mut self, role: Component, bytes: Vec<u8>) {
+        let source = self.manifest.components.get_mut(&role).unwrap();
+        source.byte_count = bytes.len();
+        source.sha256 = digest(&bytes);
+        self.blobs.insert(role, bytes);
     }
 
     pub(super) fn load(&self) -> AdmittedRoute {
@@ -150,7 +187,7 @@ fn image(id: u64, rgb: &[u8]) -> Request<'_> {
     Request { id, slots: SLOTS, input: Input::Image { rgb, cache: None } }
 }
 
-fn logits(result: &Observation) -> Vec<f32> {
+pub(super) fn logits(result: &Observation) -> Vec<f32> {
     result.output.logits.clone().into_data().convert::<f32>().try_into_vec().unwrap()
 }
 
@@ -162,8 +199,8 @@ fn each_route_changes_only_the_visible_causal_suffix_and_preserves_its_text_cont
         let pair = batch.execute(&[image(0, RED_GREEN), image(1, GREEN_RED)]).unwrap();
         let original = logits(&pair[0]);
         let swapped = logits(&pair[1]);
-        assert_eq!(&original[..256], &swapped[..256]);
-        assert_ne!(&original[3 * 256..], &swapped[3 * 256..]);
+        assert_eq!(&original[..VOCAB], &swapped[..VOCAB]);
+        assert_ne!(&original[3 * VOCAB..], &swapped[3 * VOCAB..]);
         assert_eq!(pair[0].image_tokens, 2);
         let blank = batch.execute(&[image(0, BLANK)]).unwrap();
         assert_ne!(logits(&blank[0]), original);
@@ -302,4 +339,115 @@ fn changing_adapter_bytes_with_the_same_shape_changes_served_identity_and_refuse
     assert!(matches!(revised_batch.execute(&[request]), Err(VisionError::Cache)));
     let replacement_output = revised_batch.execute(&[image(0, RED_GREEN)]).unwrap();
     assert_ne!(logits(&observed[0]), logits(&replacement_output[0]));
+}
+
+fn try_load(fixture: &Fixture) -> Result<AdmittedRoute, VisionError> {
+    let (manifest, approval) = fixture.signed();
+    admit(&manifest, &approval, &Device::flex(), |role, _| Ok(fixture.blobs[&role].clone()))
+}
+
+#[test]
+fn each_route_checks_stored_depth_rope_inventory_and_tokenizer_descriptor() {
+    for kind in [RouteKind::Native, RouteKind::Adapter] {
+        let mut fixture = Fixture::new(kind);
+        assert!(try_load(&fixture).is_ok());
+        fixture.manifest.reasoner.middle_passes += 1;
+        assert!(matches!(
+            try_load(&fixture),
+            Err(VisionError::Incompatible("stored decoder configuration"))
+        ));
+        fixture.manifest.reasoner.middle_passes -= 1;
+        fixture.manifest.reasoner.rope_scale = 2.0;
+        assert!(matches!(
+            try_load(&fixture),
+            Err(VisionError::Incompatible("stored decoder configuration"))
+        ));
+        fixture.manifest.reasoner.rope_scale = 1.0;
+
+        let original = fixture.blobs[&Component::Reasoner].clone();
+        let length = u64::from_le_bytes(*original.first_chunk::<8>().unwrap()) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&original[8..8 + length]).unwrap();
+        let object = header.as_object_mut().unwrap();
+        let entry = object.remove("lead.n1.gamma").unwrap();
+        object.insert("lead.x1.gamma".into(), entry);
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut altered = (header.len() as u64).to_le_bytes().to_vec();
+        altered.extend_from_slice(&header);
+        altered.extend_from_slice(&original[8 + length..]);
+        fixture.replace(Component::Reasoner, altered);
+        assert!(matches!(try_load(&fixture), Err(VisionError::Incompatible("native tensor name"))));
+        fixture.replace(Component::Reasoner, original);
+
+        let mut tokenizer: serde_json::Value =
+            serde_json::from_slice(&fixture.blobs[&Component::Tokenizer]).unwrap();
+        tokenizer["spec"]["pad_id"] = 257.into();
+        fixture.replace(Component::Tokenizer, serde_json::to_vec(&tokenizer).unwrap());
+        assert!(matches!(
+            try_load(&fixture),
+            Err(VisionError::Incompatible("fixture tokenizer descriptor"))
+        ));
+    }
+    let route = Fixture::new(RouteKind::Native).load();
+    let padding = [Slot::Text(258)];
+    let request = Request { id: 0, slots: &padding, input: Input::Text };
+    assert!(matches!(route.batch().execute(&[request]), Err(VisionError::Bounds)));
+}
+
+#[test]
+fn reader_observes_only_exact_local_roles_and_stops_on_missing_or_substituted_bytes() {
+    for kind in [RouteKind::Native, RouteKind::Adapter] {
+        let mut fixture = Fixture::new(kind);
+        let roles: Vec<_> = fixture.blobs.keys().copied().collect();
+        let (manifest, approval) = fixture.signed();
+        let mut reads = Vec::new();
+        let route = admit(&manifest, &approval, &Device::flex(), |role, byte_count| {
+            reads.push(role);
+            assert_eq!(fixture.blobs[&role].len(), byte_count);
+            Ok(fixture.blobs[&role].clone())
+        });
+        assert!(route.is_ok());
+        assert_eq!(reads, roles);
+
+        for (index, &case) in roles.iter().enumerate() {
+            reads.clear();
+            let result = admit(&manifest, &approval, &Device::flex(), |role, _| {
+                reads.push(role);
+                if role == case {
+                    return Err(Error::from(ErrorKind::NotFound));
+                }
+                Ok(fixture.blobs[&role].clone())
+            });
+            assert!(matches!(result, Err(VisionError::Unavailable(role)) if role == case));
+            assert_eq!(reads, roles[..=index]);
+            reads.clear();
+            let result = admit(&manifest, &approval, &Device::flex(), |role, _| {
+                reads.push(role);
+                let mut bytes = fixture.blobs[&role].clone();
+                if role == case {
+                    let last = bytes.len() - 1;
+                    bytes[last] ^= 1;
+                }
+                Ok(bytes)
+            });
+            assert!(matches!(result, Err(VisionError::Denied("component byte identity"))));
+            assert_eq!(reads, roles[..=index]);
+        }
+
+        fixture.manifest.stage = Stage::PretrainedControl;
+        fixture.manifest.encoder_width = usize::MAX;
+        for source in fixture.manifest.components.values_mut() {
+            source.stage = Stage::PretrainedControl;
+            source.kind = SourceKind::Pretrained;
+            source.teacher = TeacherExposure::Unknown;
+            source.benchmark = BenchmarkExposure::Unknown;
+        }
+        let (manifest, approval) = fixture.signed();
+        assert!(matches!(
+            admit(&manifest, &approval, &Device::flex(), |_, _| panic!(
+                "unsupported pretrained format opened"
+            )),
+            Err(VisionError::Unavailable(Component::Tokenizer))
+        ));
+    }
 }

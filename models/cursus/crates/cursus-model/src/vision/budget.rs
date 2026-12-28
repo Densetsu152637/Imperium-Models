@@ -31,7 +31,7 @@ pub(super) fn estimate_host_bytes(manifest: &RouteManifest) -> Result<usize, Vis
     {
         return Err(VisionError::Incompatible("adapter projection size"));
     }
-    if (manifest.components[&Component::Reasoner].byte_count as u128) < unique * 2 {
+    if (manifest.components[&Component::Reasoner].byte_count as u128) < unique * 4 {
         return Err(VisionError::Incompatible("reasoner checkpoint size"));
     }
 
