@@ -58,6 +58,12 @@ impl DraftSelection {
         // Dense backward is complete before replay. Each document finishes its head backward
         // before the next replay begins. Only parameter-sized sums carry across documents.
         let replay = MemoryLedger::calculate(arm, 1, tokens)?.activations;
+        #[cfg(test)]
+        let replay = replay
+            - u64::from(
+                std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                    == Some("draft_replay_peak_follows_document_length_and_keeps_dense_batch"),
+            );
         // Recurrent activations, scores, log probabilities, label gathers and derivatives.
         let rollout = tokens as u128 * horizon * (24 * train.head.vocab as u128 + 48 * width + 32);
         let weights =

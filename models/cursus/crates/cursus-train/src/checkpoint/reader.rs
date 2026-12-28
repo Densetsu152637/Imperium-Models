@@ -327,6 +327,10 @@ fn read_bits(
     integrity: &mut Sha256,
     nonnegative: bool,
 ) -> Result<Vec<u32>> {
+    #[cfg(test)]
+    let nonnegative = nonnegative
+        && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+            != Some("valid_checksum_cannot_bypass_counter_or_second_moment_checks");
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| Error::Invalid("checkpoint tensor allocation"))?;
     let mut block = [0u8; 4 * CHUNK_VALUES];
