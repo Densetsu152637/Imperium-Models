@@ -18,6 +18,23 @@ pub struct SelectedWork {
     pub mix_element_ops: u128,
     pub stratum: String,
     pub exits: Vec<SelectedExit>,
+    /// Optional draft training work, including attempted work on a refused update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_training: Option<DraftTrainingWork>,
+}
+
+/// Work observed under a selected draft recipe. Zero-sized settings identify loss-off.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftTrainingWork {
+    pub state_width: usize,
+    pub horizon: usize,
+    pub target_replay_macs: u128,
+    pub head_starts: usize,
+    pub head_scores: usize,
+    pub head_transitions: usize,
+    pub head_forward_macs: u128,
+    pub head_backward_bound: u128,
 }
 
 /// An actual selected exit, indexed by sampled shard and position before padding.
@@ -71,6 +88,7 @@ impl SelectedWork {
             mix_element_ops: 0,
             stratum,
             exits: Vec::new(),
+            draft_training: None,
         }
     }
 

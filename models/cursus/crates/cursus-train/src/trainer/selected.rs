@@ -64,6 +64,7 @@ impl Trainer {
         let selected = self.plan.selected.as_ref().ok_or(Error::Invalid("no arm selected"))?;
         let runtime = self.runtime()?;
         let arm = runtime.selected.as_ref().ok_or(Error::Invalid("selected runtime is absent"))?;
+        let spec = selected.arm_spec()?;
         let config = runtime.model.config();
         let mut dense = Accumulated::default();
         let mut side = Values::new();
@@ -75,7 +76,7 @@ impl Trainer {
                 .collect::<Result<Vec<_>>>()?;
             let batch = ArmTrainingBatch::new_bounded(config, &lanes, self.capacity)?;
             let before = pending.record.work.macs();
-            let forecast = before.saturating_add(selected.spec.forecast_macs(config, &batch)?);
+            let forecast = before.saturating_add(spec.forecast_macs(config, &batch)?);
             pending.forecast(forecast.max(pending.record.cost.work_macs))?;
             pending.poll(observe)?;
             pending.forecast(forecast.max(pending.record.cost.work_macs))?;
@@ -193,6 +194,6 @@ impl Trainer {
             .active_steps
             .checked_add(u64::from(active != 0))
             .ok_or(Error::Invalid("selected optimizer time overflow"))?;
-        Ok(Some(ArmRuntime { values, optimizer, active_steps }))
+        Ok(Some(ArmRuntime { values, optimizer, active_steps, draft: None }))
     }
 }

@@ -4,6 +4,7 @@ pub mod decode;
 mod layout;
 mod objective;
 mod optimizer;
+mod pilot;
 mod sidecar;
 
 use burn::tensor::Device;
@@ -25,7 +26,11 @@ use crate::{
 
 pub use layout::{BoundStep, TrainingLayout, lane_digest};
 pub use objective::DraftWork;
+pub(crate) use objective::Objective as DraftAccumulator;
+pub(crate) use pilot::DraftRuntime;
+pub use pilot::DraftSelection;
 pub use sidecar::SavedSidecar;
+pub(crate) use sidecar::{MAX_FRAME, frame_limit, inspect_frame};
 
 /// Fixed auxiliary objective and independent momentum SGD settings for the draft head.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -60,6 +65,7 @@ impl TrainConfig {
 }
 
 /// Optional trainable head and its private optimizer. Dropping it leaves the target intact.
+#[derive(Clone)]
 pub struct DraftTrial {
     config: TrainConfig,
     head: DraftHead,
@@ -104,6 +110,10 @@ impl DraftTrial {
         self.next(objective)
     }
 
+    fn validate_weights(&self) -> Result<()> {
+        optimizer::Inventory::new(self.config.head).validate_head(&self.head)
+    }
+
     fn check_model(&self, model: &LoopLm) -> Result<()> {
         let config = model.config();
         if self.config.head.target_width != config.width || self.config.head.vocab != config.vocab {
@@ -112,7 +122,7 @@ impl DraftTrial {
         Ok(())
     }
 
-    fn next(&self, objective: Objective) -> Result<Option<Self>> {
+    pub(crate) fn next(&self, objective: Objective) -> Result<Option<Self>> {
         if objective.labels == 0 {
             return Ok(None);
         }

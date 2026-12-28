@@ -6,6 +6,7 @@ use crate::{
     Error, Result,
     admission::Plan,
     manifest::{ArmId, ByteRange, TokenShard, is_digest, sha256},
+    optional::draft::DraftSelection,
 };
 
 pub(crate) const WORK_REVISION: &str = "cursus-selected-arm-macs-v1";
@@ -88,7 +89,8 @@ struct Position {
 
 pub(crate) struct SelectedRun {
     pub manifest: ArmManifest,
-    pub spec: ArmSpec,
+    spec: Option<ArmSpec>,
+    pub draft: Option<DraftSelection>,
     pub binding: SelectionBinding,
     pub digest: String,
     pub metadata_bytes: u64,
@@ -116,7 +118,20 @@ impl SelectedRun {
         positions.verify(plan)?;
         let manifest =
             ArmManifest::bind(plan.shared_run(), plan.digest().to_owned(), Some(arm_manifest))?;
-        let spec: ArmSpec = serde_json::from_slice(arm_spec)?;
+        let marker: serde_json::Value = serde_json::from_slice(arm_spec)?;
+        let (spec, draft, dense_arm) = if marker.get("draft_version").is_some() {
+            let draft: DraftSelection = serde_json::from_slice(arm_spec)?;
+            if manifest.switches() != super::Switches::default() {
+                return Err(Error::Admission("draft selection requires the dense controls"));
+            }
+            let dense = ArmId::FixedSharedMiddle;
+            draft.validate(&manifest.baseline().arm(dense).model)?;
+            (None, Some(draft), dense)
+        } else {
+            let spec: ArmSpec = serde_json::from_slice(arm_spec)?;
+            let dense = spec.validate(&manifest)?;
+            (Some(spec), None, dense)
+        };
         let binding = SelectionBinding {
             version: 1,
             selector: selector.into(),
@@ -129,11 +144,23 @@ impl SelectedRun {
             positions_sha256,
             arm_manifest_sha256: sha256(arm_manifest),
             arm_spec_sha256: sha256(arm_spec),
-            dense_arm: spec.validate(&manifest)?,
+            dense_arm,
             work_revision: WORK_REVISION.into(),
         };
         let digest = sha256(&serde_json::to_vec(&binding)?);
-        Ok(Self { manifest, spec, binding, digest, metadata_bytes, positions: positions.train })
+        Ok(Self {
+            manifest,
+            spec,
+            draft,
+            binding,
+            digest,
+            metadata_bytes,
+            positions: positions.train,
+        })
+    }
+
+    pub fn arm_spec(&self) -> Result<&ArmSpec> {
+        self.spec.as_ref().ok_or(Error::Invalid("selected recipe is not an architecture arm"))
     }
 
     pub fn lane<'a>(&'a self, index: usize, tokens: &'a [usize]) -> Result<TrainingLane<'a>> {

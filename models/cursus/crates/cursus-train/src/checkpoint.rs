@@ -12,7 +12,8 @@ use crate::{
     accounting::{Cost, HEADER_LIMIT, Work},
     admission::Plan,
     arms::{runtime::ArmRuntime, selected::SelectedRun},
-    manifest::{ArmId, WeightMask, is_digest},
+    manifest::{ArmId, WeightMask, is_digest, sha256},
+    optional::draft::{DraftRuntime, frame_limit, inspect_frame},
     parameters::{Values, replace, shapes, weights},
     state::{Rng, State},
     step::{Moments, Optimizer},
@@ -29,6 +30,7 @@ const MAGIC: &[u8; 8] = b"CURCKP02";
 const TRAILER: u64 = 40;
 const DENSE_VERSION: u32 = 2;
 const SELECTED_VERSION: u32 = 3;
+const DRAFT_VERSION: u32 = 4;
 const CHUNK_VALUES: usize = 4096;
 
 /// Metadata committed atomically with its model and optimizer tensors.
@@ -55,6 +57,19 @@ pub struct SelectedFrame {
     pub selection_sha256: String,
     /// Number of committed updates in which the conditional parameters received gradients.
     pub active_steps: u64,
+    /// Identity and extent of the optional head state inside this same frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftPayload>,
+}
+
+/// Bound auxiliary payload directory entry, present only for the v4 enabled draft treatment.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftPayload {
+    /// Length of the optional state after the named target tensors.
+    pub bytes: usize,
+    /// SHA-256 of the exact sealed head and momentum bytes.
+    pub sha256: String,
 }
 
 /// Exact f32 bits of a named parameter and both Adam moments, if selected.
@@ -73,6 +88,7 @@ pub struct TensorState {
 pub struct Checkpoint {
     pub header: Header,
     pub tensors: Vec<TensorState>,
+    draft: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -103,20 +119,35 @@ impl Checkpoint {
                 (name, (shape, moment_step))
             })
             .collect();
-        let selection = plan.selected.as_ref().map(|run| {
-            expected.extend(
-                run.inventory(&selected.model)
-                    .into_iter()
-                    .map(|(name, shape)| (name, (shape, u64::MAX))),
-            );
-            SelectedFrame { selection_sha256: run.digest.clone(), active_steps: u64::MAX }
-        });
+        let selection = plan
+            .selected
+            .as_ref()
+            .map(|run| -> Result<_> {
+                expected.extend(
+                    run.inventory(&selected.model)
+                        .into_iter()
+                        .map(|(name, shape)| (name, (shape, u64::MAX))),
+                );
+                let draft = run
+                    .draft
+                    .and_then(|recipe| recipe.training)
+                    .map(|train| -> Result<_> {
+                        Ok(DraftPayload { bytes: frame_limit(train)?, sha256: run.digest.clone() })
+                    })
+                    .transpose()?;
+                Ok(SelectedFrame {
+                    selection_sha256: run.digest.clone(),
+                    active_steps: u64::MAX,
+                    draft,
+                })
+            })
+            .transpose()?;
         let tensors = expected
             .into_iter()
             .map(|(name, (shape, moment_step))| DirectoryEntry { name, shape, moment_step })
             .collect();
         let header = Header {
-            version: if selection.is_some() { SELECTED_VERSION } else { DENSE_VERSION },
+            version: frame_version(plan),
             manifest_sha256: plan.digest().into(),
             protocol_revision: plan.run().protocol_revision.clone(),
             arm,
@@ -138,9 +169,13 @@ impl Checkpoint {
         let (model, optimizer, side) = runtime;
         let run = plan.run();
         let mut tensors = capture_tensors(weights(model)?, shapes(model.config())?, optimizer)?;
+        let draft = side.and_then(|side| side.draft.as_ref()).map(|draft| draft.bytes.clone());
         let selection = match (&plan.selected, side) {
             (None, None) => None,
             (Some(selected), Some(side)) => {
+                if draft.is_some() != selected.draft.and_then(|recipe| recipe.training).is_some() {
+                    return Err(Error::Invalid("draft checkpoint runtime and recipe differ"));
+                }
                 let extra = capture_tensors(
                     side.values.values.clone(),
                     selected.inventory(model.config()),
@@ -151,12 +186,15 @@ impl Checkpoint {
                 Some(SelectedFrame {
                     selection_sha256: selected.digest.clone(),
                     active_steps: side.active_steps,
+                    draft: draft
+                        .as_ref()
+                        .map(|bytes| DraftPayload { bytes: bytes.len(), sha256: sha256(bytes) }),
                 })
             }
             _ => return Err(Error::Invalid("selected checkpoint runtime is absent or unexpected")),
         };
         let header = Header {
-            version: if selection.is_some() { SELECTED_VERSION } else { DENSE_VERSION },
+            version: frame_version(plan),
             manifest_sha256: plan.digest().into(),
             protocol_revision: run.protocol_revision.clone(),
             arm,
@@ -165,7 +203,7 @@ impl Checkpoint {
             state: state.clone(),
             selected: selection,
         };
-        Ok(Self { header, tensors })
+        Ok(Self { header, tensors, draft })
     }
 
     /// Reads and checks a locally committed frame. This inspection opens no device.
@@ -191,13 +229,28 @@ impl Checkpoint {
             .into_iter()
             .map(|entry| read_tensor(&mut file, entry, &mut integrity))
             .collect::<Result<_>>()?;
+        let draft = match header.selected.as_ref().and_then(|selected| selected.draft.as_ref()) {
+            Some(descriptor) => {
+                let mut body = vec![0; descriptor.bytes];
+                file.read_exact(&mut body)?;
+                integrity.update(&body);
+                if sha256(&body) != descriptor.sha256 {
+                    return Err(Error::Invalid("selected draft payload digest differs"));
+                }
+                if let Some((plan, _, _)) = expected {
+                    check_draft_payload(plan, &header, descriptor, &body)?;
+                }
+                Some(body)
+            }
+            None => None,
+        };
         integrity.update(bytes);
         integrity.update(trailer.size.to_le_bytes());
         let computed: [u8; 32] = integrity.finalize().into();
         if computed != trailer.fingerprint {
             return Err(Error::Invalid("checkpoint checksum differs"));
         }
-        Ok((Self { header, tensors }, hex::encode(computed)))
+        Ok((Self { header, tensors, draft }, hex::encode(computed)))
     }
 
     pub(crate) fn stage(&self, path: &Path) -> Result<StagedFrame> {
@@ -212,6 +265,10 @@ impl Checkpoint {
                     write_bits(&mut output, values, &mut integrity)?;
                 }
             }
+            if let Some(bytes) = &self.draft {
+                output.write_all(bytes)?;
+                integrity.update(bytes);
+            }
             output.flush()?;
         }
         temporary.as_file().sync_data()?;
@@ -225,6 +282,11 @@ impl Checkpoint {
             })
             .collect();
         Ok(StagedFrame { temporary, integrity, directory })
+    }
+
+    /// Exact optional head/optimizer payload read from the same verified checkpoint file.
+    pub fn draft_bytes(&self) -> Option<&[u8]> {
+        self.draft.as_deref()
     }
 
     pub(crate) fn restore(
@@ -242,7 +304,22 @@ impl Checkpoint {
                     .into_iter()
                     .partition(|tensor| inventory.contains_key(&tensor.name));
                 let (values, optimizer) = restore_tensors(side, device);
-                (dense, Some(ArmRuntime::restore(values, optimizer, frame.active_steps)))
+                let draft = match (
+                    self.draft,
+                    &frame.draft,
+                    selected.draft.and_then(|recipe| recipe.training),
+                ) {
+                    (Some(bytes), Some(pin), Some(train)) => Some(DraftRuntime::restore(
+                        bytes,
+                        &pin.sha256,
+                        &selected.digest,
+                        train,
+                        device,
+                    )?),
+                    (None, None, None) => None,
+                    _ => return Err(Error::Admission("draft frame or restore recipe differs")),
+                };
+                (dense, Some(ArmRuntime::restore(values, optimizer, frame.active_steps, draft)))
             }
             _ => return Err(Error::Admission("selected frame and restore route differ")),
         };
@@ -486,6 +563,35 @@ fn read_trailer(file: &mut (impl Read + Seek)) -> Result<FrameTrailer> {
     Ok(FrameTrailer { size, payload_end: len - TRAILER - size, fingerprint })
 }
 
+fn frame_version(plan: &Plan) -> u32 {
+    match &plan.selected {
+        None => DENSE_VERSION,
+        Some(selected) if selected.draft.is_some() => DRAFT_VERSION,
+        Some(_) => SELECTED_VERSION,
+    }
+}
+
+fn check_draft_payload(
+    plan: &Plan,
+    header: &Header,
+    pin: &DraftPayload,
+    bytes: &[u8],
+) -> Result<()> {
+    let selected =
+        plan.selected.as_ref().ok_or(Error::Admission("draft frame selection is absent"))?;
+    let train = selected
+        .draft
+        .and_then(|recipe| recipe.training)
+        .ok_or(Error::Admission("draft frame is not enabled by the selected recipe"))?;
+    let frame =
+        header.selected.as_ref().ok_or(Error::Invalid("draft frame directory is absent"))?;
+    let (updates, labels) = inspect_frame(bytes, &pin.sha256, &selected.digest, train)?;
+    if updates != frame.active_steps || u128::from(labels) != header.state.work.auxiliary_targets {
+        return Err(Error::Invalid("draft progress differs from committed accumulators"));
+    }
+    Ok(())
+}
+
 fn check_directory(
     header: &Header,
     tensors: &[DirectoryEntry],
@@ -495,7 +601,18 @@ fn check_directory(
     let valid_version = match (header.version, &header.selected) {
         (DENSE_VERSION, None) => true,
         (SELECTED_VERSION, Some(frame)) => {
-            is_digest(&frame.selection_sha256) && frame.active_steps <= header.state.step
+            is_digest(&frame.selection_sha256)
+                && frame.active_steps <= header.state.step
+                && frame.draft.is_none()
+        }
+        (DRAFT_VERSION, Some(frame)) => {
+            is_digest(&frame.selection_sha256)
+                && frame.active_steps <= header.state.step
+                && frame.draft.as_ref().is_none_or(|pin| {
+                    pin.bytes > 0
+                        && pin.bytes <= crate::optional::draft::MAX_FRAME
+                        && is_digest(&pin.sha256)
+                })
         }
         _ => false,
     };
@@ -506,7 +623,8 @@ fn check_directory(
     if let Some((plan, arm, capacity)) = expected {
         let run = plan.run();
         let config = run.arm(arm);
-        if header.manifest_sha256 != plan.digest()
+        if header.version != frame_version(plan)
+            || header.manifest_sha256 != plan.digest()
             || header.protocol_revision != run.protocol_revision
             || header.arm != arm
             || header.mask != config.mask
@@ -529,6 +647,11 @@ fn check_directory(
                 if selected.digest == frame.selection_sha256
                     && selected.valid_activity(header.state.step, frame.active_steps) =>
             {
+                match (selected.draft.and_then(|recipe| recipe.training), &frame.draft) {
+                    (Some(train), Some(pin)) if pin.bytes <= frame_limit(train)? => {}
+                    (None, None) => {}
+                    _ => return Err(Error::Admission("draft checkpoint extent or recipe differs")),
+                }
                 expected.extend(
                     selected
                         .inventory(&config.model)
@@ -540,7 +663,11 @@ fn check_directory(
         }
         expected_names = Some(expected);
     }
-    let mut bytes = 0u64;
+    let mut bytes = header
+        .selected
+        .as_ref()
+        .and_then(|extension| extension.draft.as_ref())
+        .map_or(0, |pin| pin.bytes as u64);
     let mut previous = "";
     for entry in tensors {
         if entry.name.as_str() <= previous {

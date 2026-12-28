@@ -26,7 +26,7 @@ pub use export::LoadedArm;
 pub use fit::{FitPartition, FitSettings, FrozenPolicy, fit_synthetic_policy};
 pub use manifest::{ArmManifest, Control};
 pub use model::{ArmForward, ModelArm};
-pub use receipt::{ExitRoute, SelectedExit, SelectedWork};
+pub use receipt::{DraftTrainingWork, ExitRoute, SelectedExit, SelectedWork};
 pub use selected::SelectedInputs;
 pub use session::SyntheticArm;
 pub use spec::{ArmOptions, ArmSpec};

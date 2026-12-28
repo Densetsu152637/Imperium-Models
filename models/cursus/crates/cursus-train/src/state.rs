@@ -110,8 +110,7 @@ impl State {
             || self.rng.state
                 != run.seeds.data.wrapping_add(self.rng.draws.wrapping_mul(RNG_INCREMENT))
             || self.work.optimizer_steps != u128::from(self.step)
-            || self.work.auxiliary_targets != 0
-            || self.work.auxiliary_loss_bits != 0
+            || !valid_auxiliary(plan, self.work)
             || self.work.macs() > self.cost.work_macs
             || self.cost.work_macs > budget.work_macs
             || self.cost.wall_ms > budget.wall_ms
@@ -124,6 +123,22 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn valid_auxiliary(plan: &Plan, work: Work) -> bool {
+    let Some(config) = plan
+        .selected
+        .as_ref()
+        .and_then(|selected| selected.draft)
+        .and_then(|recipe| recipe.training)
+    else {
+        return work.auxiliary_targets == 0 && work.auxiliary_loss_bits == 0;
+    };
+    let sum = f64::from_bits(work.auxiliary_loss_bits);
+    sum.is_finite()
+        && sum >= 0.0
+        && (work.auxiliary_targets != 0 || work.auxiliary_loss_bits == 0)
+        && work.auxiliary_targets <= work.target_tokens.saturating_mul(config.horizon as u128)
 }
 
 /// Identifies one immutable sampled range and the exact selection draw.

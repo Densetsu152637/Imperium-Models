@@ -1,6 +1,6 @@
 use cursus_model::looped::{TrainingBatch, TrainingLane};
 
-use super::Trainer;
+use super::{Trainer, draft::DraftUpdate};
 use crate::{
     Error, Result,
     accounting::JOURNAL_LIMIT,
@@ -8,6 +8,7 @@ use crate::{
     checkpoint::{Checkpoint, Durability},
     device::FitBoundary,
     operation::{Pending, guarded},
+    optional::draft::DraftAccumulator,
     parameters::Values,
     state::{Observe, Operation, State, StopReason},
     step::{Accumulated, apply},
@@ -25,6 +26,12 @@ pub(crate) enum TestFault {
     Directory,
     NonfiniteSecond,
     SettlementWall(u64),
+}
+
+enum ExtensionUpdate {
+    Dense,
+    Arm(Values),
+    Draft(DraftAccumulator),
 }
 
 impl Trainer {
@@ -81,10 +88,21 @@ impl Trainer {
             cuda::check_guard(guard.begin_step(pending.record.next_step))?;
         }
         let mut next = self.state.clone();
-        let (accumulated, gradients) = if self.plan.selected.is_some() {
-            self.accumulate_selected(authority, staged, observe, pending, &mut next)?
-        } else {
-            (self.accumulate(authority, staged, observe, pending, &mut next)?, Values::new())
+        let (accumulated, extension) = match &self.plan.selected {
+            Some(selected) if selected.draft.is_some() => {
+                let DraftUpdate { target, head } =
+                    self.accumulate_draft(authority, staged, observe, pending, &mut next)?;
+                (target, ExtensionUpdate::Draft(head))
+            }
+            Some(_) => {
+                let (target, gradients) =
+                    self.accumulate_selected(authority, staged, observe, pending, &mut next)?;
+                (target, ExtensionUpdate::Arm(gradients))
+            }
+            None => (
+                self.accumulate(authority, staged, observe, pending, &mut next)?,
+                ExtensionUpdate::Dense,
+            ),
         };
         self.live(authority, Purpose::Train)?;
         if let Some(session) = &self.fit_session {
@@ -99,7 +117,11 @@ impl Trainer {
             run.schedule.learning_rate,
             &run.arm(self.arm).mask.selection,
         )?;
-        let side = self.update_selected(gradients, &mut work)?;
+        let side = match extension {
+            ExtensionUpdate::Dense => None,
+            ExtensionUpdate::Arm(gradients) => self.update_selected(gradients, &mut work)?,
+            ExtensionUpdate::Draft(head) => Some(self.update_draft(head)?),
+        };
         self.sync_update()?;
         #[cfg(feature = "cuda")]
         if let (Some(guard), Some(runtime)) = (&mut self.guard, &self.runtime) {

@@ -25,6 +25,7 @@ pub use crate::state::{Observation, ObservationPhase, Observe, State, StopReason
 
 #[cfg(feature = "cuda")]
 mod cuda;
+mod draft;
 mod selected;
 mod transaction;
 #[cfg(test)]
@@ -247,7 +248,7 @@ impl Trainer {
             None => {
                 let selected = if let Some(selected) = &plan.selected {
                     fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
-                    Some(ArmRuntime::initialize(selected, model.config(), &device))
+                    Some(ArmRuntime::initialize(selected, model.config(), &device)?)
                 } else {
                     None
                 };
@@ -468,6 +469,9 @@ impl Trainer {
                 let staged_path: &Path = staged.as_ref();
                 let runtime = trainer.runtime()?;
                 match (&trainer.plan.selected, &runtime.selected) {
+                    (Some(selected), Some(_)) if selected.draft.is_some() => {
+                        runtime.model.save_checkpoint(staged_path)?;
+                    }
                     (Some(selected), Some(side)) => {
                         use std::io::Write as _;
                         let file = std::fs::OpenOptions::new().write(true).open(staged_path)?;

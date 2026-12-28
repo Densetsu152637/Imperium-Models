@@ -1,11 +1,11 @@
 use burn::module::Module;
 use burn::tensor::{DType, Tensor};
-use cursus_model::draft::{Auxiliary, DraftHead, TrainingBatch, training_loss};
-use cursus_model::looped::{LoopLm, SequenceLayout, TrainingLane};
+use cursus_model::draft::{Auxiliary, DraftConfig, TrainingBatch, training_loss};
+use cursus_model::looped::{LoopConfig, LoopLm, SequenceLayout, TrainingLane};
 use serde::Serialize;
 
 use super::{
-    DraftTrial,
+    DraftTrial, TrainConfig,
     optimizer::{Inventory, add_sums},
 };
 use crate::{
@@ -33,13 +33,13 @@ pub struct DraftWork {
 }
 
 #[derive(Default)]
-pub(super) struct Objective {
+pub(crate) struct Objective {
     pub(super) gradients: Values,
     pub(super) labels: usize,
 }
 
 impl Objective {
-    pub(super) fn accumulate(
+    pub(crate) fn accumulate(
         &mut self,
         model: &LoopLm,
         trial: &DraftTrial,
@@ -70,33 +70,15 @@ impl Objective {
         observed: &[bool],
         work: &mut DraftWork,
     ) -> Result<()> {
-        use cursus_data::tokenizer::PAD_ID;
-        let context: Vec<_> = ids.iter().map(|&id| id != PAD_ID as usize).collect();
-        let eligible = std::iter::once(false)
-            .chain(
-                observed
-                    .iter()
-                    .zip(context.iter().skip(1))
-                    .map(|(&observed, &live)| observed && live),
-            )
-            .collect::<Vec<_>>();
-        // Treat explicit pad tokens as a trailing capacity, never as a position to reseed from.
-        let len = context.iter().take_while(|&&live| live).count();
-        if context[len..].iter().any(|&live| live) {
-            return Err(Error::Invalid("padded draft rows must trail the document"));
-        }
-        let counts = rollout_counts(&eligible[..len], trial.config.horizon);
+        let labels = SegmentLabels::new(ids, observed, trial.config.horizon)?;
+        let counts = &labels.counts;
         if counts.scores == 0 {
             return Ok(());
         }
+        let len = labels.eligible.len();
         let ids = &ids[..len];
-        let eligible = &eligible[..len];
         let config = target.config();
-        work.target_replay_macs = work.target_replay_macs.saturating_add(
-            config
-                .work(&vec![config.full_schedule(); ids.len()], SequenceLayout::Uncached, 4)?
-                .forward_macs(),
-        );
+        work.target_replay_macs = work.target_replay_macs.saturating_add(replay_cost(config, len)?);
         let hidden = target.forward(ids)?.hidden.detach();
         if hidden.dtype() != DType::F32 {
             return Err(Error::Invalid("draft training requires f32 target readout"));
@@ -104,15 +86,15 @@ impl Objective {
         let mut starts = vec![false; len];
         starts[0] = true;
         let zero = Tensor::zeros([1], &hidden.device());
-        counts.charge(&trial.head, work);
+        counts.charge(trial.head.config(), work);
         let loss = training_loss(
             zero,
             Auxiliary::Enabled { head: &trial.head, horizon: trial.config.horizon, weight: 1.0 },
             TrainingBatch {
                 hidden: &hidden,
                 ids,
-                context_allowed: &context[..len],
-                eligible,
+                context_allowed: &labels.context[..len],
+                eligible: &labels.eligible,
                 document_starts: &starts,
             },
         )
@@ -125,17 +107,79 @@ impl Objective {
             return Err(Error::Invalid("nonfinite draft loss"));
         }
         work.loss_sum += f64::from(sum.clone().into_scalar::<f32>());
-        let dims = trial.head.config();
-        let width = dims.state_width as u128;
-        let backward = counts.starts as u128 * width * dims.target_width as u128
-            + 2 * counts.scores as u128 * width * dims.vocab as u128
-            + 2 * counts.transitions as u128 * width * width;
-        work.head_backward_macs = work.head_backward_macs.saturating_add(backward);
+        work.head_backward_macs =
+            work.head_backward_macs.saturating_add(counts.backward(trial.head.config()));
         let gradients = inventory.gradients(&trial.head, &sum.backward(), counts.recurrent)?;
         add_sums(&mut self.gradients, gradients);
         self.labels =
             self.labels.checked_add(loss.labels).ok_or(Error::Invalid("draft label overflow"))?;
         Ok(())
+    }
+}
+
+impl DraftWork {
+    pub(crate) fn macs(self) -> u128 {
+        self.target_replay_macs
+            .saturating_add(self.head_forward_macs)
+            .saturating_add(self.head_backward_macs)
+    }
+}
+
+impl Objective {
+    pub(crate) fn forecast(
+        target: &LoopConfig,
+        config: TrainConfig,
+        lanes: &[TrainingLane<'_>],
+    ) -> Result<DraftWork> {
+        let mut work = DraftWork::default();
+        for lane in lanes {
+            let mut start = 0;
+            for end in lane.segment_starts.iter().copied().chain(std::iter::once(lane.tokens.len()))
+            {
+                let labels = SegmentLabels::new(
+                    &lane.tokens[start..end],
+                    &lane.observed[start..end - 1],
+                    config.horizon,
+                )?;
+                if labels.counts.scores != 0 {
+                    work.target_replay_macs = work
+                        .target_replay_macs
+                        .saturating_add(replay_cost(target, labels.eligible.len())?);
+                    labels.counts.charge(config.head, &mut work);
+                    work.head_backward_macs =
+                        work.head_backward_macs.saturating_add(labels.counts.backward(config.head));
+                }
+                start = end;
+            }
+        }
+        Ok(work)
+    }
+}
+
+fn replay_cost(target: &LoopConfig, tokens: usize) -> Result<u128> {
+    Ok(target
+        .work(&vec![target.full_schedule(); tokens], SequenceLayout::Uncached, 4)?
+        .forward_macs())
+}
+
+struct SegmentLabels {
+    context: Vec<bool>,
+    eligible: Vec<bool>,
+    counts: RolloutCounts,
+}
+
+impl SegmentLabels {
+    fn new(ids: &[usize], observed: &[bool], horizon: usize) -> Result<Self> {
+        use cursus_data::tokenizer::PAD_ID;
+        let context: Vec<_> = ids.iter().map(|&id| id != PAD_ID as usize).collect();
+        let len = context.iter().take_while(|&&live| live).count();
+        if context[len..].iter().any(|&live| live) {
+            return Err(Error::Invalid("padded draft rows must trail the document"));
+        }
+        let eligible: Vec<_> =
+            std::iter::once(false).chain(observed.iter().copied()).take(len).collect();
+        let counts = rollout_counts(&eligible, horizon);
+        Ok(Self { context, eligible, counts })
     }
 }
 
@@ -148,8 +192,7 @@ struct RolloutCounts {
 }
 
 impl RolloutCounts {
-    fn charge(&self, head: &DraftHead, work: &mut DraftWork) {
-        let config = head.config();
+    fn charge(&self, config: DraftConfig, work: &mut DraftWork) {
         let width = config.state_width as u128;
         let macs = self.starts as u128 * width * config.target_width as u128
             + self.scores as u128 * width * config.vocab as u128
@@ -158,6 +201,13 @@ impl RolloutCounts {
         work.head_transitions = work.head_transitions.saturating_add(self.transitions);
         work.head_scores = work.head_scores.saturating_add(self.scores);
         work.head_forward_macs = work.head_forward_macs.saturating_add(macs);
+    }
+
+    fn backward(&self, dims: DraftConfig) -> u128 {
+        let width = dims.state_width as u128;
+        self.starts as u128 * width * dims.target_width as u128
+            + 2 * self.scores as u128 * width * dims.vocab as u128
+            + 2 * self.transitions as u128 * width * width
     }
 }
 

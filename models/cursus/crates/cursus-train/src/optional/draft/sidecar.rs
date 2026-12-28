@@ -15,6 +15,7 @@ use crate::{
 
 const VERSION: u32 = 1;
 const HEADER_LIMIT: usize = 4096;
+pub(crate) const MAX_FRAME: usize = 256 << 20;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +45,7 @@ impl DraftTrial {
         if !is_digest(baseline_sha256) {
             return Err(Error::Invalid("draft sidecar requires a baseline digest"));
         }
-        Inventory::new(self.config.head).validate_head(&self.head)?;
+        self.validate_weights()?;
         let weights = self
             .head
             .save_weights()
@@ -93,30 +94,9 @@ impl DraftTrial {
         config: TrainConfig,
         device: &Device,
     ) -> Result<Self> {
-        config.validate()?;
-        if !is_digest(baseline_sha256) || bytes.len() < 32 {
-            return Err(Error::Invalid("invalid draft sidecar envelope"));
-        }
-        if sha256(bytes) != sidecar_sha256 {
-            return Err(Error::Invalid("draft sidecar differs from its publication digest"));
-        }
-        let (payload, digest) = bytes.split_at(bytes.len() - 32);
-        let split = payload
-            .iter()
-            .take(HEADER_LIMIT)
-            .position(|&b| b == b'\n')
-            .ok_or(Error::Invalid("missing draft sidecar header"))?;
-        let header: Header = serde_json::from_slice(&payload[..split])?;
-        header.validate(baseline_sha256, config)?;
-        if &Sha256::digest(payload)[..] != digest {
-            return Err(Error::Invalid("draft sidecar integrity check differs"));
-        }
-        let body = &payload[split + 1..];
-        let (weights, state) = body
-            .split_at_checked(header.weights_bytes)
-            .ok_or(Error::Invalid("truncated draft sidecar weights"))?;
+        let CheckedFrame { header, weights, state } =
+            check_frame(bytes, sidecar_sha256, baseline_sha256, config)?;
         let inventory = Inventory::new(config.head);
-        check_weights(weights, &inventory)?;
         let velocity = decode_velocity(config, &header.momentum, state, device)?;
         let head = DraftHead::restore_weights(
             config.head,
@@ -138,6 +118,68 @@ impl DraftTrial {
             publication: Some(sidecar_sha256.into()),
         })
     }
+}
+
+struct CheckedFrame<'a> {
+    header: Header,
+    weights: &'a [u8],
+    state: &'a [u8],
+}
+
+/// Maximum encoded payload for this checked head, including metadata and momentum.
+pub(crate) fn frame_limit(config: TrainConfig) -> Result<usize> {
+    let count = config.head.parameter_count().map_err(|_| Error::Invalid("draft size"))?;
+    count
+        .checked_mul(8)
+        .and_then(|size| size.checked_add(2 * HEADER_LIMIT + 33))
+        .filter(|&size| size <= MAX_FRAME)
+        .ok_or(Error::Invalid("draft frame size exceeds bound"))
+}
+
+/// Checks side payload and counters before device allocation.
+pub(crate) fn inspect_frame(
+    bytes: &[u8],
+    digest: &str,
+    selection: &str,
+    config: TrainConfig,
+) -> Result<(u64, u64)> {
+    let checked = check_frame(bytes, digest, selection, config)?;
+    Ok((checked.header.updates, checked.header.labels))
+}
+
+fn check_frame<'a>(
+    bytes: &'a [u8],
+    sidecar_sha256: &str,
+    baseline_sha256: &str,
+    config: TrainConfig,
+) -> Result<CheckedFrame<'a>> {
+    config.validate()?;
+    if !is_digest(baseline_sha256) || bytes.len() < 32 || bytes.len() > frame_limit(config)? {
+        return Err(Error::Invalid("invalid draft sidecar envelope"));
+    }
+    if sha256(bytes) != sidecar_sha256 {
+        return Err(Error::Invalid("draft sidecar differs from its publication digest"));
+    }
+    let (payload, digest) = bytes.split_at(bytes.len() - 32);
+    let split = payload
+        .iter()
+        .take(HEADER_LIMIT)
+        .position(|&b| b == b'\n')
+        .ok_or(Error::Invalid("missing draft sidecar header"))?;
+    let header: Header = serde_json::from_slice(&payload[..split])?;
+    header.validate(baseline_sha256, config)?;
+    if &Sha256::digest(payload)[..] != digest {
+        return Err(Error::Invalid("draft sidecar integrity check differs"));
+    }
+    let body = &payload[split + 1..];
+    let (weights, state) = body
+        .split_at_checked(header.weights_bytes)
+        .ok_or(Error::Invalid("truncated draft sidecar weights"))?;
+    let inventory = Inventory::new(config.head);
+    check_weights(weights, &inventory)?;
+
+    check_velocity(config, &header.momentum, state)?;
+    Ok(CheckedFrame { header, weights, state })
 }
 
 impl Header {
@@ -169,33 +211,54 @@ impl Header {
     }
 }
 
-fn decode_velocity(
+fn velocity_rows<'a>(
     config: TrainConfig,
-    names: &[String],
-    mut state: &[u8],
-    device: &Device,
-) -> Result<Values> {
+    names: &'a [String],
+    mut state: &'a [u8],
+) -> Result<Vec<(&'a str, &'a [u8])>> {
     let inventory = Inventory::new(config.head);
-    let mut decoded = Values::new();
+    let mut rows = Vec::with_capacity(names.len());
     for name in names {
         let [a, b] =
             inventory.shape(name).ok_or(Error::Invalid("unknown draft momentum parameter"))?;
-        let values = a * b;
-        let (bytes, remaining) = state
-            .split_at_checked(values.saturating_mul(4))
-            .ok_or(Error::Invalid("truncated draft momentum"))?;
-        let flat: Vec<_> =
-            bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        if flat.iter().any(|value| !value.is_finite()) {
-            return Err(Error::Invalid("nonfinite draft momentum"));
-        }
-        decoded.insert(name.clone(), Tensor::from_data(TensorData::new(flat, [values]), device));
+        let (bytes, remaining) =
+            state.split_at_checked(a * b * 4).ok_or(Error::Invalid("truncated draft momentum"))?;
+        rows.push((name.as_str(), bytes));
         state = remaining;
     }
     if !state.is_empty() {
         return Err(Error::Invalid("trailing draft momentum bytes"));
     }
-    Ok(decoded)
+    Ok(rows)
+}
+
+fn check_velocity(config: TrainConfig, names: &[String], state: &[u8]) -> Result<()> {
+    for (_, bytes) in velocity_rows(config, names, state)? {
+        if !float_values(bytes).all(f32::is_finite) {
+            return Err(Error::Invalid("nonfinite draft momentum"));
+        }
+    }
+    Ok(())
+}
+
+fn decode_velocity(
+    config: TrainConfig,
+    names: &[String],
+    state: &[u8],
+    device: &Device,
+) -> Result<Values> {
+    Ok(velocity_rows(config, names, state)?
+        .into_iter()
+        .map(|(name, bytes)| {
+            let data: Vec<_> = float_values(bytes).collect();
+            let shape = [data.len()];
+            (name.to_owned(), Tensor::from_data(TensorData::new(data, shape), device))
+        })
+        .collect())
+}
+
+fn float_values(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes)
 }
 
 #[derive(Deserialize)]
@@ -249,10 +312,7 @@ fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
     if cursor != data.len() {
         return Err(Error::Invalid("trailing draft weight bytes"));
     }
-    if data
-        .chunks_exact(4)
-        .any(|bytes| !f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).is_finite())
-    {
+    if !float_values(data).all(f32::is_finite) {
         return Err(Error::Invalid("nonfinite draft weight"));
     }
     Ok(())
