@@ -43,6 +43,7 @@ struct Mode {
     fault: Fault,
     permit: Option<Binding>,
     grants: usize,
+    failures: Vec<(String, bool)>,
 }
 
 impl AuthorityFixture {
@@ -51,7 +52,12 @@ impl AuthorityFixture {
             key: Ed25519KeyPair::from_seed_unchecked(&[17u8; 32]).unwrap(),
             configuration: serde_json::to_value(configuration).unwrap(),
             telemetry,
-            mode: Mutex::new(Mode { fault: Fault::None, permit: None, grants: 0 }),
+            mode: Mutex::new(Mode {
+                fault: Fault::None,
+                permit: None,
+                grants: 0,
+                failures: vec![],
+            }),
         })
     }
 
@@ -95,7 +101,13 @@ impl FitTransport for AuthorityFixture {
                 };
                 json!({ "binding": binding, "expires_unix": 24 })
             }
-            "journal" | "failed" => json!({ "accepted": true }),
+            "journal" => json!({ "accepted": true }),
+            "failed" => {
+                let (binding, poison): (Binding, bool) =
+                    serde_json::from_value(value.clone()).unwrap();
+                mode.failures.push((binding.invocation, poison));
+                json!({ "accepted": true })
+            }
             op => panic!("unexpected operator action {op}"),
         };
         let now =
@@ -225,6 +237,60 @@ fn signed_fit_receiver_controls_real_start_and_update() {
         assert_eq!(trainer.state().step, 1);
         assert!(trainer.attempts().last().unwrap().samples.is_empty());
         assert!(trainer.model().is_err());
+    });
+}
+
+#[test]
+fn signed_receiver_deduplicates_each_failure_and_upgrades_to_loss() {
+    use crate::trainer::{Observation, ObservationPhase, StopReason};
+    let mut fixture = data();
+    let service = issuer(&mut fixture);
+    let fit = connect_pinned(D4, service.clone(), service.anchor()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    with_plan(&fixture, |plan, auth| {
+        let start = |name: &str| {
+            Trainer::start_cpu(
+                plan,
+                auth,
+                ARM,
+                &fit,
+                RunIo { checkpoint: &dir.path().join(name), observe: &mut no_cost },
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        drop(start("earlier"));
+        let earlier = service.mode.lock().unwrap().permit.clone().unwrap();
+        let mut trainer = start("loss");
+        let lost = service.mode.lock().unwrap().permit.clone().unwrap();
+        assert_ne!(earlier.invocation, lost.invocation);
+        let staged = trainer
+            .stage(auth, Purpose::Train, |digest, size| fixture.read(digest, size), &mut no_cost)
+            .unwrap();
+        let result = trainer.step(auth, &staged, &mut |phase| {
+            let reason = if phase == ObservationPhase::Terminal {
+                StopReason::DeviceLost
+            } else {
+                StopReason::Cancelled
+            };
+            Ok(Observation { stop: Some(reason), ..Observation::default() })
+        });
+        assert!(matches!(result, Err(Error::Stop(StopReason::DeviceLost))));
+        let for_loss = [(lost.invocation.clone(), false), (lost.invocation.clone(), true)];
+        assert_eq!(service.mode.lock().unwrap().failures.as_slice(), &for_loss);
+
+        fit.submit_fixture_failure(&lost, true);
+        fit.submit_fixture_failure(&lost, false);
+        for poison in [false, false, true, true, false] {
+            fit.submit_fixture_failure(&earlier, poison);
+        }
+        let expected = [
+            for_loss[0].clone(),
+            for_loss[1].clone(),
+            (earlier.invocation.clone(), false),
+            (earlier.invocation, true),
+        ];
+        assert_eq!(service.mode.lock().unwrap().failures.as_slice(), &expected);
     });
 }
 

@@ -134,6 +134,14 @@ pub(super) struct Audit {
     pub reason: Option<&'static str>,
 }
 
+#[cfg(test)]
+impl VerifiedFit {
+    /// Exercise the receiver's own report deduplication, independently of the session latch.
+    pub(super) fn submit_fixture_failure(&self, binding: &Binding, poison: bool) {
+        self.0.monitor.failed(binding, poison);
+    }
+}
+
 impl VerifiedFit {
     pub(super) fn from_policy(policy: Policy) -> Self {
         Self(Arc::new(policy))

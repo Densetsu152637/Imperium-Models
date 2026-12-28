@@ -383,6 +383,43 @@ fn lease_caps_both_probe_phases() {
 }
 
 #[test]
+fn measured_phase_failure_preserves_probe_receipt_and_refuses_completion() {
+    use super::support::MeasuredFault;
+    let mut fixture = data();
+    let route = FitRoute::DenseProbe;
+    let refs = steps(&fixture, route, &[SMALL], &Workload::Dense);
+    let bytes = install(&mut fixture, &refs);
+    with_plan(&fixture, |plan, auth| {
+        for fault in [MeasuredFault::AboveLimit, MeasuredFault::TimedOut] {
+            let sim = monitor();
+            sim.edit(|events| {
+                events.measured_fault = Some(fault);
+                events.wire_cap_ms = Some(1_000);
+            });
+            let fit = seal(policy(&sim, bytes.clone(), Workload::Dense));
+            let mut series = TrialPlan::new(route, vec![SMALL]).unwrap();
+            let refused = series.probe(plan, auth, ARM, Backend::Cuda, &fit, SMALL);
+            assert!(matches!(refused, Err(Error::Stop(StopReason::Wall))), "{fault:?}");
+            let verdict = &series.verdicts()[0];
+            assert_eq!(verdict.warmup.unwrap().elapsed_ms, 1);
+            let sent = verdict.measured_limit_ms.unwrap();
+            assert!((1..1_000).contains(&sent));
+            let elapsed = match fault {
+                MeasuredFault::AboveLimit => sent + 1,
+                MeasuredFault::TimedOut => 1,
+            };
+            assert_eq!(verdict.measured.unwrap().elapsed_ms, elapsed);
+            assert_eq!(sim.completed_probes(), 0);
+            assert_eq!(
+                sim.edit(|events| events.phases.clone()),
+                vec![ProbePhase::Warmup, ProbePhase::Measured]
+            );
+            assert!(!verdict.allowed);
+        }
+    });
+}
+
+#[test]
 fn late_device_loss_upgrades_a_stopped_session() {
     use crate::{
         accounting::Cost,
