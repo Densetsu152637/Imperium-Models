@@ -361,6 +361,18 @@ fn arm_cost_ledger() {
         let peaks = arm.peaks();
         assert!(peaks.workspace_bytes > peaks.accumulation_bytes);
         assert!(peaks.optimizer_bytes > 0 && peaks.evaluation_bytes > 0);
+        // Two lanes, six positions, four blocks and four materialized KV channels.
+        // Delayed: 18 prefix rows per lane. Mixing: seven projections per position.
+        let expected_kv = match mechanism {
+            Mechanism::DelayedFeedback => Some((2_304, 128)),
+            Mechanism::DepthMixing => Some((1_344, 384)),
+            Mechanism::AdaptiveHalting | Mechanism::OneCorrection => None,
+        };
+        if let Some((per_operand, packed_pair)) = expected_kv {
+            assert_eq!(peaks.retained_key_bytes, per_operand);
+            assert_eq!(peaks.retained_value_bytes, per_operand);
+            assert_eq!(peaks.kv_backward_bytes, 2 * per_operand + packed_pair);
+        }
         assert_eq!(main.gate_macs > 0, mechanism == Mechanism::AdaptiveHalting);
         assert_eq!(
             main.feedback_macs > 0,
