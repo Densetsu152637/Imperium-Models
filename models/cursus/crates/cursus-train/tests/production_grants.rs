@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use cursus_model::looped::{LoopConfig, MiddleWeights};
-use cursus_train::admission::{Authority, AuthorityProvider, TrustedGrant};
+use cursus_train::admission::{Authority, AuthorityProvider, Purpose, TrustedGrant};
 use cursus_train::manifest::sha256;
 use cursus_train::{Result, admission, manifest};
 
@@ -43,6 +43,7 @@ fn production_library_refuses_an_otherwise_matching_synthetic_grant() {
     let grants = [TrustedGrant { bytes: &bytes, expected_sha256: &digest }];
     let authority = Live(Authority { pins: &pins, grants: &grants, now_unix: 1 });
     let calls = Cell::new(0);
+    let reads = Cell::new(0);
     struct Fit<'a>(&'a Cell<u32>);
     impl cursus_train::device::FitCheck for Fit<'_> {
         fn admit(
@@ -62,10 +63,22 @@ fn production_library_refuses_an_otherwise_matching_synthetic_grant() {
         &Fit(&calls),
         cursus_train::trainer::RunIo { checkpoint: &path, observe: &mut |_| panic!("started") },
         |_| panic!("ledger written for a forbidden grant"),
-    );
+    )
+    .and_then(|mut trainer| {
+        trainer.stage(
+            &authority,
+            Purpose::Train,
+            |id, len| {
+                reads.set(reads.get() + 1);
+                f.read(id, len)
+            },
+            &mut |_| panic!("began staging a forbidden grant"),
+        )
+    });
     assert!(matches!(
         refused,
         Err(cursus_train::Error::Admission("synthetic grants are restricted to test builds"))
     ));
     assert_eq!(calls.get(), 0);
+    assert_eq!(reads.get(), 0);
 }

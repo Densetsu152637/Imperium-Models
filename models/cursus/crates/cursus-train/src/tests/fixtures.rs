@@ -110,6 +110,7 @@ fn fixture_from(data: &Value) -> Fixture {
         .collect();
     let receipt = data["receipt"].clone();
     let input = data["input"].clone();
+    assert_eq!(input["tokenizer"]["vocabulary_sha256"], D2);
     let mut unshared = super::tiny(false);
     let equal_work = unshared.clone();
     unshared.middle_passes = 1;
