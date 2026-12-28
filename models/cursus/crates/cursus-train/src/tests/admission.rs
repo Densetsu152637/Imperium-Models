@@ -143,7 +143,7 @@ fn refusal_reads_nothing() {
     );
     plan.sample(&current, Purpose::Train, &staged, 0, |actual| {
         reads.set(reads.get() + 1);
-        assert_eq!(actual, f.objects[0]);
+        assert_eq!(actual, f.objects[0].as_slice());
     })
     .unwrap();
     assert_eq!(reads.get(), 1);

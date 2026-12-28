@@ -353,19 +353,33 @@ fn work_and_effective_change_counts() {
 #[test]
 fn trainable_mask_exact() {
     let _lock = SEEDING.lock().unwrap();
-    let mut f = fixture();
-    f.run["arms"][2]["mask"] = json!({"version":1,"selection":{"only":["norm.gamma"]}});
-    with_plan(&f, |plan, auth, staged| {
-        let d = tempfile::tempdir().unwrap();
+    let mut broad = fixture();
+    broad.run["accumulation"] = json!(2);
+    let dir = tempfile::tempdir().unwrap();
+    let broad_work = std::cell::RefCell::new(None);
+    with_plan(&broad, |plan, auth, staged| {
+        let mut trainer = start(&plan, &auth, ARM).unwrap();
+        fixture_step(&mut trainer, &auth, &staged, &dir.path().join("broad"));
+        fixture_step(&mut trainer, &auth, &staged, &dir.path().join("broad"));
+        *broad_work.borrow_mut() = Some(trainer.state().work);
+    });
+    broad.run["arms"][2]["mask"] = json!({"version":1,"selection":{"only":["norm.gamma"]}});
+    with_plan(&broad, |plan, auth, staged| {
+        let path = dir.path().join("selective");
         let mut t = start(&plan, &auth, ARM).unwrap();
         let original = t.checkpoint(&auth).unwrap();
-        fixture_step(&mut t, &auth, &staged, &d.path().join("state"));
+        fixture_step(&mut t, &auth, &staged, &path);
+        fixture_step(&mut t, &auth, &staged, &path);
         let trained = t.checkpoint(&auth).unwrap();
+        let reference = broad_work.borrow().unwrap();
+        assert_eq!(trained.header.state.work.macs(), reference.macs());
+        assert_eq!(trained.header.state.work.target_tokens, reference.target_tokens);
+        assert!(trained.header.state.work.optimizer_states < reference.optimizer_states);
         for (before, after) in original.tensors.iter().zip(trained.tensors) {
             assert_eq!(before.name, after.name);
             if after.name == "norm.gamma" {
                 assert_ne!(before.weight, after.weight);
-                assert_eq!(after.moment_step, 1);
+                assert_eq!(after.moment_step, 2);
             } else {
                 assert_eq!(*before, after);
             }
@@ -401,6 +415,8 @@ fn loop_export_round_trip() {
             expected
         );
         let mut wrong = trainer.model().save_weights().unwrap();
+        let bad_config = cursus_model::looped::LoopConfig { ff: config.ff + 1, ..config.clone() };
+        assert!(LoopLm::restore_weights(bad_config, wrong.clone(), &Device::flex()).is_err());
         wrong.version += 1;
         assert!(LoopLm::restore_weights(config, wrong, &Device::flex()).is_err());
     });

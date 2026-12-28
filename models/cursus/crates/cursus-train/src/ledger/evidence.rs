@@ -150,6 +150,7 @@ impl CreditMap {
 pub struct MeasurementEvidence {
     attempt_sha256: String,
     measurements: super::Measurements,
+    extra_cost: Cost,
 }
 
 #[derive(Deserialize)]
@@ -173,14 +174,21 @@ impl MeasurementEvidence {
         let measurements = document.measurements;
         if document.version != 1
             || document.attempt_sha256 != log.digest
-            || measurements.billed_microusd != cost.spend_microusd
+            || measurements.billed_microusd < cost.spend_microusd
             || measurements.ssd_write_bytes < cost.ssd_write_bytes
             || measurements.elapsed_ms < cost.wall_ms
             || measurements.allocation_ms < cost.allocation_ms
         {
             return Err(Error::Admission("resource receipt omits charged attempt work"));
         }
-        Ok(Self { attempt_sha256: document.attempt_sha256, measurements })
+        let extra_cost = Cost {
+            wall_ms: measurements.elapsed_ms - cost.wall_ms,
+            allocation_ms: measurements.allocation_ms - cost.allocation_ms,
+            spend_microusd: measurements.billed_microusd - cost.spend_microusd,
+            ssd_write_bytes: measurements.ssd_write_bytes - cost.ssd_write_bytes,
+            ..Cost::default()
+        };
+        Ok(Self { attempt_sha256: document.attempt_sha256, measurements, extra_cost })
     }
 }
 
@@ -252,6 +260,9 @@ pub fn reconcile_logs(
                         return Err(Error::Admission(
                             "measurement receipt belongs to a different or unmeasured run",
                         ));
+                    }
+                    if let Some(last) = report.attempts.last_mut() {
+                        last.cost = last.cost.total(evidence.extra_cost);
                     }
                     report.resource.measurements = Some(evidence.measurements.clone());
                     report.resource.validate()?;

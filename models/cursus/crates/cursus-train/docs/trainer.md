@@ -59,7 +59,9 @@ replace, the trainer retains the committed state, exposes the durability status 
 ## Evaluation and evidence
 
 Evaluation has explicit prompt-plus-answer, work and wall limits and request-local decoder
-state. Training weights, Adam state, data cursor and RNG remain intact. Native CPU replay
+state. Training weights, Adam state, data cursor and RNG remain intact. The next
+optimizer attempt includes accumulated evaluation charges. When a run ends after
+evaluation, record the pending evaluation receipt in the independent metering log. Native CPU replay
 requires an exact N-SOURCE clearance, eligible development bytes and the same fit hook. The
 production 32k reference is pinned by N-SOURCE. A hosted synthetic test uses a separately
 pinned 32k fixture with the same bytes. Unavailable native controls have an explicit outcome.

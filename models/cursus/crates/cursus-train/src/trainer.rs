@@ -175,6 +175,12 @@ impl Trainer {
         &self.attempts
     }
 
+    /// Returns evaluation costs accrued since the last durable optimizer attempt. A caller that
+    /// ends after evaluation must include this receipt in its independently metered run record.
+    pub fn pending_evaluation_cost(&self) -> Cost {
+        self.evaluation_cost
+    }
+
     /// Durability of the last publication. A directory-sync failure terminates the session.
     pub fn durability(&self) -> Durability {
         self.durability
@@ -199,7 +205,10 @@ impl Trainer {
 
     /// Captures the committed model and optimizer while the session and approval remain live.
     pub fn checkpoint(&mut self, authority: &dyn AuthorityProvider) -> Result<Checkpoint> {
-        self.live(authority, Purpose::Train)?;
+        if let Err(error) = self.live(authority, Purpose::Train) {
+            self.stop();
+            return Err(error);
+        }
         let result = catch_device_loss(|| {
             Checkpoint::capture(
                 &self.plan,
@@ -221,7 +230,10 @@ impl Trainer {
 
     /// Exports trained weights in the tagged cursus-loop-v1 file format.
     pub fn export_weights(&mut self, authority: &dyn AuthorityProvider, path: &Path) -> Result<()> {
-        self.live(authority, Purpose::Train)?;
+        if let Err(error) = self.live(authority, Purpose::Train) {
+            self.stop();
+            return Err(error);
+        }
         let result = catch_device_loss(|| self.model.save_checkpoint(path));
         match result {
             Ok(result) => Ok(result?),
@@ -240,7 +252,10 @@ impl Trainer {
         path: &Path,
         mut observe: impl FnMut() -> Observation,
     ) -> Result<()> {
-        self.live(authority, Purpose::Train)?;
+        if let Err(error) = self.live(authority, Purpose::Train) {
+            self.stop();
+            return Err(error);
+        }
         if self.state.step >= self.plan.run().schedule.steps {
             return Err(Error::Stop(StopReason::ScheduleComplete));
         }
@@ -316,7 +331,10 @@ impl Trainer {
         let start = draw.wrapping_add(state.cursor) % indices.len() as u64;
         let mut lanes = Vec::new();
         for offset in 0..self.capacity[0].min(indices.len()) {
-            self.live(authority, Purpose::Train)?;
+            if let Err(error) = self.live(authority, Purpose::Train) {
+                self.stop();
+                return Err(error);
+            }
             let index = indices[(start as usize + offset) % indices.len()];
             let ids: Vec<usize> =
                 self.plan.sample(authority, Purpose::Train, staged, index, |bytes| {
