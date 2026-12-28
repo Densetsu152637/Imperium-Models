@@ -1,0 +1,24 @@
+
+[package]
+name = "cursus-train"
+description = "Admitted baseline training and evaluation for the Cursus dense decoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+cuda = ["burn/cuda", "cursus-guard/cuda"]
+
+[dependencies]
+burn = { workspace = true, features = ["autodiff", "flex"] }
+cursus-data = { path = "../cursus-data" }
+cursus-guard = { path = "../cursus-guard" }
+cursus-model = { path = "../cursus-model" }
+hex = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile = "3"
+thiserror.workspace = true

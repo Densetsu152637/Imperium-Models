@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cursus-model", "crates/cursus-bench", "crates/cursus-guard", "crates/cursus-sft", "crates/cursus-data", "server"]
+members = ["crates/cursus-model", "crates/cursus-bench", "crates/cursus-guard", "crates/cursus-sft", "crates/cursus-data", "crates/cursus-train", "server"]
 
 [workspace.package]
 version = "0.0.0"

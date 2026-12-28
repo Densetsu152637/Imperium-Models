@@ -1,0 +1,192 @@
+use cursus_model::looped::{TrainingBatch, TrainingLane};
+
+use super::Trainer;
+use crate::{
+    Error, Result,
+    accounting::JOURNAL_LIMIT,
+    admission::{AuthorityProvider, Purpose, StagedShards},
+    checkpoint::{Checkpoint, Durability},
+    operation::{Pending, guarded},
+    state::{Observe, Operation, State, StopReason},
+    step::{Accumulated, apply},
+};
+
+#[cfg(feature = "cuda")]
+use super::cuda;
+
+/// Synthetic faults applied to the same step stages used by the public operation.
+#[cfg(test)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum TestFault {
+    Sync,
+    StageIo,
+    Directory,
+    NonfiniteSecond,
+    SettlementWall(u64),
+}
+
+impl Trainer {
+    /// Runs one metered optimizer attempt against the bound run journal.
+    /// A wall stop during settlement preserves any already published optimizer frame.
+    pub fn step(
+        &mut self,
+        authority: &dyn AuthorityProvider,
+        staged: &StagedShards,
+        observe: &mut Observe<'_>,
+    ) -> Result<()> {
+        if self.state.step >= self.plan.run().schedule.steps {
+            self.live(authority, Purpose::Train).inspect_err(|_| self.stop())?;
+            return Err(Error::Stop(StopReason::ScheduleComplete));
+        }
+        let max_samples = self.capacity[0]
+            .min(self.plan.training_shards().count())
+            .checked_mul(self.plan.run().accumulation)
+            .ok_or(Error::Stop(StopReason::Resource))?;
+        let mut pending =
+            self.begin(authority, Purpose::Train, Operation::Step, self.ledger.save, max_samples)?;
+        let result = guarded(|| self.step_inner(authority, staged, observe, &mut pending));
+        let published = if result.is_ok() { self.frame.as_deref() } else { None };
+        #[cfg(test)]
+        if published.is_some()
+            && let Some(TestFault::SettlementWall(wall_ms)) = self.fault
+        {
+            pending.test_settlement_wall_ms = Some(wall_ms);
+        }
+        let result = pending.complete(&self.path, observe, result, published);
+        if result.is_err() || self.durability == Durability::DirectoryUnconfirmed {
+            self.stop();
+        }
+        self.attempts.push(pending.record);
+        result
+    }
+
+    fn step_inner(
+        &mut self,
+        authority: &dyn AuthorityProvider,
+        staged: &StagedShards,
+        observe: &mut Observe<'_>,
+        pending: &mut Pending,
+    ) -> Result<()> {
+        pending.poll(observe)?;
+        self.live(authority, Purpose::Train)?;
+        #[cfg(feature = "cuda")]
+        if let Some(guard) = &mut self.guard {
+            cuda::check_guard(guard.begin_step(pending.record.next_step))?;
+        }
+        let mut next = self.state.clone();
+        let accumulated = self.accumulate(authority, staged, observe, pending, &mut next)?;
+        self.live(authority, Purpose::Train)?;
+        let run = self.plan.run();
+        let (model, optimizer, mut work) = apply(
+            &self.model,
+            &self.optimizer,
+            accumulated,
+            run.optimizer,
+            run.schedule.learning_rate,
+            &run.arm(self.arm).mask.selection,
+        )?;
+        self.sync_update()?;
+        #[cfg(feature = "cuda")]
+        if let Some(guard) = &mut self.guard {
+            cuda::check_guard(guard.end_step(pending.record.next_step, true, &self.device))?;
+        }
+        pending.poll(observe)?;
+        work.optimizer_steps = 1;
+        next.step = pending.record.next_step;
+        next.work.add(work);
+        pending.record.work = work;
+        self.live(authority, Purpose::Train)?;
+        let mut checkpoint =
+            Checkpoint::capture(&self.plan, self.arm, self.capacity, &model, &optimizer, &next)
+                .map_err(|_| Error::Stop(StopReason::Checkpoint))?;
+        pending.poll(observe)?;
+        self.live(authority, Purpose::Train)?;
+        pending.before_write(self.ledger.save.saturating_add(2 * JOURNAL_LIMIT))?;
+        #[cfg(not(test))]
+        let staging_path = self.path.clone();
+        #[cfg(test)]
+        let staging_path = if self.fault == Some(TestFault::StageIo) {
+            self.path.join("payload")
+        } else {
+            self.path.clone()
+        };
+        let frame =
+            checkpoint.stage(&staging_path).map_err(|_| Error::Stop(StopReason::Checkpoint))?;
+        pending.measure_terminal(observe)?;
+        self.live(authority, Purpose::Train)?;
+        pending
+            .debit_tail(crate::accounting::HEADER_LIMIT.saturating_add(2 * JOURNAL_LIMIT + 40))?;
+        pending.record.frame_cost = Some(pending.record.cost);
+        next.cost = pending.projected();
+        checkpoint.header.state = next.clone();
+        let frame =
+            frame.seal(checkpoint.header).map_err(|_| Error::Stop(StopReason::Checkpoint))?;
+        pending.prepare(&self.path, &frame.digest)?;
+        let digest = frame.digest.clone();
+        let durability = pending.publish(
+            || self.live(authority, Purpose::Train),
+            || frame.publish(&self.path).map_err(|_| Error::Stop(StopReason::Checkpoint)),
+        )?;
+        self.model = model;
+        self.optimizer = optimizer;
+        self.state = next;
+        self.frame = Some(digest);
+        self.durability = durability;
+        #[cfg(test)]
+        if self.fault == Some(TestFault::Directory) {
+            self.durability = Durability::DirectoryUnconfirmed;
+        }
+        Ok(())
+    }
+
+    fn sync_update(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fault == Some(TestFault::Sync) {
+            return Err(Error::Stop(StopReason::DeviceLost));
+        }
+        self.device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))
+    }
+
+    fn accumulate(
+        &self,
+        authority: &dyn AuthorityProvider,
+        staged: &StagedShards,
+        observe: &mut Observe<'_>,
+        pending: &mut Pending,
+        next: &mut State,
+    ) -> Result<Accumulated> {
+        let mut result = Accumulated::default();
+        for _microbatch in 0..self.plan.run().accumulation {
+            let tokens = self.sample(authority, staged, next, &mut pending.record)?;
+            let observed: Vec<_> =
+                tokens.iter().map(|ids| vec![true; ids.len().saturating_sub(1)]).collect();
+            let lanes: Vec<_> = tokens
+                .iter()
+                .zip(&observed)
+                .map(|(ids, mask)| TrainingLane::single(ids, mask))
+                .collect();
+            let batch = TrainingBatch::new(self.model.config(), &lanes)?;
+            let mut forecast = pending.record.work;
+            forecast.add_batch(&batch)?;
+            pending.forecast(forecast.macs())?;
+            self.live(authority, Purpose::Train)?;
+            let outcome = guarded(|| {
+                #[cfg(test)]
+                if _microbatch == 1 && self.fault == Some(TestFault::NonfiniteSecond) {
+                    let mut held = crate::parameters::weights(&self.model)?;
+                    let value =
+                        held.get_mut("emb.weight").ok_or(Error::Invalid("fixture embedding"))?;
+                    *value = value.clone() * f32::NAN;
+                    let poisoned = crate::parameters::replace(self.model.clone(), held)?;
+                    return result.add(&poisoned, &batch);
+                }
+                result.add(&self.model, &batch)
+            });
+            pending.record.work = result.work;
+            pending.record.cost.work_macs = pending.record.cost.work_macs.max(result.work.macs());
+            outcome?;
+            pending.poll(observe)?;
+        }
+        Ok(result)
+    }
+}
