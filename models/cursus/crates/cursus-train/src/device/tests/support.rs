@@ -19,7 +19,7 @@ use crate::{
 use super::super::{
     Backend, FitApproval, FitCheck, FitInvocation, FitRoute, ProbeObservation, ProbePhase,
     ProbeShape, VerifiedFit,
-    policy::{Audit, Binding, Live, Monitor, Permit, Policy, Window},
+    policy::{Audit, Binding, Boundary, Live, Monitor, Permit, Policy, Window},
     reference::{Driver, Reference, ReferenceSet, canonical},
     resources::{Bytes, Pressure, Workload},
     schedule::ScheduleLimits,
@@ -207,13 +207,18 @@ pub(super) fn monitor() -> Arc<Sim> {
                 generation: 1,
             },
             observed_unix: 5,
+            driver: driver(),
             clocks: Some([0, 0]),
             available: Some(Bytes { device: u64::MAX, host: u64::MAX, storage: u64::MAX }),
+            observed: Some(Bytes::default()),
             pressure: Some(pressure()),
+            required_spill: false,
             exclusive: true,
             monitored: true,
             cancelled: false,
             device_lost: false,
+            withdrawn: false,
+            update_allowed: true,
         },
         allocations: 0,
         phases: vec![],
@@ -253,7 +258,7 @@ pub(super) fn policy(sim: &Arc<Sim>, references: Vec<u8>, workload: Workload) ->
 }
 
 pub(super) fn seal(policy: Policy) -> Fit {
-    Fit(VerifiedFit::fixture(policy))
+    Fit(VerifiedFit::from_policy(policy))
 }
 
 pub(super) struct Sim(Mutex<Events>);
@@ -289,7 +294,7 @@ pub(super) struct Events {
 }
 
 impl Monitor for Sim {
-    fn survey(&self) -> Result<Live> {
+    fn survey(&self, _: &Binding, _: Boundary) -> Result<Live> {
         Ok(self.edit(|state| {
             let mut live = state.live.clone();
             live.device_lost |= state.poisoned.is_some();
@@ -363,5 +368,5 @@ impl Monitor for Sim {
 }
 
 pub(super) fn exported(name: &str, expected: bool, code: &str) -> Value {
-    json!({ "case": name, "allowed": expected, "outcome": code })
+    json!({ "version": 1, "case": name, "allowed": expected, "boundary": code })
 }

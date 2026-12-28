@@ -55,7 +55,9 @@ impl Trainer {
         {
             pending.test_settlement_wall_ms = Some(wall_ms);
         }
+        let device_lost = matches!(&result, Err(Error::Stop(StopReason::DeviceLost)));
         let result = pending.complete(&self.path, observe, result, published);
+        let result = if device_lost { Err(Error::Stop(StopReason::DeviceLost)) } else { result };
         if let Err(error) = &result {
             self.stop(error);
         } else if self.durability == Durability::DirectoryUnconfirmed {
@@ -74,6 +76,9 @@ impl Trainer {
     ) -> Result<()> {
         pending.poll(observe)?;
         self.live(authority, Purpose::Train)?;
+        if let Some(session) = &self.fit_session {
+            session.check_update(&self.plan, authority, pending.record.next_step)?;
+        }
         #[cfg(feature = "cuda")]
         if let Some(guard) = &mut self.guard {
             cuda::check_guard(guard.begin_step(pending.record.next_step))?;
@@ -81,6 +86,9 @@ impl Trainer {
         let mut next = self.state.clone();
         let accumulated = self.accumulate(authority, staged, observe, pending, &mut next)?;
         self.live(authority, Purpose::Train)?;
+        if let Some(session) = &self.fit_session {
+            session.check_update(&self.plan, authority, pending.record.next_step)?;
+        }
         let run = self.plan.run();
         let (model, optimizer, mut work) = apply(
             self.model()?,

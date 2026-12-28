@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,38 +51,62 @@ pub(super) struct Window {
     pub generation: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Live {
     pub window: Window,
     pub observed_unix: u64,
+    pub driver: Driver,
     pub clocks: Option<[i32; 2]>,
     pub available: Option<Bytes>,
+    pub observed: Option<Bytes>,
     pub pressure: Option<Pressure>,
+    pub required_spill: bool,
     pub exclusive: bool,
     pub monitored: bool,
     pub cancelled: bool,
     pub device_lost: bool,
+    pub withdrawn: bool,
+    pub update_allowed: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     pub invocation: String,
     pub configuration: String,
     pub reference: String,
     pub grants: String,
     pub memory_policy: String,
+    pub scoped_work: String,
+    pub checked_input: String,
+    pub manifest_sha256: String,
+    pub executable_sha256: String,
+    pub storage_sha256: Option<String>,
     pub window: Window,
     pub route: FitRoute,
+    pub backend: Backend,
+    pub wall_budget_ms: u64,
     pub trial_step: Option<TrialStep>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Permit {
     pub binding: Binding,
     pub expires_unix: u64,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Boundary {
+    Preflight,
+    Use,
+    Update { step: u64 },
+}
+
 pub(super) trait Monitor: Send + Sync {
-    fn survey(&self) -> Result<Live>;
+    fn survey(&self, binding: &Binding, boundary: Boundary) -> Result<Live>;
     fn consume(&self, binding: &Binding) -> Result<Permit>;
     fn journal(&self, result: Audit) -> Result<()>;
     fn failed(&self, binding: &Binding, poison: bool);
@@ -98,8 +125,7 @@ pub(super) struct Audit {
 }
 
 impl VerifiedFit {
-    #[cfg(test)]
-    pub(super) fn fixture(policy: Policy) -> Self {
+    pub(super) fn from_policy(policy: Policy) -> Self {
         Self(Arc::new(policy))
     }
 
@@ -135,6 +161,15 @@ impl VerifiedFit {
         MemoryLedger::calculate(plan.run().arm(arm), request.batch, request.tokens)
     }
 
+    pub(super) fn refuse(&self, challenge: &str, route: FitRoute, error: &Error) {
+        let _reported = self.0.monitor.journal(Audit {
+            invocation: crate::manifest::sha256(challenge.as_bytes()),
+            route,
+            allowed: false,
+            reason: Some(audit_reason(error)),
+        });
+    }
+
     pub(super) fn admit(
         &self,
         plan: &Plan,
@@ -144,13 +179,19 @@ impl VerifiedFit {
     ) -> Result<Session> {
         let fingerprint = invocation.fingerprint()?;
         let result = self.check_invocation(plan, authority, invocation, route, fingerprint.clone());
-        self.0.monitor.journal(Audit {
+        let journal = self.0.monitor.journal(Audit {
             invocation: fingerprint,
             route,
             allowed: result.is_ok(),
             reason: result.as_ref().err().map(audit_reason),
-        })?;
-        result
+        });
+        match (result, journal) {
+            (Ok(session), Err(error)) => {
+                session.failed(&error);
+                Err(error)
+            }
+            (result, _) => result,
+        }
     }
 
     fn check_invocation(
@@ -192,6 +233,17 @@ impl VerifiedFit {
             configuration: configuration(&actual, &policy.workload, &policy.window)?,
             reference,
             grants: now.grants,
+            checked_input: now.checked_input,
+            manifest_sha256: plan.digest().into(),
+            executable_sha256: actual.driver.executable_sha256.clone(),
+            storage_sha256: invocation.storage_sha256.clone(),
+            scoped_work: canonical(&(
+                &actual,
+                invocation.request,
+                invocation.budget,
+                invocation.memory,
+                peak,
+            ))?,
             memory_policy: canonical(&(
                 &policy.workload,
                 policy.reserve,
@@ -202,9 +254,11 @@ impl VerifiedFit {
             ))?,
             window: policy.window.clone(),
             route,
+            backend: invocation.backend,
+            wall_budget_ms: invocation.budget.wall_ms,
             trial_step: invocation.trial_step.clone(),
         };
-        policy.check_live(now.unix, peak, invocation.budget)?;
+        policy.check_live(&binding, Boundary::Preflight, now.unix, peak, invocation.budget)?;
         let permit = policy.monitor.consume(&binding)?;
         if permit.binding != binding
             || permit.expires_unix <= now.unix
@@ -219,6 +273,7 @@ impl VerifiedFit {
             budget: invocation.budget,
             expires_unix: permit.expires_unix,
             last_unix: Mutex::new(now.unix),
+            stopped: AtomicBool::new(false),
         };
         session.check(plan, authority, invocation.request.purpose)?;
         Ok(session)
@@ -245,6 +300,7 @@ pub(crate) struct Session {
     budget: Budget,
     expires_unix: u64,
     last_unix: Mutex<u64>,
+    stopped: AtomicBool,
 }
 
 impl Session {
@@ -254,13 +310,35 @@ impl Session {
         authority: &dyn AuthorityProvider,
         purpose: Purpose,
     ) -> Result<()> {
+        self.check_boundary(plan, authority, purpose, Boundary::Use)
+    }
+
+    pub(crate) fn check_update(
+        &self,
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        step: u64,
+    ) -> Result<()> {
+        self.check_boundary(plan, authority, Purpose::Train, Boundary::Update { step })
+    }
+
+    fn check_boundary(
+        &self,
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+        boundary: Boundary,
+    ) -> Result<()> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(Error::Stop(StopReason::Cancelled));
+        }
         let now = current(plan, authority, purpose)?;
         let mut last =
             self.last_unix.lock().map_err(|_| Error::Admission("fit clock unavailable"))?;
         if now.unix < *last || now.unix >= self.expires_unix || now.grants != self.binding.grants {
             return Err(Error::Admission("fit window, clock or grants changed"));
         }
-        self.fit.0.check_live(now.unix, self.peak, self.budget)?;
+        self.fit.0.check_live(&self.binding, boundary, now.unix, self.peak, self.budget)?;
         *last = now.unix;
         Ok(())
     }
@@ -275,14 +353,17 @@ impl Session {
     }
 
     pub(crate) fn failed(&self, error: &Error) {
-        self.fit
-            .0
-            .monitor
-            .failed(&self.binding, matches!(error, Error::Stop(StopReason::DeviceLost)));
+        self.mark_failure(matches!(error, Error::Stop(StopReason::DeviceLost)));
+    }
+
+    fn mark_failure(&self, poison: bool) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.fit.0.monitor.failed(&self.binding, poison);
+        }
     }
 
     pub(super) fn probe(&self, phase: ProbePhase) -> Result<ProbeObservation> {
-        self.fit.0.monitor.probe(&self.binding, phase)
+        self.fit.0.monitor.probe(&self.binding, phase).inspect_err(|_| self.mark_failure(true))
     }
 
     #[cfg(test)]
@@ -290,7 +371,10 @@ impl Session {
         self.fit.0.monitor.allocate()
     }
 
-    pub(super) fn complete_probe(&self) -> Result<()> {
+    pub(super) fn complete_probe(&self, warmup_ms: u64, measured_ms: u64) -> Result<()> {
+        if warmup_ms.checked_add(measured_ms).is_none_or(|total| total > self.budget.wall_ms) {
+            return Err(Error::Stop(StopReason::Wall));
+        }
         self.fit.0.monitor.complete_probe(&self.binding)
     }
 
@@ -300,6 +384,9 @@ impl Session {
             host: measured.host_peak,
             storage: measured.storage_peak,
         };
+        if measured.elapsed_ms > self.budget.wall_ms {
+            return Err(Error::Stop(StopReason::Wall));
+        }
         if measured.spilled || measured.elapsed_ms == 0 || !observed.within(self.peak) {
             return Err(Error::Stop(StopReason::Resource));
         }
@@ -331,19 +418,42 @@ impl Policy {
         Ok(())
     }
 
-    fn check_live(&self, now: u64, peak: Bytes, budget: Budget) -> Result<()> {
-        let observation = self.monitor.survey()?;
+    fn check_live(
+        &self,
+        binding: &Binding,
+        boundary: Boundary,
+        now: u64,
+        peak: Bytes,
+        budget: Budget,
+    ) -> Result<()> {
+        let observation = self.monitor.survey(binding, boundary)?;
         if observation.device_lost {
             return Err(Error::Stop(StopReason::DeviceLost));
         }
         if observation.cancelled {
             return Err(Error::Stop(StopReason::Cancelled));
         }
+        if observation.withdrawn {
+            return Err(Error::Admission("independent fit approval was withdrawn"));
+        }
+        if observation.required_spill {
+            return Err(Error::Stop(StopReason::Resource));
+        }
+        let observed =
+            observation.observed.ok_or(Error::Admission("live peak telemetry is absent"))?;
+        if !observed.within(peak) {
+            return Err(Error::Stop(StopReason::Resource));
+        }
+        if matches!(boundary, Boundary::Update { .. }) && !observation.update_allowed {
+            return Err(Error::Admission("this optimizer update lacks independent permission"));
+        }
         if !observation.monitored
             || !observation.exclusive
+            || observation.driver != self.driver
             || observation.window != self.window
             || !is_digest(&self.window.lease_sha256)
             || !is_digest(&self.window.device_sha256)
+            || self.window.generation == 0
             || now >= self.window.ends_unix
             || observation.observed_unix < self.window.starts_unix
             || observation.observed_unix > now
@@ -375,6 +485,7 @@ impl Policy {
 struct Current {
     unix: u64,
     grants: String,
+    checked_input: String,
 }
 
 struct Snapshot<'a>(Authority<'a>);
@@ -399,7 +510,11 @@ fn current(plan: &Plan, provider: &dyn AuthorityProvider, purpose: Purpose) -> R
     }
     let mut grants: Vec<_> = snapshot.grants.iter().map(|grant| grant.expected_sha256).collect();
     grants.sort_unstable();
-    Ok(Current { unix, grants: canonical(&grants)? })
+    Ok(Current {
+        unix,
+        grants: canonical(&grants)?,
+        checked_input: snapshot.pins.checked_input_sha256.clone(),
+    })
 }
 
 fn audit_reason(error: &Error) -> &'static str {

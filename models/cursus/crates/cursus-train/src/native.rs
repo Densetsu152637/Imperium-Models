@@ -166,9 +166,9 @@ pub fn compare(
         },
         write_ledger,
     )?;
-    let path = storage_path(io.checkpoint)?;
+    let path = fit.storage.as_ref().ok_or(Error::Admission("approved replay path is absent"))?;
     fit.check(plan, authority, Purpose::Evaluate)?;
-    let mut pending = begin_replay(plan, authority, arm, &path)?;
+    let mut pending = begin_replay(plan, authority, arm, path)?;
     pending.record.cost.input_read_bytes = source.resident_bytes;
     let context = ReplayContext { plan, authority, arm, fit: &fit, status };
     let result = guarded(|| {
@@ -176,7 +176,7 @@ pub fn compare(
         pending.measure_terminal(io.observe)?;
         pending.publish(|| context.authorize(), || Ok(outcome))
     });
-    pending.complete(&path, io.observe, result, None)
+    pending.complete(path, io.observe, result, None)
 }
 
 fn begin_replay(

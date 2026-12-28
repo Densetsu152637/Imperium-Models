@@ -473,11 +473,64 @@ fn encode(journal: &Journal) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOURNAL_LIMIT, SAMPLE_ALLOWANCE};
+    use super::{JOURNAL_LIMIT, ROW_ALLOWANCE, SAMPLE_ALLOWANCE};
+    use crate::accounting::{Cost, Work};
     use crate::checkpoint::{ExpectedFrame, LockedJournal};
     use crate::manifest::ArmId;
-    use crate::state::{Operation, SampleUse, StopReason};
+    use crate::state::{
+        AttemptRecord, NativeOrigin, NativeReceipt, Operation, SampleUse, StopReason,
+    };
     use crate::tests::fixtures::fixture;
+
+    #[test]
+    fn scheduled_row_allowance_covers_widest_journal_fields() {
+        let mut row = AttemptRecord::new(u64::MAX, u64::MAX, Operation::Evaluate);
+        row.reason = Some(StopReason::NonFiniteGradient);
+        row.cost = Cost {
+            wall_ms: u64::MAX,
+            allocation_ms: u64::MAX,
+            work_macs: u128::MAX,
+            spend_microusd: u64::MAX,
+            ssd_write_bytes: u64::MAX,
+            reserved_write_bytes: u64::MAX,
+            write_debit_bytes: u64::MAX,
+            input_read_bytes: u64::MAX,
+            staged_bytes: u64::MAX,
+        };
+        row.frame_cost = Some(row.cost);
+        row.work = Work {
+            target_tokens: u128::MAX,
+            padded_positions: u128::MAX,
+            applied_blocks: u128::MAX,
+            legal_attention_pairs: u128::MAX,
+            executed_attention_slots: u128::MAX,
+            projection_macs: u128::MAX,
+            forward_macs: u128::MAX,
+            backward_macs: u128::MAX,
+            replay_macs: u128::MAX,
+            changed_values: u128::MAX,
+            optimizer_states: u128::MAX,
+            optimizer_steps: u128::MAX,
+            skipped_steps: u128::MAX,
+            auxiliary_targets: u128::MAX,
+            auxiliary_loss_bits: u64::MAX,
+        };
+        row.prefill_tokens = Some(usize::MAX);
+        row.evaluation_tokens = Some(usize::MAX);
+        row.native = Some(NativeReceipt::Replayed {
+            origin: NativeOrigin::Initialized,
+            input_bytes: usize::MAX,
+            input_tokens: usize::MAX,
+            prefill_tokens: usize::MAX,
+            answer_tokens: usize::MAX,
+        });
+        let widest = serde_json::to_vec(&row).unwrap().len();
+        let sample = SampleUse { index: usize::MAX, draw: u64::MAX, tokens: usize::MAX };
+        // Simultaneously setting all optional outcomes is not a valid row. It overbounds the
+        // recognized v3 encodings and includes one separator for the row and each sample.
+        assert!(widest < ROW_ALLOWANCE, "widest row uses {widest} bytes");
+        assert!(serde_json::to_vec(&sample).unwrap().len() < SAMPLE_ALLOWANCE);
+    }
 
     #[test]
     fn journal_bounds_the_next_sample_inventory_before_creating_an_intent() {

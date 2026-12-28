@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
+    checkpoint::LockedJournal,
     manifest::ArmId,
     state::StopReason,
 };
@@ -27,7 +28,7 @@ pub struct ProbeShape {
 }
 
 /// Warm-up and the measured operation are observed separately.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbePhase {
     Warmup,
@@ -35,7 +36,8 @@ pub enum ProbePhase {
 }
 
 /// Result of one bounded probe phase, including overall peaks and required-state spill.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProbeObservation {
     pub device_peak: u64,
     pub host_peak: u64,
@@ -79,6 +81,10 @@ impl TrialPlan {
         {
             return Err(Error::Admission("invalid ordered probe plan"));
         }
+        // Bound rehearsal, measured phase and final verdict receipts across the series.
+        let rows =
+            (series.len() as u64).checked_mul(3).ok_or(Error::Admission("unbounded probe plan"))?;
+        LockedJournal::planned_bytes(rows, 0, 0)?;
         Ok(Self { route, series, verdicts: Vec::new(), stopped: false })
     }
 
@@ -98,9 +104,12 @@ impl TrialPlan {
         fit: &dyn FitCheck,
         shape: ProbeShape,
     ) -> Result<()> {
+        if self.stopped {
+            return Err(Error::Admission("probe series is stopped"));
+        }
         let mut verdict =
             ProbeVerdict { shape, allowed: false, warmup: None, measured: None, stop: None };
-        let result = if !self.stopped && self.series.get(self.verdicts.len()) == Some(&shape) {
+        let result = if self.series.get(self.verdicts.len()) == Some(&shape) {
             let request = FitRequest {
                 invocation: "ordered-fit-probe",
                 device_index: 0,
@@ -113,7 +122,7 @@ impl TrialPlan {
             let trial_step = canonical(&(self.route, &self.series))
                 .map(|series_sha256| TrialStep { series_sha256, index: self.verdicts.len() });
             trial_step.and_then(|trial_step| {
-                self.run(
+                Self::run(
                     DeviceAdmission {
                         plan,
                         authority,
@@ -145,18 +154,18 @@ impl TrialPlan {
         result
     }
 
-    fn run(&self, admission: DeviceAdmission<'_>, verdict: &mut ProbeVerdict) -> Result<()> {
+    fn run(admission: DeviceAdmission<'_>, verdict: &mut ProbeVerdict) -> Result<()> {
         let plan = admission.plan;
         let authority = admission.authority;
         let fit = authorize_device(admission, |_| Ok(()))?;
         let session = fit.session.as_ref().ok_or(Error::Admission("probe verifier absent"))?;
         session.check(plan, authority, Purpose::Train)?;
         let result = (|| {
-            run_phase(session, ProbePhase::Warmup, &mut verdict.warmup)?;
+            let warmup_ms = run_phase(session, ProbePhase::Warmup, &mut verdict.warmup)?;
             session.check(plan, authority, Purpose::Train)?;
-            run_phase(session, ProbePhase::Measured, &mut verdict.measured)?;
+            let measured_ms = run_phase(session, ProbePhase::Measured, &mut verdict.measured)?;
             session.check(plan, authority, Purpose::Train)?;
-            session.complete_probe()
+            session.complete_probe(warmup_ms, measured_ms)
         })();
         result.inspect_err(|error| session.failed(error))
     }
@@ -166,11 +175,12 @@ fn run_phase(
     session: &FitSession,
     phase: ProbePhase,
     observation: &mut Option<ProbeObservation>,
-) -> Result<()> {
+) -> Result<u64> {
     let measured = session.probe(phase)?;
     *observation = Some(measured);
     if let Some(stop) = measured.stop {
         return Err(Error::Stop(stop));
     }
-    session.verify_probe(measured)
+    session.verify_probe(measured)?;
+    Ok(measured.elapsed_ms)
 }

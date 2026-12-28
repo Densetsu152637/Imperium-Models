@@ -25,6 +25,34 @@ fn tiny(shared: bool) -> LoopConfig {
     }
 }
 
+#[test]
+fn production_receiver_does_not_trust_transport_with_no_deployment_anchor() {
+    use cursus_train::device::{FitReply, FitTransport, VerifiedFit};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Echo(AtomicUsize);
+    impl FitTransport for Echo {
+        fn exchange(&self, request: &[u8]) -> Result<FitReply> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(FitReply { body: request.to_vec(), signature: [0; 64] })
+        }
+    }
+    let transport = Arc::new(Echo(AtomicUsize::new(0)));
+    let refused = VerifiedFit::connect(&"a".repeat(64), transport.clone());
+    if option_env!("CURSUS_FIT_VERIFIER_ED25519").is_none() {
+        assert!(matches!(
+            refused,
+            Err(cursus_train::Error::Admission("independent fit verification key is unconfigured"))
+        ));
+        assert_eq!(transport.0.load(Ordering::Relaxed), 0);
+    } else {
+        assert!(refused.is_err());
+    }
+}
+
 struct Live<'a>(Authority<'a>);
 
 impl AuthorityProvider for Live<'_> {

@@ -39,12 +39,17 @@ evaluation each need explicit grants. Confirmation and final partitions remain s
 
 ## Fit, lifecycle and optimizer
 
-Start or resume supplies the checkpoint path in `RunIo` and a fresh independent fit check.
-The hook receives the run, backend, use, shape, budget and analytical peak ledger. CPU counts
-tensor memory as host residency. CUDA also uses the Cursus start and training guards. The
-trainer checks fresh authority after the initialization lock, before restoration, before
-sample release and a model update, and after external callbacks before publication.
-Device loss stops the session and retains exit code 88.
+Start or resume supplies the checkpoint path in `RunIo` and a fresh `VerifiedFit`
+created through the independently signed receiver. The fit invocation binds the run, canonical
+checkpoint path, backend, use, shape, budget and analytical peak ledger. CPU counts tensor
+memory as host residency. CUDA also uses the Cursus start and training guards. Live authority,
+resource limits and the exclusive window are checked before restoration and input use, before
+approving the optimizer update and at publication. Device loss drops the live runtime, retains
+exit code 88 and prevents further CUDA use in the process. Restart requires externally
+verified recovery and a fresh grant.
+
+See [Princeps fit admission](../../../../../experiments/princeps-fit/README.md) for the
+receiver, scope of synthetic replay and independent operational evidence.
 
 Each optimizer step sums observed next-token gradients across padded lanes and normalizes
 once by the observed count. Stable named parameter masks control the Adam updates. The

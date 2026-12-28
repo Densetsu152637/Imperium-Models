@@ -142,6 +142,6 @@ fn trial_step<'de, D: serde::Deserializer<'de>>(
     Option::deserialize(decoder)
 }
 
-pub(super) fn canonical(value: &(impl Serialize + ?Sized)) -> Result<String> {
+pub(super) fn canonical<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     Ok(sha256(&serde_json::to_vec(value)?))
 }

@@ -6,7 +6,7 @@ use super::{
         savings::{Measurement, Method, Quality, Saving, check_savings},
         schedule::ScheduleLimits,
     },
-    support::{ARM, D4, RESERVE, data, pressure, with_plan},
+    support::{ARM, D4, RESERVE, data, install, monitor, policy, pressure, seal, steps, with_plan},
 };
 
 #[test]
@@ -70,6 +70,20 @@ fn expert_union_pressure() {
     }
     p.workers.pop();
     assert!(workload.check(peak, RESERVE, cap, cap, &p).is_err());
+
+    use super::super::{Backend, FitRoute, ProbeShape, TrialPlan};
+    let mut fixture = data();
+    let shape = ProbeShape { batch: 2, tokens: 8 };
+    let route = FitRoute::SparseProbe;
+    let refs = steps(&fixture, route, &[shape], &workload);
+    let bytes = install(&mut fixture, &refs);
+    let monitor = monitor();
+    let fit = seal(policy(&monitor, bytes, workload));
+    with_plan(&fixture, |plan, auth| {
+        let mut trials = TrialPlan::new(route, vec![shape]).unwrap();
+        trials.probe(plan, auth, ARM, Backend::Cuda, &fit, shape).unwrap();
+        assert!(trials.verdicts()[0].allowed);
+    });
 }
 
 #[test]
@@ -105,6 +119,38 @@ fn deployment_residency_limit() {
     assert!(workload.check(peak, RESERVE, cap, cap, &pressure()).is_ok());
     peak.device += 1;
     assert!(workload.check(peak, RESERVE, cap, cap, &pressure()).is_err());
+    deployment_probe(0, true);
+    deployment_probe(1, false);
+}
+
+fn deployment_probe(overflow: u64, expected: bool) {
+    use super::super::{Backend, FitRoute, ProbeShape, TrialPlan};
+    let mut fixture = data();
+    let geometry = Deployment {
+        prompt_tokens: 6,
+        answer_tokens: 2,
+        logical_depth: 4,
+        kv_heads: 1,
+        head_width: 4,
+        element_bytes: 2,
+        internal_state: 1,
+        workspace: 2,
+        shared_weights: DEPLOYMENT_DEVICE_BYTES + overflow - 512 - 1 - 2 - 23 - RESERVE.device,
+        required_state_on_host: false,
+    };
+    let experts = Experts { bytes: vec![23], routes: vec![vec![0]], active_on_host: false };
+    let workload = Workload::Deployment { geometry, experts };
+    let shape = ProbeShape { batch: 1, tokens: 8 };
+    let route = FitRoute::DeploymentProbe;
+    let refs = steps(&fixture, route, &[shape], &workload);
+    let bytes = install(&mut fixture, &refs);
+    let sim = monitor();
+    let fit = seal(policy(&sim, bytes, workload));
+    with_plan(&fixture, |plan, auth| {
+        let mut trials = TrialPlan::new(route, vec![shape]).unwrap();
+        assert_eq!(trials.probe(plan, auth, ARM, Backend::Cuda, &fit, shape).is_ok(), expected);
+        assert_eq!(sim.edit(|events| events.phases.len()), if expected { 2 } else { 0 });
+    });
 }
 
 #[test]

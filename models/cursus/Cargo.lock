@@ -2357,6 +2357,7 @@ dependencies = [
  "cursus-guard",
  "cursus-model",
  "hex",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

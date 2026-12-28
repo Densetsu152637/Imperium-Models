@@ -133,8 +133,28 @@ impl Trainer {
         io: RunIo<'_>,
         make_device: impl FnOnce() -> Result<Device>,
     ) -> Result<Self> {
-        let Launch { plan, authority, arm, capacity, resume, ref fit } = launch;
-        let path = storage_path(io.checkpoint)?;
+        match Self::open_admitted(&launch, io, make_device) {
+            Ok(mut trainer) => {
+                trainer.fit_session = launch.fit.session.take();
+                Ok(trainer)
+            }
+            Err(error) => {
+                if let Some(session) = &launch.fit.session {
+                    session.failed(&error);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn open_admitted(
+        launch: &Launch<'_>,
+        io: RunIo<'_>,
+        make_device: impl FnOnce() -> Result<Device>,
+    ) -> Result<Self> {
+        let Launch { plan, authority, arm, capacity, resume, ref fit } = *launch;
+        let path =
+            fit.storage.clone().ok_or(Error::Admission("approved checkpoint path is absent"))?;
         let expected = if resume { ExpectedFrame::Any } else { ExpectedFrame::Exact(None) };
         fit.check(plan, authority, Purpose::Train)?;
         let locked = LockedJournal::open(&path, plan, arm, capacity, expected)?;
@@ -169,31 +189,22 @@ impl Trainer {
             } else {
                 None
             };
-            let trainer = Self::make(&launch, path.clone(), frame, checkpoint, make_device)?;
+            let trainer = Self::make(launch, path.clone(), frame, checkpoint, make_device)?;
             operation.measure_terminal(io.observe)?;
             operation.publish(|| fit.check(plan, authority, Purpose::Train), || Ok(()))?;
             Ok(trainer)
         });
-        let mut recorded = false;
+        let device_lost = matches!(&result, Err(Error::Stop(StopReason::DeviceLost)));
         if let Err(error) = &result
             && let Some(session) = &fit.session
         {
             session.failed(error);
-            recorded = true;
         }
-        let result = operation.complete(&path, io.observe, result, None);
-        match result {
-            Ok(mut trainer) => {
-                trainer.fit_session = launch.fit.session.take();
-                Ok(trainer)
-            }
-            Err(error) => {
-                if !recorded && let Some(session) = &launch.fit.session {
-                    session.failed(&error);
-                }
-                Err(error)
-            }
+        let settled = operation.complete(&path, io.observe, result, None);
+        if device_lost {
+            return Err(Error::Stop(StopReason::DeviceLost));
         }
+        settled
     }
 
     fn make(
@@ -291,14 +302,14 @@ impl Trainer {
     }
 
     pub(crate) fn stop(&mut self, error: &Error) {
-        if self.runtime.is_some()
-            && let Some(session) = &self.fit_session
-        {
-            session.failed(error);
-        }
         #[cfg(feature = "cuda")]
         drop(self.guard.take());
-        drop(self.runtime.take());
+        let runtime = self.runtime.take();
+        let had_runtime = runtime.is_some();
+        drop(runtime);
+        if had_runtime && let Some(session) = &self.fit_session {
+            session.failed(error);
+        }
     }
 
     /// Streams and verifies immutable input after fit approval, charging reads even if refused later.

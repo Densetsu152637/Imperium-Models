@@ -25,6 +25,34 @@ const NEXT: ProbeShape = ProbeShape { batch: 1, tokens: 16 };
 
 #[test]
 fn warmup_failure_stays_poisoned() {
+    let model = cursus_model::looped::LoopConfig {
+        vocab: 32_000,
+        width: 1536,
+        heads: 24,
+        kv_heads: 8,
+        head_dim: 64,
+        ff: 13_056,
+        middle_passes: 4,
+        middle_weights: cursus_model::looped::MiddleWeights::Shared,
+        window: None,
+        rope_base: 10_000_000.0,
+        rope_scale: 1.0,
+        norm_eps: 1e-5,
+    };
+    let arm = crate::manifest::Arm {
+        id: ARM,
+        model,
+        mask: crate::manifest::WeightMask {
+            version: 1,
+            selection: crate::manifest::Selection::All,
+        },
+    };
+    let short = crate::ledger::MemoryLedger::calculate(&arm, 1, 512).unwrap();
+    assert_eq!(short.device_peak, 22_864_664_672);
+    let warmup = crate::ledger::MemoryLedger::calculate(&arm, 1, 4_096).unwrap();
+    assert_eq!(warmup.device_peak, 56_820_967_424);
+    assert!(warmup.device_peak > 16 * 1024 * 1024 * 1024);
+
     let mut fixture = data();
     let route = FitRoute::DenseProbe;
     let refs = steps(&fixture, route, &[SMALL], &Workload::Dense);
@@ -147,13 +175,16 @@ fn trainer_fit_boundaries() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("trainer");
     with_plan(&fixture, |plan, auth| {
-        let faults: [fn(&mut super::super::policy::Live); 6] = [
+        let faults: [fn(&mut super::super::policy::Live); 9] = [
             |live| live.clocks = None,
             |live| live.clocks = Some([0, 1]),
             |live| live.available = None,
             |live| live.monitored = false,
             |live| live.observed_unix = 6,
             |live| live.exclusive = false,
+            |live| live.observed = None,
+            |live| live.observed = Some(Bytes { device: u64::MAX, host: 0, storage: 0 }),
+            |live| live.required_spill = true,
         ];
         let healthy = sim.edit(|events| events.live.clone());
         for inject in faults {

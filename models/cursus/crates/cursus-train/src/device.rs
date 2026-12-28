@@ -1,6 +1,4 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +10,7 @@ use crate::{
 };
 
 mod policy;
+mod receiver;
 mod reference;
 mod resources;
 mod savings;
@@ -22,6 +21,7 @@ mod trials;
 mod tests;
 
 pub use policy::VerifiedFit;
+pub use receiver::{FitReply, FitTransport};
 pub use resources::DEPLOYMENT_DEVICE_BYTES;
 pub use trials::{ProbeObservation, ProbePhase, ProbeShape, ProbeVerdict, TrialPlan};
 
@@ -96,8 +96,19 @@ pub trait FitCheck {
     }
 }
 
+impl FitCheck for VerifiedFit {
+    fn admit(&self, _: &FitInvocation<'_>) -> Result<FitApproval> {
+        Err(Error::Admission("the legacy fit callback cannot issue signed approval"))
+    }
+
+    fn verified_fit(&self) -> Option<&VerifiedFit> {
+        Some(self)
+    }
+}
+
 pub(crate) struct AdmittedFit {
     pub memory: MemoryLedger,
+    pub storage: Option<std::path::PathBuf>,
     expires: u64,
     pub session: Option<policy::Session>,
     #[cfg(feature = "cuda")]
@@ -160,15 +171,26 @@ pub(crate) fn authorize_device(
     if verified.is_none() && !legacy_fixture(plan, route) {
         return Err(Error::Admission("independent live fit authority is unavailable"));
     }
-    let memory = build_ledger(&admission, verified)?;
+    let nonce = receiver::fresh_challenge()?;
+    let memory = build_ledger(&admission, verified).inspect_err(|error| {
+        if let Some(verifier) = verified {
+            verifier.refuse(&nonce, route, error);
+        }
+    })?;
     let budget = plan.run().budget(arm);
     if verified.is_none() {
         write_ledger(&memory)?;
-        return finish_admission(admission, &memory, budget, verified);
+        return finish_admission(admission, &memory, budget, verified, nonce);
     }
-    let admitted = finish_admission(admission, &memory, budget, verified)?;
-    write_ledger(&memory)?;
-    admitted.check(plan, authority, request.purpose)?;
+    let admitted = finish_admission(admission, &memory, budget, verified, nonce)?;
+    let settled =
+        write_ledger(&memory).and_then(|()| admitted.check(plan, authority, request.purpose));
+    if let Err(error) = settled {
+        if let Some(session) = &admitted.session {
+            session.failed(&error);
+        }
+        return Err(error);
+    }
     Ok(admitted)
 }
 
@@ -177,6 +199,7 @@ fn finish_admission(
     memory: &MemoryLedger,
     budget: Budget,
     verified: Option<&VerifiedFit>,
+    nonce: String,
 ) -> Result<AdmittedFit> {
     let DeviceAdmission {
         plan,
@@ -186,14 +209,24 @@ fn finish_admission(
         request,
         fit,
         route,
-        trial_step,
+        ref trial_step,
         checkpoint,
     } = admission;
     if request.invocation.trim().is_empty()
         || (route != FitRoute::DeploymentProbe && !memory.fits(budget))
     {
-        return Err(Error::Admission("unbounded device request or insufficient budget"));
+        let error = Error::Admission("unbounded device request or insufficient budget");
+        if let Some(verifier) = verified {
+            verifier.refuse(&nonce, route, &error);
+        }
+        return Err(error);
     }
+    let storage =
+        checkpoint.map(crate::trainer::storage_path).transpose().inspect_err(|error| {
+            if let Some(verifier) = verified {
+                verifier.refuse(&nonce, route, error);
+            }
+        })?;
     let invocation = FitInvocation {
         manifest_sha256: plan.digest(),
         arm,
@@ -202,9 +235,9 @@ fn finish_admission(
         request,
         memory,
         route,
-        trial_step,
-        storage_sha256: checkpoint.map(|path| sha256(path.as_os_str().as_encoded_bytes())),
-        nonce: fresh_nonce()?,
+        trial_step: trial_step.clone(),
+        storage_sha256: storage.as_ref().map(|path| sha256(path.as_os_str().as_encoded_bytes())),
+        nonce,
     };
     let (expires, session) = if let Some(verified) = verified {
         let session = verified.admit(plan, authority, &invocation, route)?;
@@ -214,6 +247,7 @@ fn finish_admission(
     };
     Ok(AdmittedFit {
         memory: memory.clone(),
+        storage,
         expires,
         session,
         #[cfg(feature = "cuda")]
@@ -291,17 +325,6 @@ fn legacy_admit(
     _: &FitInvocation<'_>,
 ) -> Result<u64> {
     Err(Error::Admission("independent live fit authority is unavailable"))
-}
-
-fn fresh_nonce() -> Result<String> {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Admission("invalid invocation clock"))?;
-    let sequence = COUNT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
-        .map_err(|_| Error::Admission("invocation identity exhausted"))?;
-    Ok(format!("{}-{}-{sequence}", std::process::id(), time.as_nanos()))
 }
 
 #[cfg(test)]
