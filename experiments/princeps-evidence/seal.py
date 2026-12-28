@@ -1,11 +1,16 @@
 """Group sources before variants exist, assign splits and hash the sealed inventory."""
 
 import hashlib
+import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 import fingerprint
+
+_LOADED_SOURCE = fingerprint.imported_source(
+    sys._getframe().f_code, __file__, globals().get("_PINNED_SOURCE"),
+)
 
 SEED = "princeps-evidence/1:1220"
 SPLITS = ("training", "development", "confirmation", "final")

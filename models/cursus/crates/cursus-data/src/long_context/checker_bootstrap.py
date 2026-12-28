@@ -25,6 +25,7 @@ for name in ("fingerprint", "provenance", "seal", "collision"):
     filename = f"{name}.py"
     module = types.ModuleType(name)
     module.__file__ = filename
+    module._PINNED_SOURCE = sources[filename]
     sys.modules[name] = module
     if name == "collision":
         module._PINNED_SOURCES = sources

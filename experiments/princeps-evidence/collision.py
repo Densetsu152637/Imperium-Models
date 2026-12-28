@@ -5,11 +5,10 @@ import json
 import sys
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
+from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
-
-import fingerprint
-import provenance
-import seal
+from types import ModuleType
 
 HERE = Path(__file__).resolve().parent
 CHECKER_SOURCES = ("collision.py", "fingerprint.py", "provenance.py", "seal.py")
@@ -26,20 +25,59 @@ class Collision(ValueError):
     """A source overlaps held-out material or a clearance no longer applies."""
 
 
+def _import_checker_module(name: str) -> ModuleType:
+    if _PINNED_SOURCES is None:
+        expected = HERE / f"{name}.py"
+        spec = find_spec(name)
+        if spec is None or not spec.origin or Path(spec.origin).resolve() != expected.resolve():
+            raise Collision(f"checker module {name} has unexpected origin")
+    return import_module(name)
+
+
+fingerprint = _import_checker_module("fingerprint")
+provenance = _import_checker_module("provenance")
+seal = _import_checker_module("seal")
+_LOADED_SOURCE = fingerprint.imported_source(
+    sys._getframe().f_code, __file__, globals().get("_PINNED_SOURCE"),
+)
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 def checker_revision() -> str:
     """Fingerprint the exact modules used by the checker."""
+    if provenance.fingerprint is not fingerprint or seal.fingerprint is not fingerprint:
+        raise Collision("checker modules use different fingerprint dependencies")
+    loaded = {
+        "collision.py": _LOADED_SOURCE,
+        "fingerprint.py": fingerprint._LOADED_SOURCE,
+        "provenance.py": provenance._LOADED_SOURCE,
+        "seal.py": seal._LOADED_SOURCE,
+    }
     parts = []
     for name in CHECKER_SOURCES:
-        data = (
-            (HERE / name).read_bytes() if _PINNED_SOURCES is None else _PINNED_SOURCES[name].encode()
-        )
+        data = loaded[name]
+        if _PINNED_SOURCES is None:
+            try:
+                current = (HERE / name).read_bytes()
+            except OSError as error:
+                raise Collision(f"checker source {name} is unavailable after import") from error
+            if current != data:
+                raise Collision(f"checker source {name} changed after import")
         normalized = data.replace(b"\r\n", b"\n")
         parts.append(f"{name} {_sha256(normalized)}")
     return fingerprint.digest(parts)
+
+
+def _record_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise Collision("duplicate JSON field in shard record")
+        fields[name] = value
+    return fields
 
 
 def _records(shards: tuple[bytes, ...]) -> list[dict]:
@@ -49,8 +87,8 @@ def _records(shards: tuple[bytes, ...]) -> list[dict]:
         for line in shard.decode("utf-8").split("\n"):
             if not line.strip():
                 continue
-            record = json.loads(line)
-            if set(record) != RECORD_FIELDS:
+            record = json.loads(line, object_pairs_hook=_record_fields)
+            if not isinstance(record, dict) or set(record) != RECORD_FIELDS:
                 raise Collision("shard record lacks required provenance fields")
             records.append(record)
     if not records or len({record["id"] for record in records}) != len(records):
@@ -191,6 +229,11 @@ def _own_lineage(item: dict, family: dict) -> set[str]:
 def _scoped_lineage(records: dict[str, dict], lineage: dict, partition: dict, policy: provenance.ModelCorpusPolicy) -> None:
     if set(lineage) != set(records):
         raise Collision("scoped lineage must describe exactly the records checked")
+    stages: dict[str, str] = {}
+    for identifier, split in partition.items():
+        stage = lineage[identifier]["stage"]
+        if stages.setdefault(split, stage) != stage:
+            raise Collision(f"{split} split mixes permission stages")
     bindings = {identifier: _sha256(entry["material_binding"].encode()) for identifier, entry in lineage.items()}
     declared = {
         identifier: _bound_record(record, lineage[identifier], partition[identifier], bindings, policy)
@@ -286,6 +329,7 @@ def check(
     tokenizer_binding: str | None = None,
 ) -> dict:
     """Clear exact inputs or raise. The receipt carries hashes and counts only."""
+    revision = checker_revision()
     require_exclusion(exclusion, exclusion_digest)
     records = _records(shards)
     if set(splits) != set(SCOPES):
@@ -299,7 +343,7 @@ def check(
         "lineage": fingerprint.digest(lineage),
         "splits": {name: fingerprint.digest(list(ids)) for name, ids in splits.items()},
         "exclusion_digest": exclusion_digest,
-        "checker_revision": checker_revision(),
+        "checker_revision": revision,
         "records": len(records),
     }
     if model_policy is not None:

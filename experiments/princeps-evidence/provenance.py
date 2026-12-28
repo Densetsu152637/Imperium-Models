@@ -3,10 +3,15 @@
 import hashlib
 import json
 import re
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import fingerprint
+
+_LOADED_SOURCE = fingerprint.imported_source(
+    sys._getframe().f_code, __file__, globals().get("_PINNED_SOURCE"),
+)
 
 TRAINING_STAGES = ("pretraining", "adaptation", "feature_learning", "tokenizer", "tuning")
 RATIO_STAGES = ("workflow_confirmation", "final_evaluation")

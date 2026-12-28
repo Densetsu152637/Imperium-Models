@@ -1,6 +1,9 @@
 //! Paired fixtures for the six source review findings.
 
 use std::cell::Cell;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use cursus_data::long_context::{
     self as lc, Checker, Evidence, Form, Origin, Stage, Storage, Trusted,
@@ -141,6 +144,52 @@ pub(super) fn scoped_checker() {
     let mut wrong_scope = valid.collision.clone();
     wrong_scope.lineage["alpha"]["permission_use"] = json!("evaluation");
     reject(&wrong_scope, &fixture.trusted(), "permission use or stage differs");
+
+    for field in ["content", "category"] {
+        let mut ambiguous = valid.collision.clone();
+        ambiguous.record_shards[1].insert_str(1, &format!("{field:?}: \"duplicate fixture\","));
+        reject(&ambiguous, &fixture.trusted(), "duplicate JSON field in shard record");
+    }
+    mixed_stages();
+}
+
+fn mixed_stages() {
+    rejects_mixed_stage(pilot(), "beta", Stage::Pretraining, "training");
+
+    let mut fixture = Fixture::new();
+    fixture.plan.development_stage = Stage::PilotDevelopment;
+    let extra = file(
+        "epsilon",
+        "dev",
+        "Cedar boards rest beside the northern workshop.\n",
+        &mut fixture.reader,
+    );
+    fixture.plan.materials.insert("epsilon".to_owned(), extra);
+    let delta = fixture.plan.materials.get_mut("delta").unwrap();
+    delta.origin = Origin::OpenModelCorpus;
+    if let Storage::File { inputs, .. } = &mut delta.storage {
+        inputs.push("epsilon".to_owned());
+    }
+    rejects_mixed_stage(fixture, "epsilon", Stage::DevelopmentEvaluation, "development");
+}
+
+fn rejects_mixed_stage(mut fixture: Fixture, id: &str, alternative: Stage, split: &str) {
+    fixture.reapprove();
+    let valid = fixture.build().unwrap().into_checkpoint();
+    let receipt = valid.receipt.as_ref().unwrap();
+    assert_eq!(fixture.checker.clear(&valid.collision, &fixture.trusted()).unwrap(), *receipt);
+    fixture.checker.verify(&valid.collision, receipt, &fixture.trusted()).unwrap();
+
+    let target = lc::material_fingerprint(&fixture.plan, id).unwrap();
+    let grant =
+        fixture.grant_record.entries.iter_mut().find(|entry| entry.fingerprint == target).unwrap();
+    grant.stage = alternative;
+    fixture.repin();
+    let mut mixed = valid.collision.clone();
+    mixed.lineage[id]["stage"] = json!(alternative);
+    let reason = format!("{split} split mixes permission stages");
+    denied(fixture.checker.clear(&mixed, &fixture.trusted()), &reason);
+    denied(fixture.checker.verify(&mixed, receipt, &fixture.trusted()), &reason);
 }
 
 pub(super) fn isolated_checker_sources() {
@@ -150,10 +199,20 @@ pub(super) fn isolated_checker_sources() {
     for name in ["collision.py", "fingerprint.py", "provenance.py", "seal.py"] {
         std::fs::copy(checker_directory().join(name), shadow.path().join(name)).unwrap();
     }
+    let receipt = baseline.receipt.as_ref().unwrap();
+    let input = ordinary_protocol(&fixture, &baseline);
+    let ordinary = direct_checker(shadow.path(), &input);
+    assert!(ordinary.status.success(), "{}", String::from_utf8_lossy(&ordinary.stderr));
+    assert_eq!(serde_json::from_slice::<lc::Receipt>(&ordinary.stdout).unwrap(), *receipt);
+
     let package = shadow.path().join("seal");
     std::fs::create_dir(&package).unwrap();
     std::fs::write(package.join("__init__.py"), "\"\"\"Unrelated synthetic fixture.\"\"\"\n")
         .unwrap();
+
+    let ordinary = direct_checker(shadow.path(), &input);
+    assert!(!ordinary.status.success());
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains("seal has unexpected origin"));
 
     let checker = Checker::new(python(), shadow.path());
     let rebuilt = lc::build(&fixture.plan, &fixture.trusted(), &fixture.reader, &checker).unwrap();
@@ -166,4 +225,39 @@ pub(super) fn isolated_checker_sources() {
         lc::build(&fixture.plan, &fixture.trusted(), &fixture.reader, &checker),
         "checker source revision differs",
     );
+}
+
+fn ordinary_protocol(fixture: &Fixture, checkpoint: &lc::Checkpoint) -> Vec<u8> {
+    let evidence = &checkpoint.collision;
+    serde_json::to_vec(&json!({
+        "action": "build",
+        "checker_revision": fixture.checker_revision,
+        "exclusion": fixture.exclusion,
+        "exclusion_digest": fixture.exclusion_sha256,
+        "shards": evidence.record_shards,
+        "lineage": evidence.lineage,
+        "splits": evidence.splits,
+        "grants": std::str::from_utf8(&fixture.grant_bytes).unwrap(),
+        "grant_sha256": fixture.grants_sha256,
+        "tokenizer_binding": evidence.tokenizer_binding,
+        "now_unix": NOW,
+    }))
+    .unwrap()
+}
+
+fn direct_checker(directory: &Path, input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(python())
+        .args(["-B", "-E", "-S"])
+        .arg(directory.join("collision.py"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sent = child.stdin.take().unwrap().write_all(input);
+    let output = child.wait_with_output().unwrap();
+    if output.status.success() {
+        sent.unwrap();
+    }
+    output
 }
