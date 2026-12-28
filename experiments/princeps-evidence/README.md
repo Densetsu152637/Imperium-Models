@@ -10,7 +10,7 @@ python3 -m unittest discover -s experiments/princeps-evidence -p 'test_*.py' -v
 | --- | --- |
 | `seal.py`, `fingerprint.py` | Group sources by family, ancestry, content and three-step workflow fragments, then assign splits and task IDs from the pinned seed |
 | `collision.py` | Clear training and development shards against a versioned exclusion digest |
-| `provenance.py` | Refuse teacher, distillation, model-written, Ratio and untraceable material from metadata, before reading it |
+| `provenance.py` | Refuse teacher, distilled, generic model-written, Ratio and untraceable material. Require scoped external approval for openly licensed model corpus text |
 | `scorer.py`, `counting.py`, `transitions.py` | Score ordered trajectories and count matched cohorts, transitions and active sets |
 | `uncertainty.py` | Seeded paired bootstrap over sources then seeds, and the exact-binomial family screen |
 | `cases.py` | Five-domain decision cases with domain checkers and degenerate policies |
@@ -29,7 +29,9 @@ Call `collision.check(shards, lineage, splits, exclusion, exclusion_digest)`:
 - `exclusion_digest`: the `exclusion_digest` of the sealed manifest, obtained separately from the exclusion manifest. A different version or content is refused.
 - `splits`: the `training` and `development` record IDs, which together list every record once.
 
-The receipt binds the ordered shard hashes, lineage, both splits, the exclusion digest and the checker sources. A consumer must call `collision.verify` with the same inputs, which repeats the check. A matching exclusion digest alone clears nothing.
+The receipt binds the ordered shard hashes, lineage, both splits, the exclusion digest and the checker sources. A consumer calls `collision.verify` with the same inputs to repeat the check. Plain corpus text has the reserved operation pair `["$content", "plain-text"]` and empty edges. Workflows use their actual graph. Indexed fingerprints find all candidate pairs before applying the same overlap rules.
+
+The [long-context builder](../../models/cursus/configs/princeps-long-context/README.md) supplies a separately pinned grant document and includes that digest in its receipts. Its `open_model_corpus` records require immutable provenance, an open licence, an exact content digest, and current permission for the matching pilot use and stage. The builder checks the full declared ancestry before reading local source bytes. Earlier checker receipts require a new check under this checker revision.
 
 ## Limits
 
