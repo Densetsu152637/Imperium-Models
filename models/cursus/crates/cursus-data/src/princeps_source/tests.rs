@@ -171,6 +171,8 @@ fn inventory(bytes: &[u8]) -> BTreeMap<String, TensorSpec> {
         .collect()
 }
 
+type InventoryMutation = fn(&mut Value);
+
 fn checkpoint_with_mutation(bytes: &[u8], change: impl FnOnce(&mut Value)) -> Vec<u8> {
     let (mut header, payload) = split_checkpoint(bytes);
     change(&mut header);
@@ -190,19 +192,22 @@ fn untouched_checkpoint_restores_and_replays_with_and_without_padding() {
     assert_eq!(checked.revision(), fixture.manifest.revision);
     assert_eq!(checked.native_tokenizer_bytes(), fixture.tokenizer);
 
-    let cases = [("abababab", vec![80, 81, 80, 81, 80, 81, 80, 81]), ("aba", vec![80, 81, 80])];
+    let cases = [
+        ("abababab", [80, 81, 80, 81, 80, 81, 80, 81], [1; 8], 8),
+        ("aba", [80, 81, 80, 0, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0, 0, 0], 3),
+    ];
     let device = Device::flex();
     let replay_ids: Vec<_> = cases
         .into_iter()
-        .map(|(text, expected)| {
+        .map(|(text, expected_ids, expected_mask, active_len)| {
             let encoding = checked.tokenizer.encode_padded_fixture(text).unwrap();
-            assert_eq!(encoding.get_ids().len(), 8);
-            assert_eq!(
-                encoding.get_attention_mask().iter().filter(|&&value| value == 1).count(),
-                expected.len()
-            );
+            assert_eq!(encoding.get_ids(), expected_ids);
+            assert_eq!(encoding.get_attention_mask(), expected_mask);
+
             let ids = checked.causal_tokens(text).unwrap();
-            assert_eq!(ids, expected);
+            let expected_active: Vec<_> =
+                expected_ids[..active_len].iter().map(|&id| id as usize).collect();
+            assert_eq!(ids, expected_active);
             ids
         })
         .collect();
@@ -346,7 +351,7 @@ fn single_field_model_mismatches_refuse_before_read_or_native_restore() {
 fn tensor_inventory_detects_missing_extra_wrong_shape_and_wrong_dtype() {
     let mut fixture = Fixture::new();
     let intact = fixture.checkpoint.clone();
-    let cases: [(fn(&mut Value), &str); 4] = [
+    let cases: [(InventoryMutation, &str); 4] = [
         (
             |header| {
                 header.as_object_mut().unwrap().remove("emb.weight").unwrap();
@@ -410,7 +415,7 @@ fn same_size_tokenizer_substitutions_and_wrong_padding_are_refused() {
 fn re_pinned_inventory_must_still_match_native_names_and_shapes() {
     let mut fixture = Fixture::new();
     let intact = fixture.checkpoint.clone();
-    let changes: [fn(&mut Value); 2] = [
+    let changes: [InventoryMutation; 2] = [
         |header| {
             let tensors = header.as_object_mut().unwrap();
             let tensor = tensors.remove("tail.attn.o.weight").unwrap();
