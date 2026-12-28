@@ -2,6 +2,7 @@
 
 mod accounting;
 pub mod admission;
+pub mod arms;
 pub mod checkpoint;
 pub mod contract;
 pub mod device;
