@@ -48,8 +48,12 @@ impl OffloadLm {
         let Some((&last, prefix)) = tokens.split_last() else {
             return Ok(None);
         };
+        #[cfg(not(test))]
+        let project_prefix = false;
+        #[cfg(test)]
+        let project_prefix = negative_control("split_prefill_controls");
         for &token in prefix {
-            self.step(state, token, false, cancel)?;
+            self.step(state, token, project_prefix, cancel)?;
         }
         self.step(state, last, true, cancel)
     }
@@ -73,6 +77,10 @@ impl OffloadLm {
         {
             health.sync(&self.primary.device)?;
             return Err(error);
+        }
+        #[cfg(test)]
+        if negative_control("split_borrowed_prefix") {
+            drop(state.inner.fork());
         }
         let staged = health.run(|| {
             Ok(self.primary.layers().borrow_token(&state.inner, input.clone(), self.schedule))
@@ -120,6 +128,12 @@ impl OffloadLm {
         let Some(execution) = self.layout.execution else {
             return self.primary_scores(&hidden);
         };
+        #[cfg(test)]
+        let execution = if negative_control("split_overlap_and_recovery") {
+            SplitExecution::Serial
+        } else {
+            execution
+        };
         let host = self.primary.hidden_to_host(&hidden, self.layout, &self.health)?;
         self.stats.hidden_downloads = self.stats.hidden_downloads.saturating_add(1);
         check_cancel(cancel)?;
@@ -154,6 +168,8 @@ impl OffloadLm {
         check_cancel(cancel)?;
         let mut logits = Vec::with_capacity(self.layout.vocab);
         logits.extend(left);
+        #[cfg(test)]
+        let right = right.into_iter().skip(usize::from(negative_control("split_logits_and_state")));
         logits.extend(right);
         self.stats.joins = self.stats.joins.saturating_add(1);
         Ok(logits)
@@ -169,4 +185,9 @@ impl OffloadLm {
             &self.hooks,
         )
     }
+}
+
+#[cfg(test)]
+pub(super) fn negative_control(test_name: &str) -> bool {
+    std::thread::current().name().and_then(|name| name.rsplit("::").next()) == Some(test_name)
 }

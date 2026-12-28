@@ -79,7 +79,12 @@ impl PrimaryHealth {
     ) -> Result<T, OffloadError> {
         self.run(|| {
             operation().map_err(|error| {
-                if error.is_device_poisoned() || reports_device_loss(error.reason()) {
+                let poisoned = error.is_device_poisoned();
+                let reported = !poisoned && reports_device_loss(error.reason());
+                #[cfg(test)]
+                let reported =
+                    reported && !super::scoring::negative_control("split_loss_classification");
+                if poisoned || reported {
                     self.lose(error.reason())
                 } else {
                     OffloadError::Transfer(error.reason().into())

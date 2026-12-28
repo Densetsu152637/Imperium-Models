@@ -122,13 +122,17 @@ fn checked_tied_data<T: Element>(
 ) -> Result<(TensorData, usize), OffloadError> {
     let shape = [layout.first_cpu_id, layout.width];
     let expected = shape[0].checked_mul(shape[1]).ok_or(LoopError::Bounds)?;
-    if values.len() != expected
-        || values.capacity() != expected
-        || T::dtype() != DType::from(layout.dtype)
-    {
+    let backing = values.capacity();
+    #[cfg(test)]
+    let backing = if super::scoring::negative_control("split_checkpoint_placement") {
+        values.len()
+    } else {
+        backing
+    };
+    if values.len() != expected || backing != expected || T::dtype() != DType::from(layout.dtype) {
         return Err(weights_error("primary tied rows must have an exactly sized owned backing"));
     }
-    let backing_bytes = values.capacity().checked_mul(size_of::<T>()).ok_or(LoopError::Bounds)?;
+    let backing_bytes = backing.checked_mul(size_of::<T>()).ok_or(LoopError::Bounds)?;
     Ok((TensorData::new(values, shape), backing_bytes))
 }
 
