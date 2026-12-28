@@ -29,6 +29,12 @@ pub struct ArmPeaks {
     pub host_peak_bytes: u64,
     /// Largest token-local source trace, including concurrent staged branch handles.
     pub trace_bytes: u64,
+    /// Keys held by the differentiable attention graph across a microbatch.
+    pub retained_key_bytes: u64,
+    /// Values held by the differentiable attention graph across a microbatch.
+    pub retained_value_bytes: u64,
+    /// K/V adjoints and one packed operand pair during backward.
+    pub kv_backward_bytes: u64,
 }
 
 impl ArmPeaks {
@@ -43,6 +49,17 @@ impl ArmPeaks {
             return Err(Error::Admission("arm stratum exceeds the label bound"));
         }
         let arm = run.arm(spec.validate(manifest)?);
+        // The arm uses TrainingBatch's same rectangular mask ABI.
+        if lanes == 0
+            || tokens < 2
+            || lanes
+                .checked_mul(tokens)
+                .and_then(|rows| rows.checked_mul(tokens))
+                .is_none_or(|slots| slots > i32::MAX as usize)
+        {
+            return Err(Error::Invalid("unsupported arm attention extent"));
+        }
+        let attention = AttentionPayload::calculate(&arm.model, spec, lanes, tokens)?;
         let base = MemoryLedger::calculate(arm, lanes, tokens)?.on_host()?;
         let cfg = &arm.model;
         let positions = lanes as u128 * tokens as u128;
@@ -86,20 +103,91 @@ impl ArmPeaks {
         // reload allowances, and host staging. Side weights, gradients, accumulation,
         // moments, replacement, snapshots and optimizer scratch add to that bound.
         let side_scratch = 24 * extra_bytes;
-        let host_peak = u128::from(base.host_peak) + workspace + side_scratch + receipts + scorer;
+        // Backward drains each microbatch before the next forward. Retain
+        // this whole graph through backward, including any partially drained
+        // state where saved operands and their adjoints are both live.
+        let training_graph =
+            2 * u128::from(attention.operand_bytes) + u128::from(attention.backward_bytes);
+        let host_peak = u128::from(base.host_peak)
+            + workspace
+            + side_scratch
+            + receipts
+            + scorer
+            + training_graph;
         let bytes = |n| u64::try_from(n).map_err(|_| Error::Invalid("arm peak overflow"));
         Ok(Self {
             weight_bytes: bytes(u128::from(base.weights) + extra_bytes)?,
             optimizer_bytes: bytes(u128::from(base.optimizer) + 2 * extra_bytes)?,
             accumulation_bytes: bytes(u128::from(base.accumulation) + extra_bytes)?,
             workspace_bytes: bytes(
-                u128::from(base.activations) + workspace + side_scratch + receipts,
+                u128::from(base.activations) + workspace + side_scratch + receipts + training_graph,
             )?,
-            evaluation_bytes: bytes(u128::from(base.evaluation) + workspace + receipts + scorer)?,
+            evaluation_bytes: bytes(
+                u128::from(base.evaluation)
+                    + workspace
+                    + receipts
+                    + scorer
+                    + u128::from(attention.current_pair_bytes),
+            )?,
             scorer_bytes: bytes(scorer)?,
             host_peak_bytes: bytes(host_peak)?,
             trace_bytes: bytes(trace)?,
+            retained_key_bytes: attention.operand_bytes,
+            retained_value_bytes: attention.operand_bytes,
+            kv_backward_bytes: attention.backward_bytes,
         })
+    }
+}
+
+struct AttentionPayload {
+    operand_bytes: u64,
+    current_pair_bytes: u64,
+    backward_bytes: u64,
+}
+
+impl AttentionPayload {
+    fn calculate(cfg: &LoopConfig, spec: &ArmSpec, lanes: usize, tokens: usize) -> Result<Self> {
+        // Cursus folds the query group into its query-length axis before both
+        // attention routes. They see KV-head tensors on both sides and never
+        // repeat K/V to the number of query heads.
+        let channels = cfg.kv_heads as u128 * cfg.head_dim as u128;
+        let layers = cfg.middle_passes as u128 + 2;
+        let n = tokens as u128;
+        let (applications, rows, current_rows) = match spec.options {
+            // The parallel mixer projects both inputs after the lead and
+            // keeps a whole rectangular batch rather than a streaming prefix.
+            ArmOptions::DepthMixing => (2 * layers - 1, n, n * lanes as u128),
+            _ => {
+                let keys = cfg.window.unwrap_or(tokens).min(tokens - 1) as u128 + 1;
+                let rows = keys * (keys + 1) / 2 + (n - keys) * keys;
+                // Charge every suffix in correction, including matched controls
+                // that disconnect parts of it. Halting may use full depth.
+                let applications = if matches!(spec.options, ArmOptions::OneCorrection { .. }) {
+                    2 * layers - 1
+                } else {
+                    layers
+                };
+                (applications, rows, keys)
+            }
+        };
+        let overflow = || Error::Invalid("retained arm attention payload overflow");
+        let bytes = |factors: &[u128]| -> Result<u64> {
+            let size = factors
+                .iter()
+                .try_fold(4u128, |total, &factor| total.checked_mul(factor).ok_or_else(overflow))?;
+            u64::try_from(size).map_err(|_| overflow())
+        };
+        // The concatenated K and V primitives are saved for the two matmuls,
+        // independently of the lifetime of the descriptive token trace.
+        let operand_bytes = bytes(&[lanes as u128, rows, applications, channels])?;
+        let current_pair_bytes = bytes(&[2, current_rows, channels])?;
+        // Allow every K/V adjoint to coexist with saved inputs and reserve
+        // one extra packed/transposed pair for the current backward operation.
+        let backward_bytes = operand_bytes
+            .checked_mul(2)
+            .and_then(|adjoints| adjoints.checked_add(current_pair_bytes))
+            .ok_or_else(overflow)?;
+        Ok(Self { operand_bytes, current_pair_bytes, backward_bytes })
     }
 }
 

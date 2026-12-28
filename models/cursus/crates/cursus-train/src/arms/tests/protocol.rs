@@ -441,7 +441,13 @@ fn arm_limits_refuse_raw_mask_and_one_byte_under_complete_host_peak() {
     // Independent from the reported peak: 3,400,560 dense CPU bytes,
     // 49,920 correction workspace, 3,072 side Adam and tensor scratch,
     // 49,152 retained cache receipts, and 40,960 current-token trace bytes.
-    let exact = 3_543_664;
+    // 18 source rows per lane, two lanes, seven block applications and four
+    // actual KV channels give 4,032 bytes each for K and V. Their adjoints
+    // and one 128-byte packed pair add 8,192 bytes.
+    let exact = 3_559_920;
+    assert_eq!(arm.peaks().retained_key_bytes, 4_032);
+    assert_eq!(arm.peaks().retained_value_bytes, 4_032);
+    assert_eq!(arm.peaks().kv_backward_bytes, 8_192);
     assert_eq!(arm.peaks().host_peak_bytes, exact);
     let with_limit = |bound| {
         let mut source = fixture();
@@ -463,16 +469,18 @@ fn halting_bound_fixture(
     window: Option<usize>,
     task: &str,
     host_bytes: u64,
+    width: u32,
+    passes: u32,
 ) -> (ArmManifest, ArmSpec) {
     let mut source = fixture();
     let config = &mut source.run["arms"][2]["model"];
     for (key, value) in [
-        ("width", 2),
-        ("head_dim", 2),
+        ("width", width),
+        ("head_dim", width),
         ("ff", 2),
         ("heads", 1),
         ("kv_heads", 1),
-        ("middle_passes", 64),
+        ("middle_passes", passes),
     ] {
         config[key] = json!(value);
     }
@@ -498,23 +506,51 @@ fn arm_limits_bound_full_and_windowed_histories_and_reject_long_labels() {
     // prefix contributes 256 sources per block; window three contributes
     // four, including the oldest masked slot. A copied trace per token
     // would take 69,476,352 bytes for inline RowTag values alone.
-    for (window, trace_bytes, host_bytes) in
-        [(None, 34_738_176, 109_879_936), (Some(3), 675_840, 75_817_600)]
-    {
-        let (manifest, spec) = halting_bound_fixture(window, "synthetic", host_bytes - 1);
+    // Full retains 32,896 rows per block; windowed retains 1,018. Each K
+    // or V row holds two f32 channels. These operands outlive the trace.
+    for (window, trace_bytes, operand_bytes, backward_bytes, host_bytes) in [
+        (None, 34_738_176, 17_369_088, 34_742_272, 179_360_384),
+        (Some(3), 675_840, 537_504, 1_075_072, 77_967_680),
+    ] {
+        let (manifest, spec) = halting_bound_fixture(window, "synthetic", host_bytes - 1, 2, 64);
         assert!(matches!(
             SyntheticArm::start(manifest, spec, [1, 256]),
             Err(crate::Error::Admission("synthetic arm payload exceeds the host ceiling"))
         ));
-        let (manifest, spec) = halting_bound_fixture(window, "synthetic", host_bytes);
+        let (manifest, spec) = halting_bound_fixture(window, "synthetic", host_bytes, 2, 64);
         let run = SyntheticArm::start(manifest, spec, [1, 256]).unwrap();
         assert_eq!(run.peaks().trace_bytes, trace_bytes);
+        assert_eq!(run.peaks().retained_key_bytes, operand_bytes);
+        assert_eq!(run.peaks().retained_value_bytes, operand_bytes);
+        assert_eq!(run.peaks().kv_backward_bytes, backward_bytes);
         assert_eq!(run.peaks().host_peak_bytes, host_bytes);
     }
     let label = "é".repeat(65);
-    let (manifest, spec) = halting_bound_fixture(None, &label, 109_879_936);
+    let (manifest, spec) = halting_bound_fixture(None, &label, 179_360_384, 2, 64);
     assert!(matches!(
         SyntheticArm::start(manifest, spec, [1, 256]),
         Err(crate::Error::Admission("arm stratum exceeds the label bound"))
     ));
+}
+
+#[test]
+fn arm_limits_refuse_retained_kv_at_twelve_million_before_training() {
+    // No window, four attention applications per token, and 24 actual
+    // KV channels. Even V alone requires 12,632,064 bytes across positions.
+    let (manifest, spec) = halting_bound_fixture(None, "synthetic", 12_000_000, 24, 2);
+    assert!(matches!(
+        SyntheticArm::start(manifest, spec, [1, 256]),
+        Err(crate::Error::Admission("synthetic arm payload exceeds the host ceiling"))
+    ));
+
+    // The old bound was 11,780,160 bytes. Both complete operands, both
+    // sets of adjoints, and one 256-row packed pair add 50,577,408 bytes.
+    let (manifest, spec) = halting_bound_fixture(None, "synthetic", 62_357_568, 24, 2);
+    let run = SyntheticArm::start(manifest, spec, [1, 256]).unwrap();
+    assert_eq!(run.checkpoint_step(), 0);
+    assert_eq!(run.peaks().retained_key_bytes, 12_632_064);
+    assert_eq!(run.peaks().retained_value_bytes, 12_632_064);
+    assert_eq!(run.peaks().kv_backward_bytes, 25_313_280);
+    assert_eq!(run.peaks().host_peak_bytes, 62_357_568);
+    assert!(ArmPeaks::calculate(&run.manifest, &run.spec, [usize::MAX, usize::MAX]).is_err());
 }

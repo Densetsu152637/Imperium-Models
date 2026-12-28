@@ -11,7 +11,9 @@ sidecar requires fresh state.
 The arm forward accepts validated lanes, including segment boundaries and
 right-padded lengths. Halting and feedback release each descriptive token trace
 after extracting differentiable logits and compact work records. The planner
-bounds the current source history and retains one bounded exit label per
+bounds the current source history separately from the K/V operands held for
+backward across a microbatch. It reserves room for K/V adjoints and temporary
+packing, and retains one bounded exit label per
 microbatch. Position q predicts q+1 only when that target is
 observed inside the same segment. Feedback and halting use token-ordered
 execution and depth mixing uses an independent parallel forward per segment.
