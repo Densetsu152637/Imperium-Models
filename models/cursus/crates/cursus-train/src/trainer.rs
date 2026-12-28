@@ -9,7 +9,7 @@ use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose, StagedShards},
     arms::runtime::ArmRuntime,
-    checkpoint::{Checkpoint, Durability, ExpectedFrame, LockedJournal},
+    checkpoint::{Checkpoint, DraftCheckpoint, Durability, ExpectedFrame, LockedJournal},
     device::{
         AdmittedFit, Backend, DeviceAdmission, FitBoundary, FitCheck, FitRequest, FitRoute,
         FitSession, authorize_device, check_session,
@@ -25,6 +25,7 @@ pub use crate::state::{Observation, ObservationPhase, Observe, State, StopReason
 
 #[cfg(feature = "cuda")]
 mod cuda;
+mod draft;
 mod selected;
 mod transaction;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub struct Trainer {
     pub(crate) capacity: [usize; 2],
     ledger: MemoryLedger,
     attempts: Vec<AttemptRecord>,
+    draft_attempts: std::collections::BTreeMap<u64, crate::arms::DraftTrainingWork>,
     frame: Option<String>,
     path: PathBuf,
     durability: Durability,
@@ -215,7 +217,7 @@ impl Trainer {
         launch: &Launch<'_>,
         path: PathBuf,
         frame: Option<String>,
-        checkpoint: Option<Checkpoint>,
+        checkpoint: Option<DraftCheckpoint>,
         make_device: impl FnOnce() -> Result<Device>,
     ) -> Result<Self> {
         let Launch { plan, authority, arm, capacity, ref fit, .. } = *launch;
@@ -242,12 +244,16 @@ impl Trainer {
                 } else {
                     fit.check(plan, authority, Purpose::Train)?;
                 }
-                checkpoint.restore(model, &device, plan.selected.as_deref())?
+                checkpoint.restore(model, &device, plan.selected.as_deref(), || {
+                    fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)
+                })?
             }
             None => {
                 let selected = if let Some(selected) = &plan.selected {
                     fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
-                    Some(ArmRuntime::initialize(selected, model.config(), &device))
+                    Some(ArmRuntime::initialize(selected, model.config(), &device, || {
+                        fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)
+                    })?)
                 } else {
                     None
                 };
@@ -263,6 +269,7 @@ impl Trainer {
             capacity,
             ledger: fit.memory.clone(),
             attempts: Vec::new(),
+            draft_attempts: std::collections::BTreeMap::new(),
             frame,
             path,
             durability: Durability::Synced,
@@ -292,6 +299,11 @@ impl Trainer {
     /// other operation kinds and prior sessions.
     pub fn attempts(&self) -> &[AttemptRecord] {
         &self.attempts
+    }
+
+    /// Draft work for an attempt observed by this session, including failed attempts.
+    pub fn draft_training(&self, sequence: u64) -> Option<&crate::arms::DraftTrainingWork> {
+        self.draft_attempts.get(&sequence)
     }
 
     /// Durability of the last publication. A directory-sync failure terminates the session.
@@ -434,6 +446,7 @@ impl Trainer {
                 (&runtime.model, &runtime.optimizer, runtime.selected.as_ref()),
                 &trainer.state,
             )
+            .map(|frame| frame.target)
         })
     }
 
@@ -468,6 +481,9 @@ impl Trainer {
                 let staged_path: &Path = staged.as_ref();
                 let runtime = trainer.runtime()?;
                 match (&trainer.plan.selected, &runtime.selected) {
+                    (Some(selected), Some(_)) if selected.draft.is_some() => {
+                        runtime.model.save_checkpoint(staged_path)?;
+                    }
                     (Some(selected), Some(side)) => {
                         use std::io::Write as _;
                         let file = std::fs::OpenOptions::new().write(true).open(staged_path)?;
@@ -590,12 +606,11 @@ impl Trainer {
         if indices.is_empty() {
             return Err(Error::Stop(StopReason::Input));
         }
-        let draw = state.rng.draw();
-        let start = draw.wrapping_add(state.cursor) % indices.len() as u64;
+        let (draw, start) = state.draw_training_batch(indices.len());
         let mut lanes = Vec::new();
         for offset in 0..self.capacity[0].min(indices.len()) {
             self.live(authority, Purpose::Train)?;
-            let index = indices[(start as usize + offset) % indices.len()];
+            let index = indices[(start + offset) % indices.len()];
             let ids: Vec<usize> =
                 self.read_sample(authority, Purpose::Train, staged, index, |bytes| {
                     if bytes.len() / 4 > self.capacity[1] {

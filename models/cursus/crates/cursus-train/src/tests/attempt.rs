@@ -208,18 +208,26 @@ fn valid_checksum_cannot_bypass_counter_or_second_moment_checks() {
         let path = dir.path().join("previous");
         let mut trainer = start(&plan, &auth, ARM, &path).unwrap();
         plain(&mut trainer, &auth, &staged).unwrap();
-        let original = Checkpoint::read(&path).unwrap();
+        let expected = Some((&plan, ARM, [2, 8]));
+        let (original, _) = Checkpoint::read_bound(&path, expected).unwrap();
+        assert!(original.draft_bytes().is_none());
         let wrong = dir.path().join("forged");
         let mut counter = original.clone();
-        counter.header.state.cursor += 1;
-        counter.stage(&wrong).unwrap().seal(counter.header).unwrap().publish(&wrong).unwrap();
-        assert!(Checkpoint::read_bound(&wrong, Some((&plan, ARM, [2, 8]))).is_err());
+        counter.target.header.state.cursor += 1;
+        counter
+            .stage(&wrong)
+            .unwrap()
+            .seal(counter.target.header)
+            .unwrap()
+            .publish(&wrong)
+            .unwrap();
+        assert!(Checkpoint::read_bound(&wrong, expected).is_err());
 
         let mut moment = original;
-        moment.tensors.iter_mut().find(|item| !item.second.is_empty()).unwrap().second[0] =
+        moment.target.tensors.iter_mut().find(|item| !item.second.is_empty()).unwrap().second[0] =
             (-1.0f32).to_bits();
-        moment.stage(&wrong).unwrap().seal(moment.header).unwrap().publish(&wrong).unwrap();
-        assert!(Checkpoint::read_bound(&wrong, Some((&plan, ARM, [2, 8]))).is_err());
+        moment.stage(&wrong).unwrap().seal(moment.target.header).unwrap().publish(&wrong).unwrap();
+        assert!(Checkpoint::read_bound(&wrong, expected).is_err());
     });
 }
 

@@ -172,13 +172,42 @@ fn catches_transient_wrong_rows_before_they_roll_out() {
     assert_eq!(serial(&mut contaminated, 1).tokens, [B]);
     assert_eq!(serial(&mut genuine, 1).tokens, [B]);
     assert_eq!(
-        replay_boundary(&contaminated, &mut oracle, &[B]),
+        replay_boundary(&contaminated, &mut oracle, &[B], &mut VerifyWork::default()),
         Err(Outcome::Diverged(ParityError::Cache))
     );
-    assert_eq!(replay_boundary(&genuine, &mut genuine_oracle, &[B]), Ok(()));
+    assert_eq!(
+        replay_boundary(&genuine, &mut genuine_oracle, &[B], &mut VerifyWork::default()),
+        Ok(())
+    );
 
     for _ in 0..3 {
         assert_eq!(serial(&mut contaminated, 1).tokens, serial(&mut oracle, 1).tokens);
     }
     same_slots(&contaminated, &oracle);
+}
+
+#[test]
+fn interrupted_reference_replay_retains_attempted_target_work() {
+    use crate::draft::measurement::{Outcome, replay_boundary};
+    use crate::draft::parity::ParityError;
+
+    let device = Device::flex();
+    let model = model(&device, MiddleWeights::Shared);
+    let target = target(&model);
+    let request = request(Sampling::Greedy);
+    let control = || Some(Control::new(mask(&[B]), None, None));
+    let mut candidate = Slot::new(target, request, control(), &PROMPT).unwrap();
+    let mut reference = Slot::new(target, request, control(), &PROMPT).unwrap();
+    assert_eq!(serial(&mut candidate, 1).tokens, [B]);
+    assert_eq!(serial(&mut candidate, 1).tokens, [B]);
+    let initial_position = reference.state().position();
+    let mut attempted = VerifyWork::default();
+    assert_eq!(
+        replay_boundary(&candidate, &mut reference, &[B, C, B], &mut attempted),
+        Err(Outcome::Diverged(ParityError::Output))
+    );
+    assert_eq!(reference.state().position(), initial_position + 1);
+    assert_eq!((attempted.target.attempted, attempted.target.completed), (2, 2));
+    assert_eq!(attempted.target.readouts, 2);
+    assert_eq!(candidate.state().position(), initial_position + 2);
 }

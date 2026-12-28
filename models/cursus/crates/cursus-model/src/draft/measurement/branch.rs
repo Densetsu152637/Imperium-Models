@@ -47,6 +47,8 @@ pub struct BranchReceipt {
     pub staged: Option<Batch>,
     /// Exact state rollback was checked against an independently primed target.
     pub rollback_checked: bool,
+    /// Independent prompt work used to verify cancellation, including failed attempts.
+    pub reference_prefill: StepWork,
 }
 
 /// Stages the supplied proposals and cancels any successful result.
@@ -67,6 +69,7 @@ fn observe(case: Case<'_>, proposals: &[usize]) -> BranchReceipt {
         verify_elapsed: Duration::ZERO,
         staged: None,
         rollback_checked: false,
+        reference_prefill: StepWork::default(),
     };
     let (primed, elapsed) = case.prime(&mut receipt.prefill);
     receipt.prefill_elapsed = elapsed;
@@ -78,7 +81,7 @@ fn observe(case: Case<'_>, proposals: &[usize]) -> BranchReceipt {
         }
     };
     receipt.outcome = measure_stage(&mut slot, &mut receipt, case.output);
-    match reference(case)
+    match reference(case, &mut receipt.reference_prefill)
         .and_then(|reference| compare_slots(&slot, &reference).map_err(Outcome::Diverged))
     {
         Ok(()) => receipt.rollback_checked = true,

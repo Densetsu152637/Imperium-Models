@@ -27,6 +27,7 @@ use crate::{
         schedule::ScheduleLimits,
     },
     manifest::{ArmId, sha256},
+    optional::draft::{DraftSelection, TrainConfig},
     trainer::{RunIo, Trainer},
 };
 
@@ -170,8 +171,47 @@ impl Case {
         data_seed: u64,
         stop: bool,
     ) -> Self {
+        Self::small_for(mechanism, control, data_seed, stop, None)
+    }
+
+    pub(super) fn small_draft(training: TrainConfig) -> Self {
+        Self::small_draft_batches(training, 1)
+    }
+
+    pub(super) fn small_draft_batches(training: TrainConfig, accumulation: usize) -> Self {
+        Self::small_for(
+            Mechanism::DelayedFeedback,
+            None,
+            17,
+            true,
+            Some(("literal-copy", accumulation)),
+        )
+        .with_draft(Some(training))
+    }
+
+    pub(super) fn small_padded_draft(training: Option<TrainConfig>) -> Self {
+        // The first source's PAD is a supervised document token without the framing split.
+        Self::small_for(Mechanism::DelayedFeedback, None, 17, true, None).with_draft(training)
+    }
+
+    pub(super) fn small_draft_task(training: Option<TrainConfig>, task: &str) -> Self {
+        Self::small_for(Mechanism::DelayedFeedback, None, 17, true, Some((task, 1)))
+            .with_draft(training)
+    }
+
+    fn small_for(
+        mechanism: Mechanism,
+        control: Option<crate::arms::Control>,
+        data_seed: u64,
+        stop: bool,
+        draft_run: Option<(&str, usize)>,
+    ) -> Self {
         let mut source = crate::tests::fixtures::fixture();
         source.run["seeds"]["data"] = json!(data_seed);
+        if let Some((task, accumulation)) = draft_run {
+            source.run["trial"]["task"] = json!(task);
+            source.run["accumulation"] = json!(accumulation);
+        }
         let original = source.plan().unwrap();
         let positions = serde_json::to_vec(&json!({
             "version":"princeps-pilot-positions/1",
@@ -181,9 +221,15 @@ impl Case {
             "train": original.training_shards().map(|index| {
                 let shard = &original.input().token_shards[index];
                 let tokens = (shard.range.end - shard.range.start) / 4;
+                let framing = draft_run.is_some() && index == 0;
+                let mut observed = vec![true; tokens - 1];
+                if framing {
+                    observed[0] = false;
+                }
+                let segment_starts = if framing { vec![1] } else { Vec::new() };
                 json!({
                     "shard_index":index, "object_sha256":shard.sha256, "range":shard.range,
-                    "tokens":tokens, "observed":vec![true; tokens - 1], "segment_starts":[],
+                    "tokens":tokens, "observed":observed, "segment_starts":segment_starts,
                 })
             }).collect::<Vec<_>>(),
         }))
@@ -224,6 +270,21 @@ impl Case {
         }
     }
 
+    pub(super) fn with_draft(mut self, training: Option<TrainConfig>) -> Self {
+        self.arm = ArmId::FixedSharedMiddle;
+        self.arm_manifest = serde_json::to_vec(&json!({
+            "version": 1,
+            "baseline_sha256": self.pins.run_sha256,
+            "switches": {},
+            "controls": {}
+        }))
+        .unwrap();
+        self.arm_spec =
+            serde_json::to_vec(&DraftSelection { draft_version: 1, training, head_seed: 19 })
+                .unwrap();
+        self
+    }
+
     pub(super) fn inputs(&self) -> SelectedInputs<'_> {
         SelectedInputs {
             selector: D4,
@@ -247,6 +308,10 @@ impl Case {
     }
 
     pub(super) fn issuer(&self) -> Arc<AuthorityFixture> {
+        self.issuer_with_host_ceiling(u64::MAX)
+    }
+
+    pub(super) fn issuer_with_host_ceiling(&self, host_bytes: u64) -> Arc<AuthorityFixture> {
         // The expected configuration is assembled from the issuer's reviewed fixture
         // and exact pins, before it receives any candidate structure or invocation.
         let selection = SelectionBinding {
@@ -277,7 +342,7 @@ impl Case {
             arm_sha256: canonical(&(run.arm(self.arm), digest)).unwrap(),
             schedule_sha256: canonical(&(
                 run.schedule,
-                1usize,
+                run.accumulation,
                 run.optimizer,
                 run.precision,
                 8usize,
@@ -309,7 +374,8 @@ impl Case {
             references_sha256: sha256(&references),
         };
         let sim = monitor();
-        let expected = policy(&sim, references, Workload::Dense);
+        let mut expected = policy(&sim, references, Workload::Dense);
+        expected.ceiling.host = expected.ceiling.host.min(host_bytes);
         let mut telemetry = sim.edit(|events| events.live.clone());
         telemetry.observed_unix = 10;
         let extra = u64::from(self.enable_extra_operations);

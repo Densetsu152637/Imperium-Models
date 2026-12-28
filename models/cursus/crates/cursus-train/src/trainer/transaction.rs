@@ -1,6 +1,6 @@
 use cursus_model::looped::{TrainingBatch, TrainingLane};
 
-use super::Trainer;
+use super::{Trainer, draft::DraftUpdate};
 use crate::{
     Error, Result,
     accounting::JOURNAL_LIMIT,
@@ -8,6 +8,7 @@ use crate::{
     checkpoint::{Checkpoint, Durability},
     device::FitBoundary,
     operation::{Pending, guarded},
+    optional::draft::DraftAccumulator,
     parameters::Values,
     state::{Observe, Operation, State, StopReason},
     step::{Accumulated, apply},
@@ -25,6 +26,12 @@ pub(crate) enum TestFault {
     Directory,
     NonfiniteSecond,
     SettlementWall(u64),
+}
+
+enum ExtensionUpdate {
+    Dense,
+    Arm(Values),
+    Draft(DraftAccumulator),
 }
 
 impl Trainer {
@@ -60,6 +67,9 @@ impl Trainer {
         } else if self.durability == Durability::DirectoryUnconfirmed {
             self.stop(&Error::Stop(StopReason::Checkpoint));
         }
+        if let Some(draft) = pending.draft_work {
+            self.draft_attempts.insert(pending.record.sequence, draft);
+        }
         self.attempts.push(pending.record);
         result
     }
@@ -81,11 +91,8 @@ impl Trainer {
             cuda::check_guard(guard.begin_step(pending.record.next_step))?;
         }
         let mut next = self.state.clone();
-        let (accumulated, gradients) = if self.plan.selected.is_some() {
-            self.accumulate_selected(authority, staged, observe, pending, &mut next)?
-        } else {
-            (self.accumulate(authority, staged, observe, pending, &mut next)?, Values::new())
-        };
+        let (accumulated, extension) =
+            self.accumulate_extension(authority, staged, observe, pending, &mut next)?;
         self.live(authority, Purpose::Train)?;
         if let Some(session) = &self.fit_session {
             session.check_update(&self.plan, authority, pending.record.next_step)?;
@@ -99,7 +106,7 @@ impl Trainer {
             run.schedule.learning_rate,
             &run.arm(self.arm).mask.selection,
         )?;
-        let side = self.update_selected(gradients, &mut work)?;
+        let side = self.apply_extension(extension, authority, observe, pending, &mut work)?;
         self.sync_update()?;
         #[cfg(feature = "cuda")]
         if let (Some(guard), Some(runtime)) = (&mut self.guard, &self.runtime) {
@@ -138,9 +145,10 @@ impl Trainer {
             .debit_tail(crate::accounting::HEADER_LIMIT.saturating_add(2 * JOURNAL_LIMIT + 40))?;
         pending.record.frame_cost = Some(pending.record.cost);
         next.cost = pending.projected();
-        checkpoint.header.state = next.clone();
-        let frame =
-            frame.seal(checkpoint.header).map_err(|_| Error::Stop(StopReason::Checkpoint))?;
+        checkpoint.target.header.state = next.clone();
+        let frame = frame
+            .seal(checkpoint.target.header)
+            .map_err(|_| Error::Stop(StopReason::Checkpoint))?;
         pending.prepare(&self.path, &frame.digest)?;
         let digest = frame.digest.clone();
         let durability = pending.publish(
@@ -161,6 +169,59 @@ impl Trainer {
             self.durability = Durability::DirectoryUnconfirmed;
         }
         Ok(())
+    }
+
+    fn apply_extension(
+        &self,
+        extension: ExtensionUpdate,
+        authority: &dyn AuthorityProvider,
+        observe: &mut Observe<'_>,
+        pending: &mut Pending,
+        work: &mut crate::accounting::Work,
+    ) -> Result<Option<crate::arms::runtime::ArmRuntime>> {
+        match extension {
+            ExtensionUpdate::Dense => Ok(None),
+            ExtensionUpdate::Arm(gradients) => self.update_selected(gradients, work),
+            ExtensionUpdate::Draft(head) => self
+                .update_draft(head, |prepared| {
+                    if prepared && let Some(draft) = pending.draft_work.as_mut() {
+                        draft.prepared_update = true;
+                    }
+                    pending.poll(observe)?;
+                    self.live(authority, Purpose::Train)?;
+                    if let Some(session) = &self.fit_session {
+                        session.check_update(&self.plan, authority, pending.record.next_step)?;
+                    }
+                    Ok(())
+                })
+                .map(Some),
+        }
+    }
+
+    fn accumulate_extension(
+        &self,
+        authority: &dyn AuthorityProvider,
+        staged: &StagedShards,
+        observe: &mut Observe<'_>,
+        pending: &mut Pending,
+        next: &mut State,
+    ) -> Result<(Accumulated, ExtensionUpdate)> {
+        match &self.plan.selected {
+            Some(selected) if selected.draft.is_some() => {
+                let DraftUpdate { target, head } =
+                    self.accumulate_draft(authority, staged, observe, pending, next)?;
+                Ok((target, ExtensionUpdate::Draft(head)))
+            }
+            Some(_) => {
+                let (target, gradients) =
+                    self.accumulate_selected(authority, staged, observe, pending, next)?;
+                Ok((target, ExtensionUpdate::Arm(gradients)))
+            }
+            None => Ok((
+                self.accumulate(authority, staged, observe, pending, next)?,
+                ExtensionUpdate::Dense,
+            )),
+        }
     }
 
     fn sync_update(&self) -> Result<()> {

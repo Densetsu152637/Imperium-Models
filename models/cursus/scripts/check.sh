@@ -48,6 +48,16 @@ printf '%s\n' "$pilot_consumer"
 grep -Fq 'test result: ok. 1 passed;' <<<"$pilot_consumer"
 grep -Fq 'test device::tests::selected::frozen_producer_selected_transaction ... ok' <<<"$pilot_consumer"
 grep -Fq '"record":"princeps_selected_arm_transaction_complete"' <<<"$pilot_consumer"
+if ! draft_consumer="$(TMPDIR="$pilot_temp" CURSUS_PILOT_SYNTHETIC_SCRATCH="$pilot_name" \
+    cargo test --locked -p cursus-train --lib device::tests::selected::draft::frozen_producer_draft_transaction \
+    -- --ignored --exact --show-output)"; then
+    printf '%s\n' "$draft_consumer" >&2
+    exit 1
+fi
+printf '%s\n' "$draft_consumer"
+grep -Fq 'test result: ok. 1 passed;' <<<"$draft_consumer"
+grep -Fq 'test device::tests::selected::draft::frozen_producer_draft_transaction ... ok' <<<"$draft_consumer"
+grep -Fq '"record":"princeps_selected_draft_transaction_complete"' <<<"$draft_consumer"
 cleanup_pilot
 trap - EXIT
 # Show the cache hit table on success without printing other tests' output.

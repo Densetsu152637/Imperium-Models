@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    arms::{ArmOptions, SelectedInputs, selected::SelectedRun},
+    arms::{SelectedInputs, selected::SelectedRun},
     manifest::{ArmId, InputManifest, Origin, Partition, RunManifest, Source, Stage, sha256},
 };
 
@@ -19,6 +19,8 @@ pub use receipt::OpenTextPins;
 #[cfg(test)]
 pub(crate) use receipt::digest as test_evidence_digest;
 pub(crate) use staging::StageEvent;
+
+pub(crate) const SELECTED_RECEIPT_METADATA_UNITS: usize = 12;
 
 /// Independent pins supplied by the operator rather than the presented run.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,16 +197,21 @@ impl Plan {
 
     pub(crate) fn step_receipt_units(&self, [batch, tokens]: [usize; 2]) -> Result<usize> {
         let lanes = batch.min(self.training_shards().count());
-        let adaptive = self.selected.as_ref().is_some_and(|select| {
-            matches!(select.spec.options, ArmOptions::AdaptiveHalting { .. })
-        });
+        let adaptive = match &self.selected {
+            Some(selected) => selected.has_adaptive_receipts()?,
+            None => false,
+        };
         // Each adaptive exit has at most a 256-byte compact JSON representation.
         let units_per_lane =
             if adaptive { tokens.checked_mul(2).and_then(|n| n.checked_add(1)) } else { Some(1) };
         units_per_lane
             .and_then(|units| units.checked_mul(lanes))
             .and_then(|units| units.checked_mul(self.run.accumulation))
-            .and_then(|units| units.checked_add(if self.selected.is_some() { 12 } else { 0 }))
+            .and_then(|units| {
+                let overhead =
+                    self.selected.as_ref().map_or(0, |_| SELECTED_RECEIPT_METADATA_UNITS);
+                units.checked_add(overhead)
+            })
             .ok_or(Error::Stop(crate::state::StopReason::Resource))
     }
 

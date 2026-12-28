@@ -28,14 +28,25 @@ pub(crate) struct Accumulated {
 
 impl Accumulated {
     pub fn add(&mut self, model: &LoopLm, batch: &TrainingBatch) -> Result<()> {
+        self.add_checked(model, batch, || Ok(()))
+    }
+
+    pub fn add_checked(
+        &mut self,
+        model: &LoopLm,
+        batch: &TrainingBatch,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let mut forward_work = Work::default();
         forward_work.add_batch(batch)?;
         let backward_macs = std::mem::take(&mut forward_work.backward_macs);
+        check()?;
         self.work.add(forward_work);
         let forward = model.forward_training(batch)?;
         if !finite(&forward.loss_sum) {
             return Err(Error::Stop(StopReason::NonFiniteLoss));
         }
+        check()?;
         self.work.backward_macs = self.work.backward_macs.saturating_add(backward_macs);
         self.add_gradients(model, &forward.loss_sum.backward())
     }

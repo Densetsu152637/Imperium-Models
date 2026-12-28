@@ -23,6 +23,7 @@ pub struct AttemptLog {
     plan_sha256: String,
     arm: ArmId,
     records: Vec<AttemptRecord>,
+    draft_training: std::collections::BTreeMap<u64, crate::arms::DraftTrainingWork>,
     digest: String,
 }
 
@@ -75,8 +76,13 @@ impl AttemptLog {
         {
             return Err(Error::Journal("no matching durable operation evidence"));
         }
-        let digest = sha256(&serde_json::to_vec(&(plan.digest(), arm, capacity, &records))?);
-        Ok(Self { plan_sha256: plan.digest().into(), arm, records, digest })
+        let draft_training = locked.journal.draft_training().clone();
+        let digest = if draft_training.is_empty() {
+            sha256(&serde_json::to_vec(&(plan.digest(), arm, capacity, &records))?)
+        } else {
+            sha256(&serde_json::to_vec(&(plan.digest(), arm, capacity, &records, &draft_training))?)
+        };
+        Ok(Self { plan_sha256: plan.digest().into(), arm, records, draft_training, digest })
     }
 
     /// A separately captured receipt pin used to reconcile the complete assigned cell.
@@ -134,6 +140,13 @@ impl SelectedAttemptLog {
     /// Physical operations in durable order, including publication and settlement failures.
     pub fn records(&self) -> &[AttemptRecord] {
         self.log.records()
+    }
+}
+
+impl SelectedAttemptLog {
+    /// Additional verified draft work for a settled attempt.
+    pub fn draft_training(&self, sequence: u64) -> Option<&crate::arms::DraftTrainingWork> {
+        self.log.draft_training.get(&sequence)
     }
 }
 

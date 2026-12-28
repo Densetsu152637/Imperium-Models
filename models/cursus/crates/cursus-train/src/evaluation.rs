@@ -154,8 +154,10 @@ impl Trainer {
                 let config = trainer.model()?.config();
                 let schedules = vec![config.full_schedule(); total - 1];
                 let forecast = match &trainer.plan.selected {
-                    Some(selected) => selected.spec.decode_forecast(config, &schedules)?,
-                    None => config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs(),
+                    Some(selected) if selected.draft.is_none() => {
+                        selected.arm_spec()?.decode_forecast(config, &schedules)?
+                    }
+                    _ => config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs(),
                 };
                 pending.forecast(forecast)?;
                 let ids: Vec<_> =
@@ -170,7 +172,7 @@ impl Trainer {
                 pending.record.samples.push(SampleUse { index: shard, draw: 0, tokens: ids.len() });
                 trainer.live(authority, Purpose::Evaluate)?;
                 pending.record.prefill_tokens = Some(ids.len());
-                if trainer.plan.selected.is_some() {
+                if trainer.plan.selected.as_ref().is_some_and(|selected| selected.draft.is_none()) {
                     let result = trainer.decode_selected(
                         authority,
                         observe,
