@@ -1,8 +1,11 @@
-use std::{io::Write, path::Path};
+use std::{fmt, io::Write, marker::PhantomData, path::Path};
 
 use burn::tensor::{Device, Tensor, TensorData};
 use cursus_model::draft::{DraftHead, DraftWeights};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use sha2::{Digest, Sha256};
 
 use super::{DraftTrial, TrainConfig, optimizer::Inventory};
@@ -289,6 +292,33 @@ fn float_values(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
     bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes)
 }
 
+// Safetensors requires named object entries. Hand the original map to the
+// derived decoder so duplicate and unknown fields are still rejected.
+struct NamedObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NamedObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = NamedObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object with named fields")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(NamedObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WeightLayout {
@@ -303,13 +333,13 @@ struct WeightDirectory {
     #[serde(default, rename = "__metadata__")]
     _metadata: std::collections::BTreeMap<String, String>,
     #[serde(rename = "input.weight")]
-    input: WeightLayout,
+    input: NamedObject<WeightLayout>,
     #[serde(rename = "output.weight")]
-    output: WeightLayout,
+    output: NamedObject<WeightLayout>,
     #[serde(rename = "recurrent.weight")]
-    recurrent: WeightLayout,
+    recurrent: NamedObject<WeightLayout>,
     #[serde(rename = "token.weight")]
-    token: WeightLayout,
+    token: NamedObject<WeightLayout>,
 }
 
 fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
@@ -322,13 +352,13 @@ fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
         .split_at_checked(header_len)
         .filter(|_| header_len <= HEADER_LIMIT)
         .ok_or(Error::Invalid("invalid draft weight header length"))?;
-    let directory: WeightDirectory = serde_json::from_slice(header)
+    let NamedObject(directory): NamedObject<WeightDirectory> = serde_json::from_slice(header)
         .map_err(|_| Error::Invalid("invalid draft weight directory"))?;
     let tensors = [
-        ("input.weight", directory.input),
-        ("output.weight", directory.output),
-        ("recurrent.weight", directory.recurrent),
-        ("token.weight", directory.token),
+        ("input.weight", directory.input.0),
+        ("output.weight", directory.output.0),
+        ("recurrent.weight", directory.recurrent.0),
+        ("token.weight", directory.token.0),
     ];
     let mut ranges = Vec::with_capacity(tensors.len());
     for (name, layout) in tensors {

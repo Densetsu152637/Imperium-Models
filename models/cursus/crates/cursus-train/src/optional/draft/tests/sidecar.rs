@@ -47,6 +47,9 @@ fn payload_controls(device: &Device, trial: &DraftTrial, blob: &[u8], original: 
             Err(Error::Invalid("invalid draft weight directory"))
         ));
     }
+    let reordered_objects = with_weights(blob, reverse_weight_fields);
+    same_draft(trial, &reload(device, &reordered_objects).unwrap());
+    reject_unnamed_or_duplicate_weights(device, blob);
     let too_few_labels = with_sidecar_header(blob, |header| {
         header["labels"] = header["updates"].clone();
     });
@@ -112,6 +115,58 @@ fn payload_controls(device: &Device, trial: &DraftTrial, blob: &[u8], original: 
     ));
 }
 
+fn reject_unnamed_or_duplicate_weights(device: &Device, blob: &[u8]) {
+    for edit in [
+        (|header: &mut Value| {
+            *header = json!([
+                header["__metadata__"],
+                header["input.weight"],
+                header["output.weight"],
+                header["recurrent.weight"],
+                header["token.weight"]
+            ]);
+        }) as fn(&mut Value),
+        |header| {
+            let layout = &mut header["output.weight"];
+            *layout = json!([layout["dtype"], layout["shape"], layout["data_offsets"]]);
+        },
+    ] {
+        let malformed = with_weights(blob, |header, data| {
+            let mut header: Value = serde_json::from_str(&header).unwrap();
+            edit(&mut header);
+            (serde_json::to_string(&header).unwrap(), data)
+        });
+        assert_bad_directory(device, &malformed);
+    }
+
+    let duplicate_name = with_weights(blob, |header, data| {
+        let parsed: Value = serde_json::from_str(&header).unwrap();
+        let object_tail = header.trim_start().strip_prefix('{').unwrap();
+        (format!("{{\"input.weight\":{},{object_tail}", parsed["input.weight"]), data)
+    });
+    assert_bad_directory(device, &duplicate_name);
+
+    let duplicate_field = with_weights(blob, |header, data| {
+        let parsed: Value = serde_json::from_str(&header).unwrap();
+        let old_layout = parsed["output.weight"].to_string();
+        let compact = parsed.to_string();
+        let repeated = format!("{{\"dtype\":\"F32\",{}", old_layout.strip_prefix('{').unwrap());
+        (
+            compact.replacen(
+                &format!("\"output.weight\":{old_layout}"),
+                &format!("\"output.weight\":{repeated}"),
+                1,
+            ),
+            data,
+        )
+    });
+    assert_bad_directory(device, &duplicate_field);
+}
+
+fn assert_bad_directory(device: &Device, blob: &[u8]) {
+    assert!(matches!(reload(device, blob), Err(Error::Invalid("invalid draft weight directory"))));
+}
+
 fn with_sidecar_header(blob: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
     let newline = blob.iter().position(|&byte| byte == b'\n').unwrap();
     let mut header: Value = serde_json::from_slice(&blob[..newline]).unwrap();
@@ -138,6 +193,17 @@ fn reverse_metadata(header: String, data: Vec<u8>) -> (String, Vec<u8>) {
     items.reverse();
     let body = items.iter().map(|(key, val)| format!("{key}:{val}")).collect::<Vec<_>>().join(",");
     (format!("{}{body}{}", &header[..first], &header[end..]), data)
+}
+
+fn reverse_weight_fields(header: String, data: Vec<u8>) -> (String, Vec<u8>) {
+    let parsed: Value = serde_json::from_str(&header).unwrap();
+    let fields = ["data_offsets", "shape", "dtype"];
+    let entries =
+        ["token.weight", "recurrent.weight", "output.weight", "input.weight"].map(|name| {
+            let layout = fields.map(|field| format!("\"{field}\":{}", parsed[name][field]));
+            format!("\"{name}\":{{{}}}", layout.join(","))
+        });
+    (format!("{{{},\"__metadata__\":{}}}", entries.join(","), parsed["__metadata__"]), data)
 }
 
 fn half_precision(header: String, data: Vec<u8>) -> (String, Vec<u8>) {

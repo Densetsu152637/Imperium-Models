@@ -44,30 +44,50 @@ fn draft_history_checks_recurrent_momentum_at_both_readers() {
         "history does not reconcile with the committed optimizer boundary",
     );
 
-    fs::write(&path, &original).unwrap();
-    history.save_for_test(&path, None).unwrap();
-    let digest = rewrite_draft_frame(&path, |_, draft, body| {
-        let old_end = draft["weights_bytes"].as_u64().unwrap() as usize;
-        let old_size = u64::from_le_bytes(body[..8].try_into().unwrap()) as usize;
-        let mut weight_header: Value = serde_json::from_slice(&body[8..8 + old_size]).unwrap();
-        weight_header["__metadata__"] = json!({"invalid": 3});
-        let mut header = serde_json::to_vec(&weight_header).unwrap();
-        let padded = header.len().next_multiple_of(8);
-        header.resize(padded, b' ');
-        let mut weights = (padded as u64).to_le_bytes().to_vec();
-        weights.extend_from_slice(&header);
-        weights.extend_from_slice(&body[8 + old_size..old_end]);
-        draft["weights_bytes"] = json!(weights.len());
-        weights.extend_from_slice(&body[old_end..]);
-        *body = weights;
-    });
-    history.save_for_test(&path, Some(digest)).unwrap();
-    assert_invalid_frame(&case, &path, "invalid draft weight directory");
+    for edit in [
+        (|header: &mut Value| header["__metadata__"] = json!({"invalid": 3})) as fn(&mut Value),
+        |header| {
+            *header = json!([
+                header["__metadata__"],
+                header["input.weight"],
+                header["output.weight"],
+                header["recurrent.weight"],
+                header["token.weight"]
+            ]);
+        },
+        |header| {
+            let layout = &mut header["output.weight"];
+            *layout = json!([layout["dtype"], layout["shape"], layout["data_offsets"]]);
+        },
+    ] {
+        fs::write(&path, &original).unwrap();
+        let digest = rewrite_draft_frame(&path, |_, draft, body| {
+            edit_weight_directory(draft, body, edit);
+        });
+        history.save_for_test(&path, Some(digest)).unwrap();
+        assert_invalid_frame(&case, &path, "invalid draft weight directory");
+    }
 
     fs::write(&path, original).unwrap();
     history.save_for_test(&path, None).unwrap();
     let resumed = case.launch(&auth, &fit, &path, true).unwrap();
     assert_eq!(resumed.state().step, 1);
+}
+
+fn edit_weight_directory(draft: &mut Value, body: &mut Vec<u8>, edit: impl FnOnce(&mut Value)) {
+    let old_end = draft["weights_bytes"].as_u64().unwrap() as usize;
+    let old_size = u64::from_le_bytes(body[..8].try_into().unwrap()) as usize;
+    let mut header = serde_json::from_slice(&body[8..8 + old_size]).unwrap();
+    edit(&mut header);
+    let mut header = serde_json::to_vec(&header).unwrap();
+    let padded = header.len().next_multiple_of(8);
+    header.resize(padded, b' ');
+    let mut weights = (padded as u64).to_le_bytes().to_vec();
+    weights.extend_from_slice(&header);
+    weights.extend_from_slice(&body[8 + old_size..old_end]);
+    draft["weights_bytes"] = json!(weights.len());
+    weights.extend_from_slice(&body[old_end..]);
+    *body = weights;
 }
 
 #[test]
