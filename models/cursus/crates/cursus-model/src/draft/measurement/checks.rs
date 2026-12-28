@@ -1,9 +1,114 @@
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::verification::{Sampling, StepWork};
 
-use super::{Arm, Outcome, PairMeasurement, Receipt};
+use super::{Arm, Binding, HeadBinding, Outcome, Policy, Receipt};
 use crate::draft::{DecodePath, DecodeWork, Published};
+
+/// Paired observations tied to one actual input, head, policy and target.
+///
+/// The outer receipt owns its binding and arms. Use the shared views to inspect
+/// observations or serialize the pair. The artifact labels come from the caller.
+/// These observations convey no permission to run or publish an experiment.
+///
+/// ```
+/// use cursus_model::draft::measurement::{PairMeasurement, Receipt};
+///
+/// fn inspect(pair: &PairMeasurement) -> Result<serde_json::Value, serde_json::Error> {
+///     let _ = (pair.binding(), pair.head(), pair.policy());
+///     let arms: &[Receipt] = pair.arms();
+///     serde_json::to_value((pair, arms))
+/// }
+/// ```
+///
+/// An equal-output arm from another run cannot replace a measured treatment.
+///
+/// ```compile_fail,E0616
+/// use cursus_model::draft::measurement::PairMeasurement;
+///
+/// fn swap_arm(pair: &mut PairMeasurement, other: &PairMeasurement) {
+///     pair.arms[2] = other.arms()[2].clone();
+/// }
+/// ```
+///
+/// The binding, settings and arm data stay read-only through the public views.
+///
+/// ```compile_fail,E0594
+/// use cursus_model::draft::measurement::PairMeasurement;
+///
+/// fn replace_prompt(pair: &mut PairMeasurement) {
+///     pair.binding().prompt = vec![7];
+/// }
+/// ```
+///
+/// ```compile_fail,E0594
+/// use cursus_model::draft::measurement::PairMeasurement;
+///
+/// fn replace_timing(pair: &mut PairMeasurement) {
+///     pair.arms()[2].prefill_elapsed = std::time::Duration::ZERO;
+/// }
+/// ```
+///
+/// ```compile_fail,E0594
+/// use cursus_model::draft::measurement::PairMeasurement;
+///
+/// fn replace_policy(pair: &mut PairMeasurement) {
+///     pair.policy().horizon = 1;
+/// }
+/// ```
+///
+/// A serialization can be inspected as data. It cannot recreate an in-process receipt.
+///
+/// ```compile_fail,E0277
+/// use cursus_model::draft::measurement::PairMeasurement;
+///
+/// let _: PairMeasurement = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Serialize)]
+pub struct PairMeasurement {
+    binding: Binding,
+    head: HeadBinding,
+    policy: Policy,
+    arms: Vec<Receipt>,
+}
+
+impl PairMeasurement {
+    pub(super) fn new(
+        binding: Binding,
+        head: HeadBinding,
+        policy: Policy,
+        arms: Vec<Receipt>,
+    ) -> Self {
+        Self { binding, head, policy, arms }
+    }
+
+    /// Exact bound target and workload.
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    /// Runtime head architecture and its caller-supplied parameter identity.
+    pub fn head(&self) -> &HeadBinding {
+        &self.head
+    }
+
+    /// Settings used for the measured enabled arm.
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// As-run receipts in required treatment order.
+    pub fn arms(&self) -> &[Receipt] {
+        &self.arms
+    }
+
+    #[cfg(test)]
+    pub(in crate::draft) fn arms_mut(&mut self) -> &mut Vec<Receipt> {
+        &mut self.arms
+    }
+}
 
 /// Why an observed set of arms cannot be credited as paired evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -31,7 +136,7 @@ pub enum PairError {
 impl PairMeasurement {
     /// Compares all identities and exact workload inputs with the intended binding
     /// before applying the usual replay checks.
-    pub fn validate_against(&self, expected: &super::Binding) -> Result<(), PairError> {
+    pub fn validate_against(&self, expected: &Binding) -> Result<(), PairError> {
         if &self.binding != expected {
             return Err(PairError::Identity);
         }
@@ -40,8 +145,8 @@ impl PairMeasurement {
 
     /// Checks complete controls, exact output, per-boundary parity and observed work.
     ///
-    /// Failed target calls, invalid-head fallback, a greedy case without verified
-    /// proposals and any omitted control are ineligible for paired evidence.
+    /// Failed target calls, invalid-head fallback, omitted controls and an
+    /// enabled arm without committed greedy verification or sampled draws are ineligible.
     pub fn validate(&self) -> Result<(), PairError> {
         let [reference, off, enabled] = self.arms.as_slice() else {
             return Err(PairError::Arms);
@@ -73,6 +178,7 @@ impl PairMeasurement {
         serial(off, DecodePath::Serial)?;
         match self.binding.request.sampling {
             Sampling::Greedy => drafting(enabled, self.policy.reject_after.get()),
+            Sampling::Serial(_) if enabled.decode.committed == 0 => Err(PairError::Treatment),
             Sampling::Serial(_) => serial(enabled, DecodePath::SampledSerial),
         }
     }

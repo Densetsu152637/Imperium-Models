@@ -7,6 +7,7 @@
 //! report serialization run outside those intervals. Use the records to assess
 //! correctness and work. Latency alone does not establish a speed improvement.
 
+mod branch;
 mod checks;
 
 use std::num::NonZeroUsize;
@@ -14,13 +15,14 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::verification::{Control, Request, Slot, StepWork, Target, Verify, VerifyWork};
+use crate::verification::{Control, Request, Slot, StepWork, Target, Verify};
 
 use super::parity::{compare_prefixes, compare_slots};
 use super::{DecodeWork, DraftConfig, DraftHead, Drafting, Error, Inference, Published, decode};
 
 pub use super::parity::ParityError;
-pub use checks::PairError;
+pub use branch::{BranchMeasurement, BranchReceipt, measure_cancelled_branch};
+pub use checks::{PairError, PairMeasurement};
 
 /// Caller-supplied artifact identities from the pinned experiment manifest.
 ///
@@ -149,6 +151,7 @@ pub struct HeadBinding {
 
 /// Work and exact output observed for one treatment of a bound input.
 #[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
 pub struct Receipt {
     /// Treatment exercised during this request.
     pub arm: Arm,
@@ -192,19 +195,6 @@ impl Receipt {
     }
 }
 
-/// One pairing whose arms and their exact common binding can be serialized as a receipt.
-#[derive(Debug, Serialize)]
-pub struct PairMeasurement {
-    /// Bound target and workload.
-    pub binding: Binding,
-    /// Enabled head architecture and parameters.
-    pub head: HeadBinding,
-    /// Settings of the enabled arm.
-    pub policy: Policy,
-    /// As-run receipts in required arm order.
-    pub arms: Vec<Receipt>,
-}
-
 /// Measures the three required treatments against independent serial controls.
 ///
 /// Returns records even when a target fails or an arm has incomplete evidence.
@@ -230,7 +220,7 @@ pub fn measure_pair(
             run(case, mode, receipt, &detokenize)
         })
         .collect();
-    Ok(PairMeasurement { binding: case.bind(), head: bound_head, policy, arms })
+    Ok(PairMeasurement::new(case.bind(), bound_head, policy, arms))
 }
 
 fn run(
@@ -323,77 +313,4 @@ fn continuation(candidate: &mut Slot<'_>, reference: &mut Slot<'_>) -> Result<()
 
 fn reference_error(error: crate::verification::Error) -> Outcome {
     Outcome::ReferenceFailed(error.to_string())
-}
-
-/// Measured verifier-only failure or cancellation. This record authorizes zero output IDs.
-#[derive(Debug, Serialize)]
-pub struct BranchMeasurement {
-    /// The same bound inputs used by the paired runner.
-    pub binding: Binding,
-    /// Explicit control proposal IDs.
-    pub proposals: Vec<usize>,
-    /// Prefill result, verifier error, or cancellation.
-    pub outcome: Outcome,
-    /// Work observed while priming.
-    pub prefill: StepWork,
-    /// Measured prefill interval.
-    pub prefill_elapsed: Duration,
-    /// Work observed while staging the supplied proposals.
-    pub verify: VerifyWork,
-    /// Measured staging and cancellation interval.
-    pub verify_elapsed: Duration,
-    /// Actual successful unpublished verification batch, if one was produced.
-    pub staged: Option<crate::verification::Batch>,
-    /// Exact state rollback was checked against an independently primed target.
-    pub rollback_checked: bool,
-}
-
-/// Stages the supplied proposals and cancels any successful result.
-///
-/// Invalid prompts and proposals retain their completed work, attempted counts
-/// and error. A cancelled or failed control is diagnostic only.
-pub fn measure_cancelled_branch(case: Case<'_>, proposals: &[usize]) -> BranchMeasurement {
-    let mut result = BranchMeasurement {
-        binding: case.bind(),
-        proposals: proposals.to_vec(),
-        outcome: Outcome::Complete,
-        prefill: StepWork::default(),
-        prefill_elapsed: Duration::ZERO,
-        verify: VerifyWork::default(),
-        verify_elapsed: Duration::ZERO,
-        staged: None,
-        rollback_checked: false,
-    };
-    let (primed, elapsed) = case.prime(&mut result.prefill);
-    result.prefill_elapsed = elapsed;
-    let mut slot = match primed {
-        Ok(slot) => slot,
-        Err(error) => {
-            result.outcome = Outcome::PrefillFailed(error.to_string());
-            return result;
-        }
-    };
-    result.outcome = measure_stage(&mut slot, &mut result, case.output);
-    match reference(case)
-        .and_then(|reference| compare_slots(&slot, &reference).map_err(Outcome::Diverged))
-    {
-        Ok(()) => result.rollback_checked = true,
-        Err(outcome) => result.outcome = outcome,
-    }
-    result
-}
-
-fn measure_stage(slot: &mut Slot<'_>, result: &mut BranchMeasurement, options: Verify) -> Outcome {
-    let start = Instant::now();
-    let staged = (|| {
-        let branch = slot.begin(&slot.revision())?;
-        result.staged =
-            Some(slot.verify_metered(&branch, &result.proposals, options, &mut result.verify)?);
-        slot.cancel(&branch)
-    })();
-    result.verify_elapsed = start.elapsed();
-    match staged {
-        Ok(()) => Outcome::Cancelled,
-        Err(error) => Outcome::DecodeFailed(error.to_string()),
-    }
 }

@@ -35,18 +35,24 @@ Use `draft::measurement::measure_pair` with one `Case`, a head, the draft `Polic
 detokenizer that returns exact continuation bytes. Supply pinned artifact identities for
 the model, layers, target parameters, tokenizer, head parameters and workload. The runner
 borrows one immutable target and shares the prompt, limits, original sampler and explicit
-legal controls across all treatments. The returned `PairMeasurement` is serializable and
-binds the actual request settings and proposal policy to the as-run receipts.
+legal controls across all treatments. The caller vouches for the artifact labels. The
+returned `PairMeasurement` binds the actual request settings, proposal policy and as-run
+receipts together. Use `binding()`, `head()`, `policy()` and `arms()` for shared read-only
+views. Serialized observations may be inspected as data. They convey no authority to
+run, publish or attest an experiment.
 
 Call `validate` to require head-absent serial, head-present serial and enabled controls in
 each pairing. An enabled greedy arm must verify proposals. An enabled sampled arm must
-preserve the serial draws. The reference gate requires exact IDs, bytes and state,
+preserve the serial draws and publish at least one sampled batch to earn paired credit.
+A zero-room request still returns its diagnostic records. The reference gate requires exact
+IDs, bytes and state,
 including a separate serial check at every publication boundary and one cancelled
 continuation. `validate_against` additionally checks the intended binding. Withhold credit
 when a required treatment is missing, the head fails, target work is unknown, or a
 comparison does not complete. The returned receipts still carry observed work and actual
 outcomes. Use `measure_cancelled_branch` to record standalone staged verification with
-rollback evidence or an error.
+rollback evidence or an error. Use its `binding()` and `receipt()` accessors to inspect
+the bound diagnostic.
 
 ## Hosted fixtures
 
