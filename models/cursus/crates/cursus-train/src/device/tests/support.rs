@@ -402,6 +402,11 @@ impl Monitor for Sim {
                 state.live.available = Some(available);
             }
             let sent_ms = sent_ms.min(state.wire_cap_ms.unwrap_or(u64::MAX));
+            let sent_ms = if phase == ProbePhase::Measured && state.measured_fault.is_some() {
+                sent_ms.min(100)
+            } else {
+                sent_ms
+            };
             let (elapsed_ms, timed_out) = match phase {
                 ProbePhase::Warmup => (state.warmup_ms, false),
                 ProbePhase::Measured => match state.measured_fault {
