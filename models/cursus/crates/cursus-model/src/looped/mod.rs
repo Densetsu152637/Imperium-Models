@@ -17,9 +17,11 @@ mod work;
 pub use checkpoint::{LOOP_WEIGHTS_VERSION, LoopWeights};
 pub use config::{LoopConfig, LoopError, MiddleWeights, Schedule, WeightCounts};
 pub use model::{LoopLm, SequenceOutput};
-pub use state::{CachedToken, Depth, KvRow, LoopState, RowTag, StateSnapshot};
+pub use state::{CachedToken, Depth, KvRow, LoopState, ReadOrigin, RowPass, RowTag, StateSnapshot};
 pub use stream::{BlockTrace, DepthFork, TokenTrace};
-pub use training::{TrainingBatch, TrainingLane, TrainingOutput};
+pub use training::{
+    ArmBatchOutput, ArmSegment, ArmTrainingBatch, TrainingBatch, TrainingLane, TrainingOutput,
+};
 pub use work::{SequenceLayout, WorkLedger};
 
 #[path = "../feedback/mod.rs"]

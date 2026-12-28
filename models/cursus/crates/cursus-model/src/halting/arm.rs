@@ -48,6 +48,10 @@ pub struct HaltingArm<'a> {
 }
 
 impl<'a> HaltingArm<'a> {
+    pub(super) fn model(&self) -> &LoopLm {
+        self.model
+    }
+
     /// Binds a frozen mode to a model.
     ///
     /// Adaptive execution requires shared middle weights and
@@ -86,6 +90,20 @@ impl<'a> HaltingArm<'a> {
         Ok(HaltingState {
             owner: Arc::clone(&self.owner),
             cache: self.model.new_state(request, max_positions)?,
+            limit: max_positions,
+        })
+    }
+
+    /// Starts an independent segment with checked reads of its retained rows.
+    pub fn new_segment_state(
+        &self,
+        request: u64,
+        segment: usize,
+        max_positions: usize,
+    ) -> Result<HaltingState, HaltingError> {
+        Ok(HaltingState {
+            owner: Arc::clone(&self.owner),
+            cache: self.model.new_segment_state(request, segment, max_positions)?,
             limit: max_positions,
         })
     }

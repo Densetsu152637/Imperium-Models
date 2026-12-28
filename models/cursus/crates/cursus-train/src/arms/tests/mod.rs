@@ -1,0 +1,113 @@
+use burn::tensor::{Device, Tensor};
+use cursus_model::{
+    halting::{
+        AdaptivePolicy, AffineScore, DecisionRule, DepthBounds, FrozenScorer, GainEstimator,
+    },
+    looped::{ArmTrainingBatch, LoopConfig, LoopLm, TrainingLane},
+};
+use serde_json::{Value, json};
+
+use super::super::*;
+use crate::{
+    manifest::{ArmId, sha256},
+    tests::fixtures::fixture,
+};
+
+mod parity;
+mod protocol;
+mod state;
+
+const CAPACITY: [usize; 2] = [2, 6];
+const IDS: [usize; 6] = [1, 4, 7, 3, 6, 2];
+const SHORT: [usize; 3] = [2, 5, 9];
+const MASK: [bool; 5] = [true, false, true, true, true];
+
+fn lanes() -> [TrainingLane<'static>; 2] {
+    [
+        TrainingLane { tokens: &IDS, observed: &MASK, segment_starts: &[2] },
+        TrainingLane::single(&SHORT, &[true, true]),
+    ]
+}
+
+fn values<const D: usize>(tensor: &Tensor<D>) -> Vec<f32> {
+    tensor.to_data().try_into_vec().unwrap()
+}
+
+fn close(got: &[f32], want: &[f32]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(&a, &b)| (a - b).abs() <= 1e-4)
+}
+
+fn sidecar(baseline: &[u8]) -> Value {
+    json!({
+        "version":1,"baseline_sha256":sha256(baseline),
+        "switches":{"adaptive_halting":true,"delayed_feedback":true,"one_correction":true,"depth_mixing":true},
+        "controls":{
+            "adaptive_halting":["fixed_shared_middle","work_matched_fixed_depth"],
+            "delayed_feedback":["zero_injection","norm_matched_shallow","compute_and_discard"],
+            "one_correction":["zero_injection","norm_matched_shallow","compute_and_discard"],
+            "depth_mixing":["identity","earlier_input_weights","compute_and_discard"]
+        }
+    })
+}
+
+fn manifest() -> ArmManifest {
+    let bytes = fixture().run_bytes();
+    ArmManifest::parse(&bytes, Some(&serde_json::to_vec(&sidecar(&bytes)).unwrap())).unwrap()
+}
+
+fn policy(m: &ArmManifest, stop: bool) -> FrozenPolicy {
+    let width = m.baseline().arm(ArmId::FixedSharedMiddle).model.width;
+    let head = |bias| AffineScore { weights: vec![0.0; width], bias };
+    let mut result = FrozenPolicy {
+        policy: AdaptivePolicy {
+            bounds: DepthBounds { probe: 1, fallback: 2, continuation: 2 },
+            rule: DecisionRule {
+                estimator: GainEstimator::Signed,
+                state_weight: 0.0,
+                price_per_pass: 0.125,
+            },
+            scorer: FrozenScorer {
+                signed: head(if stop { -2.0 } else { 2.0 }),
+                repair: head(0.0),
+                damage: head(0.0),
+                later: head(0.0),
+            },
+        },
+        horizon: 1,
+        input_sha256: m.baseline().input_sha256.clone(),
+        sidecar_sha256: m.sidecar_sha256().unwrap().into(),
+        training_sha256: sha256(b"synthetic training fixture"),
+        development_sha256: sha256(b"synthetic development fixture"),
+        sha256: String::new(),
+    };
+    result.sha256 = result.digest().unwrap();
+    result
+}
+
+fn spec(m: &ArmManifest, arm: Mechanism, control: Option<Control>) -> ArmSpec {
+    let options = match arm {
+        Mechanism::AdaptiveHalting => ArmOptions::AdaptiveHalting {
+            policy: Box::new(policy(m, true)),
+            matched_depth: (control == Some(Control::WorkMatchedFixedDepth)).then_some(2),
+        },
+        Mechanism::DelayedFeedback => ArmOptions::DelayedFeedback { bottleneck: 2 },
+        Mechanism::OneCorrection => ArmOptions::OneCorrection { bottleneck: 2 },
+        Mechanism::DepthMixing => ArmOptions::DepthMixing,
+    };
+    ArmSpec { options, control }
+}
+
+fn start(arm: Mechanism, control: Option<Control>) -> SyntheticArm {
+    let m = manifest();
+    let opt = spec(&m, arm, control);
+    SyntheticArm::start(m, opt, CAPACITY).unwrap()
+}
+
+fn batch<'a>(cfg: &LoopConfig, lanes: &'a [TrainingLane<'a>]) -> ArmTrainingBatch<'a> {
+    ArmTrainingBatch::new(cfg, lanes).unwrap()
+}
+
+fn baseline(m: &ArmManifest) -> LoopLm {
+    let cfg = &m.baseline().arm(ArmId::FixedSharedMiddle).model;
+    LoopLm::new(cfg.clone(), &Device::flex().autodiff()).unwrap()
+}

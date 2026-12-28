@@ -19,6 +19,7 @@ mod gradient;
 #[cfg(test)]
 mod oracle;
 mod state;
+mod training;
 mod work;
 
 use std::sync::Arc;
@@ -137,11 +138,21 @@ pub enum FeedbackError {
     RowOrigin(usize),
 }
 
+/// Retained matched-work feedback treatments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeedbackControl {
+    Inject,
+    ZeroInjection,
+    NormMatchedShallow,
+    ComputeAndDiscard,
+}
+
 /// Immutable borrow of the backbone with one independent feedback policy.
 #[derive(Debug)]
 pub struct Feedback<'model> {
     model: &'model LoopLm,
     mode: FeedbackMode,
+    control: Option<FeedbackControl>,
     owner: Arc<()>,
 }
 
@@ -159,7 +170,30 @@ impl<'model> Feedback<'model> {
                 weights.validate(model)?;
             }
         }
-        Ok(Self { model, mode, owner: Arc::new(()) })
+        Ok(Self { model, mode, control: None, owner: Arc::new(()) })
+    }
+
+    /// Binds matched controls to the active feedback schedule. All compute the primary injection.
+    pub fn with_control(mut self, control: FeedbackControl) -> Result<Self, FeedbackError> {
+        if matches!(self.mode, FeedbackMode::Disabled) {
+            return Err(FeedbackError::Weights);
+        }
+        self.control = Some(control);
+        Ok(self)
+    }
+
+    /// Starts a segment with scoped cache and sidecar reads.
+    pub fn new_segment_state(
+        &self,
+        request: u64,
+        segment: usize,
+        max_positions: usize,
+    ) -> Result<FeedbackState, FeedbackError> {
+        Ok(FeedbackState::new(
+            Arc::clone(&self.owner),
+            self.model.new_segment_state(request, segment, max_positions)?,
+            self.mode.delayed_bottleneck(),
+        ))
     }
 
     /// Starts an independent request with an absolute position bound.

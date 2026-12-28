@@ -93,10 +93,21 @@ impl DepthMix<'_> {
         Ok(MixState { owner: Arc::clone(&self.owner), inner })
     }
 
+    /// Starts a bounded arm segment with checked read provenance.
+    pub fn new_segment_state(
+        &self,
+        request: u64,
+        segment: usize,
+        max_positions: usize,
+    ) -> Result<MixState, LoopError> {
+        let inner = self.model.new_segment_state(request, segment, max_positions)?;
+        Ok(MixState { owner: Arc::clone(&self.owner), inner })
+    }
+
     /// Executes and commits one token. Validation errors leave the state intact.
     pub fn step(&self, state: &mut MixState, token: usize) -> Result<MixToken, LoopError> {
         self.prefill_bounds(state, &[token])?;
-        Ok(self.commit_token(state, token))
+        self.commit_token(state, token)
     }
 
     /// Runs a token-ordered chunk, validating the whole chunk before any writes.
@@ -106,7 +117,8 @@ impl DepthMix<'_> {
         tokens: &[usize],
     ) -> Result<Vec<MixToken>, LoopError> {
         self.prefill_bounds(state, tokens)?;
-        Ok(tokens.iter().map(|&token| self.commit_token(state, token)).collect())
+        state.inner.check_reads()?;
+        tokens.iter().map(|&token| self.commit_token(state, token)).collect()
     }
 
     fn prefill_bounds(&self, state: &MixState, tokens: &[usize]) -> Result<(), LoopError> {
@@ -118,13 +130,14 @@ impl DepthMix<'_> {
         self.check_tokens(tokens)
     }
 
-    fn commit_token(&self, state: &mut MixState, token: usize) -> MixToken {
+    fn commit_token(&self, state: &mut MixState, token: usize) -> Result<MixToken, LoopError> {
         let prefix = &mut state.inner;
+        prefix.check_reads()?;
         let schedule = self.model.config().full_schedule();
         let count = schedule.executed + 2;
         let rope = self.model.rope(prefix.position(), 1, prefix.device());
         let mut residual = self.model.embed(&[token], prefix.device());
-        let mut mixer = InputMixer::new(self.mode, count);
+        let mut mixer = self.mixer(count);
         let mut blocks = Vec::with_capacity(count);
         for (depth, block) in self.blocks() {
             let trace = self.stream_block(block, depth, residual, prefix, &rope, &mut mixer);
@@ -140,7 +153,7 @@ impl DepthMix<'_> {
         });
         let (inputs, mix) = mixer.finish();
         let output = TokenTrace { logits, hidden, blocks, schedule };
-        MixToken { output, inputs, mix }
+        Ok(MixToken { output, inputs, mix })
     }
 
     fn stream_block(

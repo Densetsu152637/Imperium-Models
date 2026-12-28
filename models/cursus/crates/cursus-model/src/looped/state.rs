@@ -27,6 +27,38 @@ pub struct RowTag {
     pub depth: Depth,
 }
 
+/// Execution phase of the row. Only final rows may join a retained prefix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowPass {
+    Final,
+    Provisional,
+}
+
+/// Exact source for a cache or sidecar read. The epoch is an opaque request-lineage receipt.
+#[derive(Clone, Debug)]
+pub struct ReadOrigin {
+    pub tag: RowTag,
+    pub segment: Option<usize>,
+    pub pass: RowPass,
+    epoch: Arc<()>,
+    issuance: Option<Arc<()>>,
+}
+
+impl ReadOrigin {
+    /// Requires all address components and the same live epoch.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.tag == other.tag
+            && self.segment == other.segment
+            && self.pass == other.pass
+            && Arc::ptr_eq(&self.epoch, &other.epoch)
+            && match (&self.issuance, &other.issuance) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// One key and value at a logical depth, each shaped `[1, KV heads, 1, head dim]`.
 #[derive(Clone, Debug)]
 pub struct KvRow {
@@ -37,6 +69,22 @@ pub struct KvRow {
     /// Value with no positional rotation.
     pub value: Tensor<4>,
     lineage: Arc<()>,
+    segment: Option<usize>,
+    pass: RowPass,
+    issuance: Option<Arc<()>>,
+}
+
+impl KvRow {
+    /// Returns this row's exact immutable lineage receipt.
+    pub fn origin(&self) -> ReadOrigin {
+        ReadOrigin {
+            tag: self.tag,
+            segment: self.segment,
+            pass: self.pass,
+            epoch: Arc::clone(&self.lineage),
+            issuance: self.issuance.clone(),
+        }
+    }
 }
 
 /// Complete committed rows for one token.
@@ -115,6 +163,7 @@ pub struct LoopState {
     model: Arc<()>,
     lineage: Arc<()>,
     request: u64,
+    segment: Option<usize>,
     limit: usize,
     position: usize,
     tokens: VecDeque<CachedToken>,
@@ -134,10 +183,23 @@ impl LoopLm {
             model: Arc::clone(&self.identity),
             lineage: Arc::new(()),
             request,
+            segment: None,
             limit: max_positions,
             position: 0,
             tokens: VecDeque::new(),
         })
+    }
+
+    /// Starts an arm request with an explicit segment and checked cache reads.
+    pub fn new_segment_state(
+        &self,
+        request: u64,
+        segment: usize,
+        max_positions: usize,
+    ) -> Result<LoopState, LoopError> {
+        let mut state = self.new_state(request, max_positions)?;
+        state.segment = Some(segment);
+        Ok(state)
     }
 }
 
@@ -198,22 +260,59 @@ impl LoopState {
         self.tokens.clear();
     }
 
+    /// Verifies that every retained position and layer belongs to this live arm segment.
+    pub(crate) fn check_reads(&self) -> Result<(), LoopError> {
+        if self.segment.is_none() {
+            return Ok(());
+        }
+        let retained = self.position.min(self.config.window.unwrap_or(self.limit));
+        if self.tokens.len() != retained {
+            return Err(LoopError::CacheRows(self.position));
+        }
+        for (position, token) in (self.position - retained..self.position).zip(&self.tokens) {
+            self.validate_token(position, token)?;
+        }
+        Ok(())
+    }
+
     fn validate_token(&self, position: usize, token: &CachedToken) -> Result<(), LoopError> {
         token.schedule.validate(&self.config).map_err(|_| LoopError::CacheRows(position))?;
         if token.middle.len() != token.schedule.executed {
             return Err(LoopError::CacheRows(position));
         }
-        self.validate_row(&token.lead, position, Depth::Lead)?;
+        self.validate_row(&token.lead, position, Depth::Lead, RowPass::Final)?;
         for (index, row) in token.middle.iter().enumerate() {
-            self.validate_row(row, position, Depth::Middle(index + 1))?;
+            self.validate_row(row, position, Depth::Middle(index + 1), RowPass::Final)?;
         }
-        self.validate_row(&token.tail, position, Depth::Tail { readout: token.schedule.readout })
+        self.validate_row(
+            &token.tail,
+            position,
+            Depth::Tail { readout: token.schedule.readout },
+            RowPass::Final,
+        )
     }
 
-    fn validate_row(&self, row: &KvRow, position: usize, depth: Depth) -> Result<(), LoopError> {
+    pub(super) fn check_application(
+        &self,
+        row: &KvRow,
+        depth: Depth,
+        pass: RowPass,
+    ) -> Result<(), LoopError> {
+        self.validate_row(row, self.position, depth, pass)
+    }
+
+    fn validate_row(
+        &self,
+        row: &KvRow,
+        position: usize,
+        depth: Depth,
+        pass: RowPass,
+    ) -> Result<(), LoopError> {
         let expected_tag = RowTag { request: self.request, position, depth };
         let shape = [1, self.config.kv_heads, 1, self.config.head_dim];
         if row.tag != expected_tag
+            || row.segment != self.segment
+            || row.pass != pass
             || !Arc::ptr_eq(&row.lineage, &self.lineage)
             || [&row.key, &row.value].into_iter().any(|tensor| {
                 tensor.dims() != shape
@@ -249,11 +348,24 @@ impl LoopState {
     }
 
     pub(super) fn row(&self, depth: Depth, key: Tensor<4>, value: Tensor<4>) -> KvRow {
+        self.row_for_pass(depth, key, value, RowPass::Final)
+    }
+
+    pub(super) fn row_for_pass(
+        &self,
+        depth: Depth,
+        key: Tensor<4>,
+        value: Tensor<4>,
+        pass: RowPass,
+    ) -> KvRow {
         KvRow {
             tag: RowTag { request: self.request, position: self.position, depth },
             key,
             value,
             lineage: Arc::clone(&self.lineage),
+            segment: self.segment,
+            pass,
+            issuance: self.segment.map(|_| Arc::new(())),
         }
     }
 
@@ -277,5 +389,61 @@ impl CachedToken {
             Depth::Middle(pass) => &self.middle[pass.min(self.middle.len()) - 1],
             Depth::Tail { .. } => &self.tail,
         }
+    }
+}
+
+#[cfg(test)]
+mod scoped_read_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_sources_refuse_all_six_mismatches_before_attention() {
+        let device = Device::flex();
+        let cfg = LoopConfig {
+            vocab: 7,
+            width: 4,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 2,
+            ff: 6,
+            middle_passes: 2,
+            middle_weights: super::super::MiddleWeights::Shared,
+            window: Some(3),
+            rope_base: 10_000.0,
+            rope_scale: 1.0,
+            norm_eps: 1e-6,
+        };
+        let model = LoopLm::new(cfg.clone(), &device).unwrap();
+        let mut original = model.new_segment_state(4, 0, 8).unwrap();
+        model.step(&mut original, 2, cfg.full_schedule()).unwrap();
+        assert!(model.stage(&original, 3, 2).is_ok());
+
+        for fault in 0..7 {
+            let mut corrupt = original.fork();
+            let first = corrupt.tokens.front_mut().unwrap();
+            let row = &mut first.middle[0];
+            match fault {
+                0 => row.tag.request += 1,
+                1 => row.lineage = Arc::new(()),
+                2 => row.segment = Some(2),
+                3 => row.tag.position += 1,
+                4 => row.tag.depth = Depth::Middle(2),
+                5 => row.pass = RowPass::Provisional,
+                6 => {
+                    first.middle.pop();
+                }
+                _ => unreachable!(),
+            }
+            assert!(matches!(model.stage(&corrupt, 3, 2), Err(LoopError::CacheRows(0))));
+            assert_eq!(corrupt.position(), 1);
+        }
+
+        let mut sibling = original.fork();
+        model.step(&mut original, 3, cfg.full_schedule()).unwrap();
+        model.step(&mut sibling, 3, cfg.full_schedule()).unwrap();
+        let left = original.tokens().back().unwrap().tail.origin();
+        let right = sibling.tokens().back().unwrap().tail.origin();
+        assert_eq!(left.tag, right.tag);
+        assert!(!left.matches(&right), "equal addresses from separate branch writes");
     }
 }

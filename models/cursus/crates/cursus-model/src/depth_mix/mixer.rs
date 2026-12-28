@@ -5,7 +5,7 @@ use crate::layers::Rope;
 
 use super::super::LoopConfig;
 use super::super::block::{DenseBlock, Projection};
-use super::{InputUse, MixMode};
+use super::{InputUse, MixControl, MixMode};
 
 /// Additional work and live tensor payload attributable to the mixer.
 ///
@@ -78,15 +78,24 @@ impl MixWork {
 
 pub(super) struct InputMixer {
     mode: MixMode,
+    gain: Option<Tensor<1>>,
+    control: Option<MixControl>,
     previous_input: Option<Tensor<3>>,
     uses: Vec<InputUse>,
     work: MixWork,
 }
 
 impl InputMixer {
-    pub(super) fn new(mode: MixMode, capacity: usize) -> Self {
+    pub(super) fn new(
+        mode: MixMode,
+        gain: Option<Tensor<1>>,
+        control: Option<MixControl>,
+        capacity: usize,
+    ) -> Self {
         Self {
             mode,
+            gain,
+            control,
             previous_input: None,
             uses: Vec::with_capacity(capacity),
             work: MixWork::default(),
@@ -112,15 +121,29 @@ impl InputMixer {
         }
 
         let original = block.project(input, rope);
-        let (first, key, value, current_weight) = if let Some(prior) = prior {
-            let (mixed_input, current_weight) = self.blend(prior, input);
-            self.account_projection(&mixed_input, config);
-            let mixed = block.project(&mixed_input, rope);
-            (index - 1, mixed.key, mixed.value, current_weight)
+        let (selected, key, value, current_weight) = if let Some(prior) = prior {
+            let (gated, weight) = self.blend(prior.clone(), input);
+            let kv_input = match self.control {
+                Some(MixControl::Identity) => input.clone(),
+                Some(MixControl::EarlierInputWeights) => prior,
+                None | Some(MixControl::ComputeAndDiscard) => gated,
+            };
+            self.account_projection(&kv_input, config);
+            let mixed = block.project(&kv_input, rope);
+            match self.control {
+                None => (index - 1..=index, mixed.key, mixed.value, weight),
+                Some(MixControl::Identity) => (index..=index, mixed.key, mixed.value, None),
+                Some(MixControl::EarlierInputWeights) => {
+                    (index - 1..=index - 1, mixed.key, mixed.value, None)
+                }
+                Some(MixControl::ComputeAndDiscard) => {
+                    (index..=index, original.key.clone(), original.value.clone(), None)
+                }
+            }
         } else {
-            (index, original.key.clone(), original.value.clone(), None)
+            (index..=index, original.key.clone(), original.value.clone(), None)
         };
-        self.uses.push(InputUse { available: index + 1, selected: first..=index, current_weight });
+        self.uses.push(InputUse { available: index + 1, selected, current_weight });
         (original, key, value)
     }
 
@@ -129,7 +152,14 @@ impl InputMixer {
         let elements = batch * positions * width;
         if self.mode == MixMode::Gated {
             let delta = input.clone() - prior.clone();
-            let weight = sigmoid(delta.clone().mean_dim(2));
+            let mean = delta.clone().mean_dim(2);
+            let score = if let Some(gain) = &self.gain {
+                self.work.mix_element_ops += batch * positions;
+                mean * gain.clone().reshape([1, 1, 1])
+            } else {
+                mean
+            };
+            let weight = sigmoid(score);
             self.work.mix_element_ops += 3 * elements;
             self.work.gate_mean_ops += elements;
             self.work.gate_sigmoids += batch * positions;

@@ -33,6 +33,8 @@ pub struct TokenWork {
     pub readout_macs: u128,
     /// Matrix MACs in the two feedback projections.
     pub feedback_macs: u128,
+    /// Scalar norm and rank-one projection costs in a matched treatment.
+    pub control_element_ops: u128,
     /// Scalar Boolean readbacks used to verify finite projection results.
     pub validation_readbacks: usize,
     /// Payload of the compact projection produced for this token, when evaluated.
