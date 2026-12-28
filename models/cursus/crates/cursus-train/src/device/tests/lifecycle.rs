@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use crate::{
     Error, Result,
     admission::Purpose,
+    ledger::evidence::AttemptLog,
+    manifest::sha256,
     state::StopReason,
     trainer::{RunIo, Trainer},
 };
@@ -194,13 +196,23 @@ fn trainer_fit_boundaries() {
         }
         assert_eq!(sim.edit(|events| events.allocations), 0);
         let mut trainer = open(plan, auth, &fit, &file, false).unwrap();
-        let opens = Cell::new(0);
+        // The fixture's raw payloads define the expected opens independently of plan staging.
+        let [first, second, third, _development] = fixture.objects.as_slice() else {
+            panic!("expected three training objects followed by one development object");
+        };
+        let expected_opens = [first, second, third].map(|bytes| (sha256(bytes), bytes.len()));
+        let mut opens = Vec::new();
         let read = |digest: &str, length| {
-            opens.set(opens.get() + 1);
+            opens.push((digest.to_owned(), length));
             fixture.read(digest, length)
         };
         let shards = trainer.stage(auth, Purpose::Train, read, &mut no_cost).unwrap();
-        assert_eq!(opens.get(), 2);
+        assert_eq!(opens, expected_opens, "training shard opens in fixture order");
+        let log = AttemptLog::read(plan, auth, ARM, [TRAIN.batch, TRAIN.tokens], &file).unwrap();
+        let stage = log.records().last().unwrap();
+        assert_eq!(stage.operation, crate::state::Operation::Stage);
+        assert_eq!(stage.cost.input_read_bytes, 48);
+        assert_eq!(stage.cost.staged_bytes, 48);
         trainer.step(auth, &shards, &mut no_cost).unwrap();
         assert_eq!(trainer.state().step, 1);
         sim.edit(|events| events.live.observed_unix = 4);
@@ -216,13 +228,9 @@ fn trainer_fit_boundaries() {
         assert!(resumed.model().is_err());
         assert_eq!(sim.edit(|events| events.allocations), 2);
     });
-    pressure_interrupts_increase();
-    clock_crosses_live_boundary();
-    loss_before_allocation();
-    series_scope_and_deadline();
-    lease_caps_both_probe_phases();
 }
 
+#[test]
 fn pressure_interrupts_increase() {
     let mut fixture = data();
     let route = FitRoute::DenseProbe;
@@ -241,6 +249,7 @@ fn pressure_interrupts_increase() {
     });
 }
 
+#[test]
 fn clock_crosses_live_boundary() {
     use super::super::FitBoundary;
     let mut fixture = data();
@@ -292,6 +301,7 @@ fn clock_crosses_live_boundary() {
     });
 }
 
+#[test]
 fn loss_before_allocation() {
     use super::super::FitBoundary;
     let mut fixture = data();
@@ -311,6 +321,7 @@ fn loss_before_allocation() {
     });
 }
 
+#[test]
 fn series_scope_and_deadline() {
     let mut fixture = data();
     let route = FitRoute::DenseProbe;
@@ -350,6 +361,7 @@ fn series_scope_and_deadline() {
     assert!(serde_json::from_value::<super::super::ProbeObservation>(incomplete).is_err());
 }
 
+#[test]
 fn lease_caps_both_probe_phases() {
     let mut fixture = data();
     let route = FitRoute::DenseProbe;
