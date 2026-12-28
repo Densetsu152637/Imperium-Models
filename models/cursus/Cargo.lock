@@ -2265,6 +2265,7 @@ dependencies = [
 name = "cursus-data"
 version = "0.0.0"
 dependencies = [
+ "burn",
  "clap",
  "cursus-model",
  "flate2",
