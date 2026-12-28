@@ -3,6 +3,7 @@
 mod approval;
 mod deadline;
 mod exclusion;
+mod positions;
 mod projection;
 mod tokenizer;
 
@@ -42,6 +43,7 @@ pub struct CheckedPilot {
     manifest: Vec<u8>,
     receipt: Vec<u8>,
     checked_input_sha256: String,
+    positions: positions::CheckedPositions,
     checkpoint: Checkpoint,
 }
 
@@ -61,6 +63,26 @@ impl CheckedPilot {
     /// This is evidence for a separate issuer. A presented artifact is never the approval store.
     pub fn checked_input_sha256(&self) -> &str {
         &self.checked_input_sha256
+    }
+
+    /// Exact positions sidecar bytes derived from the same verified training documents.
+    pub fn positions_bytes(&self) -> &[u8] {
+        &self.positions.bytes
+    }
+
+    /// Exact-byte digest of the checked positions sidecar, for independent data preregistration.
+    pub fn positions_sha256(&self) -> &str {
+        &self.positions.sha256
+    }
+
+    /// Check presented positions against the authoritative bytes of a verified build or resume.
+    ///
+    /// Changed boundary, mask, order, or object bindings refuse even if token IDs are identical.
+    pub fn verify_positions_bytes(&self, candidate: &[u8]) -> Result<()> {
+        if candidate != self.positions.bytes.as_slice() {
+            return Err(PilotError::Refused("positions differ from the checked pilot"));
+        }
+        Ok(())
     }
 
     /// Move the private bytes into approved storage for later re-verification.

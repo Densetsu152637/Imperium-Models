@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use cursus_data::long_context::{self as lc, Evidence, Receipt, Storage, VerifiedBuild};
@@ -9,7 +9,10 @@ use cursus_train::manifest::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CheckedPilot, PilotError, PilotRequest, Result};
+use super::{
+    CheckedPilot, PilotError, PilotRequest, Result,
+    positions::{self, Layout},
+};
 
 pub(super) fn project(
     request: &PilotRequest<'_>,
@@ -23,7 +26,7 @@ pub(super) fn project(
     check_evidence(request, trusted, evidence, receipt)?;
     let sources = project_sources(request.plan, evidence, receipt)?;
     let (record_shards, partitions) = project_records(request.plan, evidence, receipt)?;
-    let token_shards =
+    let (token_shards, train_layouts) =
         project_tokens(request, trusted, receipt, &record_shards, &checkpoint, &tokenizer)?;
     let input = InputManifest {
         version: 1,
@@ -39,12 +42,20 @@ pub(super) fn project(
     let manifest = serde_json::to_vec(&input)?;
     InputManifest::parse(&manifest)?;
     let checked_input_sha256 = canonical_digest(&json!({
-        "evidence_sha256": receipt.receipt, "input": input,
+        "evidence_sha256": receipt.receipt, "input": &input,
     }))?;
+    let positions = positions::serialize(
+        &manifest,
+        &checked_input_sha256,
+        &receipt.receipt,
+        &input.token_shards,
+        train_layouts,
+    )?;
     Ok(CheckedPilot {
         manifest,
         receipt: serde_json::to_vec(receipt)?,
         checked_input_sha256,
+        positions,
         checkpoint,
     })
 }
@@ -219,7 +230,7 @@ fn project_tokens(
     records: &[RecordShard],
     checkpoint: &lc::Checkpoint,
     tokenizer: &Tokenizer,
-) -> Result<Vec<TokenShard>> {
+) -> Result<(Vec<TokenShard>, Vec<(usize, Layout)>)> {
     let plan = request.plan;
     let packed: Packed = serde_json::from_slice(&checkpoint.manifest)?;
     let objects = &checkpoint.token_shards;
@@ -236,23 +247,36 @@ fn project_tokens(
     {
         return Err(PilotError::Refused("builder metadata differs from the approved request"));
     }
-    packed
+    let record_index: BTreeMap<_, _> = records
+        .iter()
+        .map(|record| {
+            (
+                record.partition,
+                (
+                    record.sha256.as_str(),
+                    record.record_ids.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+                ),
+            )
+        })
+        .collect();
+    let mut train_layouts = Vec::new();
+    let token_shards = packed
         .shards
         .iter()
         .zip(&plan.shards)
         .zip(objects)
-        .map(|((shard, declared), object)| {
+        .enumerate()
+        .map(|(index, ((shard, declared), object))| {
             let partition = match declared.partition {
                 lc::Partition::Training => Partition::Train,
                 lc::Partition::Development => Partition::Development,
                 _ => return Err(PilotError::Refused("sealed partition cannot supply tokens")),
             };
-            let record = records
-                .iter()
-                .find(|record| record.partition == partition)
+            let (record_sha256, ids) = record_index
+                .get(&partition)
                 .ok_or(PilotError::Refused("token object has no checked record partition"))?;
-            let tokens = check_shard(shard, declared, record, object, receipt)?;
-            if tokens > request.limits.tokens_per_shard
+            let layout = check_shard(shard, declared, ids, object, receipt)?;
+            if layout.tokens > request.limits.tokens_per_shard
                 || shard.tokenizer_sha256 != tokenizer.sha256
                 || shard.builder_revision != trusted.builder_revision
             {
@@ -260,26 +284,30 @@ fn project_tokens(
                     "token object exceeds the pilot limit or changes identity",
                 ));
             }
+            if partition == Partition::Train {
+                train_layouts.push((index, layout));
+            }
             Ok(TokenShard {
                 sha256: shard.sha256.clone(),
                 bytes: shard.bytes,
                 range: ByteRange { start: 0, end: shard.bytes },
                 partition,
-                records: vec![record.sha256.clone()],
+                records: vec![(*record_sha256).to_owned()],
                 tokenizer_sha256: tokenizer.sha256.clone(),
                 builder_revision: trusted.builder_revision.into(),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((token_shards, train_layouts))
 }
 
 fn check_shard(
     shard: &PackedShard,
     declared: &lc::Shard,
-    record: &RecordShard,
+    ids: &BTreeSet<&str>,
     object: &[u8],
     receipt: &Receipt,
-) -> Result<usize> {
+) -> Result<Layout> {
     if shard.partition != declared.partition
         || shard.storage != "private-u32-le"
         || shard.records.len() != declared.records.len()
@@ -290,7 +318,7 @@ fn check_shard(
     {
         return Err(PilotError::Refused("packed token object differs"));
     }
-    let ids: BTreeSet<_> = record.record_ids.iter().map(String::as_str).collect();
+    let mut segment_starts = Vec::with_capacity(shard.records.len().saturating_sub(1));
     let mut tokens = 0usize;
     for (sample, declaration) in shard.records.iter().zip(&declared.records) {
         if sample.id != declaration.material
@@ -301,6 +329,9 @@ fn check_shard(
         {
             return Err(PilotError::Refused("token range or packed record order differs"));
         }
+        if tokens != 0 {
+            segment_starts.push(tokens);
+        }
         tokens = tokens
             .checked_add(sample.tokens)
             .ok_or(PilotError::Refused("pilot token count overflow"))?;
@@ -308,7 +339,7 @@ fn check_shard(
     if tokens < 2 || tokens.checked_mul(4) != Some(object.len()) {
         return Err(PilotError::Refused("packed range does not cover the whole token object"));
     }
-    Ok(tokens)
+    Ok(Layout { tokens, segment_starts })
 }
 
 // Python fingerprint.digest sorts recursively, escapes non-ASCII, and preserves array order.

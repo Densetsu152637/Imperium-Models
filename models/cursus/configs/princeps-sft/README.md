@@ -77,6 +77,21 @@ through the trusted review path. The trainer compares it alongside the
 independent exact run identity and grants. A candidate's own pin or a newly
 hashed run cannot approve a changed association or origin.
 
+Each `CheckedPilot` also supplies exact `princeps-pilot-positions/1`
+bytes and their SHA-256. The sidecar ties the raw input, independently checked
+input and N-EVIDENCE receipt to ordered training object indices, digests and
+ranges. Its segment starts come from the verified packed document offsets.
+The observed-target mask excludes every cross-document successor. Build and
+resume both derive this evidence before the last permit check.
+`verify_positions_bytes` compares a presentation with the same verified
+producer output.
+
+The `princeps-pilot-input-preregistration/1` record carries the checked
+input SHA-256, exact positions SHA-256 and approved grant IDs as data pins.
+The consumer receives independently signed references and the original
+sidecar bytes for its authority checks. FIT references and execution approval
+are issued separately.
+
 Resume checks the separately granted operation before rereading. It rebuilds
 everything under current grants and re-verifies the saved evidence and token
 objects against the fresh result. Changed source metadata, physical bytes,

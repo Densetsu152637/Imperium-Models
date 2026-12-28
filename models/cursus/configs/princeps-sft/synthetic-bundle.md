@@ -46,10 +46,12 @@ object SHA-256, half-open byte range, and token count. The sidecar records
 each internal document start as a zero-based token position, with the
 implicit first start of zero omitted. The shifted-target `observed` array
 has one boolean per query position with a successor. It is false across
-each document boundary and at one additional query within the first
-document. The positions pin hashes the exact sidecar bytes and is bound by
-the preregistration, which the run in turn binds. The ordinary InputManifest
-v1 does not contain extension fields.
+each document boundary. The fixture exporter uses the exact positions from
+the checked producer and adds one invented exclusion within the first
+document. The `princeps-pilot-input-preregistration/1` data record binds
+`checked_input_sha256`, `positions_sha256` and `grant_ids`, and the run
+binds the exact preregistration bytes. The standard InputManifest v1 stays
+strict. The runtime verifier's signed references are issued separately.
 
 The normal cursus-sft suite checks deterministic bytes and demonstrates that
 changing either a document boundary or the masked target with the same token

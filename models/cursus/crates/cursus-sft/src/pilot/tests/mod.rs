@@ -1,6 +1,7 @@
 mod expiry;
 mod export;
 mod fixture;
+mod positions;
 mod wire;
 
 use cursus_data::long_context::{Form, GrantRecord, Origin, Partition, Stage, Storage};
@@ -24,6 +25,8 @@ fn pilot_manifest_accepted_by_trainer() {
         assert_scoped_projection(&wire, origins);
         assert_round_trip(&wire, &pilot);
         let input = pilot.manifest_bytes().to_vec();
+        let positions = pilot.positions_bytes().to_vec();
+        let positions_sha256 = pilot.positions_sha256().to_owned();
         let checkpoint = pilot.into_private_checkpoint();
 
         let verified = oracle(&json!({
@@ -50,6 +53,9 @@ fn pilot_manifest_accepted_by_trainer() {
         assert_scoped_projection(&resumed_wire, origins);
         assert_round_trip(&resumed_wire, &resumed);
         assert_eq!(resumed.manifest_bytes(), input);
+        assert_eq!(resumed.positions_bytes(), positions);
+        assert_eq!(resumed.positions_sha256(), positions_sha256);
+        resumed.verify_positions_bytes(&positions).unwrap();
         assert_eq!(resumed.checked_input_sha256(), wire.checked_pin);
         assert_eq!(resumed.receipt_bytes(), serde_json::to_vec(&wire.receipt).unwrap());
 
@@ -307,6 +313,13 @@ fn pilot_requires_complete_independently_reviewed_exclusions_before_source_io() 
     let mut inventory = reseal(&mut empty);
     repin_review(&mut empty, &inventory);
     denied_before_io(&empty, empty.build(), "exclusion seal must contain");
+
+    // Retain the complete reviewed inventory. Renew just the owner's exact seal pin and permit.
+    // Intact entry membership is insufficient when the presented seal order has changed.
+    let mut reordered = Fixture::new(Origins::Human);
+    reordered.exclusion["entries"].as_array_mut().unwrap().swap(0, 1);
+    reordered.exclusion_sha256 = projection::canonical_digest(&reordered.exclusion).unwrap();
+    denied_before_io(&reordered, reordered.build(), "seal differs from the reviewed inventory");
 
     let mut subset = Fixture::new(Origins::Human);
     subset.exclusion["entries"].as_array_mut().unwrap().remove(1);

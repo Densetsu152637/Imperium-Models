@@ -5,26 +5,25 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-use cursus_data::long_context::Checkpoint;
-use cursus_train::manifest::{InputManifest, Partition, sha256};
+use cursus_train::manifest::sha256;
 use serde_json::{Value, json};
 
+use super::super::CheckedPilot;
 use super::fixture::{Fixture, Origins};
 use super::wire::Wire;
 
 const SCHEMA: &str = "princeps-pilot-fixture/1";
-const POSITIONS: &str = "princeps-pilot-positions/1";
 const SCRATCH: &str = "CURSUS_PILOT_SYNTHETIC_SCRATCH";
 
 fn bundle() -> Vec<u8> {
     let fixture = Fixture::new(Origins::ModelWritten);
     let pilot = fixture.build().unwrap();
     let mut wire = Wire::new(&pilot);
+    let positions = synthetic_positions(&pilot);
     let checkpoint = pilot.into_private_checkpoint();
-    let positions = positions(&wire, &checkpoint);
     let positions_sha256 = sha256(positions.as_bytes());
     let preregistration = json!({
-        "version": "princeps-pilot-fixture-preregistration/1",
+        "version": "princeps-pilot-input-preregistration/1",
         "checked_input_sha256": wire.checked_pin,
         "positions_sha256": positions_sha256,
         "grant_ids": ["fictional-grant"],
@@ -75,43 +74,15 @@ fn bundle() -> Vec<u8> {
     .unwrap()
 }
 
-fn positions(wire: &Wire, checkpoint: &Checkpoint) -> String {
-    let input = InputManifest::parse(&wire.input_bytes()).unwrap();
-    let packed: Value = serde_json::from_slice(&checkpoint.manifest).unwrap();
-    let train = input
-        .token_shards
-        .iter()
-        .enumerate()
-        .filter(|(_, spec)| spec.partition == Partition::Train)
-        .map(|(index, shard)| {
-            let records = packed["shards"][index]["records"].as_array().unwrap();
-            let starts = records
-                .iter()
-                .skip(1)
-                .map(|record| usize::try_from(record["first_token"].as_u64().unwrap()).unwrap())
-                .collect::<Vec<_>>();
-            let count = (shard.range.end - shard.range.start) / 4;
-            let mut observed = vec![true; count - 1];
-            for &start in &starts {
-                observed[start - 1] = false;
-            }
-            // Drop one distinct target inside the first document, in addition to its boundary.
-            if index == 0 {
-                assert!(starts[0] > 2);
-                observed[1] = false;
-            }
-            json!({
-                "shard_index": index, "object_sha256": shard.sha256, "range": shard.range,
-                "tokens": count, "segment_starts": starts, "observed": observed,
-            })
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "version": POSITIONS, "input_sha256": sha256(&wire.input_bytes()),
-        "checked_input_sha256": wire.checked_pin, "evidence_sha256": wire.receipt["receipt"],
-        "train": train,
-    })
-    .to_string()
+fn synthetic_positions(pilot: &CheckedPilot) -> String {
+    let mut positions: Value = serde_json::from_slice(pilot.positions_bytes()).unwrap();
+    let first = &mut positions["train"][0];
+    let boundary = first["segment_starts"][0].as_u64().unwrap();
+    assert!(boundary > 2);
+    assert_eq!(first["observed"][1].as_bool(), Some(true));
+    // This fixture-only exclusion is additional to the producer's mandatory boundary mask.
+    first["observed"][1] = json!(false);
+    positions.to_string()
 }
 
 #[test]
@@ -123,6 +94,7 @@ fn pilot_fixture_bundle_reproduces_exact_bytes_and_binds_positions() {
     let preregistration: Value =
         serde_json::from_str(artifact["preregistration_json"].as_str().unwrap()).unwrap();
     assert_eq!(sha256(position_bytes.as_bytes()), artifact["pins"]["positions_sha256"]);
+    assert_eq!(preregistration["version"], "princeps-pilot-input-preregistration/1");
     assert_eq!(preregistration["positions_sha256"], artifact["pins"]["positions_sha256"]);
     assert_eq!(
         sha256(artifact["preregistration_json"].as_str().unwrap().as_bytes()),
