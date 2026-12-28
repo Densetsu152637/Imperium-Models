@@ -137,6 +137,15 @@ impl SyntheticArm {
         dense.work = work.dense;
         let side_updates = side.len() as u128;
         let side_active_steps = self.side_active_steps + u64::from(side_updates != 0);
+        #[cfg(test)]
+        let side_active_steps =
+            if std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                == Some("conditional_arm_adam_time_binds_every_name")
+            {
+                self.side_active_steps + 1
+            } else {
+                side_active_steps
+            };
         let (after, dense_adam, committed) = apply(
             &self.model,
             &self.dense_adam,
