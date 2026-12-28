@@ -67,7 +67,7 @@ impl MixState {
         MixSnapshot { owner: Arc::clone(&self.owner), inner: self.inner.snapshot() }
     }
 
-    #[cfg(test)]
+    /// Internal read-only access for exact serial control comparisons.
     pub(crate) fn tokens(&self) -> &std::collections::VecDeque<CachedToken> {
         self.inner.tokens()
     }

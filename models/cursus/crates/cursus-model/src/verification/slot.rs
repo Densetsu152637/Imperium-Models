@@ -6,7 +6,9 @@ use crate::halting::Route;
 use crate::looped::Schedule;
 
 use super::walk::{Frame, Walk};
-use super::{Batch, Control, DecoderState, Error, Request, Sampling, Target, Verify};
+use super::{
+    Batch, Control, DecoderState, Error, Request, Sampling, StepWork, Target, Verify, VerifyWork,
+};
 
 /// Opaque identity of a live slot revision, invalidated by publish or reset.
 #[derive(Clone, Debug)]
@@ -86,8 +88,31 @@ impl<'a> Slot<'a> {
         control: Option<Control>,
         prompt: &[usize],
     ) -> Result<Self, Error> {
+        Self::initialize(target, request, control, prompt, None)
+    }
+
+    /// Primes the same target as [Self::new] and charges every attempted prompt step.
+    ///
+    /// The caller keeps the ledger even if initialization fails partway through prefill.
+    pub fn new_metered(
+        target: Target<'a>,
+        request: Request,
+        control: Option<Control>,
+        prompt: &[usize],
+        work: &mut StepWork,
+    ) -> Result<Self, Error> {
+        Self::initialize(target, request, control, prompt, Some(work))
+    }
+
+    fn initialize(
+        target: Target<'a>,
+        request: Request,
+        control: Option<Control>,
+        prompt: &[usize],
+        work: Option<&mut StepWork>,
+    ) -> Result<Self, Error> {
         let control = control.ok_or(Error::MissingControl)?;
-        let live = Frame::prime(&target, request, &control, prompt)?;
+        let live = Frame::prime(&target, request, &control, prompt, work)?;
         Ok(Self {
             target,
             request,
@@ -127,6 +152,21 @@ impl<'a> Slot<'a> {
     /// Borrows the native readout and control for the committed prefix.
     pub fn prefix(&self) -> Prefix<'_> {
         self.view(&self.live)
+    }
+
+    pub(crate) fn proposal_masks(
+        &self,
+        budget: usize,
+    ) -> (impl ExactSizeIterator<Item = &[bool]> + '_, Option<usize>) {
+        let start = self.live.state.position();
+        let stop = if self.prefix().terminal.is_some() {
+            start
+        } else {
+            start
+                .saturating_add(budget.min(self.request.draft_limit))
+                .min(self.control.boundary.unwrap_or(self.request.max_positions))
+        };
+        ((start..stop).map(|position| self.control.legal_at(position)), self.control.eos)
     }
 
     /// Borrows the native readout and control for an unpublished branch.
@@ -193,12 +233,33 @@ impl<'a> Slot<'a> {
         proposals: &[usize],
         options: Verify,
     ) -> Result<Batch, Error> {
-        self.stage(handle, Some(proposals), options)
+        self.stage(handle, Some(proposals), options, None)
+    }
+
+    /// Like [Self::verify], with work retained by the caller on error or cancellation.
+    pub fn verify_metered(
+        &mut self,
+        handle: &Branch,
+        proposals: &[usize],
+        options: Verify,
+        work: &mut VerifyWork,
+    ) -> Result<Batch, Error> {
+        self.stage(handle, Some(proposals), options, Some(work))
     }
 
     /// Stages at most one token using the configured serial target decision and control.
     pub fn serial(&mut self, handle: &Branch, budget: usize) -> Result<Batch, Error> {
-        self.stage(handle, None, Verify { budget, bonus: false })
+        self.stage(handle, None, Verify { budget, bonus: false }, None)
+    }
+
+    /// Like [Self::serial], with work retained by the caller on error or cancellation.
+    pub fn serial_metered(
+        &mut self,
+        handle: &Branch,
+        budget: usize,
+        work: &mut VerifyWork,
+    ) -> Result<Batch, Error> {
+        self.stage(handle, None, Verify { budget, bonus: false }, Some(work))
     }
 
     fn stage(
@@ -206,6 +267,7 @@ impl<'a> Slot<'a> {
         handle: &Branch,
         proposals: Option<&[usize]>,
         options: Verify,
+        work: Option<&mut VerifyWork>,
     ) -> Result<Batch, Error> {
         let level = self.level(handle)?;
         let branch = match level {
@@ -216,7 +278,8 @@ impl<'a> Slot<'a> {
             return Err(Error::Phase);
         }
         let mut candidate = branch.take().ok_or(Error::Stale)?;
-        let walk = Walk { target: &self.target, control: &self.control, request: self.request };
+        let mut walk =
+            Walk { target: &self.target, control: &self.control, request: self.request, work };
         let batch = walk.run(&mut candidate.frame, proposals, options)?;
         candidate.batches.push(batch.clone());
         *branch = Some(candidate);
@@ -275,7 +338,7 @@ impl<'a> Slot<'a> {
         let control = control.ok_or(Error::MissingControl)?;
         self.parent = None;
         self.child = None;
-        let live = Frame::prime(&self.target, request, &control, prompt)?;
+        let live = Frame::prime(&self.target, request, &control, prompt, None)?;
         self.live = live;
         self.request = request;
         self.control = control;
