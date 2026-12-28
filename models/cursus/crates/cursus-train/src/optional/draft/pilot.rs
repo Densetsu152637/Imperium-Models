@@ -30,7 +30,6 @@ impl DraftSelection {
             if train.head.target_width != config.width || train.head.vocab != config.vocab {
                 return Err(Error::Invalid("selected draft head does not match target"));
             }
-            sidecar::frame_limit(train)?;
         }
         Ok(())
     }

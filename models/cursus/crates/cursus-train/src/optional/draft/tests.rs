@@ -43,6 +43,48 @@ fn head(config: TrainConfig, device: &Device) -> DraftTrial {
 }
 
 #[test]
+fn standalone_draft_config_requires_a_restorable_frame_bound() {
+    let near = TrainConfig {
+        head: DraftConfig { target_width: 1021, state_width: 512, vocab: 32_000 },
+        ..CONFIG
+    };
+    assert!(near.validate().is_ok());
+    let oversized = TrainConfig { head: DraftConfig { target_width: 1024, ..near.head }, ..near };
+    assert!(matches!(oversized.validate(), Err(Error::Invalid("draft frame size exceeds bound"))));
+}
+
+#[test]
+fn recurrent_draft_velocity_survives_an_isolated_update() {
+    let device = Device::flex().autodiff();
+    let mut target = all_parameters(model(&device));
+    let mut trial = head(CONFIG, &device);
+    let recurrent = [TrainingLane::single(&[16, TOP, REJECT], &[true, true])];
+    checked_step(&mut target, &[&recurrent], &mut trial).unwrap();
+    let token = bits(values(trial.velocity["token.weight"].clone()));
+    let transition = bits(values(trial.velocity["recurrent.weight"].clone()));
+    let isolated = [TrainingLane::single(&[16, TOP, REJECT], &[true, false])];
+    checked_step(&mut target, &[&isolated], &mut trial).unwrap();
+    assert_eq!(bits(values(trial.velocity["token.weight"].clone())), token);
+    assert_eq!(bits(values(trial.velocity["recurrent.weight"].clone())), transition);
+    let artifact = trial.sidecar(BASELINE).unwrap();
+    let progress =
+        inspect_frame(&artifact, &crate::manifest::sha256(&artifact), BASELINE, CONFIG).unwrap();
+    assert_eq!(progress, DraftProgress { updates: 2, labels: 4, recurrent: true });
+}
+
+#[test]
+fn selected_draft_checks_unpadded_supervision_in_both_treatments() {
+    let invalid = [TrainingLane::single(&[16, TOP, 1], &[true, false])];
+    assert!(matches!(
+        DraftAccumulator::check_declared_documents(&invalid),
+        Err(Error::Admission("selected draft supervision requires unpadded documents")),
+    ));
+    let inert_padding =
+        [TrainingLane { tokens: &[1, 16, TOP], observed: &[false, true], segment_starts: &[1] }];
+    DraftAccumulator::check_declared_documents(&inert_padding).unwrap();
+}
+
+#[test]
 fn draft_head_train_resume_remove() {
     let device = Device::flex().autodiff();
     let start = model(&device);

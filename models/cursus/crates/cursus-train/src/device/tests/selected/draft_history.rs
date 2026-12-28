@@ -19,6 +19,8 @@ use crate::{
 const SMALL: TrainConfig = TrainConfig { head: DraftConfig { vocab: 16, ..TRAIN.head }, ..TRAIN };
 const ROW_ERROR: &str = "attempt sequence, counters or outcome differ";
 
+mod invariants;
+
 #[test]
 fn draft_resume_rechecks_live_after_head_restore() {
     let case = Case::small_draft(SMALL);
@@ -100,6 +102,17 @@ fn draft_history_accepts_charged_late_refusal_and_retries() {
     let history = SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &fit, &path).unwrap();
     assert_eq!(history.records().last(), Some(&refused));
     assert_eq!(history.draft_training(refused.sequence), Some(&draft));
+    let selected = case.selected_plan();
+    let original = LockedJournal::open(&path, &selected, case.arm, case.shape, ExpectedFrame::Any)
+        .unwrap()
+        .journal;
+    let mut forged = original.clone();
+    forged.edit_attempt_for_test(refused.sequence, |record| {
+        record.cost.reserved_write_bytes = crate::operation::write_reservation(0).unwrap() + 1;
+    });
+    forged.save_for_test(&path, None).unwrap();
+    assert_history_refuses(&case, &path, ROW_ERROR);
+    original.save_for_test(&path, None).unwrap();
     let mut resumed = case.launch(&auth, &fit, &path, true).unwrap();
     assert_eq!(resumed.state(), &before);
     let staged = case.stage(&mut resumed, &auth, Purpose::Train).unwrap();
@@ -504,6 +517,17 @@ fn assert_history_refuses(case: &Case, path: &Path, expected: &str) {
 }
 
 fn lower_frame_head_count(path: &Path) -> String {
+    rewrite_draft_frame(path, |header, draft, _| {
+        assert_eq!(draft["updates"], 2);
+        draft["updates"] = json!(1);
+        header["header"]["selected"]["active_steps"] = json!(1);
+    })
+}
+
+fn rewrite_draft_frame(
+    path: &Path,
+    edit: impl FnOnce(&mut Value, &mut Value, &mut Vec<u8>),
+) -> String {
     let saved = fs::read(path).unwrap();
     let footer = saved.len() - 40;
     let header_len = u64::from_le_bytes(saved[footer..footer + 8].try_into().unwrap()) as usize;
@@ -514,15 +538,15 @@ fn lower_frame_head_count(path: &Path) -> String {
     let body = &saved[body_start..header_start];
     let split = body.iter().position(|&byte| byte == b'\n').unwrap();
     let mut draft_header: Value = serde_json::from_slice(&body[..split]).unwrap();
-    assert_eq!(draft_header["updates"], 2);
-    draft_header["updates"] = json!(1);
+    let mut payload = body[split + 1..body.len() - 32].to_vec();
+    edit(&mut header, &mut draft_header, &mut payload);
     let mut draft = serde_json::to_vec(&draft_header).unwrap();
-    draft.extend_from_slice(&body[split..body.len() - 32]);
+    draft.push(b'\n');
+    draft.extend(payload);
     let checksum = sha256(&draft);
     draft.extend_from_slice(&hex::decode(checksum).unwrap());
     header["draft"]["bytes"] = json!(draft.len());
     header["draft"]["sha256"] = json!(sha256(&draft));
-    header["header"]["selected"]["active_steps"] = json!(1);
     let header = serde_json::to_vec(&header).unwrap();
 
     let mut frame = saved[..body_start].to_vec();

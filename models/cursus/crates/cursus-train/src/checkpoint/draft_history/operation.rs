@@ -3,10 +3,9 @@ use std::cmp::Ordering;
 use cursus_model::looped::{LoopConfig, SequenceLayout};
 
 use crate::{
-    accounting::Work,
+    accounting::{Cost, Work},
     arms::DraftTrainingWork,
-    manifest::{Partition, RunManifest},
-    operation::write_reservation,
+    manifest::{Partition, RunManifest, TokenShard},
     state::{AttemptRecord, Operation},
 };
 
@@ -17,32 +16,53 @@ impl DraftHistory<'_> {
         &mut self,
         row: &AttemptRecord,
         recorded: Option<DraftTrainingWork>,
+        prior: Cost,
     ) -> bool {
-        if row.native.is_some() {
+        if row.native.is_some() || !self.permits_reservation(row, prior) {
             return false;
         }
-        let Ok(base_reservation) = write_reservation(0) else { return false };
+        let stages = if row.operation == Operation::Stage {
+            staging_partitions(self.run, row)
+        } else {
+            [false; 2]
+        };
         let no_draft = recorded.is_none() && row.selected_work.is_none();
-        match row.operation {
+        let valid = match row.operation {
             Operation::Step => {
                 no_decode_results(row)
                     && no_staging_charges(row)
-                    && row.cost.reserved_write_bytes > base_reservation
+                    && row.next_step <= self.run.schedule.steps
                     && self.check_step(row, recorded).unwrap_or(false)
             }
             Operation::Evaluate => {
                 no_draft
                     && no_staging_charges(row)
-                    && row.cost.reserved_write_bytes == base_reservation
                     && valid_evaluation(self.run, self.model, self.capacity[1], row)
             }
             Operation::Start
             | Operation::Resume
             | Operation::Stage
             | Operation::Capture
-            | Operation::Export => no_draft && valid_noncompute(self.run, row, base_reservation),
+            | Operation::Export => no_draft && valid_noncompute(row, stages),
             Operation::Native => false,
-        }
+        };
+        valid && self.sessions.advance(row, stages)
+    }
+
+    fn permits_reservation(&self, row: &AttemptRecord, prior: Cost) -> bool {
+        let reservation = match row.operation {
+            Operation::Step | Operation::Export => self.frame_reservation,
+            _ => self.base_reservation,
+        };
+        let spent =
+            prior.write_debit_bytes.max(prior.reserved_write_bytes).max(prior.ssd_write_bytes);
+        row.cost.reserved_write_bytes == reservation
+            && prior.wall_ms < self.budget.wall_ms
+            && prior.spend_microusd < self.budget.spend_microusd
+            && prior.work_macs < self.budget.work_macs
+            && spent
+                .checked_add(reservation)
+                .is_some_and(|bytes| bytes <= self.budget.ssd_write_bytes)
     }
 }
 
@@ -54,46 +74,54 @@ fn no_staging_charges(row: &AttemptRecord) -> bool {
     row.cost.input_read_bytes == 0 && row.cost.staged_bytes == 0
 }
 
-fn valid_noncompute(run: &RunManifest, row: &AttemptRecord, base_reservation: u64) -> bool {
+fn valid_noncompute(row: &AttemptRecord, stages: [bool; 2]) -> bool {
     if !no_decode_results(row) || !row.samples.is_empty() || row.work != Work::default() {
         return false;
     }
-    let no_payload = row.cost.reserved_write_bytes == base_reservation;
-    let journal_only = no_payload && no_staging_charges(row);
     match row.operation {
-        Operation::Start => journal_only && row.sequence == 1,
-        Operation::Resume => journal_only && row.next_step > 1,
-        Operation::Stage => no_payload && valid_stage(run, row),
-        Operation::Capture => journal_only,
-        Operation::Export => {
-            row.cost.reserved_write_bytes > base_reservation
-                && no_staging_charges(row)
-                && row.next_step > 1
-        }
+        Operation::Start => no_staging_charges(row) && row.sequence == 1,
+        Operation::Resume | Operation::Export => no_staging_charges(row) && row.next_step > 1,
+        Operation::Stage => stages.contains(&true),
+        Operation::Capture => no_staging_charges(row),
         Operation::Step | Operation::Evaluate | Operation::Native => false,
     }
 }
 
-fn valid_stage(run: &RunManifest, row: &AttemptRecord) -> bool {
-    let (read, retained) = (row.cost.input_read_bytes, row.cost.staged_bytes);
-    [Partition::Train, Partition::Development].into_iter().any(|partition| {
-        let (full_read, full_retained) = run
-            .shards
-            .iter()
-            .filter(|shard| shard.partition == partition)
-            .fold((0u64, 0u64), |(read, retained), shard| {
-                (
-                    read.saturating_add(shard.bytes as u64),
-                    retained.saturating_add((shard.range.end - shard.range.start) as u64),
-                )
-            });
-        if row.reason.is_none() {
-            (read, retained) == (full_read, full_retained)
-        } else {
-            // A size refusal may have consumed one byte in the EOF probe.
-            read <= full_read.saturating_add(1) && retained <= full_retained && retained <= read
-        }
+fn staging_partitions(run: &RunManifest, row: &AttemptRecord) -> [bool; 2] {
+    [Partition::Train, Partition::Development].map(|partition| {
+        stage_matches(run.shards.iter().filter(|shard| shard.partition == partition), row)
     })
+}
+
+fn stage_matches<'a>(shards: impl Iterator<Item = &'a TokenShard>, row: &AttemptRecord) -> bool {
+    let observed = (row.cost.input_read_bytes, row.cost.staged_bytes);
+    let mut totals = (0u64, 0u64);
+    let mut has_shard = false;
+    for shard in shards {
+        has_shard = true;
+        if row.reason.is_some() && stage_prefix(shard, totals, observed) {
+            return true;
+        }
+        totals.0 = totals.0.saturating_add(shard.bytes as u64);
+        totals.1 = totals.1.saturating_add((shard.range.end - shard.range.start) as u64);
+    }
+    has_shard && observed == totals
+}
+
+fn stage_prefix(shard: &TokenShard, prior: (u64, u64), observed: (u64, u64)) -> bool {
+    let Some(min_read) = observed.0.checked_sub(prior.0) else { return false };
+    // A read reaching EOF can observe at most one trailing byte before aborting.
+    let limit = (shard.bytes as u64).saturating_add(1);
+    let max_read = if observed.0 == u64::MAX { limit } else { min_read };
+    if min_read > limit {
+        return false;
+    }
+    let retained = |read: u64| {
+        prior.1.saturating_add(
+            read.min(shard.range.end as u64).saturating_sub(shard.range.start as u64),
+        )
+    };
+    (retained(min_read)..=retained(max_read)).contains(&observed.1)
 }
 
 fn valid_evaluation(
@@ -183,8 +211,20 @@ impl StreamingWork {
 
 #[cfg(test)]
 mod tests {
-    use super::{SequenceLayout, streaming_work};
+    use super::{SequenceLayout, stage_prefix, streaming_work};
     use crate::{manifest::ArmId, tests::fixtures::fixture};
+
+    #[test]
+    fn draft_stage_eof_charges_only_one_extra_byte() {
+        let plan = fixture().plan().unwrap();
+        let shard = &plan.run().shards[0];
+        let read = shard.bytes as u64;
+        let retained = (shard.range.end - shard.range.start) as u64;
+        let prefix = (17, 11);
+        assert!(stage_prefix(shard, prefix, (prefix.0 + read + 1, prefix.1 + retained)));
+        assert!(!stage_prefix(shard, prefix, (prefix.0 + read + 2, prefix.1 + retained)));
+        assert!(!stage_prefix(shard, prefix, (prefix.0 + read, prefix.1 + retained - 1)));
+    }
 
     #[test]
     fn draft_streaming_receipt_math_matches_windowed_forward_work() {

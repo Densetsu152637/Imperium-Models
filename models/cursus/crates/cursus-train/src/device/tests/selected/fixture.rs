@@ -189,6 +189,11 @@ impl Case {
         .with_draft(Some(training))
     }
 
+    pub(super) fn small_padded_draft(training: Option<TrainConfig>) -> Self {
+        // The first source's PAD is a supervised document token without the framing split.
+        Self::small_for(Mechanism::DelayedFeedback, None, 17, true, None).with_draft(training)
+    }
+
     pub(super) fn small_draft_task(training: Option<TrainConfig>, task: &str) -> Self {
         Self::small_for(Mechanism::DelayedFeedback, None, 17, true, Some((task, 1)))
             .with_draft(training)

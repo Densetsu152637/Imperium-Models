@@ -166,6 +166,28 @@ impl DraftWork {
 }
 
 impl Objective {
+    pub(crate) fn check_declared_documents(lanes: &[TrainingLane<'_>]) -> Result<()> {
+        use cursus_data::tokenizer::PAD_ID;
+
+        for lane in lanes {
+            let mut start = 0;
+            for end in lane.segment_starts.iter().copied().chain(std::iter::once(lane.tokens.len()))
+            {
+                let ids = &lane.tokens[start..end];
+                if let Some(first_pad) = ids.iter().position(|&id| id == PAD_ID as usize)
+                    && (lane.observed[start..end - 1].iter().any(|&observed| observed)
+                        || ids[first_pad..].iter().any(|&id| id != PAD_ID as usize))
+                {
+                    return Err(Error::Admission(
+                        "selected draft supervision requires unpadded documents",
+                    ));
+                }
+                start = end;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn forecast_mask(
         target: &LoopConfig,
         config: TrainConfig,

@@ -2,17 +2,20 @@ use cursus_model::looped::{LoopConfig, SequenceLayout};
 
 use crate::{
     Error, Result,
-    accounting::Work,
+    accounting::{Cost, Work},
     admission::Plan,
     arms::{DraftTrainingWork, selected::SelectedRun},
-    manifest::RunManifest,
-    optional::draft::{DraftAccumulator, DraftWork, TrainConfig},
+    ledger::MemoryLedger,
+    manifest::{Budget, RunManifest},
+    operation::write_reservation,
+    optional::draft::{DraftAccumulator, DraftProgress, DraftWork, TrainConfig},
     state::{AttemptRecord, SampleUse, SelectedWork, State},
 };
 
 use super::VerifiedFrame;
 
 mod operation;
+mod sessions;
 
 /// Replays draws from the committed cursor. Each attempt owns a provisional cursor
 /// until all of its evidence agrees with a published step.
@@ -24,28 +27,46 @@ pub(super) struct DraftHistory<'a> {
     shards: Vec<usize>,
     capacity: [usize; 2],
     sampler: State,
-    updates: u64,
+    progress: DraftProgress,
+    optimizer_states: u128,
+    trainable_values: u128,
+    base_reservation: u64,
+    frame_reservation: u64,
+    budget: Budget,
+    sessions: sessions::Sessions,
 }
 
 impl<'a> DraftHistory<'a> {
-    pub(super) fn new(plan: &'a Plan, capacity: [usize; 2]) -> Option<Self> {
-        let selected = plan.selected.as_deref()?;
-        let recipe = selected.draft?;
+    pub(super) fn new(plan: &'a Plan, capacity: [usize; 2]) -> Result<Option<Self>> {
+        let Some(selected) = plan.selected.as_deref() else { return Ok(None) };
+        let Some(recipe) = selected.draft else { return Ok(None) };
         let run = plan.run();
-        Some(Self {
+        let arm = run.arm(selected.binding.dense_arm);
+        let dense = MemoryLedger::calculate(arm, capacity[0], capacity[1])?;
+        // Host residency additions do not change the payload reserved by Step and Export.
+        let frame_bytes = selected.cpu_ledger(plan, dense.clone(), capacity)?.save;
+        Ok(Some(Self {
             selected,
-            model: &run.arm(selected.binding.dense_arm).model,
+            model: &arm.model,
             config: recipe.training,
             run,
             shards: plan.training_shards().collect(),
             capacity,
             sampler: State::new(run.seeds.data),
-            updates: 0,
-        })
+            progress: DraftProgress::default(),
+            optimizer_states: dense.trainable_tensors as u128,
+            trainable_values: u128::from(dense.trainable_values),
+            base_reservation: write_reservation(0)?,
+            frame_reservation: write_reservation(frame_bytes)?,
+            budget: run.budget(arm.id),
+            sessions: sessions::Sessions::default(),
+        }))
     }
 
     pub(super) fn matches_frame(&self, frame: &VerifiedFrame) -> bool {
-        frame.selected_active_steps == Some(self.updates)
+        frame.state.step != 0
+            && frame.selected_active_steps == Some(self.progress.updates)
+            && frame.draft_progress == self.config.map(|_| self.progress)
             && frame.state.cursor == self.sampler.cursor
             && frame.state.rng == self.sampler.rng
     }
@@ -97,7 +118,13 @@ impl<'a> DraftHistory<'a> {
             return Ok(false);
         }
         self.sampler = sampler;
-        self.updates += u64::from(prepared);
+        self.progress.updates += u64::from(prepared);
+        self.progress.labels = self
+            .progress
+            .labels
+            .checked_add(complete.draft.head_scores as u64)
+            .ok_or(Error::Journal("draft label counter overflows"))?;
+        self.progress.recurrent |= complete.draft.head_scores > complete.draft.head_starts;
         Ok(true)
     }
 
@@ -111,8 +138,16 @@ impl<'a> DraftHistory<'a> {
             (Some(receipt), Some(_)) => receipt == &SelectedWork::new(self.run.trial.task.clone()),
             _ => false,
         };
+        let committed = row.commits_step();
+        let optimizer_valid = if committed {
+            row.work.optimizer_states == self.optimizer_states
+                && row.work.changed_values <= self.trainable_values
+        } else {
+            row.work.optimizer_states == 0 && row.work.changed_values == 0
+        };
         matched
-            && row.work.skipped_steps == u128::from(!row.commits_step())
+            && optimizer_valid
+            && row.work.skipped_steps == u128::from(!committed)
             && row.frame_cost.is_none_or(|anchor| anchor.work_macs >= row.work.macs())
     }
 
@@ -222,9 +257,10 @@ pub(super) fn check_attempt(
     draft: Option<&mut DraftHistory<'_>>,
     row: &AttemptRecord,
     recorded: Option<DraftTrainingWork>,
+    prior: Cost,
 ) -> bool {
     match draft {
-        Some(draft) => draft.check_operation(row, recorded),
+        Some(draft) => draft.check_operation(row, recorded, prior),
         None => {
             recorded.is_none()
                 && row.work.auxiliary_targets == 0

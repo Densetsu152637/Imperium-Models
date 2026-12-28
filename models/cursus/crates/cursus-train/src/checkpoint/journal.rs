@@ -244,7 +244,11 @@ impl Journal {
         {
             return Err(Error::Journal("draft training record has no settled attempt"));
         }
-        let mut draft = DraftHistory::new(plan, self.shape);
+        let mut draft = DraftHistory::new(plan, self.shape)?;
+        if draft.is_some() && LockedJournal::planned_bytes(self.history.len() as u64, 0, 0).is_err()
+        {
+            return Err(Error::Journal("draft history exceeds the planned row bound"));
+        }
         let mut step = 0;
         let mut work = Work::default();
         let mut cost = Cost::default();
@@ -262,6 +266,7 @@ impl Journal {
                     draft.as_mut(),
                     attempt,
                     self.draft_training.get(&attempt.sequence).copied(),
+                    cost,
                 )
                 || attempt.cost.work_macs < attempt.work.macs()
                 || attempt.cost.write_debit_bytes

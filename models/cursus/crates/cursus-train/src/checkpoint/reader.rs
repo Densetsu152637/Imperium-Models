@@ -9,7 +9,7 @@ use crate::{
     accounting::HEADER_LIMIT,
     admission::Plan,
     manifest::{ArmId, is_digest, sha256},
-    optional::draft::{frame_limit, inspect_frame},
+    optional::draft::{DraftProgress, frame_limit, inspect_frame},
     parameters::shapes,
     state::State,
 };
@@ -78,6 +78,7 @@ pub(crate) struct VerifiedFrame {
     pub digest: String,
     pub state: State,
     pub selected_active_steps: Option<u64>,
+    pub draft_progress: Option<DraftProgress>,
 }
 
 pub(crate) fn verify_frame(
@@ -113,12 +114,15 @@ pub(crate) fn verify_frame(
         integrity.update(&buffer[..length]);
         remaining -= length as u64;
     }
-    if let Some(pin) = draft {
+    let draft_progress = if let Some(pin) = draft {
         let mut payload = vec![0; pin.bytes];
         file.read_exact(&mut payload)?;
-        check_draft_payload(plan, &header, &pin, &payload)?;
+        let progress = check_draft_payload(plan, &header, &pin, &payload)?;
         integrity.update(payload);
-    }
+        Some(progress)
+    } else {
+        None
+    };
     integrity.update(bytes);
     integrity.update(trailer.size.to_le_bytes());
     let computed = integrity.finalize();
@@ -129,6 +133,7 @@ pub(crate) fn verify_frame(
         digest: hex::encode(computed),
         state: header.state,
         selected_active_steps: header.selected.map(|frame| frame.active_steps),
+        draft_progress,
     }))
 }
 
@@ -166,7 +171,7 @@ fn check_draft_payload(
     header: &Header,
     pin: &DraftPayload,
     bytes: &[u8],
-) -> Result<()> {
+) -> Result<DraftProgress> {
     let selected =
         plan.selected.as_ref().ok_or(Error::Admission("draft frame selection is absent"))?;
     let train = selected
@@ -175,11 +180,13 @@ fn check_draft_payload(
         .ok_or(Error::Admission("draft frame is not enabled by the selected recipe"))?;
     let frame =
         header.selected.as_ref().ok_or(Error::Invalid("draft frame directory is absent"))?;
-    let (updates, labels) = inspect_frame(bytes, &pin.sha256, &selected.digest, train)?;
-    if updates != frame.active_steps || u128::from(labels) != header.state.work.auxiliary_targets {
+    let progress = inspect_frame(bytes, &pin.sha256, &selected.digest, train)?;
+    if progress.updates != frame.active_steps
+        || u128::from(progress.labels) != header.state.work.auxiliary_targets
+    {
         return Err(Error::Invalid("draft progress differs from committed accumulators"));
     }
-    Ok(())
+    Ok(progress)
 }
 
 fn check_directory(

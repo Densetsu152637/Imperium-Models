@@ -27,6 +27,8 @@ mod reader;
 
 pub use atomic::Durability;
 pub(crate) use atomic::publish_export;
+#[cfg(test)]
+pub(crate) use journal::Journal;
 pub(crate) use journal::{ExpectedFrame, LockedJournal, Settlement};
 use reader::{VerifiedFrame, verify_frame};
 

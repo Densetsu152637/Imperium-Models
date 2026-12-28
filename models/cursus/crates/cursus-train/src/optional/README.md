@@ -82,7 +82,15 @@ Both treatments use the selected arm's 128-byte task-label limit. The journal
 reservation covers labels that expand when JSON-escaped. Durable staging
 receipts carry input charges, while ordinary development evaluation carries
 only its authorized prompt and reached forward work. Neither can stand in for
-an optimizer attempt.
+an optimizer attempt. The journal checks the exact planned write reserve,
+possible staged leases across current-frame sessions, and the committed head
+momentum inventory against the approved schedule. The recorded sequence
+establishes feasible progress. Issuer approval remains a separate requirement.
+
+Both selected draft treatments require unpadded supervised documents.
+Unobserved framing documents may contain trailing PAD because they charge no
+head replay. The pilot producer packs direct byte-BPE IDs without padding or
+reserved tokens.
 
 ## Tokenizers
 

@@ -46,6 +46,7 @@ impl Trainer {
                 .map(|(index, ids)| selected.lane(*index, ids))
                 .collect::<Result<Vec<_>>>()?;
             let batch = TrainingBatch::new(model.config(), &lanes)?;
+            DraftAccumulator::check_declared_documents(&lanes)?;
             let mut target_bound = Work::default();
             target_bound.add_batch(&batch)?;
             let extra = match recipe.training {

@@ -30,7 +30,7 @@ pub(crate) use objective::Objective as DraftAccumulator;
 pub(crate) use pilot::DraftRuntime;
 pub use pilot::DraftSelection;
 pub use sidecar::SavedSidecar;
-pub(crate) use sidecar::{MAX_FRAME, frame_limit, inspect_frame};
+pub(crate) use sidecar::{DraftProgress, MAX_FRAME, frame_limit, inspect_frame};
 
 /// Fixed auxiliary objective and independent momentum SGD settings for the draft head.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -60,6 +60,7 @@ impl TrainConfig {
         {
             return Err(Error::Invalid("draft training settings"));
         }
+        frame_limit(self)?;
         Ok(())
     }
 }

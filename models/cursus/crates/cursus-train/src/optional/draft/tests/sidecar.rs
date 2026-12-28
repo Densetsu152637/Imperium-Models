@@ -36,6 +36,38 @@ fn payload_controls(device: &Device, trial: &DraftTrial, blob: &[u8], original: 
     assert!(DraftTrial::resume(&reordered, original, BASELINE, CONFIG, device).is_err());
     let restored = reload(device, &reordered).unwrap();
     same_draft(trial, &restored);
+    for metadata in [json!(true), json!({"version": 1}), Value::Null] {
+        let malformed = with_weights(blob, |header, data| {
+            let mut header: Value = serde_json::from_str(&header).unwrap();
+            header["__metadata__"] = metadata;
+            (serde_json::to_string(&header).unwrap(), data)
+        });
+        assert!(matches!(
+            reload(device, &malformed),
+            Err(Error::Invalid("invalid draft weight directory"))
+        ));
+    }
+    let too_few_labels = with_sidecar_header(blob, |header| {
+        header["labels"] = header["updates"].clone();
+    });
+    assert!(matches!(
+        reload(device, &too_few_labels),
+        Err(Error::Invalid("incompatible draft sidecar"))
+    ));
+    let horizon_one = TrainConfig { horizon: 1, ..CONFIG };
+    let impossible_horizon = with_sidecar_header(blob, |header| {
+        header["config"] = json!(horizon_one);
+    });
+    assert!(matches!(
+        DraftTrial::resume(
+            &impossible_horizon,
+            &crate::manifest::sha256(&impossible_horizon),
+            BASELINE,
+            horizon_one,
+            device
+        ),
+        Err(Error::Invalid("incompatible draft sidecar"))
+    ));
 
     // A validly enveloped change to a finite weight or velocity cannot pass as the original.
     let changed_weight = with_weights(blob, |header, mut data| {
@@ -78,6 +110,15 @@ fn payload_controls(device: &Device, trial: &DraftTrial, blob: &[u8], original: 
         reload(device, &seal(nonfinite_velocity)),
         Err(Error::Invalid("nonfinite draft momentum"))
     ));
+}
+
+fn with_sidecar_header(blob: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let newline = blob.iter().position(|&byte| byte == b'\n').unwrap();
+    let mut header: Value = serde_json::from_slice(&blob[..newline]).unwrap();
+    edit(&mut header);
+    let mut bytes = serde_json::to_vec(&header).unwrap();
+    bytes.extend_from_slice(&blob[newline..blob.len() - 32]);
+    seal(bytes)
 }
 
 fn reload(device: &Device, bytes: &[u8]) -> Result<DraftTrial> {

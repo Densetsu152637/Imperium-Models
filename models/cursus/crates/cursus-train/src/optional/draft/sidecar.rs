@@ -149,15 +149,27 @@ pub(crate) fn frame_limit(config: TrainConfig) -> Result<usize> {
         .ok_or(Error::Invalid("draft frame size exceeds bound"))
 }
 
+/// Progress and persistent optimizer inventory read from a checked sidecar.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DraftProgress {
+    pub updates: u64,
+    pub labels: u64,
+    pub recurrent: bool,
+}
+
 /// Checks side payload and counters before device allocation.
 pub(crate) fn inspect_frame(
     bytes: &[u8],
     digest: &str,
     selection: &str,
     config: TrainConfig,
-) -> Result<(u64, u64)> {
+) -> Result<DraftProgress> {
     let checked = check_frame(bytes, digest, selection, config)?;
-    Ok((checked.header.updates, checked.header.labels))
+    Ok(DraftProgress {
+        updates: checked.header.updates,
+        labels: checked.header.labels,
+        recurrent: checked.header.momentum.len() == 4,
+    })
 }
 
 fn check_frame<'a>(
@@ -216,6 +228,9 @@ impl Header {
             || self.updates > self.labels
             || (self.updates == 0 && (self.labels != 0 || !self.momentum.is_empty()))
             || (self.updates != 0 && (primary != 2 || !matches!(recurrent, 0 | 2)))
+            // One recurrent update needs three scores, while other updates need one each.
+            || (recurrent != 0
+                && (config.horizon == 1 || self.labels.saturating_sub(self.updates) < 2))
             || self.momentum.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(Error::Invalid("incompatible draft sidecar"));
@@ -282,6 +297,21 @@ struct WeightLayout {
     data_offsets: [usize; 2],
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WeightDirectory {
+    #[serde(default, rename = "__metadata__")]
+    _metadata: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "input.weight")]
+    input: WeightLayout,
+    #[serde(rename = "output.weight")]
+    output: WeightLayout,
+    #[serde(rename = "recurrent.weight")]
+    recurrent: WeightLayout,
+    #[serde(rename = "token.weight")]
+    token: WeightLayout,
+}
+
 fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
     let (len, rest) =
         weights.split_at_checked(8).ok_or(Error::Invalid("truncated draft weight envelope"))?;
@@ -292,21 +322,22 @@ fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
         .split_at_checked(header_len)
         .filter(|_| header_len <= HEADER_LIMIT)
         .ok_or(Error::Invalid("invalid draft weight header length"))?;
-    let mut tensors: std::collections::BTreeMap<String, serde_json::Value> =
-        serde_json::from_slice(header)?;
-    tensors.remove("__metadata__");
-    if tensors.len() != 4 {
-        return Err(Error::Invalid("incomplete draft weight inventory"));
-    }
+    let directory: WeightDirectory = serde_json::from_slice(header)
+        .map_err(|_| Error::Invalid("invalid draft weight directory"))?;
+    let tensors = [
+        ("input.weight", directory.input),
+        ("output.weight", directory.output),
+        ("recurrent.weight", directory.recurrent),
+        ("token.weight", directory.token),
+    ];
     let mut ranges = Vec::with_capacity(tensors.len());
-    for (name, record) in tensors {
-        let layout: WeightLayout = serde_json::from_value(record)?;
+    for (name, layout) in tensors {
         if layout.dtype != "F32" {
             return Err(Error::Invalid("draft weights require f32 precision"));
         }
         let [start, end] = layout.data_offsets;
         let [rows, columns] = layout.shape;
-        if inventory.shape(&name) != Some(layout.shape)
+        if inventory.shape(name) != Some(layout.shape)
             || end.checked_sub(start) != rows.checked_mul(columns).and_then(|n| n.checked_mul(4))
             || data.get(start..end).is_none()
         {
