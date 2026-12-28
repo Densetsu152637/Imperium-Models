@@ -125,6 +125,11 @@ impl LockedJournal {
         Ok(Self { lock, journal, frame, opened })
     }
 
+    #[cfg(test)]
+    pub(crate) fn rewrite_for_test(&self, path: &Path) -> Result<()> {
+        self.journal.save(path)
+    }
+
     pub fn begin(
         &mut self,
         path: &Path,

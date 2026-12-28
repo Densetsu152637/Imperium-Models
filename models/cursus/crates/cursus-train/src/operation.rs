@@ -23,6 +23,8 @@ pub(crate) struct Pending {
     terminal: Terminal,
     #[cfg(test)]
     pub test_clock: Option<std::rc::Rc<std::cell::Cell<u64>>>,
+    #[cfg(test)]
+    pub test_settlement_wall_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -83,6 +85,8 @@ impl Pending {
             terminal: Terminal::Awaiting,
             #[cfg(test)]
             test_clock: None,
+            #[cfg(test)]
+            test_settlement_wall_ms: None,
         })
     }
 
@@ -204,6 +208,8 @@ impl Pending {
         let limit = self.budget.wall_ms;
         #[cfg(test)]
         let test_clock = self.test_clock.clone();
+        #[cfg(test)]
+        let test_settlement_wall_ms = self.test_settlement_wall_ms;
         let settle = self.journal.journal.finish_settled(
             path,
             self.record.clone(),
@@ -211,7 +217,8 @@ impl Pending {
             || {
                 let elapsed = elapsed_ms(started, stage);
                 #[cfg(test)]
-                let elapsed = test_clock.as_ref().map_or(elapsed, |clock| clock.get());
+                let elapsed = test_settlement_wall_ms
+                    .unwrap_or_else(|| test_clock.as_ref().map_or(elapsed, |clock| clock.get()));
                 let wall_ms = elapsed.max(observed_wall);
                 Settlement { wall_ms, late: prior_wall.saturating_add(wall_ms) > limit }
             },

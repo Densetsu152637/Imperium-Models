@@ -22,6 +22,7 @@ pub(crate) enum TestFault {
     StageIo,
     Directory,
     NonfiniteSecond,
+    SettlementWall(u64),
 }
 
 impl Trainer {
@@ -44,6 +45,12 @@ impl Trainer {
             self.begin(authority, Purpose::Train, Operation::Step, self.ledger.save, max_samples)?;
         let result = guarded(|| self.step_inner(authority, staged, observe, &mut pending));
         let published = if result.is_ok() { self.frame.as_deref() } else { None };
+        #[cfg(test)]
+        if published.is_some()
+            && let Some(TestFault::SettlementWall(wall_ms)) = self.fault
+        {
+            pending.test_settlement_wall_ms = Some(wall_ms);
+        }
         let result = pending.complete(&self.path, observe, result, published);
         if result.is_err() || self.durability == Durability::DirectoryUnconfirmed {
             self.stop();

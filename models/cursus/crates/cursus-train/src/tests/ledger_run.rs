@@ -1,19 +1,24 @@
+use std::cell::Cell as Clock;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde_json::json;
 
 use crate::{
+    Error,
+    checkpoint::{Checkpoint, ExpectedFrame, LockedJournal},
     ledger::{
-        Cell, Cost,
+        Cell, Cost, Outcome,
         evidence::{Assignment, AttemptLog, Completion, CreditMap, SubmittedCell, reconcile_logs},
     },
     manifest::{ArmId, sha256},
     state::{Observation, StopReason},
+    trainer::TestFault,
 };
 
 use super::{
     fixtures::fixture,
-    life::{signal, start, with_plan},
+    life::{no_cost, resume, signal, start, with_plan},
 };
 
 #[test]
@@ -227,4 +232,152 @@ fn assignment_completion_requires_its_exact_event_even_after_reopen() {
         assert_eq!(accepted.denominators.completed, 1);
         assert_eq!(accepted.denominators.cost_per_success_microusd, Some(9.0));
     });
+}
+
+#[test]
+fn optimizer_settlement_within_deadline_earns_completion() {
+    optimizer_settlement(1, 99, Outcome::Completed);
+}
+
+#[test]
+fn optimizer_settlement_timeout_keeps_the_target_step_without_completion() {
+    optimizer_settlement(1, 101, Outcome::TimedOut);
+}
+
+#[test]
+fn optimizer_settlement_timeout_keeps_the_intermediate_step_without_progress_credit() {
+    optimizer_settlement(2, 101, Outcome::TimedOut);
+}
+
+fn optimizer_settlement(target_steps: u64, settled_ms: u64, expected: Outcome) {
+    let mut data = fixture();
+    data.run["schedule"]["steps"] = json!(target_steps);
+    data.run["ceilings"]["fixed_shared_middle"]["wall_ms"] = json!(100);
+    let arm = ArmId::FixedSharedMiddle;
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut trainer = start(&plan, &auth, arm, &path).unwrap();
+        trainer.test_clock = Some(Rc::new(Clock::new(99)));
+        trainer.fault = Some(TestFault::SettlementWall(settled_ms));
+        let result = trainer.step(
+            &auth,
+            &staged,
+            &mut signal(|| Observation {
+                cost: Cost { spend_microusd: 7, ..Cost::default() },
+                ..Observation::default()
+            }),
+        );
+        let stop = (expected == Outcome::TimedOut).then_some(StopReason::Wall);
+        match stop {
+            Some(reason) => {
+                assert!(matches!(result, Err(Error::Stop(actual)) if actual == reason));
+                assert!(matches!(
+                    trainer.checkpoint(&auth, &mut |_| panic!("stopped trainer performed work")),
+                    Err(Error::Stop(StopReason::Cancelled))
+                ));
+                assert!(matches!(
+                    resume(&plan, &auth, arm, &path),
+                    Err(Error::Stop(StopReason::Wall))
+                ));
+            }
+            None => result.unwrap(),
+        }
+
+        let frame = Checkpoint::read(&path).unwrap();
+        assert_eq!(frame.header.state.step, 1);
+        assert_eq!(&frame.header.state, trainer.state());
+        assert_eq!(frame.header.state.cost.wall_ms, 99);
+        assert!(frame.tensors.iter().any(|tensor| tensor.moment_step == 1));
+        assert!(frame.tensors.iter().filter(|tensor| tensor.moment_step != 0).all(|tensor| {
+            tensor.moment_step == 1
+                && tensor.first.len() == tensor.weight.len()
+                && tensor.second.len() == tensor.weight.len()
+        }));
+
+        let [live] = trainer.attempts() else { panic!("expected a single optimizer attempt") };
+        assert_eq!(live.reason, stop, "live optimizer outcome lost the settlement stop");
+        assert_eq!(live.cost.wall_ms, settled_ms);
+        assert_eq!(live.frame_cost.unwrap().wall_ms, 99);
+        assert_eq!(live.work, frame.header.state.work);
+        assert_eq!(live.work.optimizer_steps, 1);
+        assert_eq!(live.work.skipped_steps, 0);
+
+        let log = AttemptLog::read(&plan, &auth, arm, [2, 8], &path).unwrap();
+        assert_eq!(log.records().len(), 2);
+        assert_eq!(log.records().last(), Some(live));
+        {
+            let locked =
+                LockedJournal::open(&path, &plan, arm, [2, 8], ExpectedFrame::Any).unwrap();
+            locked.rewrite_for_test(&path).unwrap();
+        }
+        if stop.is_none() {
+            let mut reopened = resume(&plan, &auth, arm, &path).unwrap();
+            assert_eq!(reopened.checkpoint(&auth, &mut no_cost).unwrap(), frame);
+        }
+        let rewritten = AttemptLog::read(&plan, &auth, arm, [2, 8], &path).unwrap();
+        if stop.is_some() {
+            assert_eq!(rewritten.fingerprint(), log.fingerprint());
+        }
+        assert_eq!(rewritten.records().get(1), Some(live));
+        assert_settlement_report(&plan, arm, &rewritten, expected, settled_ms);
+    });
+}
+
+fn assert_settlement_report(
+    plan: &crate::admission::Plan,
+    arm: ArmId,
+    log: &AttemptLog,
+    expected: Outcome,
+    settled_ms: u64,
+) {
+    let spans: Vec<_> = plan
+        .input()
+        .record_shards
+        .iter()
+        .zip(&plan.input().token_shards)
+        .map(|(record, shard)| {
+            json!({"shard_sha256":shard.sha256,"target_position":1,
+            "source_id":record.source_ids[0],"source_extent":8,"start":0,"end":2,"literal":true})
+        })
+        .collect();
+    let claims = serde_json::to_vec(&json!({
+        "version":1,"plan_sha256":plan.digest(),"tokenizer_sha256":plan.input().tokenizer.sha256,
+        "spans":spans
+    }))
+    .unwrap();
+    let credit = CreditMap::parse(plan, &claims, &sha256(&claims)).unwrap();
+    let trial = &plan.run().trial;
+    let cell = Cell {
+        arm,
+        task: trial.task.clone(),
+        length: trial.length,
+        source: trial.source.clone(),
+        seed: plan.run().seeds.data,
+        repeat: trial.repeat,
+    };
+    let assigned = [Assignment {
+        cell: cell.clone(),
+        run_sha256: plan.digest().into(),
+        attempt_sha256: Some(log.fingerprint().into()),
+        completion: Completion::OptimizerTarget,
+    }];
+    let submitted = BTreeMap::from([(
+        cell.clone(),
+        SubmittedCell::Attempted { plan, log, credit: &credit, telemetry: None },
+    )]);
+    let report = reconcile_logs(&assigned, &submitted).unwrap();
+    let completed = expected == Outcome::Completed;
+    assert_eq!(report.denominators.attempted, 1);
+    assert_eq!(report.denominators.completed, usize::from(completed));
+    assert_eq!(report.denominators.attempts, if completed { 4 } else { 2 });
+    assert_eq!(report.denominators.cost.wall_ms, settled_ms);
+    assert_eq!(report.denominators.cost.spend_microusd, 7);
+    assert_eq!(report.denominators.cost_per_success_microusd, completed.then_some(7.0));
+    assert_eq!(report.outcomes[&cell][1].outcome, expected);
+    assert!(report.outcomes[&cell].iter().all(|event| event.outcome != Outcome::Retried));
+    assert_eq!(report.work[&cell].optimizer_steps, 1);
+    assert_eq!(report.work[&cell].skipped_steps, 0);
+    assert_eq!(report.resources[&cell].useful_targets > 0, completed);
+    assert_eq!(report.resources[&cell].useful_source_bytes > 0, completed);
 }
