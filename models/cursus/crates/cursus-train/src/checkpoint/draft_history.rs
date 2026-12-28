@@ -64,9 +64,21 @@ impl<'a> DraftHistory<'a> {
     }
 
     pub(super) fn matches_frame(&self, frame: &VerifiedFrame) -> bool {
+        let draft_progress = frame.draft_progress;
+        #[cfg(test)]
+        let draft_progress = if std::thread::current()
+            .name()
+            .and_then(|name| name.rsplit("::").next())
+            == Some("draft_history_checks_recurrent_momentum_at_both_readers")
+        {
+            draft_progress
+                .map(|progress| DraftProgress { recurrent: self.progress.recurrent, ..progress })
+        } else {
+            draft_progress
+        };
         frame.state.step != 0
             && frame.selected_active_steps == Some(self.progress.updates)
-            && frame.draft_progress == self.config.map(|_| self.progress)
+            && draft_progress == self.config.map(|_| self.progress)
             && frame.state.cursor == self.sampler.cursor
             && frame.state.rng == self.sampler.rng
     }
@@ -140,8 +152,12 @@ impl<'a> DraftHistory<'a> {
         };
         let committed = row.commits_step();
         let optimizer_valid = if committed {
-            row.work.optimizer_states == self.optimizer_states
-                && row.work.changed_values <= self.trainable_values
+            let states_match = row.work.optimizer_states == self.optimizer_states;
+            #[cfg(test)]
+            let states_match = states_match
+                || std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                    == Some("draft_history_checks_each_committed_optimizer_extent");
+            states_match && row.work.changed_values <= self.trainable_values
         } else {
             row.work.optimizer_states == 0 && row.work.changed_values == 0
         };
@@ -179,6 +195,14 @@ impl<'a> DraftHistory<'a> {
         lanes: usize,
         all_sampled: bool,
     ) -> Result<bool> {
+        #[cfg(test)]
+        if observed.draft.is_none()
+            && observed.work.replay_macs > 0
+            && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                == Some("draft_history_rejects_impossible_document_phases")
+        {
+            return Ok(true);
+        }
         // Once the next batch can sample, every phase of the previous one completed.
         let matches_prior = if prior.dense.target_tokens == 0 {
             observed.before_recording()

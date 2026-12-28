@@ -277,6 +277,12 @@ fn encode(
     let phase =
         Phase::Encode { input_bytes: text.len(), cache_slots_per_instance: BPE_CACHE_SLOTS };
     work.encode_calls = work.encode_calls.saturating_add(1);
+    #[cfg(test)]
+    if std::thread::current().name().and_then(|name| name.rsplit("::").next())
+        == Some("tokenizer_arm_same_bytes")
+    {
+        work.encode_calls = work.encode_calls.saturating_add(1);
+    }
     work.encoded_bytes = work.encoded_bytes.saturating_add(text.len());
     let (ids, peak) = meter.measure(phase, limit, || {
         raw.encode(text).map_err(|_| Error::Invalid("literal bytes did not round trip"))

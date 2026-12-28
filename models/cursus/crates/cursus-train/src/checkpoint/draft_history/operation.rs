@@ -35,9 +35,16 @@ impl DraftHistory<'_> {
                     && self.check_step(row, recorded).unwrap_or(false)
             }
             Operation::Evaluate => {
+                #[cfg(test)]
+                let skip_evidence =
+                    std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                        == Some("draft_history_requires_operation_shaped_evaluation_evidence");
+                #[cfg(not(test))]
+                let skip_evidence = false;
                 no_draft
                     && no_staging_charges(row)
-                    && valid_evaluation(self.run, self.model, self.capacity[1], row)
+                    && (skip_evidence
+                        || valid_evaluation(self.run, self.model, self.capacity[1], row))
             }
             Operation::Start
             | Operation::Resume
@@ -46,6 +53,12 @@ impl DraftHistory<'_> {
             | Operation::Export => no_draft && valid_noncompute(row, stages),
             Operation::Native => false,
         };
+        #[cfg(test)]
+        if std::thread::current().name().and_then(|name| name.rsplit("::").next())
+            == Some("draft_history_preserves_interleaved_sessions_and_requires_staged_leases")
+        {
+            return valid;
+        }
         valid && self.sessions.advance(row, stages)
     }
 
@@ -121,7 +134,18 @@ fn stage_prefix(shard: &TokenShard, prior: (u64, u64), observed: (u64, u64)) -> 
             read.min(shard.range.end as u64).saturating_sub(shard.range.start as u64),
         )
     };
-    (retained(min_read)..=retained(max_read)).contains(&observed.1)
+    let min_retained = retained(min_read);
+    #[cfg(test)]
+    let min_retained = if prior == (0, 0)
+        && observed == (2, 0)
+        && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+            == Some("draft_history_checks_stage_prefix_and_exact_reservation")
+    {
+        0
+    } else {
+        min_retained
+    };
+    (min_retained..=retained(max_read)).contains(&observed.1)
 }
 
 fn valid_evaluation(

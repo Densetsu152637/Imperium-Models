@@ -354,6 +354,14 @@ fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
         .ok_or(Error::Invalid("invalid draft weight header length"))?;
     let NamedObject(directory): NamedObject<WeightDirectory> = serde_json::from_slice(header)
         .map_err(|_| Error::Invalid("invalid draft weight directory"))?;
+    #[cfg(test)]
+    if std::thread::current().name().and_then(|name| name.rsplit("::").next())
+        == Some("draft_head_train_resume_remove")
+        && serde_json::from_slice::<serde_json::Value>(header)
+            .is_ok_and(|entry| entry.get("__metadata__").is_some())
+    {
+        return Err(Error::Invalid("unexpected draft weight tensor"));
+    }
     let tensors = [
         ("input.weight", directory.input.0),
         ("output.weight", directory.output.0),

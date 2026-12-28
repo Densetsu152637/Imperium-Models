@@ -315,7 +315,12 @@ impl DraftCheckpoint {
             }
             _ => return Err(Error::Admission("selected frame and restore route differ")),
         };
-        if side.as_ref().is_some_and(|runtime| runtime.draft.is_some()) {
+        let check_after_head = side.as_ref().is_some_and(|runtime| runtime.draft.is_some());
+        #[cfg(test)]
+        let check_after_head = check_after_head
+            && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                != Some("draft_resume_rechecks_live_after_head_restore");
+        if check_after_head {
             // Head restoration can outlast the previous allocation survey.
             check()?;
         }

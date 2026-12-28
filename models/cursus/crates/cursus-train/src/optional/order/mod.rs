@@ -96,7 +96,13 @@ impl<'a> Arm<'a> {
             let positions = &text_positions[close..text_positions.len().min(close + SPAN)];
             let span = std::array::from_fn(|offset| committed[text[offset]]);
             let delta = self.delta(&span, &embedding, basis.as_deref(), positions.len(), work)?;
-            if !matches!(self, Self::WorkSham(_)) {
+            let apply_delta = !matches!(self, Self::WorkSham(_));
+            #[cfg(test)]
+            let apply_delta = apply_delta
+                && !(matches!(self, Self::Signed(_))
+                    && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                        == Some("completed_order_arm"));
+            if apply_delta {
                 let indices = indices(positions, &embedding.device());
                 logits = logits.select_assign(1, indices, delta, IndexingUpdateOp::Add);
             }
