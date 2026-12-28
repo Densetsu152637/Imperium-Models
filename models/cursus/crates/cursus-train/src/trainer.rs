@@ -9,7 +9,10 @@ use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose, StagedShards},
     checkpoint::{Checkpoint, Durability, ExpectedFrame, LockedJournal},
-    device::{AdmittedFit, Backend, FitCheck, FitRequest, authorize_device, recheck},
+    device::{
+        AdmittedFit, Backend, DeviceAdmission, FitCheck, FitRequest, FitRoute, FitSession,
+        authorize_device, check_session,
+    },
     ledger::MemoryLedger,
     manifest::{ArmId, Partition},
     operation::{Pending, guarded},
@@ -38,18 +41,16 @@ pub struct RunIo<'a> {
 pub struct Trainer {
     pub(crate) plan: Plan,
     pub(crate) arm: ArmId,
-    model: LoopLm,
-    optimizer: Optimizer,
+    runtime: Option<Runtime>,
     state: State,
-    device: Device,
     pub(crate) capacity: [usize; 2],
     ledger: MemoryLedger,
     attempts: Vec<AttemptRecord>,
-    stopped: bool,
     frame: Option<String>,
     path: PathBuf,
     durability: Durability,
     fit_expires_unix: u64,
+    fit_session: Option<FitSession>,
     stage_leases: [Weak<()>; 2],
     #[cfg(test)]
     pub(crate) fault: Option<TestFault>,
@@ -57,6 +58,12 @@ pub struct Trainer {
     pub(crate) test_clock: Option<std::rc::Rc<std::cell::Cell<u64>>>,
     #[cfg(feature = "cuda")]
     guard: Option<cursus_guard::training::Guard>,
+}
+
+struct Runtime {
+    model: LoopLm,
+    optimizer: Optimizer,
+    device: Device,
 }
 
 impl Trainer {
@@ -104,12 +111,17 @@ impl Trainer {
             extra_host_bytes: 0,
         };
         let fit = authorize_device(
-            plan,
-            authority,
-            arm,
-            Backend::Cpu,
-            &request,
-            Some(fit),
+            DeviceAdmission {
+                plan,
+                authority,
+                arm,
+                backend: Backend::Cpu,
+                request: &request,
+                fit: Some(fit),
+                route: FitRoute::Train,
+                trial_step: None,
+                checkpoint: Some(io.checkpoint),
+            },
             write_ledger,
         )?;
         let launch = Launch { plan, authority, arm, capacity: [batch, tokens], resume, fit };
@@ -117,16 +129,20 @@ impl Trainer {
     }
 
     fn open(
-        launch: Launch<'_>,
+        mut launch: Launch<'_>,
         io: RunIo<'_>,
         make_device: impl FnOnce() -> Result<Device>,
     ) -> Result<Self> {
         let Launch { plan, authority, arm, capacity, resume, ref fit } = launch;
         let path = storage_path(io.checkpoint)?;
         let expected = if resume { ExpectedFrame::Any } else { ExpectedFrame::Exact(None) };
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        fit.check(plan, authority, Purpose::Train)?;
         let locked = LockedJournal::open(&path, plan, arm, capacity, expected)?;
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        fit.check(plan, authority, Purpose::Train)?;
+        let starting = if resume { Operation::Resume } else { Operation::Start };
+        if let Some(session) = &fit.session {
+            session.permit(&locked, plan, starting)?;
+        }
         let frame = locked.frame.as_ref().map(|frame| frame.digest.clone());
         if resume && frame.is_none() {
             return Err(Error::Admission("no committed frame is available to resume"));
@@ -136,13 +152,13 @@ impl Trainer {
             &path,
             plan.run().budget(arm),
             plan.run().stage,
-            if resume { Operation::Resume } else { Operation::Start },
+            starting,
             0,
             0,
         )?;
         let result = guarded(|| {
             operation.poll(io.observe)?;
-            recheck(plan, authority, Purpose::Train, fit.expires)?;
+            fit.check(plan, authority, Purpose::Train)?;
             let checkpoint = if resume {
                 let (checkpoint, actual) =
                     Checkpoint::read_bound(&path, Some((plan, arm, capacity)))?;
@@ -155,10 +171,29 @@ impl Trainer {
             };
             let trainer = Self::make(&launch, path.clone(), frame, checkpoint, make_device)?;
             operation.measure_terminal(io.observe)?;
-            operation.publish(|| trainer.live(authority, Purpose::Train), || Ok(()))?;
+            operation.publish(|| fit.check(plan, authority, Purpose::Train), || Ok(()))?;
             Ok(trainer)
         });
-        operation.complete(&path, io.observe, result, None)
+        let mut recorded = false;
+        if let Err(error) = &result
+            && let Some(session) = &fit.session
+        {
+            session.failed(error);
+            recorded = true;
+        }
+        let result = operation.complete(&path, io.observe, result, None);
+        match result {
+            Ok(mut trainer) => {
+                trainer.fit_session = launch.fit.session.take();
+                Ok(trainer)
+            }
+            Err(error) => {
+                if !recorded && let Some(session) = &launch.fit.session {
+                    session.failed(&error);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn make(
@@ -173,16 +208,20 @@ impl Trainer {
         let run = plan.run();
         let lock =
             INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        fit.check(plan, authority, Purpose::Train)?;
+        #[cfg(test)]
+        if let Some(session) = &fit.session {
+            session.allocate()?;
+        }
         let device = make_device()?;
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        fit.check(plan, authority, Purpose::Train)?;
         device.seed(run.seeds.weights);
         let model = LoopLm::new(run.arm(arm).model.clone(), &device)?;
         crate::parameters::weights(&model)?;
         drop(lock);
         let (model, optimizer, state) = match checkpoint {
             Some(checkpoint) => {
-                recheck(plan, authority, Purpose::Train, fit.expires)?;
+                fit.check(plan, authority, Purpose::Train)?;
                 checkpoint.restore(model, &device)?
             }
             None => (model, Optimizer::new(), State::new(run.seeds.data)),
@@ -191,18 +230,16 @@ impl Trainer {
         Ok(Self {
             plan: plan.clone(),
             arm,
-            model,
-            optimizer,
+            runtime: Some(Runtime { model, device, optimizer }),
             state,
-            device,
             capacity,
             ledger: fit.memory.clone(),
             attempts: Vec::new(),
-            stopped: false,
             frame,
             path,
             durability: Durability::Synced,
-            fit_expires_unix: fit.expires,
+            fit_expires_unix: fit.expiry(),
+            fit_session: None,
             stage_leases: [Weak::new(), Weak::new()],
             #[cfg(test)]
             fault: None,
@@ -234,21 +271,34 @@ impl Trainer {
         self.durability
     }
 
-    pub(crate) fn model(&self) -> &LoopLm {
-        &self.model
+    pub(crate) fn model(&self) -> Result<&LoopLm> {
+        Ok(&self.runtime()?.model)
+    }
+
+    fn runtime(&self) -> Result<&Runtime> {
+        self.runtime.as_ref().ok_or(Error::Stop(StopReason::Cancelled))
     }
 
     pub(crate) fn live(&self, authority: &dyn AuthorityProvider, purpose: Purpose) -> Result<()> {
-        if self.stopped {
-            return Err(Error::Stop(StopReason::Cancelled));
-        }
-        recheck(&self.plan, authority, purpose, self.fit_expires_unix)
+        self.runtime()?;
+        check_session(
+            &self.plan,
+            authority,
+            purpose,
+            self.fit_expires_unix,
+            self.fit_session.as_ref(),
+        )
     }
 
-    pub(crate) fn stop(&mut self) {
-        self.stopped = true;
+    pub(crate) fn stop(&mut self, error: &Error) {
+        if self.runtime.is_some()
+            && let Some(session) = &self.fit_session
+        {
+            session.failed(error);
+        }
         #[cfg(feature = "cuda")]
         drop(self.guard.take());
+        drop(self.runtime.take());
     }
 
     /// Streams and verifies immutable input after fit approval, charging reads even if refused later.
@@ -259,7 +309,7 @@ impl Trainer {
         open: impl FnMut(&str, usize) -> std::io::Result<R>,
         observe: &mut Observe<'_>,
     ) -> Result<StagedShards> {
-        self.live(authority, purpose).inspect_err(|_| self.stop())?;
+        self.live(authority, purpose).inspect_err(|error| self.stop(error))?;
         let index = match purpose.partition() {
             Partition::Train => 0,
             Partition::Development => 1,
@@ -311,8 +361,8 @@ impl Trainer {
                 &trainer.plan,
                 trainer.arm,
                 trainer.capacity,
-                &trainer.model,
-                &trainer.optimizer,
+                trainer.model()?,
+                &trainer.runtime()?.optimizer,
                 &trainer.state,
             )
         })
@@ -325,7 +375,7 @@ impl Trainer {
         path: &Path,
         observe: &mut Observe<'_>,
     ) -> Result<()> {
-        self.live(authority, Purpose::Train).inspect_err(|_| self.stop())?;
+        self.live(authority, Purpose::Train).inspect_err(|error| self.stop(error))?;
         if self.state.step == 0 {
             return Err(Error::Admission("only committed trained weights may be exported"));
         }
@@ -347,7 +397,7 @@ impl Trainer {
                     .tempfile_in(target.parent().ok_or(Error::Invalid("export parent"))?)?
                     .into_temp_path();
                 let staged_path: &Path = staged.as_ref();
-                trainer.model.save_checkpoint(staged_path)?;
+                trainer.model()?.save_checkpoint(staged_path)?;
                 let actual = std::fs::OpenOptions::new().write(true).open(staged_path)?;
                 if actual.metadata()?.len() > bound {
                     return Err(Error::Invalid("export exceeded its reserved size"));
@@ -388,9 +438,13 @@ impl Trainer {
             }
             Ok(value)
         });
+        let stopped = result.as_ref().err().is_some();
+        if let Err(error) = &result {
+            self.stop(error);
+        }
         let result = pending.complete(&self.path, observe, result, None);
-        if result.is_err() {
-            self.stop();
+        if !stopped && let Err(error) = &result {
+            self.stop(error);
         }
         result
     }
@@ -413,6 +467,9 @@ impl Trainer {
                 ExpectedFrame::Exact(self.frame.as_deref()),
             )?;
             self.live(authority, purpose)?;
+            if let Some(session) = &self.fit_session {
+                session.permit(&locked, &self.plan, kind)?;
+            }
             Pending::begin(
                 locked,
                 &self.path,
@@ -423,8 +480,8 @@ impl Trainer {
                 max_samples,
             )
         })();
-        if result.is_err() {
-            self.stop();
+        if let Err(error) = &result {
+            self.stop(error);
         }
         #[cfg(test)]
         let result = result.map(|mut pending| {

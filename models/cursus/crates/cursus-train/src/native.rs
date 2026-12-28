@@ -8,7 +8,9 @@ use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
     checkpoint::{ExpectedFrame, LockedJournal},
-    device::{Backend, FitCheck, FitRequest, authorize_device, recheck},
+    device::{
+        AdmittedFit, Backend, DeviceAdmission, FitCheck, FitRequest, FitRoute, authorize_device,
+    },
     evaluation::Decoded,
     ledger::MemoryLedger,
     manifest::{ArmId, Partition, Stage, sha256},
@@ -151,19 +153,24 @@ pub fn compare(
         extra_host_bytes: source.resident_bytes,
     };
     let fit = authorize_device(
-        plan,
-        authority,
-        arm,
-        Backend::Cpu,
-        &fit_request,
-        Some(fit),
+        DeviceAdmission {
+            plan,
+            authority,
+            arm,
+            backend: Backend::Cpu,
+            request: &fit_request,
+            fit: Some(fit),
+            route: FitRoute::NativeEvaluate,
+            trial_step: None,
+            checkpoint: Some(io.checkpoint),
+        },
         write_ledger,
     )?;
     let path = storage_path(io.checkpoint)?;
-    recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
+    fit.check(plan, authority, Purpose::Evaluate)?;
     let mut pending = begin_replay(plan, authority, arm, &path)?;
     pending.record.cost.input_read_bytes = source.resident_bytes;
-    let context = ReplayContext { plan, authority, arm, expires: fit.expires, status };
+    let context = ReplayContext { plan, authority, arm, fit: &fit, status };
     let result = guarded(|| {
         let outcome = replay(&context, source, request, sample_digest, &mut pending, io.observe)?;
         pending.measure_terminal(io.observe)?;
@@ -188,13 +195,13 @@ struct ReplayContext<'a> {
     plan: &'a Plan,
     authority: &'a dyn AuthorityProvider,
     arm: ArmId,
-    expires: u64,
+    fit: &'a AdmittedFit,
     status: NativeStatus,
 }
 
 impl ReplayContext<'_> {
     fn authorize(&self) -> Result<()> {
-        recheck(self.plan, self.authority, Purpose::Evaluate, self.expires)
+        self.fit.check(self.plan, self.authority, Purpose::Evaluate)
     }
 }
 

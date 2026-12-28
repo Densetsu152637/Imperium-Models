@@ -115,7 +115,7 @@ impl Trainer {
         observe: &mut Observe<'_>,
     ) -> Result<Decoded> {
         if let Err(error) = self.live(authority, Purpose::Evaluate) {
-            self.stop();
+            self.stop(&error);
             return Err(error);
         }
         let run = self.plan.run();
@@ -136,7 +136,7 @@ impl Trainer {
             0,
             observe,
             |trainer, pending, observe| {
-                let config = trainer.model().config();
+                let config = trainer.model()?.config();
                 let schedules = vec![config.full_schedule(); total - 1];
                 let forecast =
                     config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs();
@@ -155,7 +155,7 @@ impl Trainer {
                 pending.record.prefill_tokens = Some(ids.len());
                 let mut attempted = 0;
                 let result = guarded(|| {
-                    let model = trainer.model().valid();
+                    let model = trainer.model()?.valid();
                     decode_checked(&model, &ids, steps, trace, |position| {
                         pending.poll(observe)?;
                         pending.forecast(forecast.max(pending.record.cost.work_macs))?;

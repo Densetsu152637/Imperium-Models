@@ -1,21 +1,47 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
     ledger::MemoryLedger,
-    manifest::{ArmId, Budget, is_digest, sha256},
+    manifest::{ArmId, Budget, sha256},
 };
 
+mod policy;
+mod reference;
+mod resources;
+mod savings;
+mod schedule;
+mod trials;
+
+#[cfg(test)]
+mod tests;
+
+pub use policy::VerifiedFit;
+pub use resources::DEPLOYMENT_DEVICE_BYTES;
+pub use trials::{ProbeObservation, ProbePhase, ProbeShape, ProbeVerdict, TrialPlan};
+
 /// Backend named by the independent fit approval.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
     Cpu,
     Cuda,
+}
+
+/// This fit permission is separate from the input partition grant.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitRoute {
+    Train,
+    DenseProbe,
+    SparseProbe,
+    DeploymentProbe,
+    NativeEvaluate,
 }
 
 /// Shape and caller correlation for one run or restart.
@@ -39,11 +65,14 @@ pub struct FitInvocation<'a> {
     pub budget: Budget,
     pub request: &'a FitRequest<'a>,
     pub memory: &'a MemoryLedger,
+    route: FitRoute,
+    trial_step: Option<trials::TrialStep>,
+    storage_sha256: Option<String>,
     nonce: String,
 }
 
 impl FitInvocation<'_> {
-    /// Reproducible fingerprint of this one invocation. A later attempt has a different nonce.
+    /// Fingerprint of this invocation. A later attempt has a different nonce.
     pub fn fingerprint(&self) -> Result<String> {
         Ok(sha256(&serde_json::to_vec(self)?))
     }
@@ -56,90 +85,212 @@ pub struct FitApproval {
     pub device_limit: u64,
 }
 
-/// N-FIT-CHECK supplies the production policy, live facts and exclusive window.
+/// Presents independent fit verification. Legacy callbacks are usable by synthetic unit tests.
 pub trait FitCheck {
-    /// Consume the independent approval for exactly this fingerprint.
+    /// Legacy baseline fixture hook, unavailable for production authorization.
     fn admit(&self, invocation: &FitInvocation<'_>) -> Result<FitApproval>;
+
+    /// Opaque verifier obtained independently of the proposed run.
+    fn verified_fit(&self) -> Option<&VerifiedFit> {
+        None
+    }
 }
 
-/// This type is private and consumed once by the real backend constructor.
 pub(crate) struct AdmittedFit {
     pub memory: MemoryLedger,
-    pub expires: u64,
+    expires: u64,
+    pub session: Option<policy::Session>,
     #[cfg(feature = "cuda")]
     pub device_limit: u64,
 }
 
-pub(crate) fn recheck(
+impl AdmittedFit {
+    pub(crate) fn check(
+        &self,
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+    ) -> Result<()> {
+        check_session(plan, authority, purpose, self.expires, self.session.as_ref())
+    }
+
+    pub(crate) fn expiry(&self) -> u64 {
+        self.expires
+    }
+}
+
+pub(crate) fn check_session(
     plan: &Plan,
     authority: &dyn AuthorityProvider,
     purpose: Purpose,
     expires: u64,
+    session: Option<&policy::Session>,
 ) -> Result<()> {
+    if let Some(session) = session {
+        return session.check(plan, authority, purpose);
+    }
     if expires <= plan.authorized_time(authority, purpose)? {
         return Err(Error::Admission("fit window expired"));
     }
     Ok(())
 }
 
+pub(crate) use policy::Session as FitSession;
+
+pub(crate) struct DeviceAdmission<'a> {
+    pub plan: &'a Plan,
+    pub authority: &'a dyn AuthorityProvider,
+    pub arm: ArmId,
+    pub backend: Backend,
+    pub request: &'a FitRequest<'a>,
+    pub fit: Option<&'a dyn FitCheck>,
+    pub route: FitRoute,
+    pub trial_step: Option<trials::TrialStep>,
+    pub checkpoint: Option<&'a Path>,
+}
+
 pub(crate) fn authorize_device(
-    plan: &Plan,
-    authority: &dyn AuthorityProvider,
-    arm: ArmId,
-    backend: Backend,
-    request: &FitRequest<'_>,
-    fit: Option<&dyn FitCheck>,
+    admission: DeviceAdmission<'_>,
     write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
 ) -> Result<AdmittedFit> {
+    let DeviceAdmission { plan, authority, arm, request, fit, route, .. } = admission;
+    // Preserve input-grant refusal and its diagnostics before invoking any verifier or writer.
     plan.authorize(authority, request.purpose)?;
-    let mut memory = MemoryLedger::calculate(plan.run().arm(arm), request.batch, request.tokens)?
-        .with_input(
-        plan.input_residency()?
-            .checked_add(request.extra_host_bytes)
-            .ok_or(Error::Invalid("operation residency overflow"))?,
-    )?;
-    if backend == Backend::Cpu {
-        memory = memory.on_host()?;
+    let verified = fit.and_then(|candidate| candidate.verified_fit());
+    if verified.is_none() && !legacy_fixture(plan, route) {
+        return Err(Error::Admission("independent live fit authority is unavailable"));
     }
-    write_ledger(&memory)?;
+    let memory = build_ledger(&admission, verified)?;
     let budget = plan.run().budget(arm);
+    if verified.is_none() {
+        write_ledger(&memory)?;
+        return finish_admission(admission, &memory, budget, verified);
+    }
+    let admitted = finish_admission(admission, &memory, budget, verified)?;
+    write_ledger(&memory)?;
+    admitted.check(plan, authority, request.purpose)?;
+    Ok(admitted)
+}
+
+fn finish_admission(
+    admission: DeviceAdmission<'_>,
+    memory: &MemoryLedger,
+    budget: Budget,
+    verified: Option<&VerifiedFit>,
+) -> Result<AdmittedFit> {
+    let DeviceAdmission {
+        plan,
+        authority,
+        arm,
+        backend,
+        request,
+        fit,
+        route,
+        trial_step,
+        checkpoint,
+    } = admission;
     if request.invocation.trim().is_empty()
-        || !memory.fits(budget)
-        || (request.purpose == Purpose::Train
-            && memory.step_write_reservation()? > budget.ssd_write_bytes)
-        || (request.purpose == Purpose::Train
-            && plan.training_shards().any(|index| {
-                let range = plan.input().token_shards[index].range;
-                (range.end - range.start) / 4 > request.tokens
-            }))
+        || (route != FitRoute::DeploymentProbe && !memory.fits(budget))
     {
         return Err(Error::Admission("unbounded device request or insufficient budget"));
     }
-    plan.authorize(authority, request.purpose)?;
     let invocation = FitInvocation {
         manifest_sha256: plan.digest(),
         arm,
         backend,
         budget,
         request,
-        memory: &memory,
+        memory,
+        route,
+        trial_step,
+        storage_sha256: checkpoint.map(|path| sha256(path.as_os_str().as_encoded_bytes())),
         nonce: fresh_nonce()?,
     };
-    let approval = fit.ok_or(Error::Admission("device fit check is absent"))?.admit(&invocation)?;
-    if !is_digest(&approval.fingerprint)
-        || approval.fingerprint != invocation.fingerprint()?
+    let (expires, session) = if let Some(verified) = verified {
+        let session = verified.admit(plan, authority, &invocation, route)?;
+        (session.expires_unix(), Some(session))
+    } else {
+        (legacy_admit(&admission, fit, &invocation)?, None)
+    };
+    Ok(AdmittedFit {
+        memory: memory.clone(),
+        expires,
+        session,
+        #[cfg(feature = "cuda")]
+        device_limit: budget.device_bytes,
+    })
+}
+
+fn build_ledger(
+    admission: &DeviceAdmission<'_>,
+    verified: Option<&VerifiedFit>,
+) -> Result<MemoryLedger> {
+    let DeviceAdmission { plan, arm, request, backend, route, .. } = admission;
+    if *route == FitRoute::Train
+        && (request.tokens < plan.run().max_eval_positions
+            || plan.training_shards().any(|index| {
+                let range = plan.input().token_shards[index].range;
+                (range.end - range.start) / 4 > request.tokens
+            }))
+    {
+        return Err(Error::Admission("request is smaller than its reviewed workload"));
+    }
+    let mut memory = match verified {
+        Some(verified) => verified.ledger(plan, *arm, request)?,
+        None => MemoryLedger::calculate(plan.run().arm(*arm), request.batch, request.tokens)?,
+    };
+    memory = memory.with_input(
+        plan.input_residency()?
+            .checked_add(request.extra_host_bytes)
+            .ok_or(Error::Invalid("operation residency overflow"))?,
+    )?;
+    if *backend == Backend::Cpu {
+        memory = memory.on_host()?;
+    }
+    if verified.is_some() {
+        memory = memory.with_fit_transients()?;
+    }
+    Ok(memory)
+}
+
+fn legacy_fixture(plan: &Plan, route: FitRoute) -> bool {
+    cfg!(test)
+        && plan.run().stage == crate::manifest::Stage::Synthetic
+        && matches!(route, FitRoute::Train | FitRoute::NativeEvaluate)
+}
+
+#[cfg(test)]
+fn legacy_admit(
+    admission: &DeviceAdmission<'_>,
+    fit: Option<&dyn FitCheck>,
+    invocation: &FitInvocation<'_>,
+) -> Result<u64> {
+    let DeviceAdmission { plan, authority, request, .. } = admission;
+    let memory = invocation.memory;
+    if request.purpose == Purpose::Train
+        && memory.step_write_reservation()? > invocation.budget.ssd_write_bytes
+    {
+        return Err(Error::Admission("unbounded device request or insufficient budget"));
+    }
+    plan.authorize(*authority, request.purpose)?;
+    let approval = fit.ok_or(Error::Admission("device fit check is absent"))?.admit(invocation)?;
+    if approval.fingerprint != invocation.fingerprint()?
         || approval.device_limit < memory.device_peak
-        || approval.device_limit > budget.device_bytes
+        || approval.device_limit > invocation.budget.device_bytes
     {
         return Err(Error::Admission("device fit approval is mismatched or insufficient"));
     }
-    recheck(plan, authority, request.purpose, approval.expires_unix)?;
-    Ok(AdmittedFit {
-        memory,
-        expires: approval.expires_unix,
-        #[cfg(feature = "cuda")]
-        device_limit: approval.device_limit,
-    })
+    check_session(plan, *authority, request.purpose, approval.expires_unix, None)?;
+    Ok(approval.expires_unix)
+}
+
+#[cfg(not(test))]
+fn legacy_admit(
+    _: &DeviceAdmission<'_>,
+    _: Option<&dyn FitCheck>,
+    _: &FitInvocation<'_>,
+) -> Result<u64> {
+    Err(Error::Admission("independent live fit authority is unavailable"))
 }
 
 fn fresh_nonce() -> Result<String> {
@@ -147,15 +298,9 @@ fn fresh_nonce() -> Result<String> {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Admission("invalid invocation clock"))?;
-    let mut current = COUNT.load(Ordering::Relaxed);
-    let sequence = loop {
-        let next =
-            current.checked_add(1).ok_or(Error::Admission("invocation identity exhausted"))?;
-        match COUNT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(previous) => break previous,
-            Err(observed) => current = observed,
-        }
-    };
+    let sequence = COUNT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        .map_err(|_| Error::Admission("invocation identity exhausted"))?;
     Ok(format!("{}-{}-{sequence}", std::process::id(), time.as_nanos()))
 }
 
@@ -169,6 +314,19 @@ pub(crate) fn prepare_device<T>(
     write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
     allocate: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    authorize_device(plan, authority, arm, Backend::Cuda, request, fit, write_ledger)?;
+    authorize_device(
+        DeviceAdmission {
+            plan,
+            authority,
+            arm,
+            backend: Backend::Cuda,
+            request,
+            fit,
+            route: FitRoute::Train,
+            trial_step: None,
+            checkpoint: None,
+        },
+        write_ledger,
+    )?;
     allocate()
 }

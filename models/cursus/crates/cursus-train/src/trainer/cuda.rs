@@ -10,7 +10,7 @@ use super::{Launch, RunIo, StopReason, Trainer};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
-    device::{Backend, FitCheck, FitRequest, authorize_device, recheck},
+    device::{Backend, DeviceAdmission, FitCheck, FitRequest, FitRoute, authorize_device},
     ledger::MemoryLedger,
     manifest::ArmId,
 };
@@ -36,16 +36,21 @@ impl Trainer {
             ));
         }
         let fit = authorize_device(
-            plan,
-            authority,
-            arm,
-            Backend::Cuda,
-            request,
-            Some(fit),
+            DeviceAdmission {
+                plan,
+                authority,
+                arm,
+                backend: Backend::Cuda,
+                request,
+                fit: Some(fit),
+                route: FitRoute::Train,
+                trial_step: None,
+                checkpoint: Some(io.checkpoint),
+            },
             write_ledger,
         )?;
         let capacity = [request.batch, request.tokens];
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        fit.check(plan, authority, Purpose::Train)?;
         let stock =
             GpuArgs { max_core_offset: Some(0), max_memory_offset: Some(0), ..GpuArgs::default() };
         let start =
@@ -55,7 +60,7 @@ impl Trainer {
             .cap
             .filter(|cap| *cap >= fit.memory.device_peak && start.warnings.is_empty())
             .ok_or(Error::Admission("device clocks or remaining memory are not verified"))?;
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        fit.check(plan, authority, Purpose::Train)?;
         let launch = Launch { plan, authority, arm, capacity, resume: request.resume, fit };
         let mut trainer = Self::open(launch, io, || {
             let mut device = Device::cuda(0).autodiff();
