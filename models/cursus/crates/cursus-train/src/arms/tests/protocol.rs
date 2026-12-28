@@ -187,8 +187,14 @@ fn probe_matched_fixed_depth() {
     .unwrap();
     assert!(grad.iter().all(|(name, value)| close(&values(value), &values(&checked[name]))));
 
-    assert!(independent_fixed_probe_matches(&fixed, &prepared, &matched));
     let exits = &matched.forward().work.exits;
+    assert!(independent_fixed_probe_matches(&fixed, &prepared, exits));
+    let last_length = prepared.segments().last().unwrap().tokens.len();
+    assert!(!independent_fixed_probe_matches(
+        &fixed,
+        &prepared,
+        &exits[..exits.len() - last_length],
+    ));
     let first = exits[0].predictions.unwrap().later;
     let stale = exits
         .iter()
@@ -208,7 +214,7 @@ fn probe_matched_fixed_depth() {
     // The independent feature replay must reject it even if the pair still matches.
     chosen.replace_later_for_test(0, stale);
     chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).unwrap();
-    assert!(!independent_fixed_probe_matches(&fixed, &prepared, &matched));
+    assert!(!independent_fixed_probe_matches(&fixed, &prepared, &matched.forward().work.exits));
 
     chosen.replace_later_for_test(0, first);
     matched.replace_later_for_test(0, first);
@@ -221,20 +227,29 @@ fn probe_matched_fixed_depth() {
 fn independent_fixed_probe_matches(
     fixed: &SyntheticArm,
     prepared: &ArmTrainingBatch<'_>,
-    matched: &ArmComparison,
+    exits: &[Exit],
 ) -> bool {
     let ArmOptions::AdaptiveHalting { policy: frozen, .. } = &fixed.spec.options else {
         unreachable!()
     };
-    for (segment, receipts) in prepared.segments().zip(
-        matched.forward().work.exits.chunks_by(|a, b| (a.lane, a.segment) == (b.lane, b.segment)),
-    ) {
-        assert_eq!(segment.tokens.len(), receipts.len());
+    let mut groups = exits.chunk_by(|a, b| (a.lane, a.segment) == (b.lane, b.segment));
+    for segment in prepared.segments() {
+        let Some(receipts) = groups.next() else {
+            return false;
+        };
+        if segment.tokens.len() != receipts.len()
+            || (receipts[0].lane, receipts[0].segment) != (segment.lane, segment.segment)
+        {
+            return false;
+        }
         let mut prefix = fixed
             .model
             .new_segment_state(segment.lane as u64, segment.segment, segment.tokens.len())
             .unwrap();
-        for (&id, exit) in segment.tokens.iter().zip(receipts) {
+        for (offset, (&id, exit)) in segment.tokens.iter().zip(receipts).enumerate() {
+            if exit.position != segment.start + offset {
+                return false;
+            }
             let stage = fixed.model.stage(&prefix, id, 1).unwrap();
             let row = values(&stage.traces().last().unwrap().activation);
             let p = &frozen.policy.scorer;
@@ -261,7 +276,7 @@ fn independent_fixed_probe_matches(
             (prefix, _) = fixed.model.finish(stage, 1).unwrap();
         }
     }
-    true
+    groups.next().is_none()
 }
 
 fn refuses_unmatched_adaptive_work() {
