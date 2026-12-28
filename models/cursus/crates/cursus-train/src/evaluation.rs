@@ -1,10 +1,13 @@
 use burn::module::Module;
-use cursus_model::looped::LoopLm;
+use cursus_model::looped::{LoopLm, SequenceLayout};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Purpose, StagedShards},
+    ledger::Cost,
+    manifest::Stage,
+    state::StopReason,
     trainer::Trainer,
 };
 
@@ -26,11 +29,21 @@ pub struct Decoded {
 }
 
 /// Greedy causal replay. Observers receive committed rows and cannot supply tokens or modify state.
-pub fn decode(
+pub(crate) fn decode(
+    model: &LoopLm,
+    prompt: &[usize],
+    steps: usize,
+    observer: Option<&mut dyn FnMut(&DecodeRecord)>,
+) -> Result<Decoded> {
+    decode_checked(model, prompt, steps, observer, |_| Ok(()))
+}
+
+fn decode_checked(
     model: &LoopLm,
     prompt: &[usize],
     steps: usize,
     mut observer: Option<&mut dyn FnMut(&DecodeRecord)>,
+    mut before_token: impl FnMut(usize) -> Result<()>,
 ) -> Result<Decoded> {
     if prompt.is_empty() || steps == 0 {
         return Err(Error::Invalid("decode requires a prompt and a positive answer bound"));
@@ -42,6 +55,7 @@ pub fn decode(
     let mut generated = Vec::with_capacity(steps);
     let mut next = prompt[0];
     for position in 0..limit {
+        before_token(position)?;
         let token = prompt.get(position).copied().unwrap_or(next);
         let logits = model
             .step(&mut state, token, schedule)?
@@ -87,15 +101,32 @@ fn best_finite(logits: &[f32]) -> Result<(usize, f32)> {
 }
 
 impl Trainer {
-    /// Decodes from an expressly admitted development shard using a request-local cache.
+    /// Decodes an admitted development shard with a request-local cache and bounded shape.
     pub fn evaluate(
-        &self,
+        &mut self,
         authority: &dyn AuthorityProvider,
         staged: &StagedShards,
         shard: usize,
         steps: usize,
         trace: Option<&mut dyn FnMut(&DecodeRecord)>,
     ) -> Result<Decoded> {
+        self.live(authority, Purpose::Evaluate)?;
+        let run = self.plan.run();
+        let approved = run.shards.get(shard).ok_or(Error::Admission("unknown evaluation shard"))?;
+        let prompt_len = (approved.range.end - approved.range.start) / 4;
+        let total = prompt_len.checked_add(steps).ok_or(Error::Stop(StopReason::Resource))?;
+        if steps == 0 || steps > run.max_decode_tokens || total > run.max_eval_positions {
+            return Err(Error::Stop(StopReason::Resource));
+        }
+        let state_limit = total - 1;
+        let config = self.model().config();
+        let schedules = vec![config.full_schedule(); state_limit];
+        let forecast = config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs();
+        let prior = self.state().cost.total(self.evaluation_cost);
+        let budget = run.budget(self.arm);
+        if prior.work_macs.saturating_add(forecast) > budget.work_macs {
+            return Err(Error::Stop(StopReason::Work));
+        }
         let ids: Vec<_> =
             self.plan.sample(authority, Purpose::Evaluate, staged, shard, |bytes| {
                 bytes
@@ -105,7 +136,39 @@ impl Trainer {
                     .map(|bytes| u32::from_le_bytes(*bytes) as usize)
                     .collect()
             })?;
-        let model = self.model().valid();
-        decode(&model, &ids, steps, trace)
+        self.live(authority, Purpose::Evaluate)?;
+        let start = std::time::Instant::now();
+        let mut attempted = 0;
+        let decoded = cursus_guard::loss::catch_device_loss(|| {
+            let model = self.model().valid();
+            decode_checked(&model, &ids, steps, trace, |position| {
+                self.live(authority, Purpose::Evaluate)?;
+                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if prior.wall_ms.saturating_add(elapsed) > budget.wall_ms {
+                    return Err(Error::Stop(StopReason::Wall));
+                }
+                attempted = position + 1;
+                Ok(())
+            })
+        });
+        let elapsed = if run.stage == Stage::Synthetic {
+            0
+        } else {
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        };
+        let work_macs = if attempted == 0 {
+            0
+        } else {
+            config.work(&schedules[..attempted], SequenceLayout::Streaming, 4)?.forward_macs()
+        };
+        self.evaluation_cost =
+            self.evaluation_cost.total(Cost { wall_ms: elapsed, work_macs, ..Cost::default() });
+        match decoded {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                self.stop();
+                Err(Error::Stop(StopReason::DeviceLost))
+            }
+        }
     }
 }

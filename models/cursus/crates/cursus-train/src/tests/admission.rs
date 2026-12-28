@@ -155,7 +155,7 @@ fn fixture_from(data: &Value) -> Fixture {
             {"id":"fixed_shared_middle","model":super::tiny(true),"mask":{"version":1,"selection":"all"}}
         ],
         "optimizer":{"beta1":0.9,"beta2":0.999,"epsilon":1e-8},
-        "schedule":{"learning_rate":0.01,"steps":4},"accumulation":1,"precision":"f32",
+        "schedule":{"learning_rate":0.01,"steps":4},"accumulation":1,"precision":"f32","max_eval_positions":8,"max_decode_tokens":3,
         "seeds":{"weights":14,"data":17,"timing":23},
         "ceilings":{"untied_equal_weights":budget,"untied_equal_work":budget,"fixed_shared_middle":budget},
         "grant_ids":["grant-1"],"stage":"synthetic"

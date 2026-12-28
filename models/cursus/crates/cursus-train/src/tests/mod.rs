@@ -1,4 +1,5 @@
 mod admission;
+mod attempt;
 mod contract;
 mod ledger;
 mod life;

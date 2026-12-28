@@ -1,0 +1,160 @@
+use cursus_guard::loss::DEVICE_LOST_EXIT;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Error, Result,
+    admission::Plan,
+    ledger::{Cost, Work},
+    manifest::ArmId,
+};
+
+const RNG_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Reason an admitted operation stopped. Device loss retains the shared guard exit code.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Cancelled,
+    Wall,
+    Work,
+    Resource,
+    Checkpoint,
+    NonFiniteLoss,
+    NonFiniteGradient,
+    DeviceLost,
+    Admission,
+    Input,
+    ScheduleComplete,
+}
+
+impl StopReason {
+    /// Process exit code corresponding to this terminal stop.
+    pub fn exit_code(self) -> u8 {
+        if self == Self::DeviceLost { DEVICE_LOST_EXIT } else { 1 }
+    }
+}
+
+/// Cumulative attempt telemetry from the operator. A missing live telemetry feed is represented
+/// by the admission provider withdrawing authorization, or by a resource stop.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Observation {
+    pub stop: Option<StopReason>,
+    pub cost: Cost,
+    pub device_bytes: u64,
+    pub host_bytes: u64,
+    pub ssd_bytes: u64,
+}
+
+/// The solely owned sampling stream. Weight initialization uses its separate manifest seed.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rng {
+    pub state: u64,
+    pub draws: u64,
+}
+
+impl Rng {
+    pub(crate) fn draw(&mut self) -> u64 {
+        self.draws = self.draws.saturating_add(1);
+        self.state = self.state.wrapping_add(RNG_INCREMENT);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+}
+
+/// The exact logical contents of a committed optimizer boundary.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct State {
+    pub step: u64,
+    pub cursor: u64,
+    pub rng: Rng,
+    pub cost: Cost,
+    pub work: Work,
+}
+
+impl State {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self {
+            step: 0,
+            cursor: 0,
+            rng: Rng { state: seed, draws: 0 },
+            cost: Cost::default(),
+            work: Work::default(),
+        }
+    }
+
+    pub(crate) fn validate(
+        &self,
+        plan: &Plan,
+        arm: ArmId,
+        [batch, tokens]: [usize; 2],
+    ) -> Result<()> {
+        let run = plan.run();
+        let budget = run.budget(arm);
+        let expected_draws = self.step.checked_mul(run.accumulation as u64);
+        let lane_count = batch.min(plan.training_shards().count()) as u64;
+        let expected_cursor = expected_draws.and_then(|draws| draws.checked_mul(lane_count));
+        if batch == 0
+            || tokens < 2
+            || lane_count == 0
+            || self.step > run.schedule.steps
+            || Some(self.rng.draws) != expected_draws
+            || Some(self.cursor) != expected_cursor
+            || self.rng.state
+                != run.seeds.data.wrapping_add(self.rng.draws.wrapping_mul(RNG_INCREMENT))
+            || self.work.optimizer_steps != u128::from(self.step)
+            || self.work.macs() > self.cost.work_macs
+            || self.cost.work_macs > budget.work_macs
+            || self.cost.wall_ms > budget.wall_ms
+            || self.cost.spend_microusd > budget.spend_microusd
+        {
+            return Err(Error::Invalid("checkpoint counters, sampling shape, RNG or budget"));
+        }
+        Ok(())
+    }
+}
+
+/// Identifies one immutable sampled range and the exact selection draw.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SampleUse {
+    pub index: usize,
+    pub draw: u64,
+    pub tokens: usize,
+}
+
+/// One attempt, including unsuccessful work. Its sequence is unique within the run and arm.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptRecord {
+    pub sequence: u64,
+    pub next_step: u64,
+    pub reason: Option<StopReason>,
+    pub cost: Cost,
+    pub work: Work,
+    pub samples: Vec<SampleUse>,
+}
+
+impl AttemptRecord {
+    pub(crate) fn new(sequence: u64, next_step: u64) -> Self {
+        Self {
+            sequence,
+            next_step,
+            reason: None,
+            cost: Cost::default(),
+            work: Work::default(),
+            samples: Vec::new(),
+        }
+    }
+
+    pub(crate) fn roll_back(&mut self, reason: StopReason) {
+        self.reason = Some(reason);
+        self.work.skipped_steps = 1;
+        self.work.optimizer_steps = 0;
+        self.work.changed_values = 0;
+        self.work.optimizer_states = 0;
+    }
+}

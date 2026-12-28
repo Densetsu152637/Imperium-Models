@@ -8,7 +8,7 @@ use crate::{
     ledger::Work,
     manifest::{Adam, Selection},
     parameters::{Values, finite, grads, replace, weights},
-    trainer::StopReason,
+    state::StopReason,
 };
 
 #[derive(Clone)]
@@ -28,11 +28,15 @@ pub(crate) struct Accumulated {
 
 impl Accumulated {
     pub fn add(&mut self, model: &LoopLm, batch: &TrainingBatch) -> Result<()> {
-        self.work.add_batch(batch)?;
+        let mut forward_work = Work::default();
+        forward_work.add_batch(batch)?;
+        let backward_macs = std::mem::take(&mut forward_work.backward_macs);
+        self.work.add(forward_work);
         let forward = model.forward_training(batch)?;
         if !finite(&forward.loss_sum) {
-            return Err(Error::Stop(StopReason::NonFinite));
+            return Err(Error::Stop(StopReason::NonFiniteLoss));
         }
+        self.work.backward_macs = self.work.backward_macs.saturating_add(backward_macs);
         let result = grads(model, &forward.loss_sum.backward())?;
         for (name, value) in result {
             let total = match self.values.remove(&name) {
@@ -100,7 +104,7 @@ fn update(
             / ((second.clone() * second_correction).sqrt() + epsilon))
             * learning_rate;
     if !finite(&next) || !finite(&first) || !finite(&second) {
-        return Err(Error::Stop(StopReason::NonFinite));
+        return Err(Error::Stop(StopReason::NonFiniteGradient));
     }
     Ok((next, Moments { first, second, time }))
 }

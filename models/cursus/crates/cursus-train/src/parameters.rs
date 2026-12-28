@@ -4,7 +4,7 @@ use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::tensor::{Gradients, Tensor};
 use cursus_model::looped::{LoopConfig, LoopLm};
 
-use crate::{Error, Result, trainer::StopReason};
+use crate::{Error, Result, state::StopReason};
 
 pub(crate) type Values = BTreeMap<String, Tensor<1>>;
 
@@ -104,7 +104,7 @@ pub(crate) fn weights(model: &LoopLm) -> Result<Values> {
 pub(crate) fn grads(model: &LoopLm, gradients: &Gradients) -> Result<Values> {
     let values = read(model, Some(gradients))?;
     if !values.values().all(finite) {
-        return Err(Error::Stop(StopReason::NonFinite));
+        return Err(Error::Stop(StopReason::NonFiniteGradient));
     }
     Ok(values)
 }

@@ -59,7 +59,9 @@ impl MemoryLedger {
             + n * config.vocab as u128 * 16;
         let cache = n * depth * config.kv_heads as u128 * config.head_dim as u128 * 2 * 4;
         let evaluation = cache + n * config.vocab as u128 * 4 + scores * 4;
-        let save = weights + optimizer + 262_144;
+        let checkpoint_header = u128::from(crate::checkpoint::HEADER_LIMIT);
+        let journal = u128::from(crate::checkpoint::JOURNAL_LIMIT);
+        let save = weights + optimizer + checkpoint_header + 48;
         let reload = 2 * save;
         let device_peak = weights
             + gradients
@@ -67,7 +69,7 @@ impl MemoryLedger {
             + 2 * optimizer
             + optimizer_scratch
             + activations.max(evaluation).max(reload);
-        let host_peak = weights + reload + n * 8 + n * t * 2;
+        let host_peak = weights + reload + 2 * journal + n * 8 + n * t * 2;
         let bytes = |size| u64::try_from(size).map_err(|_| Error::Invalid("memory peak overflow"));
         Ok(Self {
             weights: bytes(weights)?,
@@ -86,7 +88,7 @@ impl MemoryLedger {
             reload: bytes(reload)?,
             device_peak: bytes(device_peak)?,
             host_peak: bytes(host_peak)?,
-            ssd_peak: bytes(2 * save)?,
+            ssd_peak: bytes(2 * save + 2 * journal)?,
         })
     }
 
@@ -96,6 +98,16 @@ impl MemoryLedger {
         Ok(self)
     }
 
+    pub(crate) fn on_host(mut self) -> Result<Self> {
+        self.host_peak = self
+            .host_peak
+            .checked_add(self.device_peak)
+            .ok_or(Error::Invalid("CPU payload peak overflow"))?;
+        self.device_peak = 0;
+        Ok(self)
+    }
+
+    /// Checks all effective peak bounds for the selected backend and staging residency.
     pub fn fits(&self, budget: Budget) -> bool {
         budget.present()
             && self.device_peak <= budget.device_bytes

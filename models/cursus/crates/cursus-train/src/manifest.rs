@@ -168,6 +168,8 @@ pub struct RunManifest {
     pub optimizer: Adam,
     pub schedule: Schedule,
     pub accumulation: usize,
+    pub max_eval_positions: usize,
+    pub max_decode_tokens: usize,
     pub precision: Precision,
     pub seeds: Seeds,
     pub ceilings: Ceilings,
@@ -226,6 +228,10 @@ impl RunManifest {
             || self.schedule.steps == 0
             || self.accumulation == 0
             || self.accumulation > 1024
+            || self.max_eval_positions < 2
+            || self.max_eval_positions > i32::MAX as usize
+            || self.max_decode_tokens == 0
+            || self.max_decode_tokens >= self.max_eval_positions
             || [self.seeds.data, self.seeds.weights].contains(&self.seeds.timing)
         {
             return Err(Error::Invalid("optimizer, schedule, accumulation or seeds"));

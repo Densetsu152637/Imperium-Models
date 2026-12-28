@@ -1,5 +1,5 @@
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use burn::tensor::{Device, Tensor, TensorData};
@@ -12,14 +12,22 @@ use crate::{
     admission::Plan,
     manifest::{ArmId, WeightMask},
     parameters::{Values, replace, shapes, weights},
+    state::State,
     step::{Moments, Optimizer},
-    trainer::{State, Trainer},
 };
 
-const MAGIC: &[u8; 8] = b"CURTRAIN";
-const MAX_HEADER: usize = 64 << 20;
-const DIGEST_BYTES: u64 = 32;
+mod atomic;
+mod journal;
 
+pub use atomic::Durability;
+pub(crate) use journal::{JOURNAL_LIMIT, Journal, LockedJournal};
+
+const MAGIC: &[u8; 8] = b"CURCKP02";
+const TRAILER: u64 = 40;
+const CHUNK_VALUES: usize = 4096;
+pub(crate) const HEADER_LIMIT: u64 = 256 << 10;
+
+/// Metadata committed atomically with its model and optimizer tensors.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
@@ -28,9 +36,11 @@ pub struct Header {
     pub protocol_revision: String,
     pub arm: ArmId,
     pub mask: WeightMask,
+    pub capacity: [usize; 2],
     pub state: State,
 }
 
+/// Exact f32 bits of a named parameter and both Adam moments, if selected.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TensorState {
     pub name: String,
@@ -41,6 +51,7 @@ pub struct TensorState {
     pub second: Vec<u32>,
 }
 
+/// One immutable optimizer boundary and its complete tensor inventory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Checkpoint {
     pub header: Header,
@@ -64,12 +75,14 @@ struct FileHeader {
 
 impl Checkpoint {
     pub(crate) fn capture(
-        trainer: &Trainer,
+        plan: &Plan,
+        arm: ArmId,
+        capacity: [usize; 2],
         model: &LoopLm,
         optimizer: &Optimizer,
         state: &State,
     ) -> Result<Self> {
-        let run = trainer.plan.run();
+        let run = plan.run();
         let shapes = shapes(model.config())?;
         let mut tensors = Vec::with_capacity(shapes.len());
         for (name, value) in weights(model)? {
@@ -89,57 +102,65 @@ impl Checkpoint {
             });
         }
         let header = Header {
-            version: 1,
-            manifest_sha256: trainer.plan.digest().into(),
+            version: 2,
+            manifest_sha256: plan.digest().into(),
             protocol_revision: run.protocol_revision.clone(),
-            arm: trainer.arm,
-            mask: run.arm(trainer.arm).mask.clone(),
+            arm,
+            mask: run.arm(arm).mask.clone(),
+            capacity,
             state: state.clone(),
         };
         Ok(Self { header, tensors })
     }
 
-    /// Loads the sole committed frame and rejects malformed extents or trailing data.
-    /// The path is a trusted operator checkpoint path.
+    /// Reads and checks a locally committed frame. This inspection opens no device.
     pub fn read(path: &Path) -> Result<Self> {
-        Self::read_bound(path, None)
+        Self::read_bound(path, None).map(|(checkpoint, _)| checkpoint)
     }
 
-    pub(crate) fn read_bound(path: &Path, expected: Option<(&Plan, ArmId)>) -> Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let mut file = BufReader::new(file);
-        let mut tag = [0; 8];
-        file.read_exact(&mut tag)?;
-        if &tag != MAGIC {
-            return Err(Error::Invalid("training checkpoint signature"));
-        }
-        file.read_exact(&mut tag)?;
-        let header_size = u64::from_le_bytes(tag);
-        if header_size > MAX_HEADER as u64 || header_size.saturating_add(16 + DIGEST_BYTES) > len {
-            return Err(Error::Invalid("training checkpoint header extent"));
-        }
-        let mut bytes = vec![0; header_size as usize];
+    pub(crate) fn read_bound(
+        path: &Path,
+        expected: Option<(&Plan, ArmId, [usize; 2])>,
+    ) -> Result<(Self, String)> {
+        let mut file = BufReader::new(File::open(path)?);
+        let trailer = read_trailer(&mut file)?;
+        let mut bytes = vec![0; trailer.size as usize];
+        file.seek(SeekFrom::Start(trailer.payload_end))?;
         file.read_exact(&mut bytes)?;
         let FileHeader { header, tensors } = serde_json::from_slice(&bytes)?;
-        check_directory(&header, &tensors, expected, len - 16 - header_size - DIGEST_BYTES)?;
+        check_directory(&header, &tensors, expected, trailer.payload_end - MAGIC.len() as u64)?;
         let mut integrity = Sha256::new();
-        integrity.update(&bytes);
+        integrity.update(MAGIC);
+        file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         let tensors = tensors
             .into_iter()
             .map(|entry| read_tensor(&mut file, entry, &mut integrity))
             .collect::<Result<_>>()?;
-        let mut recorded = [0; DIGEST_BYTES as usize];
-        file.read_exact(&mut recorded)?;
-        let computed: [u8; DIGEST_BYTES as usize] = integrity.finalize().into();
-        if computed != recorded {
+        integrity.update(bytes);
+        integrity.update(trailer.size.to_le_bytes());
+        let computed: [u8; 32] = integrity.finalize().into();
+        if computed != trailer.fingerprint {
             return Err(Error::Invalid("checkpoint checksum differs"));
         }
-        Ok(Self { header, tensors })
+        Ok((Self { header, tensors }, hex::encode(computed)))
     }
 
-    pub(crate) fn save(&self, path: &Path, precommit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let entries = self
+    pub(crate) fn stage(&self, path: &Path) -> Result<StagedFrame> {
+        let mut temporary = atomic::temp(path)?;
+        let mut integrity = Sha256::new();
+        {
+            let mut output = BufWriter::new(temporary.as_file_mut());
+            output.write_all(MAGIC)?;
+            integrity.update(MAGIC);
+            for tensor in &self.tensors {
+                for values in [&tensor.weight, &tensor.first, &tensor.second] {
+                    write_bits(&mut output, values, &mut integrity)?;
+                }
+            }
+            output.flush()?;
+        }
+        temporary.as_file().sync_data()?;
+        let directory = self
             .tensors
             .iter()
             .map(|tensor| DirectoryEntry {
@@ -148,35 +169,7 @@ impl Checkpoint {
                 moment_step: tensor.moment_step,
             })
             .collect();
-        let json =
-            serde_json::to_vec(&FileHeader { header: self.header.clone(), tensors: entries })?;
-        if json.len() > MAX_HEADER {
-            return Err(Error::Invalid("checkpoint header too large"));
-        }
-        replace_atomic_checked(
-            path,
-            |file| {
-                let mut output = BufWriter::new(file);
-                output.write_all(MAGIC)?;
-                output.write_all(&(json.len() as u64).to_le_bytes())?;
-                output.write_all(&json)?;
-                let mut integrity = Sha256::new();
-                integrity.update(&json);
-                for tensor in &self.tensors {
-                    for values in [&tensor.weight, &tensor.first, &tensor.second] {
-                        for &value in values {
-                            let bytes = value.to_le_bytes();
-                            integrity.update(bytes);
-                            output.write_all(&bytes)?;
-                        }
-                    }
-                }
-                output.write_all(&integrity.finalize())?;
-                output.flush()
-            },
-            precommit,
-        )?;
-        Ok(())
+        Ok(StagedFrame { temporary, integrity, directory })
     }
 
     pub(crate) fn restore(
@@ -187,13 +180,13 @@ impl Checkpoint {
         let mut weights = Values::new();
         let mut optimizer = Optimizer::new();
         for TensorState { name, weight, moment_step, first, second, .. } in self.tensors {
-            weights.insert(name.clone(), tensor_from_bits(weight, device)?);
+            weights.insert(name.clone(), tensor_from_bits(weight, device));
             if moment_step > 0 {
                 optimizer.insert(
                     name,
                     Moments {
-                        first: tensor_from_bits(first, device)?,
-                        second: tensor_from_bits(second, device)?,
+                        first: tensor_from_bits(first, device),
+                        second: tensor_from_bits(second, device),
                         time: moment_step,
                     },
                 );
@@ -203,28 +196,103 @@ impl Checkpoint {
     }
 }
 
+pub(crate) struct StagedFrame {
+    temporary: tempfile::NamedTempFile,
+    integrity: Sha256,
+    directory: Vec<DirectoryEntry>,
+}
+
+impl StagedFrame {
+    /// Final cost and stop checks occur after staging the tensor payload.
+    pub fn seal(mut self, header: Header) -> Result<SealedFrame> {
+        let json = serde_json::to_vec(&FileHeader { header, tensors: self.directory })?;
+        if json.len() as u64 > HEADER_LIMIT {
+            return Err(Error::Invalid("checkpoint header exceeds reserved bytes"));
+        }
+        let size = (json.len() as u64).to_le_bytes();
+        self.integrity.update(&json);
+        self.integrity.update(size);
+        let hash = self.integrity.finalize();
+        let file = self.temporary.as_file_mut();
+        file.write_all(&json)?;
+        file.write_all(&size)?;
+        file.write_all(&hash)?;
+        file.sync_all()?;
+        Ok(SealedFrame { temporary: self.temporary, digest: hex::encode(hash) })
+    }
+}
+
+pub(crate) struct SealedFrame {
+    temporary: tempfile::NamedTempFile,
+    pub digest: String,
+}
+
+impl SealedFrame {
+    pub fn publish(self, path: &Path) -> Result<Durability> {
+        Ok(atomic::publish(self.temporary, path)?)
+    }
+}
+
+pub(crate) fn current_digest(path: &Path) -> Result<Option<String>> {
+    match File::open(path) {
+        Ok(mut file) => Ok(Some(hex::encode(read_trailer(&mut file)?.fingerprint))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct FrameTrailer {
+    size: u64,
+    payload_end: u64,
+    fingerprint: [u8; 32],
+}
+
+fn read_trailer(file: &mut (impl Read + Seek)) -> Result<FrameTrailer> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len < MAGIC.len() as u64 + TRAILER {
+        return Err(Error::Invalid("short checkpoint frame"));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut signature = [0u8; 8];
+    file.read_exact(&mut signature)?;
+    if &signature != MAGIC {
+        return Err(Error::Invalid("training checkpoint signature"));
+    }
+    file.seek(SeekFrom::End(-(TRAILER as i64)))?;
+    let mut size = [0u8; 8];
+    file.read_exact(&mut size)?;
+    let size = u64::from_le_bytes(size);
+    if size > HEADER_LIMIT || len < MAGIC.len() as u64 + TRAILER + size {
+        return Err(Error::Invalid("training checkpoint header extent"));
+    }
+    let mut fingerprint = [0; 32];
+    file.read_exact(&mut fingerprint)?;
+    Ok(FrameTrailer { size, payload_end: len - TRAILER - size, fingerprint })
+}
+
 fn check_directory(
     header: &Header,
     tensors: &[DirectoryEntry],
-    expected: Option<(&Plan, ArmId)>,
+    expected: Option<(&Plan, ArmId, [usize; 2])>,
     payload: u64,
 ) -> Result<()> {
-    if header.version != 1 || tensors.is_empty() {
+    if header.version != 2 || tensors.is_empty() {
         return Err(Error::Invalid("training checkpoint version or inventory"));
     }
-    let mut count = None;
-    if let Some((plan, arm)) = expected {
+    let mut expected_names = None;
+    if let Some((plan, arm, capacity)) = expected {
         let run = plan.run();
         let config = run.arm(arm);
         if header.manifest_sha256 != plan.digest()
             || header.protocol_revision != run.protocol_revision
             || header.arm != arm
             || header.mask != config.mask
+            || header.capacity != capacity
         {
-            return Err(Error::Admission("training checkpoint manifest differs"));
+            return Err(Error::Admission("training checkpoint manifest or sampling shape differs"));
         }
-        header.state.validate(run, arm)?;
-        count = Some(shapes(&config.model)?);
+        header.state.validate(plan, arm, capacity)?;
+        expected_names = Some(shapes(&config.model)?);
     }
     let mut bytes = 0u64;
     let mut previous = "";
@@ -233,11 +301,10 @@ fn check_directory(
             return Err(Error::Invalid("checkpoint parameter names are unordered or duplicated"));
         }
         previous = &entry.name;
-        if let Some(shapes) = &mut count {
-            let moment_step =
+        if let Some(names) = &mut expected_names {
+            let step =
                 if header.mask.selection.contains(&entry.name) { header.state.step } else { 0 };
-            if shapes.remove(&entry.name).as_ref() != Some(&entry.shape)
-                || entry.moment_step != moment_step
+            if names.remove(&entry.name).as_ref() != Some(&entry.shape) || entry.moment_step != step
             {
                 return Err(Error::Invalid("checkpoint shape or optimizer step differs"));
             }
@@ -250,7 +317,7 @@ fn check_directory(
             .and_then(|this| bytes.checked_add(this))
             .ok_or(Error::Invalid("checkpoint payload overflow"))?;
     }
-    if bytes != payload || count.is_some_and(|shapes| !shapes.is_empty()) {
+    if bytes != payload || expected_names.is_some_and(|names| !names.is_empty()) {
         return Err(Error::Invalid("checkpoint payload or inventory is incomplete"));
     }
     Ok(())
@@ -272,11 +339,11 @@ fn read_tensor(
     integrity: &mut Sha256,
 ) -> Result<TensorState> {
     let count = extent(&entry.shape)?;
-    let weight = read_bits(reader, count, integrity)?;
+    let weight = read_bits(reader, count, integrity, false)?;
     let (first, second) = if entry.moment_step == 0 {
         (Vec::new(), Vec::new())
     } else {
-        (read_bits(reader, count, integrity)?, read_bits(reader, count, integrity)?)
+        (read_bits(reader, count, integrity, false)?, read_bits(reader, count, integrity, true)?)
     };
     Ok(TensorState {
         name: entry.name,
@@ -288,26 +355,51 @@ fn read_tensor(
     })
 }
 
-fn read_bits(reader: &mut impl Read, count: usize, integrity: &mut Sha256) -> Result<Vec<u32>> {
+fn read_bits(
+    reader: &mut impl Read,
+    count: usize,
+    integrity: &mut Sha256,
+    nonnegative: bool,
+) -> Result<Vec<u32>> {
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| Error::Invalid("checkpoint tensor allocation"))?;
-    let mut bytes = [0; 4];
-    for _ in 0..count {
-        reader.read_exact(&mut bytes)?;
-        integrity.update(bytes);
-        let value = u32::from_le_bytes(bytes);
-        if !f32::from_bits(value).is_finite() {
-            return Err(Error::Invalid("nonfinite checkpoint tensor"));
+    let mut block = [0u8; 4 * CHUNK_VALUES];
+    while values.len() < count {
+        let size = (count - values.len()).min(CHUNK_VALUES) * 4;
+        let bytes = &mut block[..size];
+        reader.read_exact(bytes)?;
+        integrity.update(&*bytes);
+        for value in bytes.as_chunks::<4>().0 {
+            let value = u32::from_le_bytes(*value);
+            let float = f32::from_bits(value);
+            if !float.is_finite() || (nonnegative && float < 0.0) {
+                return Err(Error::Invalid(
+                    "checkpoint tensor contains an invalid moment or weight",
+                ));
+            }
+            values.push(value);
         }
-        values.push(value);
     }
     Ok(values)
 }
 
-fn tensor_from_bits(values: Vec<u32>, device: &Device) -> Result<Tensor<1>> {
+fn write_bits(writer: &mut impl Write, values: &[u32], integrity: &mut Sha256) -> Result<()> {
+    let mut block = [0u8; 4 * CHUNK_VALUES];
+    for chunk in values.chunks(CHUNK_VALUES) {
+        let bytes = &mut block[..chunk.len() * 4];
+        for (dst, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = value.to_le_bytes();
+        }
+        writer.write_all(bytes)?;
+        integrity.update(&*bytes);
+    }
+    Ok(())
+}
+
+fn tensor_from_bits(values: Vec<u32>, device: &Device) -> Tensor<1> {
     let data: Vec<_> = values.into_iter().map(f32::from_bits).collect();
     let len = data.len();
-    Ok(Tensor::from_data(TensorData::new(data, [len]), device))
+    Tensor::from_data(TensorData::new(data, [len]), device)
 }
 
 fn bits(value: &Tensor<1>) -> Result<Vec<u32>> {
@@ -318,121 +410,13 @@ fn bits(value: &Tensor<1>) -> Result<Vec<u32>> {
         .map_err(|_| Error::Invalid("checkpoint precision differs"))
 }
 
-/// Replaces a checkpoint only after all bytes are written and flushed to disk.
 #[cfg(test)]
 pub(crate) fn replace_atomic(
     path: &Path,
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    replace_atomic_checked(path, write, || Ok(()))
-        .map_err(|error| std::io::Error::other(error.to_string()))
-}
-
-fn replace_atomic_checked(
-    path: &Path,
-    write: impl FnOnce(&mut File) -> std::io::Result<()>,
-    precommit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let parent =
-        path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temporary = atomic::temp(path)?;
     write(temporary.as_file_mut())?;
     temporary.as_file_mut().sync_all()?;
-    precommit()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    // Replacement is already committed. Retrying the step on a directory-sync
-    // failure could publish it twice. The file itself was synced before replacement.
-    #[cfg(unix)]
-    let _ = File::open(parent).and_then(|dir| dir.sync_all());
-    Ok(())
-}
-
-pub(crate) fn append_attempt(path: &Path, attempt: &crate::trainer::AttemptRecord) -> Result<()> {
-    let journal = attempt_path(path);
-    let mut file = OpenOptions::new().create(true).append(true).open(journal)?;
-    let mut record = serde_json::to_vec(attempt)?;
-    record.push(b'\n');
-    file.write_all(&record)?;
-    file.sync_data()?;
-    Ok(())
-}
-
-fn attempt_path(path: &Path) -> std::path::PathBuf {
-    sidecar_path(path, ".attempts.jsonl")
-}
-
-fn sidecar_path(path: &Path, suffix: &str) -> std::path::PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    name.into()
-}
-
-pub(crate) fn unfinished_cost(
-    path: &Path,
-    plan: &Plan,
-    arm: ArmId,
-    next_step: u64,
-) -> Result<crate::ledger::Cost> {
-    let file = match File::open(attempt_path(path)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(crate::ledger::Cost::default());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mut cost = crate::ledger::Cost::default();
-    for line in BufReader::new(file).lines() {
-        let attempt: crate::trainer::AttemptRecord = serde_json::from_str(&line?)?;
-        if attempt.run_sha256 == plan.digest()
-            && attempt.arm == arm
-            && attempt.next_step == next_step
-            && attempt.reason.is_some()
-        {
-            cost = cost.total(attempt.cost);
-        }
-    }
-    Ok(cost)
-}
-
-pub(crate) fn lock_step(path: &Path, plan: &Plan, arm: ArmId, committed_step: u64) -> Result<File> {
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(sidecar_path(path, ".lock"))?;
-    lock.try_lock().map_err(|_| Error::Admission("checkpoint path is already being updated"))?;
-    let existing = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && committed_step == 0 => {
-            return Ok(lock);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let existing = read_header(existing)?;
-    if existing.manifest_sha256 != plan.digest()
-        || existing.arm != arm
-        || existing.state.step != committed_step
-    {
-        return Err(Error::Admission("checkpoint was replaced since trainer start or resume"));
-    }
-    Ok(lock)
-}
-
-fn read_header(file: File) -> Result<Header> {
-    let len = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
-    let mut tag = [0; 8];
-    reader.read_exact(&mut tag)?;
-    if &tag != MAGIC {
-        return Err(Error::Invalid("training checkpoint signature"));
-    }
-    reader.read_exact(&mut tag)?;
-    let size = u64::from_le_bytes(tag);
-    if size > MAX_HEADER as u64 || size.saturating_add(16 + DIGEST_BYTES) > len {
-        return Err(Error::Invalid("training checkpoint header extent"));
-    }
-    let mut bytes = vec![0; size as usize];
-    reader.read_exact(&mut bytes)?;
-    let file_header: FileHeader = serde_json::from_slice(&bytes)?;
-    Ok(file_header.header)
+    atomic::publish(temporary, path).map(|_| ())
 }

@@ -9,7 +9,7 @@ use cursus_model::looped::LoopLm;
 use serde_json::json;
 
 use super::admission::{Fixture, fixture};
-use crate::admission::{Authority, Plan, Purpose, StagedShards, TrustedGrant};
+use crate::admission::{Authority, AuthorityProvider, Plan, Purpose, StagedShards, TrustedGrant};
 use crate::checkpoint::{Checkpoint, replace_atomic};
 use crate::device::{FitApproval, FitCheck, FitInvocation, FitRequest, prepare_device};
 use crate::evaluation::{DecodeRecord, decode};
@@ -20,7 +20,7 @@ use crate::trainer::{Observation, StopReason, Trainer};
 static SEEDING: Mutex<()> = Mutex::new(());
 const ARM: ArmId = ArmId::FixedSharedMiddle;
 
-fn with_plan(f: &Fixture, run: impl FnOnce(Plan, Authority<'_>, StagedShards)) {
+pub(super) fn with_plan(f: &Fixture, run: impl FnOnce(Plan, Authority<'_>, StagedShards)) {
     let plan = f.plan().unwrap();
     let pins = f.pins();
     let grant = f.grant_bytes();
@@ -31,6 +31,35 @@ fn with_plan(f: &Fixture, run: impl FnOnce(Plan, Authority<'_>, StagedShards)) {
     run(plan, auth, staged);
 }
 
+struct FixtureFit;
+
+impl FitCheck for FixtureFit {
+    fn admit(&self, invocation: &FitInvocation<'_>) -> crate::Result<FitApproval> {
+        Ok(FitApproval {
+            fingerprint: invocation.fingerprint()?,
+            expires_unix: 100,
+            device_limit: invocation.budget.device_bytes,
+        })
+    }
+}
+
+pub(super) fn start(
+    plan: &Plan,
+    auth: &dyn AuthorityProvider,
+    arm: ArmId,
+) -> crate::Result<Trainer> {
+    Trainer::start_cpu(plan, auth, arm, &FixtureFit, |_| Ok(()))
+}
+
+pub(super) fn resume(
+    plan: &Plan,
+    auth: &dyn AuthorityProvider,
+    arm: ArmId,
+    path: &Path,
+) -> crate::Result<Trainer> {
+    Trainer::resume_cpu(plan, auth, arm, path, &FixtureFit, |_| Ok(()))
+}
+
 fn fixture_step(trainer: &mut Trainer, auth: &Authority<'_>, shards: &StagedShards, path: &Path) {
     trainer.step(auth, shards, path, || Observation::default()).unwrap();
 }
@@ -39,15 +68,18 @@ fn fixture_step(trainer: &mut Trainer, auth: &Authority<'_>, shards: &StagedShar
 fn baseline_only_path() {
     let _lock = SEEDING.lock().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    with_plan(&fixture(), |plan, auth, staged| {
+    let data = fixture();
+    with_plan(&data, |plan, auth, staged| {
         for arm in ArmId::ALL {
             let path = directory.path().join(format!("{arm:?}.train"));
-            let mut trainer = Trainer::start_cpu(&plan, &auth, arm).unwrap();
+            let mut trainer = start(&plan, &auth, arm).unwrap();
             fixture_step(&mut trainer, &auth, &staged, &path);
-            let resumed = Trainer::resume_cpu(&plan, &auth, arm, &path).unwrap();
+            let mut resumed = resume(&plan, &auth, arm, &path).unwrap();
             assert_eq!(resumed.state().step, 1);
-            assert_eq!(resumed.checkpoint().unwrap(), trainer.checkpoint().unwrap());
-            let output = decode(&resumed.model().valid(), &[1, 2], 2, None).unwrap();
+            assert_eq!(resumed.checkpoint(&auth).unwrap(), trainer.checkpoint(&auth).unwrap());
+            let development =
+                plan.stage(&auth, Purpose::Evaluate, |id, len| data.read(id, len)).unwrap();
+            let output = resumed.evaluate(&auth, &development, 3, 2, None).unwrap();
             assert_eq!(output.generated.len(), 2);
         }
     });
@@ -130,7 +162,7 @@ fn checkpoint_contents() {
     with_plan(&fixture(), |plan, auth, staged| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.train");
-        let mut trainer = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        let mut trainer = start(&plan, &auth, ARM).unwrap();
         fixture_step(&mut trainer, &auth, &staged, &path);
         let checkpoint = Checkpoint::read(&path).unwrap();
         assert_eq!(checkpoint.header.state.step, 1);
@@ -171,16 +203,13 @@ fn manifest_mismatch() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("state");
     with_plan(&f, |plan, auth, staged| {
-        let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        let mut t = start(&plan, &auth, ARM).unwrap();
         fixture_step(&mut t, &auth, &staged, &path);
         let expired = Authority { now_unix: 100, ..auth };
-        assert!(matches!(
-            Trainer::resume_cpu(&plan, &expired, ARM, &path),
-            Err(crate::Error::Admission(_))
-        ));
+        assert!(matches!(resume(&plan, &expired, ARM, &path), Err(crate::Error::Admission(_))));
     });
     f.run["seeds"]["data"] = json!(20);
-    with_plan(&f, |plan, auth, _| assert!(Trainer::resume_cpu(&plan, &auth, ARM, &path).is_err()));
+    with_plan(&f, |plan, auth, _| assert!(resume(&plan, &auth, ARM, &path).is_err()));
 }
 
 #[test]
@@ -190,17 +219,19 @@ fn resume_parity() {
     let path = d.path().join("split");
     let full = d.path().join("full");
     with_plan(&fixture(), |plan, auth, staged| {
-        let mut first = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        let mut first = start(&plan, &auth, ARM).unwrap();
         fixture_step(&mut first, &auth, &staged, &path);
-        std::fs::copy(&path, &full).unwrap();
-        let mut resumed = Trainer::resume_cpu(&plan, &auth, ARM, &path).unwrap();
-        let mut continuous = first;
+
+        let mut resumed = resume(&plan, &auth, ARM, &path).unwrap();
+        let mut continuous = start(&plan, &auth, ARM).unwrap();
+        fixture_step(&mut continuous, &auth, &staged, &full);
         fixture_step(&mut resumed, &auth, &staged, &path);
         fixture_step(&mut continuous, &auth, &staged, &full);
-        assert_eq!(resumed.checkpoint().unwrap(), continuous.checkpoint().unwrap());
-        assert!(continuous.step(&auth, &staged, &path, Observation::default).is_ok());
-        assert!(resumed.step(&auth, &staged, &path, Observation::default).is_err());
-        assert_eq!(resumed.state().step, 2);
+        assert_eq!(resumed.checkpoint(&auth).unwrap(), continuous.checkpoint(&auth).unwrap());
+        let mut stale = resume(&plan, &auth, ARM, &path).unwrap();
+        assert!(resumed.step(&auth, &staged, &path, Observation::default).is_ok());
+        assert!(stale.step(&auth, &staged, &path, Observation::default).is_err());
+        assert_eq!(stale.state().step, 2);
     });
 }
 
@@ -214,12 +245,12 @@ fn stop_reasons() {
             StopReason::Wall,
             StopReason::Work,
             StopReason::Resource,
-            StopReason::NonFinite,
+            StopReason::NonFiniteLoss,
             StopReason::DeviceLost,
         ] {
-            let path = d.path().join("state");
-            let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
-            let before = t.checkpoint().unwrap();
+            let path = d.path().join(format!("{reason:?}"));
+            let mut t = start(&plan, &auth, ARM).unwrap();
+            let before = t.state().clone();
             let polls = Cell::new(0);
             assert!(
                 t.step(&auth, &staged, &path, || {
@@ -231,28 +262,37 @@ fn stop_reasons() {
                 })
                 .is_err()
             );
-            assert_eq!(t.checkpoint().unwrap(), before);
+            assert_eq!(t.state(), &before);
+            assert!(t.checkpoint(&auth).is_err());
             assert_eq!(t.attempts().len(), 1);
             assert_eq!(t.attempts()[0].reason, Some(reason));
         }
-        let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        let mut t = start(&plan, &auth, ARM).unwrap();
         assert!(
             t.step(&auth, &staged, &d.path().join("missing/state"), Observation::default).is_err()
         );
         assert_eq!(t.state().step, 0);
-        assert_eq!(t.attempts()[0].reason, Some(StopReason::Checkpoint));
+        assert!(t.attempts().is_empty());
     });
 }
 
 #[test]
 fn evaluation_no_drift() {
     let _lock = SEEDING.lock().unwrap();
-    with_plan(&fixture(), |plan, auth, _| {
-        let t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
-        let before = t.checkpoint().unwrap();
-        assert!(decode(&t.model().valid(), &[1, 2], 2, None).is_ok());
-        assert!(decode(&t.model().valid(), &[], 2, None).is_err());
-        assert_eq!(t.checkpoint().unwrap(), before);
+    let data = fixture();
+    with_plan(&data, |plan, auth, _| {
+        let mut t = start(&plan, &auth, ARM).unwrap();
+        let before = t.checkpoint(&auth).unwrap();
+        let development =
+            plan.stage(&auth, Purpose::Evaluate, |id, len| data.read(id, len)).unwrap();
+        assert!(t.evaluate(&auth, &development, 3, 2, None).is_ok());
+        let calls = Cell::new(0);
+        assert!(
+            t.evaluate(&auth, &development, 3, 9, Some(&mut |_| calls.set(calls.get() + 1)))
+                .is_err()
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(t.checkpoint(&auth).unwrap(), before);
     });
 }
 
@@ -280,7 +320,7 @@ fn work_and_effective_change_counts() {
     let _lock = SEEDING.lock().unwrap();
     with_plan(&fixture(), |plan, auth, staged| {
         let d = tempfile::tempdir().unwrap();
-        let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        let mut t = start(&plan, &auth, ARM).unwrap();
         let before = t.state().clone();
         let path = d.path().join("state");
         assert!(
@@ -292,7 +332,7 @@ fn work_and_effective_change_counts() {
         );
         assert_eq!(t.state(), &before);
         assert_eq!(t.attempts()[0].work.target_tokens, 0);
-        let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        let mut t = start(&plan, &auth, ARM).unwrap();
         fixture_step(&mut t, &auth, &staged, &path);
         let work = &t.state().work;
         assert!((5..=7).contains(&work.target_tokens));
@@ -311,10 +351,10 @@ fn trainable_mask_exact() {
     f.run["arms"][2]["mask"] = json!({"version":1,"selection":{"only":["norm.gamma"]}});
     with_plan(&f, |plan, auth, staged| {
         let d = tempfile::tempdir().unwrap();
-        let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
-        let original = t.checkpoint().unwrap();
+        let mut t = start(&plan, &auth, ARM).unwrap();
+        let original = t.checkpoint(&auth).unwrap();
         fixture_step(&mut t, &auth, &staged, &d.path().join("state"));
-        let trained = t.checkpoint().unwrap();
+        let trained = t.checkpoint(&auth).unwrap();
         for (before, after) in original.tensors.iter().zip(trained.tensors) {
             assert_eq!(before.name, after.name);
             if after.name == "norm.gamma" {
@@ -329,18 +369,35 @@ fn trainable_mask_exact() {
 
 #[test]
 fn loop_export_round_trip() {
-    let device = Device::flex();
-    let config = super::tiny(true);
-    let m = LoopLm::new(config.clone(), &device).unwrap();
-    let weights = m.save_weights().unwrap();
-    let restored = LoopLm::restore_weights(config.clone(), weights.clone(), &device).unwrap();
-    assert_eq!(
-        decode(&m, &[1, 2, 3], 2, None).unwrap(),
-        decode(&restored, &[1, 2, 3], 2, None).unwrap()
-    );
-    let mut wrong = weights;
-    wrong.version += 1;
-    assert!(LoopLm::restore_weights(config, wrong, &device).is_err());
+    let _lock = SEEDING.lock().unwrap();
+    with_plan(&fixture(), |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop.safetensors");
+        let mut trainer = start(&plan, &auth, ARM).unwrap();
+        fixture_step(&mut trainer, &auth, &staged, &dir.path().join("trainer"));
+        trainer.export_weights(&auth, &path).unwrap();
+        let config = plan.run().arm(ARM).model.clone();
+        assert_eq!(LoopLm::read_checkpoint_config(&path).unwrap(), Some(config.clone()));
+        let loaded =
+            LoopLm::load_checkpoint(&path, burn::tensor::FloatDType::F32, &Device::flex()).unwrap();
+        let tokens = &[1, 2, 3];
+        let expected = trainer
+            .model()
+            .valid()
+            .forward(tokens)
+            .unwrap()
+            .logits
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(
+            loaded.forward(tokens).unwrap().logits.to_data().try_to_vec::<f32>().unwrap(),
+            expected
+        );
+        let mut wrong = trainer.model().save_weights().unwrap();
+        wrong.version += 1;
+        assert!(LoopLm::restore_weights(config, wrong, &Device::flex()).is_err());
+    });
 }
 
 #[test]
@@ -394,7 +451,7 @@ fn cancellation_after_checkpoint_flush_preserves_frame_and_charge() {
     with_plan(&fixture(), |plan, auth, staged| {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state");
-        let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        let mut t = start(&plan, &auth, ARM).unwrap();
         fixture_step(&mut t, &auth, &staged, &path);
         let committed = std::fs::read(&path).unwrap();
         let polls = Cell::new(0);
@@ -410,7 +467,7 @@ fn cancellation_after_checkpoint_flush_preserves_frame_and_charge() {
         assert_eq!(committed, std::fs::read(&path).unwrap());
         assert_eq!(t.attempts().last().unwrap().work.changed_values, 0);
         assert_eq!(t.state().step, 1);
-        let mut resumed = Trainer::resume_cpu(&plan, &auth, ARM, &path).unwrap();
+        let mut resumed = resume(&plan, &auth, ARM, &path).unwrap();
         fixture_step(&mut resumed, &auth, &staged, &path);
         assert_eq!(resumed.state().cost.spend_microusd, 17);
     });

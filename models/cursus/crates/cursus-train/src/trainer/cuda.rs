@@ -10,63 +10,70 @@ use cursus_guard::{
 use super::{StopReason, Trainer};
 use crate::{
     Error, Result,
-    admission::{AuthorityProvider, Plan},
-    checkpoint::{Checkpoint, unfinished_cost},
-    device::{FitCheck, FitRequest, authorize_device},
+    admission::{AuthorityProvider, Plan, Purpose},
+    device::{Backend, FitCheck, FitRequest, authorize_device, recheck},
     ledger::MemoryLedger,
     manifest::ArmId,
 };
 
 impl Trainer {
-    /// Starts CUDA only with fresh independent fit approval, a written ledger and verified
-    /// stock-clock and memory telemetry. Resume reuses this same boundary.
+    /// Starts a CUDA session only through the same one-use independent fit hook, plus the physical
+    /// start probe and training watchdog. A resumed session requires a fresh invocation.
     pub fn start_cuda(
         plan: &Plan,
         authority: &dyn AuthorityProvider,
         arm: ArmId,
         request: &FitRequest<'_>,
-        fit: Option<&dyn FitCheck>,
-        checkpoint: Option<&Path>,
+        fit: &dyn FitCheck,
+        path: Option<&Path>,
         write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
     ) -> Result<Self> {
-        if request.resume != checkpoint.is_some() || request.device_index != 0 {
+        if request.resume != path.is_some()
+            || request.device_index != 0
+            || request.tokens < plan.run().max_eval_positions
+        {
             return Err(Error::Admission(
-                "device or resume request differs from its reviewed path",
+                "device, evaluation or resume request differs from its reviewed path",
             ));
         }
-        let (memory, approval) =
-            authorize_device(plan, authority, arm, request, fit, write_ledger)?;
-        let path = checkpoint;
-        let checkpoint =
-            path.map(|path| Checkpoint::read_bound(path, Some((plan, arm)))).transpose()?;
-        let pending_cost = match (path, &checkpoint) {
-            (Some(path), Some(checkpoint)) => {
-                unfinished_cost(path, plan, arm, checkpoint.header.state.step.saturating_add(1))?
-            }
-            _ => Default::default(),
-        };
-        let args =
+        let fit = authorize_device(
+            plan,
+            authority,
+            arm,
+            Backend::Cuda,
+            request,
+            Some(fit),
+            write_ledger,
+        )?;
+        let capacity = [request.batch, request.tokens];
+        let checkpoint = Self::load_resume(plan, authority, arm, capacity, path, fit.expires)?;
+        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        let stock =
             GpuArgs { max_core_offset: Some(0), max_memory_offset: Some(0), ..GpuArgs::default() };
         let start =
-            check_start(system_reader().as_ref(), &args, Load::Full, Some(approval.device_limit))
+            check_start(system_reader().as_ref(), &stock, Load::Full, Some(fit.device_limit))
                 .map_err(|_| Error::Admission("device start guard refused"))?;
         let cap = start
             .cap
-            .filter(|cap| *cap >= memory.device_peak && start.warnings.is_empty())
+            .filter(|cap| *cap >= fit.memory.device_peak && start.warnings.is_empty())
             .ok_or(Error::Admission("device clocks or remaining memory are not verified"))?;
-        let mut device = Device::cuda(0).autodiff();
-        device
-            .configure(FloatDType::F32)
-            .map_err(|_| Error::Admission("device does not support f32"))?;
-        let mut trainer =
-            Self::make(plan, arm, [request.batch, request.tokens], memory, device, checkpoint)?;
-        trainer.uncommitted_cost = pending_cost;
-        trainer.fit_expires_unix = Some(approval.expires_unix);
+        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        let created = cursus_guard::loss::catch_device_loss(|| {
+            let mut device = Device::cuda(0).autodiff();
+            device
+                .configure(FloatDType::F32)
+                .map_err(|_| Error::Admission("device does not support f32"))?;
+            recheck(plan, authority, Purpose::Train, fit.expires)?;
+            Self::make(plan, arm, capacity, fit, device, checkpoint)
+        })
+        .map_err(|_| Error::Stop(StopReason::DeviceLost))?;
+        let mut trainer = created?;
+        let wall_ms = plan.run().budget(arm).wall_ms;
         trainer.guard = Some(Guard::new(GuardConfig {
             check_every: 1,
-            step_budget_ms: Some(plan.run().budget(arm).wall_ms as f64),
+            step_budget_ms: Some(wall_ms as f64),
             warmup_ms: 0.0,
-            total_timeout: Some(Duration::from_millis(plan.run().budget(arm).wall_ms)),
+            total_timeout: Some(Duration::from_millis(wall_ms)),
             vram_cap: Some(cap),
             timing: true,
         }));

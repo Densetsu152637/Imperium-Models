@@ -9,6 +9,7 @@ pub mod ledger;
 pub mod manifest;
 pub mod native;
 mod parameters;
+pub mod state;
 mod step;
 pub mod trainer;
 
@@ -36,9 +37,12 @@ pub enum Error {
     /// The unchanged native control failed source validation.
     #[error(transparent)]
     Source(#[from] cursus_data::princeps_source::SourceError),
+    /// A durable attempt history failed to load or publish.
+    #[error("attempt history: {0}")]
+    Journal(&'static str),
     /// The current attempt stopped without publishing a partial step.
     #[error("training attempt stopped: {0:?}")]
-    Stop(trainer::StopReason),
+    Stop(state::StopReason),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
