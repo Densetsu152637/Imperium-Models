@@ -11,6 +11,7 @@ use cursus_model::{
 };
 use serde_json::{Value, json};
 
+use super::super::support::RESERVE;
 use super::{Case, Fault, connect, no_cost};
 use crate::{
     Error,
@@ -201,7 +202,8 @@ fn resume_after_failure(
 }
 
 fn reject_swaps(on: &Case, off: &Case, directory: &Path) {
-    let issuer = on.issuer();
+    let host_ceiling = frozen_host_ceiling(on);
+    let issuer = on.issuer_with_host_ceiling(host_ceiling);
     let fit = connect(&issuer).unwrap();
     let grants = [on.grant()];
     let auth = on.authority(&grants);
@@ -234,8 +236,13 @@ fn reject_swaps(on: &Case, off: &Case, directory: &Path) {
     assert!(issuer.surveys().is_empty());
     assert!(!path.exists());
 
+    reject_short_host_ceiling(on, directory, host_ceiling);
+
     // The valid launch still cannot use the train-only approval to open a development object.
     let mut trainer = on.launch(&auth, &fit, &path, false).unwrap();
+    let memory = trainer.memory_ledger();
+    assert_eq!(memory.host_peak + RESERVE.host, host_ceiling);
+    assert_eq!((memory.device_peak, memory.ssd_peak), (0, 3_796_002));
     assert!(
         trainer
             .stage(
@@ -248,6 +255,40 @@ fn reject_swaps(on: &Case, off: &Case, directory: &Path) {
             )
             .is_err()
     );
+}
+
+fn frozen_host_ceiling(case: &Case) -> u64 {
+    // Fixed fixture arithmetic in bytes: dense CPU ledger 7_192_528, one-document
+    // replay 1_561_152, rollout 2_628_992, retained head 144_644, input buffer 16_384.
+    const FIXED_HOST_BYTES: u64 = 11_543_700;
+    let ranges: u64 = case
+        .plan
+        .input()
+        .token_shards
+        .iter()
+        .map(|shard| (shard.range.end - shard.range.start) as u64)
+        .sum();
+    let inputs = case.inputs();
+    let metadata: u64 =
+        [inputs.arm_manifest, inputs.arm_spec, inputs.preregistration, inputs.positions]
+            .into_iter()
+            .map(|bytes| bytes.len() as u64)
+            .sum();
+    FIXED_HOST_BYTES + ranges + metadata + RESERVE.host
+}
+
+fn reject_short_host_ceiling(case: &Case, directory: &Path, host_ceiling: u64) {
+    let path = directory.join("short-host-budget");
+    let grants = [case.grant()];
+    let auth = case.authority(&grants);
+    let issuer = case.issuer_with_host_ceiling(host_ceiling - 1);
+    let fit = connect(&issuer).unwrap();
+    assert!(matches!(
+        case.launch(&auth, &fit, &path, false),
+        Err(Error::Admission("simultaneous peak and reserve exceed live limits"))
+    ));
+    assert_eq!(issuer.surveys(), [json!("preflight")]);
+    assert!(!path.exists());
 }
 
 #[derive(Debug, Eq, PartialEq)]

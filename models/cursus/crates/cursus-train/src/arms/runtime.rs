@@ -136,11 +136,11 @@ impl SelectedRun {
         mut memory: MemoryLedger,
         capacity: [usize; 2],
     ) -> Result<MemoryLedger> {
+        let arm = plan.run().arm(self.binding.dense_arm);
         if let Some(draft) = self.draft {
-            return draft.ledger(memory, capacity[1], self.metadata_bytes);
+            return draft.ledger(arm, memory, capacity[1], self.metadata_bytes);
         }
         let spec = self.arm_spec()?;
-        let arm = plan.run().arm(self.binding.dense_arm);
         let base = MemoryLedger::calculate(arm, capacity[0], capacity[1])?.on_host()?;
         let peaks = ArmPeaks::calculate(&self.manifest, spec, capacity)?;
         let extra_workspace = peaks

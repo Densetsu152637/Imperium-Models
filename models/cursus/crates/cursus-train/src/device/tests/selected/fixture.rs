@@ -308,6 +308,10 @@ impl Case {
     }
 
     pub(super) fn issuer(&self) -> Arc<AuthorityFixture> {
+        self.issuer_with_host_ceiling(u64::MAX)
+    }
+
+    pub(super) fn issuer_with_host_ceiling(&self, host_bytes: u64) -> Arc<AuthorityFixture> {
         // The expected configuration is assembled from the issuer's reviewed fixture
         // and exact pins, before it receives any candidate structure or invocation.
         let selection = SelectionBinding {
@@ -370,7 +374,8 @@ impl Case {
             references_sha256: sha256(&references),
         };
         let sim = monitor();
-        let expected = policy(&sim, references, Workload::Dense);
+        let mut expected = policy(&sim, references, Workload::Dense);
+        expected.ceiling.host = expected.ceiling.host.min(host_bytes);
         let mut telemetry = sim.edit(|events| events.live.clone());
         telemetry.observed_unix = 10;
         let extra = u64::from(self.enable_extra_operations);

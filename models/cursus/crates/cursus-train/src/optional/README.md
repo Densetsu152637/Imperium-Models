@@ -52,6 +52,12 @@ when the draft objective is present. The head uses independent momentum SGD.
 Only the head receives auxiliary gradients. The extra causal target forward
 for each contributing segment uses frozen weights and is charged separately.
 
+The hardware ledger keeps the complete dense training batch bound. Dense
+backward finishes before head training. The head replays and backpropagates
+one document at a time, so its replay workspace is sized for one document
+at the admitted token limit. Gradient sums, head optimizer state, checkpoint
+buffers, journals, input residency and independent FIT reserves keep their bounds.
+
 The draft target at position `i` is eligible only when the shifted observation
 for `i - 1` is set in that document. The first row of a document is context only.
 Nonpadding teacher-forced rows may seed proposals. A rollout stops on the
