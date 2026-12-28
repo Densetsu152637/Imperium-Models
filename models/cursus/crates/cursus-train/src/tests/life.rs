@@ -497,6 +497,7 @@ fn loop_export_round_trip() {
         let tokens = &[1, 2, 3];
         let expected = trainer
             .model()
+            .unwrap()
             .valid()
             .forward(tokens)
             .unwrap()
@@ -508,7 +509,7 @@ fn loop_export_round_trip() {
             loaded.forward(tokens).unwrap().logits.to_data().try_to_vec::<f32>().unwrap(),
             expected
         );
-        let mut wrong = trainer.model().save_weights().unwrap();
+        let mut wrong = trainer.model().unwrap().save_weights().unwrap();
         let bad_config = cursus_model::looped::LoopConfig { ff: config.ff + 1, ..config.clone() };
         assert!(LoopLm::restore_weights(bad_config, wrong.clone(), &Device::flex()).is_err());
         wrong.version += 1;

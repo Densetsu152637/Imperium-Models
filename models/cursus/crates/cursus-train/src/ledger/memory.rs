@@ -57,20 +57,19 @@ impl MemoryLedger {
         let optimizer_scratch = count * 40;
         let scores = n * t * config.heads as u128;
         let projection = n * (width * 4 + config.ff as u128 * 5) * 4;
-        let activations = depth * (projection + (scores * 3 + n * width * 12) * 4)
-            + n * config.vocab as u128 * 16;
+        // All positive terms that exceed u128 also exceed the returned u64 envelope. Saturate
+        // this high-degree product so optimized builds refuse it instead of wrapping.
+        let activations = depth
+            .saturating_mul(projection + (scores * 3 + n * width * 12) * 4)
+            .saturating_add(n * config.vocab as u128 * 16);
         let cache = n * depth * config.kv_heads as u128 * config.head_dim as u128 * 2 * 4;
         let evaluation = cache + n * config.vocab as u128 * 4 + scores * 4;
         let checkpoint_header = u128::from(HEADER_LIMIT);
         let journal = u128::from(JOURNAL_LIMIT);
         let save = weights + optimizer + checkpoint_header + 48;
         let reload = 2 * save;
-        let device_peak = weights
-            + gradients
-            + accumulation
-            + 2 * optimizer
-            + optimizer_scratch
-            + activations.max(evaluation).max(reload);
+        let device_peak = weights + gradients + accumulation + 2 * optimizer + optimizer_scratch;
+        let device_peak = device_peak.saturating_add(activations.max(evaluation).max(reload));
         let host_peak = weights + reload + 2 * journal + n * 8 + n * t * 2;
         let bytes = |size| u64::try_from(size).map_err(|_| Error::Invalid("memory peak overflow"));
         Ok(Self {
@@ -94,16 +93,55 @@ impl MemoryLedger {
         })
     }
 
+    /// Static device residency for a decode-only probe. This route has no optimizer, gradient,
+    /// checkpoint, or training activation allocations.
+    pub(crate) fn deployment(weights: u64, cache: u64, workspace: u64) -> Result<Self> {
+        let device_peak = weights
+            .checked_add(cache)
+            .and_then(|bytes| bytes.checked_add(workspace))
+            .ok_or(Error::Admission("deployment residency overflow"))?;
+        Ok(Self {
+            weights,
+            cache,
+            device_peak,
+            projection: workspace,
+            evaluation: device_peak,
+            trainable_tensors: 0,
+            trainable_values: 0,
+            frozen_values: 0,
+            gradients: 0,
+            accumulation: 0,
+            optimizer: 0,
+            optimizer_scratch: 0,
+            activations: 0,
+            save: 0,
+            reload: 0,
+            host_peak: 0,
+            ssd_peak: 0,
+        })
+    }
+
+    pub(crate) fn with_fit_transients(mut self) -> Result<Self> {
+        self.host_peak = self
+            .host_peak
+            .checked_add(JOURNAL_LIMIT)
+            .ok_or(Error::Admission("transient journal host bound overflow"))?;
+        self.ssd_peak = self
+            .ssd_peak
+            .checked_add(JOURNAL_LIMIT)
+            .ok_or(Error::Admission("transient journal storage bound overflow"))?;
+        Ok(self)
+    }
+
     pub(crate) fn with_input(mut self, bytes: u64) -> Result<Self> {
         self.host_peak =
             self.host_peak.checked_add(bytes).ok_or(Error::Invalid("input residency overflow"))?;
         Ok(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn step_write_reservation(&self) -> Result<u64> {
-        self.save
-            .checked_add(3 * JOURNAL_LIMIT + 32)
-            .ok_or(Error::Invalid("checkpoint and journal write bound overflow"))
+        crate::operation::write_reservation(self.save)
     }
 
     pub(crate) fn on_host(mut self) -> Result<Self> {
