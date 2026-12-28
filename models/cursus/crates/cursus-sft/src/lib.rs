@@ -1,6 +1,8 @@
-//! Fine-tuning data. Converts the archived token-era Emperor and
-//! Consul teacher data (DeepSeek V4 Pro traces judged by Kimi K3.1 Pro) to the NCM chat format.
-//! No teacher calls and no training happen here.
+//! Fine-tuning data preparation.
+//!
+//! [pilot] builds verified teacher-free Princeps input manifests through an independently
+//! approved source path. The legacy CLI and [pipeline] convert archived token-era Emperor
+//! and Consul teacher data to NCM chat format. Neither path calls teachers or trains a model.
 
 pub mod convert;
 pub mod format;

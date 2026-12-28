@@ -19,7 +19,9 @@ CURSUS_PILOT_SYNTHETIC_SCRATCH=princeps-pilot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTE
 ```
 
 The exporter prints the absolute path and SHA-256 of a deterministic
-`bundle.json`. It exclusively creates the named directory and file. The
+`bundle.json`. It exclusively creates the named directory and file. On hosted Unix it requests private modes at
+creation (0700 for the directory and 0600 for the file). A repeated export
+to the same location fails. The
 hosted consumer keeps the file only for the test job and receives the bundle
 hash from the trusted producer job output. Bind the exact producer revision
 and bundle hash at the join. The consumer verifies the raw bytes against that

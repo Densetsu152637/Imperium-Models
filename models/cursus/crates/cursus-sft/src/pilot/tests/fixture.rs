@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use super::super::approval::Permit;
 use super::super::{
-    Build, CheckedPilot, Mode, Operation, PilotLimits, PilotRequest, Result, TrustedPermit,
-    produce, resume_checkpoint_sha256,
+    Build, CheckedPilot, Mode, Operation, PilotLimits, PilotRequest, Result, ReviewedExclusion,
+    TrustedPermit, produce, resume_checkpoint_sha256,
 };
 
 pub(super) const CONTROL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -31,6 +31,13 @@ pub(super) const TOKENIZER: &[u8] = include_bytes!(concat!(
     "/../../../../experiments/princeps-text/fixture/tokenizer.json"
 ));
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Origins {
+    Human,
+    Mixed,
+    ModelWritten,
+}
+
 pub(super) struct Fixture {
     pub plan: Plan,
     pub reader: Spy,
@@ -41,6 +48,8 @@ pub(super) struct Fixture {
     builder_revision: String,
     pub exclusion: Value,
     pub exclusion_sha256: String,
+    pub reviewed_exclusion: Vec<u8>,
+    pub reviewed_exclusion_sha256: String,
     pub clock: fn() -> u64,
 }
 
@@ -58,10 +67,10 @@ impl Reader for Spy {
 }
 
 impl Fixture {
-    pub fn new(model_text: bool) -> Self {
+    pub fn new(origins: Origins) -> Self {
         let mut reader = Spy::default();
         reader.objects.insert("tokenizer.json".into(), TOKENIZER.to_vec());
-        let plan = declaration(model_text, &mut reader);
+        let plan = declaration(origins, &mut reader);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../experiments/princeps-evidence");
         let seal = held_out();
@@ -75,6 +84,8 @@ impl Fixture {
             builder_revision: lc::builder_revision().unwrap(),
             exclusion: seal["exclusion"].clone(),
             exclusion_sha256: seal["digest"].as_str().unwrap().into(),
+            reviewed_exclusion: seal["inventory_json"].as_str().unwrap().as_bytes().to_vec(),
+            reviewed_exclusion_sha256: seal["inventory_sha256"].as_str().unwrap().into(),
             clock: || 10,
         };
         fixture.approve_sources();
@@ -86,6 +97,10 @@ impl Fixture {
             plan: &self.plan,
             control_sha256: CONTROL,
             limits: PilotLimits { corpus_bytes: 1_024, tokens_per_shard: 256 },
+            reviewed_exclusion: ReviewedExclusion {
+                bytes: &self.reviewed_exclusion,
+                expected_sha256: &self.reviewed_exclusion_sha256,
+            },
         }
     }
 
@@ -181,7 +196,7 @@ impl Fixture {
     }
 }
 
-fn declaration(model_text: bool, reader: &mut Spy) -> Plan {
+fn declaration(origins: Origins, reader: &mut Spy) -> Plan {
     let materials = [
         (
             TRAIN.into(),
@@ -200,7 +215,11 @@ fn declaration(model_text: bool, reader: &mut Spy) -> Plan {
                 "b.txt",
                 "train",
                 "Linen kites flutter over an orchard of red mulberries.",
-                if model_text { Origin::OpenModelCorpus } else { Origin::IndependentHuman },
+                if origins == Origins::ModelWritten {
+                    Origin::OpenModelCorpus
+                } else {
+                    Origin::IndependentHuman
+                },
                 &[TRAIN],
                 reader,
             ),
@@ -226,7 +245,11 @@ fn declaration(model_text: bool, reader: &mut Spy) -> Plan {
                 "d.txt",
                 "dev",
                 "Silver hail dims a quiet lagoon near the cape.",
-                Origin::IndependentSynthetic,
+                if origins == Origins::Human {
+                    Origin::IndependentHuman
+                } else {
+                    Origin::IndependentSynthetic
+                },
                 &[],
                 reader,
             ),

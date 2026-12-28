@@ -1,11 +1,15 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use cursus_data::long_context::Checkpoint;
 use cursus_train::manifest::{InputManifest, Partition, sha256};
 use serde_json::{Value, json};
 
-use super::fixture::Fixture;
+use super::fixture::{Fixture, Origins};
 use super::wire::Wire;
 
 const SCHEMA: &str = "princeps-pilot-fixture/1";
@@ -13,7 +17,7 @@ const POSITIONS: &str = "princeps-pilot-positions/1";
 const SCRATCH: &str = "CURSUS_PILOT_SYNTHETIC_SCRATCH";
 
 fn bundle() -> Vec<u8> {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new(Origins::ModelWritten);
     let pilot = fixture.build().unwrap();
     let mut wire = Wire::new(&pilot);
     let checkpoint = pilot.into_private_checkpoint();
@@ -158,20 +162,65 @@ fn eligible_count(shard: &Value) -> usize {
 #[ignore = "explicit synthetic fixture export into a fresh scratch directory for hosted integration"]
 fn export_pilot_fixture_bundle() {
     let name = std::env::var(SCRATCH).expect("set the explicit scratch directory name");
-    let suffix =
-        name.strip_prefix("princeps-pilot-").expect("expected the synthetic scratch prefix");
-    assert!(
+    let bytes = bundle();
+    let root = std::env::temp_dir().canonicalize().unwrap();
+    let path =
+        write_bundle(&root, &name, &bytes).expect("create a fresh private pilot scratch file");
+    println!("princeps pilot fixture sha256={} path={}", sha256(&bytes), path.display());
+}
+
+fn write_bundle(root: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    if !name.strip_prefix("princeps-pilot-").is_some_and(|suffix| {
         !suffix.is_empty()
             && suffix.len() <= 64
-            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
-        "expected a single synthetic scratch directory name"
-    );
-    let bytes = bundle();
-    let directory = std::env::temp_dir().canonicalize().unwrap().join(name);
-    fs::create_dir(&directory).expect("the scratch directory must be new");
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a single synthetic scratch directory name",
+        ));
+    }
+    let directory = root.join(name);
+    let mut builder = DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&directory)?;
+
     let path = directory.join("bundle.json");
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-    file.write_all(&bytes).unwrap();
-    file.sync_all().unwrap();
-    println!("princeps pilot fixture sha256={} path={}", sha256(&bytes), path.display());
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+#[test]
+fn pilot_bundle_export_creates_fresh_private_output_and_refuses_repeats() {
+    let root = tempfile::tempdir().unwrap();
+    let name = "princeps-pilot-export-test";
+    let original = b"fictional pilot bytes";
+    let path = write_bundle(root.path(), name, original).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    #[cfg(unix)]
+    {
+        let directory = fs::metadata(path.parent().unwrap()).unwrap().permissions();
+        let file = fs::metadata(&path).unwrap().permissions();
+        assert_eq!(directory.mode() & 0o077, 0);
+        assert_eq!(file.mode() & 0o077, 0);
+    }
+
+    assert_eq!(
+        write_bundle(root.path(), name, b"replacement").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(
+        write_bundle(root.path(), "princeps-pilot-../../outside", original).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }

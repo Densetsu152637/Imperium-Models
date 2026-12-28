@@ -1,6 +1,8 @@
 //! Manifest production for the teacher-free Princeps data boundary.
 
 mod approval;
+mod deadline;
+mod exclusion;
 mod projection;
 mod tokenizer;
 
@@ -11,6 +13,7 @@ use cursus_data::long_context::{self as lc, Checker, Checkpoint, LocalFile, Plan
 use cursus_train::manifest::Tokenizer;
 
 pub use approval::{Operation, PilotLimits, PilotRequest, TrustedPermit, resume_checkpoint_sha256};
+pub use exclusion::ReviewedExclusion;
 
 /// A refusal from pilot approval, the checked corpus builder, or the trainer wire reader.
 #[derive(Debug, thiserror::Error)]
@@ -152,7 +155,9 @@ fn produce(
         .ok_or(PilotError::Refused("the checked build did not read the pinned tokenizer"))?;
     let output = projection::project(request, &fresh, evidence, tokenizer)?;
     if clock() >= expires_unix {
-        return Err(PilotError::Refused("pilot permit expired before issuance"));
+        return Err(PilotError::Refused(
+            "pilot operation or source approval expired before issuance",
+        ));
     }
     Ok(output)
 }
@@ -170,7 +175,10 @@ struct Capture<'a, R> {
 impl<R: Reader> Reader for Capture<'_, R> {
     fn read(&self, file: &LocalFile) -> io::Result<Vec<u8>> {
         if (self.clock)() >= self.expires_unix {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pilot permit expired"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pilot operation or source approval expired before source read",
+            ));
         }
         let first = self.identity.get().is_none();
         if first && file != self.expected {

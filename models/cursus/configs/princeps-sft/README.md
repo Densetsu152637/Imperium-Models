@@ -13,14 +13,15 @@ An independent owner first reviews the exact source identities, rights,
 transformation graph, family assignments, and exclusion policy. The requester
 supplies no default source paths or grants. The owner independently pins the
 long-context source/tokenizer grants, the checker and builder revisions, the
-complete opaque exclusion seal, and a pilot permit. The permit has version 1,
+complete opaque exclusion seal, and a pilot permit. The exclusion custodian
+supplies a separately pinned reviewed inventory. The permit has version 1,
 the API's `intent_sha256`, operation `build` or `resume`, a UTC
 `expires_unix`, and `independently_disjoint`. For resume, it also requires
 `checkpoint_sha256` from the original approved checkpoint metadata.
 
 The permit binds the N-SOURCE control digest, pilot stages, physical source
 and tokenizer declarations, exact pack order, reviewed byte and token limits,
-and all independent builder/checker pins. It does not depend on a receipt for
+and all independent builder/checker pins, including the custodian inventory pin. It does not depend on a receipt for
 a build it has yet to authorize. A source whose independence from legacy or
 reserved material cannot be established is refused. The permit is limited to
 the declared operation and confers no training or tokenizer-fitting grant.
@@ -30,10 +31,21 @@ The builder checks all declarations and grants before its source reader is
 called. It checks the exact tokenizer bytes against the reference BPE
 identity, validates UTF-8 and round trips, and clears the exact evidence with
 N-EVIDENCE. Development and training are separately granted and family
-disjoint. The exclusion inventory can contain hashes for confirmation, final,
+disjoint. The exclusion inventory contains hashes for confirmation, final,
 and reserved Ratio families and workflow derivatives. Those partitions are
 sealed and cannot be packed. A collision miss never supplies missing
-provenance.
+provenance. The builder requires the exact reviewed seal and matches each
+entry against the separately pinned inventory before source I/O. The
+`princeps-pilot-exclusion-inventory/1` format has `version`,
+`seal_sha256`, and nonempty `confirmation`, `final` and `reserved`
+arrays of SHA-256 pins of exact seal entries in compact, canonical
+ASCII-escaped JSON. Membership must match the seal exactly with no
+duplicates across partitions. The custodian establishes coverage and
+classification from its original inventory.
+
+The earliest expiry among the operation, applicable material grants, and
+tokenizer grant governs both build and resume. The producer checks it
+immediately before each reader call and before returning the verified output.
 
 ## Output and replay
 

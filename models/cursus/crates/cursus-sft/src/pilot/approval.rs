@@ -3,7 +3,7 @@ use cursus_model::long_context::NATIVE_TOKENIZER_SHA256;
 use cursus_train::manifest::sha256;
 use serde::{Deserialize, Serialize};
 
-use super::{Mode, PilotError, Result};
+use super::{Mode, PilotError, Result, ReviewedExclusion, deadline, exclusion};
 
 /// Explicit caps reviewed with the exact request.
 #[derive(Clone, Copy, Serialize)]
@@ -22,6 +22,8 @@ pub struct PilotRequest<'a> {
     pub control_sha256: &'a str,
     /// Bounded pilot limits.
     pub limits: PilotLimits,
+    /// Opaque complete exclusion inventory with its custodian pin.
+    pub reviewed_exclusion: ReviewedExclusion<'a>,
 }
 
 impl PilotRequest<'_> {
@@ -37,6 +39,7 @@ impl PilotRequest<'_> {
             self.limits,
             trusted.grants_sha256,
             trusted.exclusion_sha256,
+            self.reviewed_exclusion.expected_sha256,
             trusted.checker_revision,
             trusted.builder_revision,
         );
@@ -102,7 +105,12 @@ pub(super) fn authorize(
         return Err(PilotError::Refused("resume checkpoint differs from the independent permit"));
     }
     check_metadata(request, mode)?;
-    Ok(permit.expires_unix)
+    exclusion::require_complete(&request.reviewed_exclusion, trusted)?;
+    let expires_unix = permit.expires_unix.min(deadline::earliest_source(request.plan, trusted)?);
+    if (trusted.clock)() >= expires_unix {
+        return Err(PilotError::Refused("pilot operation or source grant expired"));
+    }
+    Ok(expires_unix)
 }
 
 /// Compute the pre-read identity of the persisted builder manifest and scoped receipt.
@@ -156,6 +164,6 @@ fn check_metadata(request: &PilotRequest<'_>, mode: Mode) -> Result<()> {
     Ok(())
 }
 
-fn is_digest(digest: &str) -> bool {
+pub(super) fn is_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }

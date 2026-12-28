@@ -38,7 +38,21 @@ def exclusion(confirmation: str) -> dict:
         )),
     ]
     value = {"version": seal.VERSION, "entries": entries}
-    return {"exclusion": value, "digest": fingerprint.digest(value)}
+    digest = fingerprint.digest(value)
+    inventory = {
+        "version": "princeps-pilot-exclusion-inventory/1",
+        "seal_sha256": digest,
+        "confirmation": [fingerprint.digest(entries[0])],
+        "final": [fingerprint.digest(entries[1])],
+        "reserved": [fingerprint.digest(entries[2])],
+    }
+    inventory_json = json.dumps(inventory, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return {
+        "exclusion": value,
+        "digest": digest,
+        "inventory_json": inventory_json,
+        "inventory_sha256": hashlib.sha256(inventory_json.encode()).hexdigest(),
+    }
 
 
 def compare(request: dict) -> dict:
