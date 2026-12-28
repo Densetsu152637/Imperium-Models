@@ -5,11 +5,14 @@ use crate::{
     accounting::Work,
     admission::Plan,
     arms::{DraftTrainingWork, selected::SelectedRun},
+    manifest::RunManifest,
     optional::draft::{DraftAccumulator, DraftWork, TrainConfig},
-    state::{AttemptRecord, Operation, SampleUse, SelectedWork, State},
+    state::{AttemptRecord, SampleUse, SelectedWork, State},
 };
 
 use super::VerifiedFrame;
+
+mod operation;
 
 /// Replays draws from the committed cursor. Each attempt owns a provisional cursor
 /// until all of its evidence agrees with a published step.
@@ -17,10 +20,9 @@ pub(super) struct DraftHistory<'a> {
     selected: &'a SelectedRun,
     model: &'a LoopConfig,
     config: Option<TrainConfig>,
-    stratum: &'a str,
+    run: &'a RunManifest,
     shards: Vec<usize>,
     capacity: [usize; 2],
-    accumulation: usize,
     sampler: State,
     updates: u64,
 }
@@ -34,10 +36,9 @@ impl<'a> DraftHistory<'a> {
             selected,
             model: &run.arm(selected.binding.dense_arm).model,
             config: recipe.training,
-            stratum: &run.trial.task,
+            run,
             shards: plan.training_shards().collect(),
             capacity,
-            accumulation: run.accumulation,
             sampler: State::new(run.seeds.data),
             updates: 0,
         })
@@ -55,7 +56,7 @@ impl<'a> DraftHistory<'a> {
         draft: Option<DraftTrainingWork>,
     ) -> Result<bool> {
         let lanes = self.capacity[0].min(self.shards.len());
-        let Some(max_samples) = lanes.checked_mul(self.accumulation) else { return Ok(false) };
+        let Some(max_samples) = lanes.checked_mul(self.run.accumulation) else { return Ok(false) };
         let committed = row.commits_step();
         if lanes == 0
             || row.samples.len() > max_samples
@@ -107,7 +108,7 @@ impl<'a> DraftHistory<'a> {
     ) -> bool {
         let matched = match (&row.selected_work, draft) {
             (None, None) => true,
-            (Some(receipt), Some(_)) => receipt == &SelectedWork::new(self.stratum.into()),
+            (Some(receipt), Some(_)) => receipt == &SelectedWork::new(self.run.trial.task.clone()),
             _ => false,
         };
         matched
@@ -223,10 +224,8 @@ pub(super) fn check_attempt(
     recorded: Option<DraftTrainingWork>,
 ) -> bool {
     match draft {
-        Some(draft) if row.operation == Operation::Step => {
-            draft.check_step(row, recorded).unwrap_or(false)
-        }
-        _ => {
+        Some(draft) => draft.check_operation(row, recorded),
+        None => {
             recorded.is_none()
                 && row.work.auxiliary_targets == 0
                 && row.work.auxiliary_loss_bits == 0

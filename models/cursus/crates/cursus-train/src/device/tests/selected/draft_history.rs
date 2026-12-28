@@ -7,12 +7,12 @@ use super::{Case, Fault, connect, draft::TRAIN, no_cost};
 use crate::{
     Error,
     admission::Purpose,
-    arms::{DraftTrainingWork, MAX_STRATUM_BYTES},
+    arms::{DraftTrainingWork, MAX_STRATUM_BYTES, SelectedWork},
     checkpoint::{DraftCheckpoint, ExpectedFrame, LockedJournal, dense_restores_for_test},
     ledger::evidence::SelectedAttemptLog,
-    manifest::sha256,
+    manifest::{Partition, sha256},
     optional::draft::TrainConfig,
-    state::{AttemptRecord, ObservationPhase, Operation, SampleUse, StopReason},
+    state::{AttemptRecord, Observation, ObservationPhase, Operation, SampleUse, StopReason},
     trainer::TestFault,
 };
 
@@ -163,6 +163,14 @@ fn draft_history_rejects_impossible_document_phases() {
         forged.save_for_test(&path, None).unwrap();
         assert_history_refuses(&case, &path, ROW_ERROR);
         if polls == 6 {
+            // Keep the genuine dense and replay charges and change only the operation
+            // tag and its side entry. Zero scored labels cannot turn this into staging.
+            let mut relabelled = baseline.clone();
+            relabelled.remove_draft_for_test(sequence);
+            relabelled
+                .edit_attempt_for_test(sequence, |record| record.operation = Operation::Stage);
+            relabelled.save_for_test(&path, None).unwrap();
+            assert_history_refuses(&case, &path, ROW_ERROR);
             continue;
         }
         for edit in [
@@ -344,6 +352,134 @@ fn selected_draft_bounds_escaped_task_labels_before_effects() {
         assert!(issuer.surveys().is_empty());
         assert!(!denied.exists());
         assert!(!denied.with_extension("attempts.json").exists());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EvaluationStop {
+    BeforeSample,
+    AfterSample,
+    BeforeForward,
+    AfterForward,
+    Complete,
+}
+
+#[test]
+fn draft_history_requires_operation_shaped_evaluation_evidence() {
+    use EvaluationStop::{AfterForward, AfterSample, BeforeForward, BeforeSample, Complete};
+
+    let dir = tempfile::tempdir().unwrap();
+    let case = Case::small_draft(SMALL);
+    let grants = [case.grant()];
+    let auth = case.authority(&grants);
+    for stop in [BeforeSample, AfterSample, BeforeForward, AfterForward, Complete] {
+        let path = dir.path().join(format!("{stop:?}"));
+        run_evaluation_case(&case, &path, stop);
+        let fit = connect(&case.issuer()).unwrap();
+        let log = SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &fit, &path).unwrap();
+        let row = log.records().last().unwrap();
+        assert_eq!(row.operation, Operation::Evaluate);
+        assert_eq!(
+            log.records()
+                .iter()
+                .filter(|r| r.operation == Operation::Stage
+                    && r.reason.is_none()
+                    && r.cost.staged_bytes > 0)
+                .count(),
+            2,
+        );
+        match stop {
+            BeforeSample => assert!(row.samples.is_empty() && row.prefill_tokens.is_none()),
+            AfterSample => assert!(row.samples.len() == 1 && row.prefill_tokens.is_none()),
+            BeforeForward => assert!(row.prefill_tokens.is_some() && row.work.forward_macs == 0),
+            AfterForward => assert!(
+                row.prefill_tokens.is_some()
+                    && row.work.forward_macs > 0
+                    && row.evaluation_tokens.is_none()
+            ),
+            Complete => assert_eq!(row.evaluation_tokens, Some(3)),
+        }
+
+        let selected = case.selected_plan();
+        let locked =
+            LockedJournal::open(&path, &selected, case.arm, case.shape, ExpectedFrame::Any)
+                .unwrap();
+        let baseline = locked.journal.clone();
+        drop(locked);
+        if matches!(stop, AfterForward | Complete) {
+            let stage = log.records().iter().find(|r| r.operation == Operation::Stage).unwrap();
+            let mut forged = baseline.clone();
+            forged.edit_attempt_for_test(stage.sequence, |record| {
+                record.selected_work = Some(SelectedWork::new(case.plan.run().trial.task.clone()));
+            });
+            forged.save_for_test(&path, None).unwrap();
+            assert_history_refuses(&case, &path, ROW_ERROR);
+
+            for edit in [
+                (|record: &mut AttemptRecord| record.samples[0].draw = 1) as fn(&mut AttemptRecord),
+                |record| record.samples[0].tokens -= 1,
+                |record| record.prefill_tokens = None,
+                |record| {
+                    record.work.forward_macs += 1;
+                    record.cost.work_macs += 1;
+                },
+            ] {
+                let mut forged = baseline.clone();
+                forged.edit_attempt_for_test(row.sequence, edit);
+                forged.save_for_test(&path, None).unwrap();
+                assert_history_refuses(&case, &path, ROW_ERROR);
+            }
+            baseline.save_for_test(&path, None).unwrap();
+        }
+        let resumed = case.launch(&auth, &fit, &path, true).unwrap();
+        assert_eq!(resumed.state().step, 1);
+    }
+}
+
+fn run_evaluation_case(case: &Case, path: &Path, stop: EvaluationStop) {
+    let grants = [case.grant()];
+    let auth = case.authority(&grants);
+    let issuer = case.issuer();
+    let fit = connect(&issuer).unwrap();
+    let mut trainer = case.launch(&auth, &fit, path, false).unwrap();
+    let train = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
+    trainer.step(&auth, &train, &mut no_cost).unwrap();
+    let development = case.stage(&mut trainer, &auth, Purpose::Evaluate).unwrap();
+    let shard = case
+        .plan
+        .input()
+        .token_shards
+        .iter()
+        .position(|shard| shard.partition == Partition::Development)
+        .unwrap();
+    let poll_limit = match stop {
+        EvaluationStop::BeforeSample => Some(1),
+        EvaluationStop::AfterSample => {
+            let prior = boundary_count(&issuer.surveys(), "sample");
+            issuer.fault(Fault::WithdrawAfterSamples(prior + 1));
+            None
+        }
+        EvaluationStop::BeforeForward => Some(2),
+        EvaluationStop::AfterForward => Some(4),
+        EvaluationStop::Complete => None,
+    };
+    let mut polls = 0;
+    let decoded = trainer.evaluate(&auth, &development, shard, 3, None, &mut |phase| {
+        if phase == ObservationPhase::Live {
+            polls += 1;
+            if poll_limit == Some(polls) {
+                return Ok(Observation {
+                    stop: Some(StopReason::Cancelled),
+                    ..Observation::default()
+                });
+            }
+        }
+        no_cost(phase)
+    });
+    match stop {
+        EvaluationStop::Complete => assert_eq!(decoded.unwrap().generated.len(), 3),
+        EvaluationStop::AfterSample => assert!(matches!(decoded, Err(Error::Admission(_)))),
+        _ => assert!(matches!(decoded, Err(Error::Stop(StopReason::Cancelled)))),
     }
 }
 

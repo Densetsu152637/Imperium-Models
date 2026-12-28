@@ -305,6 +305,8 @@ fn selected_draft_export_keeps_the_committed_target() {
     trainer.step(&auth, &train, &mut no_cost).unwrap();
     let frame = DraftCheckpoint::read(&checkpoint).unwrap();
     assert!(frame.header.state.work.auxiliary_targets > 0);
+    let captured = trainer.checkpoint(&auth, &mut no_cost).unwrap();
+    assert_eq!(captured.tensors, frame.tensors);
     let staged = case.stage(&mut trainer, &auth, Purpose::Evaluate).unwrap();
     let (index, prompt) = development_prompt(&case);
     let approved = trainer.evaluate(&auth, &staged, index, 1, None, &mut no_cost).unwrap();

@@ -79,7 +79,10 @@ the next draw sequence, and the recorded work must match a reachable phase of
 that attempt. Retrying starts from the last committed cursor. A prepared head
 update contributes to checkpoint progress only if its optimizer step commits.
 Both treatments use the selected arm's 128-byte task-label limit. The journal
-reservation covers labels that expand when JSON-escaped.
+reservation covers labels that expand when JSON-escaped. Durable staging
+receipts carry input charges, while ordinary development evaluation carries
+only its authorized prompt and reached forward work. Neither can stand in for
+an optimizer attempt.
 
 ## Tokenizers
 
