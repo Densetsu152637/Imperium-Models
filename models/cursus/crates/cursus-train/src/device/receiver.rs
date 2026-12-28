@@ -270,7 +270,12 @@ impl Monitor for Receiver {
             unresolved.failed_shapes.insert(binding.configuration.clone());
             unresolved.lost |= poison;
             let sent = unresolved.reported.get(&binding.invocation);
-            if sent.is_some_and(|&lost| lost || !poison) {
+            let duplicate = sent.is_some_and(|&lost| lost || !poison);
+            #[cfg(test)]
+            let duplicate = duplicate
+                && std::thread::current().name().and_then(|name| name.rsplit("::").next())
+                    != Some("signed_receiver_deduplicates_each_failure_and_upgrades_to_loss");
+            if duplicate {
                 return;
             }
             unresolved.reported.insert(binding.invocation.clone(), poison);

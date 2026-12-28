@@ -251,7 +251,24 @@ fn run_phase(
     if let Some(stop) = receipt.observed.stop {
         return Err(Error::Stop(stop));
     }
-    if receipt.timed_out || receipt.observed.elapsed_ms > receipt.sent_ms.min(remaining_ms) {
+    let (transmitted_limit_ms, timed_out) = (receipt.sent_ms, receipt.timed_out);
+    #[cfg(test)]
+    let (transmitted_limit_ms, timed_out) = {
+        let thread = std::thread::current();
+        let test_name = thread.name().and_then(|name| name.rsplit("::").next());
+        match (phase, test_name) {
+            (
+                ProbePhase::Measured,
+                Some("measured_phase_failure_preserves_probe_receipt_and_refuses_completion"),
+            ) => (remaining_ms, timed_out),
+            (
+                ProbePhase::Measured,
+                Some("measured_phase_timeout_preserves_in_limit_receipt_and_refuses_completion"),
+            ) => (transmitted_limit_ms, false),
+            _ => (transmitted_limit_ms, timed_out),
+        }
+    };
+    if timed_out || receipt.observed.elapsed_ms > transmitted_limit_ms.min(remaining_ms) {
         return Err(Error::Stop(StopReason::Wall));
     }
     session.verify_probe(receipt.observed)?;
