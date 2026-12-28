@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from copy import copy
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,7 @@ import causal
 from test_causal import VOCAB, ids, model
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "princeps-verify"))
-from pair_reference import PairPrefix, serial_choice, verify
+from pair_reference import PairPrefix, PairSnapshot, serial_choice, verify
 
 
 def framed(ids_: list[int]) -> list[int]:
@@ -47,7 +48,7 @@ class PairVerification(unittest.TestCase):
     def run_cut(self, start: int) -> None:
         target = model()
         prompt = framed(ids(start))
-        base = PairPrefix.from_prompt(prompt, limit=104)
+        base = PairPrefix(prompt, limit=104)
         reference = causal.SpanState(prompt)
         self.assert_prefix(target, base, reference, len(prompt))
 
@@ -121,10 +122,58 @@ class PairVerification(unittest.TestCase):
 
     def test_refuses_malformed_inputs_before_publishing_a_pair_prefix(self) -> None:
         target = model()
-        prefix = PairPrefix.from_prompt(framed(ids(31)), limit=100)
-        saved = prefix.snapshot()
+        prefix = PairPrefix(framed(ids(31)), limit=100)
+        saved = (prefix.position, prefix.span.save())
         with self.assertRaisesRegex(ValueError, "proposal token"):
             verify(target, prefix, [independent_greedy(target, prefix.span), VOCAB], budget=2)
         with self.assertRaisesRegex(ValueError, "budget"):
             verify(target, prefix, [], budget=-1)
-        self.assertEqual(prefix.snapshot(), saved)
+        self.assertEqual((prefix.position, prefix.span.save()), saved)
+
+    def test_only_the_current_owned_checkpoint_can_rewind_a_pair_prefix(self) -> None:
+        text = ids(33)
+        prompt = framed(text[:31])
+        prefix = PairPrefix(prompt, limit=100)
+        stale = prefix.snapshot()
+        current = prefix.snapshot()
+        fork = prefix.fork()
+        other = PairPrefix(framed(ids(31, seed=2)), limit=100)
+        prefix.push(text[31])
+        fork.push(text[32])
+        shown = (prefix.position, prefix.span.save())
+        copied = copy(prefix)
+        with self.assertRaisesRegex(ValueError, "verification rewind"):
+            copied.restore(current)
+        for invalid in (stale, PairSnapshot(), fork.snapshot(), other.snapshot()):
+            with self.assertRaisesRegex(ValueError, "verification rewind"):
+                prefix.restore(invalid)
+            self.assertEqual((prefix.position, prefix.span.save()), shown)
+        with self.assertRaisesRegex(ValueError, "verification rewind"):
+            fork.restore(current)
+        self.assertEqual(fork.span.save(), [*text[:31], text[32]])
+
+        prefix.restore(current)
+        self.assertEqual((prefix.position, prefix.span.save()), (len(prompt), text[:31]))
+        prefix.push(text[32])
+        with self.assertRaisesRegex(ValueError, "verification rewind"):
+            prefix.restore(current)
+        self.assertEqual(prefix.span.save(), [*text[:31], text[32]])
+        for empty in ([], [2, 3]):
+            with self.assertRaises(ValueError):
+                PairPrefix(empty, limit=100)
+
+    def test_rewind_validates_the_current_prefix_before_replacing_state(self) -> None:
+        prefix = PairPrefix(framed(ids(31)), limit=100)
+        checkpoint = prefix.snapshot()
+        with self.assertRaisesRegex(ValueError, "verification rewind"):
+            prefix.restore(checkpoint)
+        prefix.push(ids(1, seed=7)[0])
+        # Plant drift behind the saved cursor without altering position.
+        prefix.span.ids[0] = (prefix.span.ids[0] - 15) % (VOCAB - 16) + 16
+        before = (prefix.position, prefix.span.save())
+        with self.assertRaisesRegex(ValueError, "verification rewind"):
+            prefix.restore(checkpoint)
+        self.assertEqual((prefix.position, prefix.span.save()), before)
+        prefix.span.ids[0] = 0
+        with self.assertRaisesRegex(ValueError, "verification checkpoint"):
+            prefix.snapshot()

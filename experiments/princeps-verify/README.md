@@ -61,10 +61,11 @@ all legal IDs, in ascending vocabulary order. The request seed and wrapping u32 
 counter determine each draw. The live counter advances once per committed sampled ID.
 Greedy verification consumes no draws. The device sampler has separate settings,
 kernels and random draws. Speculative sampling and accelerated verification are
-disabled. The frequency fixture freezes seed 481, 16,384 draws, four equally
-probable legal IDs and a tolerance of 0.02 in absolute observed frequency per legal
-ID. The masked high-logit ID must have zero hits. Exact interval-boundary fixtures
-also check the target CDF. Sampled equivalence concerns the specified target
+disabled. The frequency fixture freezes seed 481 and 16,384 draws from legal logits
+0 and 1. The allowed absolute frequency error is 0.02 per legal ID, relative to
+probabilities 1/(1+e) and e/(1+e). The masked high-logit ID must have zero hits.
+Exact interval fixtures check both sides of the unequal cutoff and tied boundaries.
+A fixed draw through the real decoder must also select an eligible non-greedy ID. Sampled equivalence concerns the specified target
 distribution.
 
 ## CPU fixtures
@@ -72,10 +73,10 @@ distribution.
 | Target witness | Check |
 | --- | --- |
 | Cursus loop | Shared, weight-matched and work-matched depth shapes. Rollover, every first rejection, full acceptance, bonus, exact K/V values, retained readout depth, and continuation. |
-| Halting | Both real adaptive routes with exact schedules, cached projections and subsequent decisions. |
-| Feedback | Disabled, delayed and single-correction targets, including the actual delayed source tag and payload. The fixed serial cases also cover the published matched control shapes. |
+| Halting | Both real adaptive routes and a mixed window where a deep query reads a shallow row, with exact schedules, cached projections and subsequent decisions. |
+| Feedback | Disabled, delayed and single-correction targets, including bottlenecks 5 and 6 for both active modes and the actual delayed source tag and payload. The fixed serial cases also cover the published matched control shapes. |
 | Depth mix | The matched depth shape, including every mix mode, retained K/V and future attention sources. |
-| N-PAIR | The actual `causal.SpanState` and signed table in the CPU witness from `princeps-pair`. Start at 30 or 31 text IDs, cross both completed spans on a rejected branch, restore the cursor and order IDs, and compare features, logits and serial continuation through 65. The logical cursor also counts interleaved framing IDs. |
+| N-PAIR | The actual `causal.SpanState` and signed table in the CPU witness from `princeps-pair`. Start at 30 or 31 text IDs, cross both completed spans on a rejected branch, restore the cursor and order IDs, and compare features, logits and serial continuation through 65. The logical cursor also counts interleaved framing IDs. Each prefix retains one owned, single-use rewind handle, and forks start without a handle. |
 
 The Rust fixtures run with the Cursus workspace checks. The N-PAIR witness is
 discovered by the existing `experiments/princeps-pair` NumPy unittest job. The Python

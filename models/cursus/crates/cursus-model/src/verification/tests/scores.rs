@@ -58,9 +58,7 @@ fn bad_shapes_nonfinite_scores_empty_sets_and_bad_draws_are_explicit() {
 }
 
 #[test]
-fn exact_serial_cdf_and_prespecified_frequency_gate_have_zero_masked_support() {
-    const DRAWS: usize = 16_384;
-    const MAX_ERROR: f64 = 0.02;
+fn equal_serial_cdf_intervals_respect_exact_boundaries_and_mask_order() {
     let row = Scores::new(
         &[7.0, 7.0, 200.0, 7.0, 7.0],
         ScoreKind::Logits,
@@ -71,14 +69,31 @@ fn exact_serial_cdf_and_prespecified_frequency_gate_have_zero_masked_support() {
     for (draw, expected) in [(0.0, 0), (below, 0), (0.25, 1), (0.5, 3), (0.75, 4)] {
         assert_eq!(row.sample(draw).unwrap(), expected);
     }
+}
+
+#[test]
+fn unequal_serial_cdf_and_prespecified_frequencies_include_nonmaximal_support() {
+    const DRAWS: usize = 16_384;
+    const MAX_ERROR: f64 = 0.02;
+    let row = Scores::new(&[0.0, 1.0, 100.0], ScoreKind::Logits, &[true, true, false]).unwrap();
+    let cutoff = 1.0 / (1.0 + std::f64::consts::E);
+    let gap = 1e-12; // Larger than the rounding difference between equivalent f64 formulas.
+    let probabilities = row.log_probabilities();
+    assert_eq!(row.greedy(), 1);
+    assert!((probabilities[0].exp() - cutoff).abs() < gap);
+    assert!((probabilities[1].exp() - (1.0 - cutoff)).abs() < gap);
+    assert_eq!(probabilities[2], f64::NEG_INFINITY);
+    for (draw, id) in [(0.0, 0), (cutoff - gap, 0), (cutoff + gap, 1), (1.0 - gap, 1)] {
+        assert_eq!(row.sample(draw).unwrap(), id);
+    }
+
     let mut stream = Sampling::Serial(RandomStream { seed: 481, counter: 0 });
-    let mut counts = [0; 5];
+    let mut counts = [0; 3];
     for _ in 0..DRAWS {
         counts[stream.choose(&row).unwrap()] += 1;
     }
     assert_eq!(counts[2], 0);
-    for count in counts.into_iter().enumerate().filter_map(|(id, count)| (id != 2).then_some(count))
-    {
-        assert!((count as f64 / DRAWS as f64 - 0.25).abs() <= MAX_ERROR, "{counts:?}");
+    for (count, expected) in counts.into_iter().zip([cutoff, 1.0 - cutoff]) {
+        assert!((f64::from(count) / DRAWS as f64 - expected).abs() <= MAX_ERROR, "{counts:?}");
     }
 }

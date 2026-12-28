@@ -9,13 +9,13 @@ use crate::halting::{
 };
 use crate::looped::depth_mix::{DepthMix, MixMode};
 use crate::looped::feedback::{Feedback, FeedbackMode, FeedbackWeights};
-use crate::looped::{CachedToken, LoopConfig, MiddleWeights, Schedule};
+use crate::looped::{CachedToken, Depth, LoopConfig, LoopLm, MiddleWeights, Schedule};
 
 use super::super::decoder::Readout;
 use super::super::{DecoderState, End, Prefix, Slot, Target};
 use super::{
-    PROMPT, greedy_control, loop_config, model, options, oracle_id, request, same_token,
-    same_trace, values,
+    PROMPT, axis_model, greedy_control, loop_config, model, options, oracle_id, request,
+    same_token, same_trace, values,
 };
 
 const FEEDBACK_SPEC: &str = include_str!(concat!(
@@ -35,7 +35,7 @@ fn compare_readout(prefix: Prefix<'_>, readout: &Readout) {
     assert_eq!(prefix.halting, readout.halting);
 }
 
-fn compare_state(got: &DecoderState, want: &DecoderState) {
+pub(super) fn compare_state(got: &DecoderState, want: &DecoderState) {
     assert_eq!(got.position(), want.position());
     match (got, want) {
         (DecoderState::Loop(got), DecoderState::Loop(want)) => {
@@ -76,8 +76,11 @@ fn tokens(state: &DecoderState) -> &VecDeque<CachedToken> {
 fn start(target: Target<'_>) -> (DecoderState, Readout) {
     let req = request(16);
     let mut state = target.new_state(req.id, req.max_positions).unwrap();
-    let trace =
-        PROMPT.into_iter().map(|token| target.step(&mut state, token).unwrap()).last().unwrap();
+    let [first, rest @ ..] = PROMPT;
+    let mut trace = target.step(&mut state, first).unwrap();
+    for token in rest {
+        trace = target.step(&mut state, token).unwrap();
+    }
     (state, trace)
 }
 
@@ -203,6 +206,51 @@ fn verifies_all_cuts_with_real_adaptive_stop_and_continue_routes() {
     }
 }
 
+#[test]
+fn verifies_a_deep_query_that_reads_a_retained_shallow_row() {
+    let device = Device::flex();
+    let model = axis_model(&device);
+    let cfg = model.config();
+    let zero = || AffineScore { weights: vec![0.0; cfg.width], bias: 0.0 };
+    let mode = HaltingMode::Adaptive(AdaptivePolicy {
+        bounds: DepthBounds { probe: 1, fallback: 2, continuation: cfg.middle_passes },
+        rule: DecisionRule {
+            estimator: GainEstimator::Signed,
+            state_weight: 0.0,
+            price_per_pass: 0.125,
+        },
+        scorer: FrozenScorer {
+            signed: AffineScore { weights: vec![1.0, 0.0], bias: 0.0 },
+            repair: zero(),
+            damage: zero(),
+            later: zero(),
+        },
+    });
+    let arm = HaltingArm::new(&model, mode).unwrap();
+    let target = Target::Halting(&arm);
+    let (mut state, last) = start(target);
+    assert_eq!(last.halting, Some(Route::Adaptive(Decision::Continue)));
+    assert_eq!(
+        tokens(&state).iter().map(|row| row.schedule.executed).collect::<Vec<_>>(),
+        [3, 1, 3]
+    );
+    let legal = vec![true; cfg.vocab];
+    let (id, next) = serial(target, &mut state, &last, &legal);
+    assert_eq!(id, 3);
+    assert_eq!(next.halting, Some(Route::Adaptive(Decision::Continue)));
+    let deep = &next.token.blocks[cfg.middle_passes];
+    let (source, visible) = deep
+        .sources
+        .iter()
+        .zip(&deep.visible)
+        .find(|(source, _)| source.tag.position == 1)
+        .unwrap();
+    assert_eq!(source.tag.depth, Depth::Middle(1));
+    assert!(*visible);
+    super::same_row(source, &tokens(&state)[0].middle[0]);
+    replay(target, cfg.vocab);
+}
+
 fn feedback_weights(device: &Device, width: usize, bottleneck: usize) -> FeedbackWeights {
     let matrix = |scale, dim| {
         let values: Vec<_> =
@@ -218,22 +266,12 @@ fn verifies_feedback_sidecar_and_rollover_with_both_real_feedback_arms() {
     let pair: Value = serde_json::from_str(FEEDBACK_SPEC).unwrap();
     let cfg: LoopConfig = serde_json::from_value(pair["backbone"].clone()).unwrap();
     let target = model(cfg.clone(), &device);
-    let bottleneck = pair["bottleneck"].as_u64().unwrap() as usize;
-    let weights = || feedback_weights(&device, cfg.width, bottleneck);
-    for mode in [
-        FeedbackMode::Disabled,
-        FeedbackMode::Delayed(weights()),
-        FeedbackMode::SingleCorrection(weights()),
-    ] {
-        let active_delay = matches!(&mode, FeedbackMode::Delayed(_));
-        let arm = Feedback::new(&target, mode).unwrap();
-        let arm = Target::Feedback(&arm);
-        let (state, _) = start(arm);
-        let DecoderState::Feedback(state) = state else {
-            panic!("expected feedback state");
-        };
-        assert_eq!(state.summary_payload().is_some(), active_delay);
-        replay(arm, cfg.vocab);
+    check_feedback(&target, FeedbackMode::Disabled);
+    for bottleneck in [&pair["bottleneck"], &pair["shared_weight_control"]["bottleneck"]] {
+        let bottleneck = bottleneck.as_u64().unwrap() as usize;
+        let weights = || feedback_weights(&device, cfg.width, bottleneck);
+        check_feedback(&target, FeedbackMode::Delayed(weights()));
+        check_feedback(&target, FeedbackMode::SingleCorrection(weights()));
     }
 
     let matched = [
@@ -254,6 +292,18 @@ fn verifies_feedback_sidecar_and_rollover_with_both_real_feedback_arms() {
             replay(Target::Loop { model: &target, schedule: cfg.full_schedule() }, cfg.vocab);
         }
     }
+}
+
+fn check_feedback(model: &LoopLm, mode: FeedbackMode) {
+    let active_delay = matches!(&mode, FeedbackMode::Delayed(_));
+    let feedback = Feedback::new(model, mode).unwrap();
+    let arm = Target::Feedback(&feedback);
+    let (state, _) = start(arm);
+    let DecoderState::Feedback(state) = state else {
+        panic!("expected feedback state");
+    };
+    assert_eq!(state.summary_payload().is_some(), active_delay);
+    replay(arm, model.config().vocab);
 }
 
 #[test]

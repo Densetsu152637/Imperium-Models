@@ -2,10 +2,13 @@ use burn::tensor::Device;
 
 use crate::looped::{Depth, LoopError, MiddleWeights, Schedule};
 
-use super::super::{Batch, DecoderState, End, Error, RandomStream, Sampling, Slot, Target};
+use super::super::{
+    Batch, Branch, DecoderState, End, Error, Prefix, RandomStream, Sampling, Slot, Target,
+};
+use super::arms::compare_state;
 use super::{
-    PROMPT, greedy_control, loop_config, model, only, options, oracle_id, request, same_token,
-    values,
+    PROMPT, axis_model, greedy_control, loop_config, model, only, options, oracle_id, request,
+    same_token, values,
 };
 use crate::verification::Control;
 
@@ -187,6 +190,116 @@ fn publish_cancel_nested_reuse_and_foreign_handles_preserve_slot_isolation() {
 }
 
 #[test]
+fn nested_publication_and_discard_match_serial_state_and_draws() {
+    let device = Device::flex();
+    let model = model(loop_config(), &device);
+    let target = Target::Loop { model: &model, schedule: model.config().full_schedule() };
+    let vocab = model.config().vocab;
+    for (finish, eos) in [
+        (ChildFinish::Merge, Some(7)),
+        (ChildFinish::Merge, None),
+        (ChildFinish::Cancel, Some(7)),
+        (ChildFinish::DropOnPublish, Some(7)),
+    ] {
+        let mut sampled = request(12);
+        sampled.sampling = Sampling::Serial(RandomStream { seed: 93, counter: u32::MAX });
+        let make_slot = || {
+            let mut control = Control::new(only(vocab, 3), eos, None);
+            control.set_mask(4, only(vocab, 7)).unwrap();
+            control.set_mask(5, only(vocab, 9)).unwrap();
+            Slot::new(target, sampled, Some(control), &PROMPT).unwrap()
+        };
+        let mut nested = make_slot();
+        let mut serial = make_slot();
+        check_nested(&mut nested, &mut serial, finish, eos.is_some());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChildFinish {
+    Merge,
+    Cancel,
+    DropOnPublish,
+}
+
+fn compare_prefix(got: Prefix<'_>, want: Prefix<'_>) {
+    compare_state(got.state, want.state);
+    assert_eq!(got.logits, want.logits);
+    assert_eq!(values(got.hidden), values(want.hidden));
+    assert_eq!(got.schedule, want.schedule);
+    assert_eq!(got.halting, want.halting);
+    assert_eq!(got.legal, want.legal);
+    assert_eq!(got.terminal, want.terminal);
+}
+
+fn publish_serial(slot: &mut Slot<'_>) -> Batch {
+    let branch = slot.begin(&slot.revision()).unwrap();
+    let batch = slot.serial(&branch, 1).unwrap();
+    assert_eq!(slot.commit(&branch).unwrap(), [batch.clone()]);
+    batch
+}
+
+fn merge_child(
+    nested: &mut Slot<'_>,
+    serial: &mut Slot<'_>,
+    child: &Branch,
+    first: Batch,
+    second: Batch,
+) {
+    assert_eq!(second, publish_serial(serial));
+    compare_prefix(nested.pending(child).unwrap(), serial.prefix());
+    let merged = nested.commit_child(child).unwrap();
+    compare_prefix(nested.pending(&merged).unwrap(), serial.prefix());
+    assert_eq!(nested.commit(&merged).unwrap(), [first, second]);
+}
+
+fn check_nested(nested: &mut Slot<'_>, serial: &mut Slot<'_>, finish: ChildFinish, eos: bool) {
+    let parent = nested.begin(&nested.revision()).unwrap();
+    let first = nested.serial(&parent, 1).unwrap();
+    assert_eq!(first.tokens, [3]);
+    assert_eq!(first, publish_serial(serial));
+    let child = nested.begin_child(&parent).unwrap();
+    let second = nested.serial(&child, 1).unwrap();
+    assert_eq!(second.tokens, [7]);
+    assert_eq!(second.end, if eos { End::Eos } else { End::Serial });
+    assert_eq!(nested.sampling(), Sampling::Serial(RandomStream { seed: 93, counter: u32::MAX }));
+    compare_prefix(nested.pending(&parent).unwrap(), serial.prefix());
+
+    if matches!(finish, ChildFinish::Merge) {
+        merge_child(nested, serial, &child, first, second);
+    } else {
+        if matches!(finish, ChildFinish::Cancel) {
+            nested.cancel(&child).unwrap();
+            assert!(matches!(nested.pending(&child), Err(Error::Stale)));
+            compare_prefix(nested.pending(&parent).unwrap(), serial.prefix());
+        }
+        assert_eq!(nested.commit(&parent).unwrap(), [first]);
+    }
+    assert!(matches!(nested.commit_child(&child), Err(Error::Stale)));
+    compare_prefix(nested.prefix(), serial.prefix());
+    let merged = matches!(finish, ChildFinish::Merge);
+    assert_eq!(
+        nested.sampling(),
+        Sampling::Serial(RandomStream { seed: 93, counter: if merged { 1 } else { 0 } })
+    );
+    assert_eq!(nested.sampling(), serial.sampling());
+
+    let actual = publish_serial(nested);
+    assert_eq!(actual, publish_serial(serial));
+    let expected: &[usize] = if !merged {
+        &[7]
+    } else if eos {
+        &[]
+    } else {
+        &[9]
+    };
+    assert_eq!(actual.tokens.as_slice(), expected);
+    assert_eq!(actual.end, if eos { End::Eos } else { End::Serial });
+    compare_prefix(nested.prefix(), serial.prefix());
+    assert_eq!(nested.sampling(), serial.sampling());
+}
+
+#[test]
 fn invalid_rollback_and_foreign_configuration_are_refused_even_with_equal_tokens() {
     let device = Device::flex();
     let cfg = loop_config();
@@ -291,4 +404,36 @@ fn sampled_proposals_fall_back_and_only_committed_draws_advance_the_request_stre
     slot.reset(&revision, sampled, Some(Control::new(only(vocab, 3), None, None)), &PROMPT)
         .unwrap();
     assert_eq!(slot.sampling(), sampled.sampling);
+}
+
+#[test]
+fn sampled_fallback_selects_a_non_greedy_legal_token_below_a_masked_larger_logit() {
+    let device = Device::flex();
+    let model = axis_model(&device);
+    let target = Target::Loop { model: &model, schedule: model.config().full_schedule() };
+    let mut sampled = request(12);
+    sampled.sampling = Sampling::Serial(RandomStream { seed: 0, counter: 0 });
+    let make_slot = || {
+        let control = Control::new(Box::new([true, true, false, false]), None, None);
+        Slot::new(target, sampled, Some(control), &PROMPT).unwrap()
+    };
+    let mut slot = make_slot();
+    let mut serial = make_slot();
+    let row = slot.next_logits();
+    assert!(row[0] < row[1] && row[1] < row[2] && row[2] < row[3]);
+    assert_eq!(oracle_id(row, slot.prefix().legal), 1);
+    // Seed and counter zero generate the exact draw zero. The lowest legal ID has
+    // positive mass, so it wins despite a larger legal score and masked raw maxima.
+    let branch = slot.begin(&slot.revision()).unwrap();
+    let result = slot.verify(&branch, &[3, 2], options(4, true)).unwrap();
+    assert_eq!(
+        result,
+        Batch { tokens: vec![0], accepted: 0, corrected: false, bonus: false, end: End::Serial }
+    );
+    assert_eq!(result, publish_serial(&mut serial));
+    compare_prefix(slot.pending(&branch).unwrap(), serial.prefix());
+    slot.commit(&branch).unwrap();
+    compare_prefix(slot.prefix(), serial.prefix());
+    assert_eq!(slot.sampling(), Sampling::Serial(RandomStream { seed: 0, counter: 1 }));
+    assert_eq!(slot.sampling(), serial.sampling());
 }

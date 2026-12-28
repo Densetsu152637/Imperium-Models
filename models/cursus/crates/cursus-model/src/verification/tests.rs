@@ -44,6 +44,43 @@ fn model(config: LoopConfig, device: &Device) -> LoopLm {
     LoopLm::new(config, device).unwrap().map(&mut FixedWeights { device, offset: 0 })
 }
 
+struct AxisWeights<'a> {
+    device: &'a Device,
+    path: Vec<String>,
+}
+
+impl ModuleMapper for AxisWeights<'_> {
+    fn enter_module(&mut self, name: &str, _container_type: &str) {
+        self.path.push(name.to_owned());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container_type: &str) {
+        self.path.pop();
+    }
+
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+        let name = self.path.join(".");
+        let shape = param.shape().dims::<D>();
+        let len = shape.into_iter().product();
+        let data: Vec<f32> = match name.as_str() {
+            "emb.weight" => vec![-2.0, 0.0, -1.0, 0.0, 1.0, 0.0, 2.0, 0.0],
+            _ if name.ends_with(".attn.qkv.weight") => {
+                vec![0.25, 0.0, 0.35, 0.0, 1.0, 0.0, 0.0, 0.25, 0.0, 0.35, 0.0, 1.0]
+            }
+            _ if name.ends_with(".gamma") => vec![1.0; len],
+            _ => vec![0.0; len],
+        };
+        Param::initialized(param.id, Tensor::from_data(TensorData::new(data, shape), self.device))
+    }
+}
+
+// The residual is along one axis, with a negative sign for IDs 0 and 1. Projections
+// produce actual K/V rows, while zero residual updates preserve the analytic sign/order.
+fn axis_model(device: &Device) -> LoopLm {
+    let cfg = LoopConfig { vocab: 4, width: 2, heads: 1, head_dim: 2, ff: 4, ..loop_config() };
+    LoopLm::new(cfg, device).unwrap().map(&mut AxisWeights { device, path: Vec::new() })
+}
+
 fn request(limit: usize) -> Request {
     Request { id: 71, max_positions: limit, draft_limit: 4, sampling: Sampling::Greedy }
 }
