@@ -17,6 +17,7 @@ cursus-data = { path = "../cursus-data" }
 cursus-guard = { path = "../cursus-guard" }
 cursus-model = { path = "../cursus-model" }
 hex = "0.4"
+ring = "0.17.14"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
