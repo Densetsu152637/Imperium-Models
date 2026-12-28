@@ -76,13 +76,19 @@ fn bundle() -> Vec<u8> {
 
 fn synthetic_positions(pilot: &CheckedPilot) -> String {
     let mut positions: Value = serde_json::from_slice(pilot.positions_bytes()).unwrap();
+    let original = serde_json::to_vec(&positions).unwrap();
+    assert_eq!(original.as_slice(), pilot.positions_bytes());
+    pilot.verify_positions_bytes(&original).unwrap();
     let first = &mut positions["train"][0];
     let boundary = first["segment_starts"][0].as_u64().unwrap();
     assert!(boundary > 2);
     assert_eq!(first["observed"][1].as_bool(), Some(true));
     // This fixture-only exclusion is additional to the producer's mandatory boundary mask.
     first["observed"][1] = json!(false);
-    positions.to_string()
+    let overlay = positions.to_string();
+    assert_ne!(overlay.as_bytes(), original.as_slice());
+    assert!(pilot.verify_positions_bytes(overlay.as_bytes()).is_err());
+    overlay
 }
 
 #[test]
@@ -101,6 +107,10 @@ fn pilot_fixture_bundle_reproduces_exact_bytes_and_binds_positions() {
         artifact["pins"]["preregistration_sha256"]
     );
     let positions: Value = serde_json::from_str(position_bytes).unwrap();
+    let input_bytes = artifact["input_json"].as_str().unwrap().as_bytes();
+    assert_eq!(sha256(input_bytes), positions["input_sha256"]);
+    assert_eq!(positions["input_sha256"], artifact["pins"]["input_sha256"]);
+    assert_eq!(serde_json::to_vec(&positions).unwrap().as_slice(), position_bytes.as_bytes());
     let train = positions["train"].as_array().unwrap();
     assert_eq!(train.len(), 2);
     assert_ne!(train[0]["tokens"], train[1]["tokens"]);

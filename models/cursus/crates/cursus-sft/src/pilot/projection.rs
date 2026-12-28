@@ -26,7 +26,7 @@ pub(super) fn project(
     check_evidence(request, trusted, evidence, receipt)?;
     let sources = project_sources(request.plan, evidence, receipt)?;
     let (record_shards, partitions) = project_records(request.plan, evidence, receipt)?;
-    let (token_shards, train_layouts) =
+    let TokenProjection { token_shards, train_layouts } =
         project_tokens(request, trusted, receipt, &record_shards, &checkpoint, &tokenizer)?;
     let input = InputManifest {
         version: 1,
@@ -223,6 +223,11 @@ struct PackedRecord {
     weight: u32,
 }
 
+struct TokenProjection {
+    token_shards: Vec<TokenShard>,
+    train_layouts: Vec<(usize, Layout)>,
+}
+
 fn project_tokens(
     request: &PilotRequest<'_>,
     trusted: &lc::Trusted<'_>,
@@ -230,7 +235,7 @@ fn project_tokens(
     records: &[RecordShard],
     checkpoint: &lc::Checkpoint,
     tokenizer: &Tokenizer,
-) -> Result<(Vec<TokenShard>, Vec<(usize, Layout)>)> {
+) -> Result<TokenProjection> {
     let plan = request.plan;
     let packed: Packed = serde_json::from_slice(&checkpoint.manifest)?;
     let objects = &checkpoint.token_shards;
@@ -298,7 +303,7 @@ fn project_tokens(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok((token_shards, train_layouts))
+    Ok(TokenProjection { token_shards, train_layouts })
 }
 
 fn check_shard(
