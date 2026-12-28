@@ -1,10 +1,11 @@
+use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 
 use burn::backend::{Device as _, DispatchDeviceId};
 use burn::module::{Module, ModuleMapper, Param};
-use burn::tensor::{DType, Device, Tensor, TensorData};
+use burn::tensor::{DType, Device, Element, FloatDType, Tensor, TensorData, bf16};
 
 use crate::looped::{LoopConfig, LoopError, LoopLm};
 
@@ -82,7 +83,53 @@ fn is_flex(device: &Device) -> bool {
 #[cfg(test)]
 pub(super) fn tied_probe(staged: LoopLm, layout: Layout) -> (TensorData, Box<[f32]>) {
     let (_, prefix, suffix) = split_tied(staged, layout).unwrap();
-    (prefix, suffix)
+    (prefix.checked_data(layout).unwrap().0, suffix)
+}
+
+#[cfg(test)]
+pub(super) fn reject_tied_backing_probe(
+    prefix: Vec<f32>,
+    layout: Layout,
+    footprint: OffloadFootprint,
+    device: &Device,
+    hooks: &super::tests::Hooks,
+) -> Result<(), OffloadError> {
+    let health = PrimaryHealth::default();
+    let mut boundary =
+        Upload { device, health: &health, layout, footprint, bytes: 0, error: None, hooks };
+    let result = boundary.tied(TiedPrefix::F32(prefix));
+    assert_eq!(boundary.bytes, 0);
+    result.map(drop)
+}
+
+enum TiedPrefix {
+    F32(Vec<f32>),
+    Bf16(Vec<bf16>),
+}
+
+impl TiedPrefix {
+    fn checked_data(self, layout: Layout) -> Result<(TensorData, usize), OffloadError> {
+        match self {
+            Self::F32(values) => checked_tied_data(values, layout),
+            Self::Bf16(values) => checked_tied_data(values, layout),
+        }
+    }
+}
+
+fn checked_tied_data<T: Element>(
+    values: Vec<T>,
+    layout: Layout,
+) -> Result<(TensorData, usize), OffloadError> {
+    let shape = [layout.first_cpu_id, layout.width];
+    let expected = shape[0].checked_mul(shape[1]).ok_or(LoopError::Bounds)?;
+    if values.len() != expected
+        || values.capacity() != expected
+        || T::dtype() != DType::from(layout.dtype)
+    {
+        return Err(weights_error("primary tied rows must have an exactly sized owned backing"));
+    }
+    let backing_bytes = values.capacity().checked_mul(size_of::<T>()).ok_or(LoopError::Bounds)?;
+    Ok((TensorData::new(values, shape), backing_bytes))
 }
 
 struct Trunk {
@@ -96,7 +143,7 @@ struct Trunk {
 fn split_tied(
     staged: LoopLm,
     layout: Layout,
-) -> Result<(Trunk, TensorData, Box<[f32]>), OffloadError> {
+) -> Result<(Trunk, TiedPrefix, Box<[f32]>), OffloadError> {
     let LoopLm { config, emb, lead, middle, tail, norm, identity: _ } = staged;
     let table = emb.weight.into_value();
     if table.dims() != [layout.vocab, layout.width] {
@@ -105,21 +152,30 @@ fn split_tied(
     let data = table.try_into_data().map_err(weights_error)?;
     let values = data.as_slice::<f32>().map_err(weights_error)?;
     let seam = layout.first_cpu_id.checked_mul(layout.width).ok_or(LoopError::Bounds)?;
-    let (prefix, suffix) = values.split_at(seam);
-    // Copy directly into independently sized buffers before any primary upload.
-    let prefix = TensorData::new(prefix.to_vec(), [layout.first_cpu_id, layout.width])
-        .convert_dtype(layout.dtype.into());
+    let (prefix, suffix) = values
+        .split_at_checked(seam)
+        .ok_or_else(|| weights_error("tied payload is shorter than its declared shape"))?;
+    let suffix_size = layout.cpu_rows().checked_mul(layout.width).ok_or(LoopError::Bounds)?;
+    if suffix.len() != suffix_size {
+        return Err(weights_error("tied payload differs from its declared shape"));
+    }
+    // Both copies are independent of the full table. In BF16 the primary owns
+    // a BF16 allocation from the start, rather than a converted F32 slice.
+    let prefix = match layout.dtype {
+        FloatDType::BF16 => TiedPrefix::Bf16(prefix.iter().copied().map(bf16::from_f32).collect()),
+        _ => TiedPrefix::F32(prefix.to_vec()),
+    };
     let suffix = suffix.iter().map(|&value| rounded(value, layout.dtype)).collect();
     Ok((Trunk { config, lead, middle, tail, norm }, prefix, suffix))
 }
 
 fn upload(
     trunk: Trunk,
-    tied: TensorData,
+    tied: TiedPrefix,
     mut boundary: Upload<'_>,
 ) -> Result<PrimaryOwned<Primary>, OffloadError> {
     let Upload { device, footprint, health, .. } = boundary;
-    let tied = boundary.tensor::<2>(tied, true)?;
+    let tied = boundary.tied(tied)?;
     let Trunk { config, lead, middle, tail, norm } = trunk;
     let primary = PrimaryOwned::new(
         Primary {
@@ -155,18 +211,25 @@ struct Upload<'a> {
 }
 
 impl Upload<'_> {
+    fn tied(&mut self, prefix: TiedPrefix) -> Result<Tensor<2>, OffloadError> {
+        let (data, backing) = prefix.checked_data(self.layout)?;
+        self.tensor(data, Some(backing))
+    }
+
     fn tensor<const D: usize>(
         &mut self,
         data: TensorData,
-        tied: bool,
+        tied_backing: Option<usize>,
     ) -> Result<Tensor<D>, OffloadError> {
         let shape = data.shape().clone();
         let dtype = DType::from(self.layout.dtype);
         let bytes = data.bytes().len();
         if data.dtype() != dtype
-            || (tied
-                && (shape.as_slice() != [self.layout.first_cpu_id, self.layout.width]
-                    || bytes != self.footprint.primary_tied_bytes))
+            || tied_backing.is_some_and(|backing| {
+                shape.as_slice() != [self.layout.first_cpu_id, self.layout.width]
+                    || bytes != self.footprint.primary_tied_bytes
+                    || bytes != backing
+            })
         {
             return Err(weights_error("primary upload differs from the checked shard allocation"));
         }
@@ -175,7 +238,7 @@ impl Upload<'_> {
             return Err(weights_error("primary upload exceeds the checked weight allocation"));
         }
         #[cfg(test)]
-        self.hooks.record_upload(shape.as_slice(), dtype, bytes, tied);
+        self.hooks.record_upload(shape.as_slice(), dtype, bytes, tied_backing);
         let tensor = self.health.run(|| Ok(Tensor::from_data(data, (self.device, dtype))))?;
         let tensor = PrimaryOwned::new(tensor, self.health);
         self.health.sync(self.device)?;
@@ -195,7 +258,7 @@ impl ModuleMapper for Upload<'_> {
         param.map(|host| {
             let placed =
                 host.clone().try_into_data().map_err(weights_error).and_then(|data| {
-                    self.tensor(data.convert_dtype(self.layout.dtype.into()), false)
+                    self.tensor(data.convert_dtype(self.layout.dtype.into()), None)
                 });
             match placed {
                 Ok(tensor) => tensor,

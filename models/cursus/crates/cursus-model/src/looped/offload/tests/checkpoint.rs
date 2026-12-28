@@ -45,6 +45,21 @@ fn split_checkpoint_placement() {
     assert!(model.step(&mut state, VOCAB, true, &AtomicBool::new(false)).is_err());
     assert_eq!(state.position(), 0);
     uploads.lock().unwrap().clear();
+    let layout =
+        super::super::layout::Layout::new(&fixture.config, fixture.options(placement)).unwrap();
+    let mut oversized = vec![1.0; VOCAB * WIDTH];
+    oversized.truncate(SEAM * WIDTH);
+    assert_eq!(oversized.capacity(), VOCAB * WIDTH);
+    assert!(matches!(
+        super::super::placement::reject_tied_backing_probe(
+            oversized,
+            layout,
+            footprint,
+            &fixture.device,
+            &hooks
+        ),
+        Err(OffloadError::Model(LoopError::Weights(_)))
+    ));
     verify_denied_inputs(&fixture, placement, &hooks);
     assert!(uploads.lock().unwrap().is_empty());
     check_bf16_staging(&fixture);
@@ -53,10 +68,11 @@ fn split_checkpoint_placement() {
 fn verify_uploads(records: &[UploadRecord], total: usize) {
     assert!(records.iter().all(|item| item.dtype == DType::F32));
     assert_eq!(records.iter().map(|item| item.bytes).sum::<usize>(), total);
-    let tied: Vec<_> = records.iter().filter(|item| item.tied).collect();
+    let tied: Vec<_> = records.iter().filter(|item| item.tied_backing.is_some()).collect();
     assert_eq!(tied.len(), 1);
     assert_eq!(tied[0].shape, [SEAM, WIDTH]);
     assert_eq!(tied[0].bytes, SEAM * WIDTH * 4);
+    assert_eq!(tied[0].tied_backing, Some(SEAM * WIDTH * 4));
     assert!(!records.iter().any(|item| item.shape == [VOCAB, WIDTH]));
 }
 

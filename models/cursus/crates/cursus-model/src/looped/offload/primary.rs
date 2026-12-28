@@ -80,7 +80,7 @@ impl Primary {
         #[cfg(test)] hooks: &super::tests::Hooks,
     ) -> Result<Vec<f32>, OffloadError> {
         #[cfg(test)]
-        hooks.before_primary_compute()?;
+        health.run(|| hooks.before_primary_compute())?;
         let logits = health.run(|| Ok(linear_transposed(self.tied.clone(), hidden.clone())))?;
         let logits = PrimaryOwned::new(logits, health);
         stats.primary_projections = stats.primary_projections.saturating_add(1);
@@ -94,7 +94,7 @@ impl Primary {
         )?;
         stats.logit_downloads = stats.logit_downloads.saturating_add(1);
         #[cfg(test)]
-        hooks.after_primary_read()?;
+        health.run(|| hooks.after_primary_read())?;
         Ok(result)
     }
 
@@ -114,7 +114,7 @@ impl Primary {
         let values = health.materialize(data)?;
         #[cfg(test)]
         if let Some(hooks) = hooks {
-            hooks.after_primary_transfer(health)?;
+            health.transfer(|| hooks.after_primary_transfer())?;
         }
         if values.len() != width || values.iter().any(|value| !value.is_finite()) {
             return Err(OffloadError::Transfer("readback row is incomplete or nonfinite".into()));

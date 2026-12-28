@@ -110,7 +110,14 @@ fn split_prefill_controls() {
     ] {
         let split = placement != VocabularyPlacement::Primary;
         let (mut baseline, mut state) = {
-            let model = fixture.mixed(placement, Hooks::default());
+            let model = OffloadLm::load_checkpoint(
+                &fixture.path,
+                &fixture.config,
+                fixture.options(placement),
+                &fixture.device,
+                &fixture.device,
+            )
+            .unwrap();
             let state = model.new_state(1, 8).unwrap();
             (model, state)
         };
@@ -137,5 +144,90 @@ fn split_prefill_controls() {
         assert_state(&state.inner, &continued);
         assert_eq!(baseline.stats().primary_projections, 2);
         assert_eq!(baseline.stats().joins, 2 * u64::from(split));
+    }
+}
+
+#[test]
+fn split_borrowed_prefix() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use crate::looped::stream::observations;
+    use burn::backend::ExecutionError;
+
+    let fixture = Fixture::new(MiddleWeights::Shared);
+    let ordinary = fixture.ordinary();
+    for placement in [
+        VocabularyPlacement::Primary,
+        split(SplitExecution::Serial),
+        split(SplitExecution::Concurrent),
+    ] {
+        let fault = Arc::new(AtomicBool::new(false));
+        let hooks = Hooks {
+            primary_read: Some(Arc::new({
+                let fault = fault.clone();
+                move || {
+                    if fault.swap(false, Ordering::AcqRel) {
+                        return Err(ExecutionError::generic(
+                            "borrowed-prefix readback interrupted",
+                        ));
+                    }
+                    Ok(())
+                }
+            })),
+            ..Hooks::default()
+        };
+        let mut candidate = fixture.mixed(placement, hooks);
+        let mut state = candidate.new_state(1, 8).unwrap();
+        let mut expected = ordinary.new_state(1, 8).unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = observations::counts();
+        let reference = ordinary.prefill(&mut expected, &IDS, fixture.schedule).unwrap();
+        let traced = observations::counts();
+        assert_eq!(traced.0 - before.0, IDS.len());
+        assert_eq!(traced.1 - before.1, IDS.len() * (fixture.schedule.executed + 2));
+        let row = candidate.prefill(&mut state, &IDS, &cancel).unwrap().unwrap();
+        close(&row, &values(&reference.last().unwrap().logits));
+        assert_eq!(observations::counts(), traced);
+        assert_state(&state.inner, &expected);
+        let retained =
+            state.inner.tokens().iter().map(|token| token.lead.origin()).collect::<Vec<_>>();
+        assert_eq!(
+            retained.iter().map(|origin| origin.tag.position).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+
+        fault.store(true, Ordering::Release);
+        assert!(matches!(
+            candidate.step(&mut state, 2, true, &cancel),
+            Err(OffloadError::Transfer(_))
+        ));
+        assert_eq!(observations::counts(), traced);
+        assert_state(&state.inner, &expected);
+        assert!(
+            state
+                .inner
+                .tokens()
+                .iter()
+                .zip(&retained)
+                .all(|(token, origin)| token.lead.origin().matches(origin))
+        );
+
+        let reference = ordinary.step(&mut expected, 2, fixture.schedule).unwrap();
+        let before_retry = observations::counts();
+        let retry = candidate.step(&mut state, 2, true, &cancel).unwrap().unwrap();
+        close(&retry, &values(&reference.logits));
+        assert_eq!(observations::counts(), before_retry);
+        assert_state(&state.inner, &expected);
+        assert_eq!(state.inner.tokens().front().unwrap().lead.tag.position, 2);
+        assert!(
+            state
+                .inner
+                .tokens()
+                .iter()
+                .take(2)
+                .zip(&retained[1..])
+                .all(|(token, origin)| token.lead.origin().matches(origin))
+        );
     }
 }

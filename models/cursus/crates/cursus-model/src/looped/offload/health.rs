@@ -3,24 +3,38 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
+use burn::backend::ExecutionError;
 use burn::tensor::{DataError, Device, Tensor, TensorData};
+
+use crate::loss::reports_device_loss;
 
 use super::OffloadError;
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Status {
+    #[default]
+    Ready,
+    Panicked,
+    Lost,
+}
+
 // Rc confines every primary buffer, state and driver call to the loading thread.
 #[derive(Clone, Default)]
-pub(super) struct PrimaryHealth(Rc<Cell<bool>>);
+pub(super) struct PrimaryHealth(Rc<Cell<Status>>);
 
 impl PrimaryHealth {
     pub fn check(&self) -> Result<(), OffloadError> {
-        if self.0.get() {
-            return Err(OffloadError::DeviceLost("primary device is unavailable".into()));
+        match self.0.get() {
+            Status::Ready => Ok(()),
+            Status::Panicked => {
+                Err(OffloadError::PrimaryPanicked("primary worker is unavailable".into()))
+            }
+            Status::Lost => Err(OffloadError::DeviceLost("primary device is unavailable".into())),
         }
-        Ok(())
     }
 
-    pub fn lose(&self, reason: impl Into<String>) -> OffloadError {
-        self.0.set(true);
+    fn lose(&self, reason: impl Into<String>) -> OffloadError {
+        self.0.set(Status::Lost);
         OffloadError::DeviceLost(reason.into())
     }
 
@@ -37,20 +51,35 @@ impl PrimaryHealth {
                     .map(String::as_str)
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .unwrap_or("primary device operation panicked");
-                Err(self.lose(message.lines().next().unwrap_or(message)))
+                let headline = message.lines().next().unwrap_or(message);
+                if reports_device_loss(message) {
+                    Err(self.lose(headline))
+                } else {
+                    self.0.set(Status::Panicked);
+                    Err(OffloadError::PrimaryPanicked(headline.into()))
+                }
             }
         }
     }
 
     pub fn sync(&self, device: &Device) -> Result<(), OffloadError> {
-        self.run(|| device.sync().map_err(|error| self.lose(error.reason())))
+        self.sync_result(|| device.sync())
     }
 
-    pub fn read<const D: usize>(&self, tensor: &Tensor<D>) -> Result<TensorData, OffloadError> {
+    pub fn sync_result(
+        &self,
+        operation: impl FnOnce() -> Result<(), ExecutionError>,
+    ) -> Result<(), OffloadError> {
+        self.run(|| operation().map_err(|error| self.lose(error.reason())))
+    }
+
+    pub fn transfer<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, ExecutionError>,
+    ) -> Result<T, OffloadError> {
         self.run(|| {
-            // The caller retains its tensor handle through actual host materialization.
-            tensor.clone().try_into_data().map_err(|error| {
-                if error.is_device_poisoned() {
+            operation().map_err(|error| {
+                if error.is_device_poisoned() || reports_device_loss(error.reason()) {
                     self.lose(error.reason())
                 } else {
                     OffloadError::Transfer(error.reason().into())
@@ -59,10 +88,14 @@ impl PrimaryHealth {
         })
     }
 
+    pub fn read<const D: usize>(&self, tensor: &Tensor<D>) -> Result<TensorData, OffloadError> {
+        // The caller retains its tensor handle through actual host materialization.
+        self.transfer(|| tensor.clone().try_into_data())
+    }
+
     pub fn materialize(&self, data: TensorData) -> Result<Vec<f32>, OffloadError> {
-        // CubeCL's native try_into_data can return deferred bytes. Conversion into a
-        // Vec is the fallible completion boundary. Its storage error erases the
-        // execution error type, so retire primary when device safety is unknown.
+        // Deferred CubeCL bytes can fail here with the execution error type erased.
+        // Retire the device when that result leaves its safety unknown.
         self.run(|| {
             data.try_into_vec_as::<f32>().map_err(|error| match error {
                 DataError::StorageAccess(error) => self.lose(error.to_string()),
@@ -103,9 +136,9 @@ impl<T> DerefMut for PrimaryOwned<T> {
 
 impl<T> Drop for PrimaryOwned<T> {
     fn drop(&mut self) {
-        // Device loss is terminal for the consumer. Keep externally held snapshots
-        // and device handles out of backend teardown until the process exits.
-        if self.health.0.get()
+        // A lost device cannot safely tear down its handles. An ordinary
+        // primary panic stops new work but does not imply device loss.
+        if self.health.0.get() == Status::Lost
             && let Some(value) = self.value.take()
         {
             std::mem::forget(value);

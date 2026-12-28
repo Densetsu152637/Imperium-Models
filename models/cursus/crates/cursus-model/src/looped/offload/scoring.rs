@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicBool;
 
 use burn::tensor::Tensor;
 
-use crate::looped::{Depth, LoopError, RowPass};
+use crate::looped::LoopError;
 
 use super::health::PrimaryOwned;
 use super::worker::{Job, Ticket};
@@ -25,7 +25,7 @@ impl OffloadLm {
         let ticket = self.ticket(state)?;
         let result = self.consume(state, token, ticket, project, cancel);
         self.worker_stopped |= matches!(&result, Err(OffloadError::WorkerStopped));
-        if self.worker_stopped || matches!(&result, Err(OffloadError::DeviceLost(_))) {
+        if self.worker_stopped || self.health.check().is_err() {
             drop(self.worker.take());
         }
         result
@@ -74,51 +74,39 @@ impl OffloadLm {
             health.sync(&self.primary.device)?;
             return Err(error);
         }
-        let fork = health.run(|| {
-            Ok(self.primary.layers().stage(&state.inner, input.clone(), self.schedule.executed))
+        let staged = health.run(|| {
+            Ok(self.primary.layers().borrow_token(&state.inner, input.clone(), self.schedule))
         })?;
-        let fork = PrimaryOwned::new(fork, &health);
-        if let Err(error) = check_cancel(cancel) {
-            health.sync(&self.primary.device)?;
-            return Err(error);
-        }
-        let tail = health.run(|| Ok(self.primary.layers().tail(&fork, self.schedule.readout)))?;
-        let tail = PrimaryOwned::new(tail, &health);
+        let staged = PrimaryOwned::new(staged, &health);
         let scores = if project {
             check_cancel(cancel).and_then(|()| {
-                let hidden =
-                    health.run(|| Ok(self.primary.norm.forward(tail.activation.clone())))?;
+                let hidden = health.run(|| Ok(self.primary.norm.forward(staged.1.clone())))?;
                 self.score(PrimaryOwned::new(hidden, &health), ticket, cancel).map(Some)
             })
         } else {
             Ok(None)
         };
-        health.check().map_err(|error| match &scores {
-            Err(OffloadError::DeviceLost(reason)) => OffloadError::DeviceLost(reason.clone()),
-            _ => error,
-        })?;
+        if let Err(unavailable) = health.check() {
+            return Err(match scores {
+                Err(error @ (OffloadError::DeviceLost(_) | OffloadError::PrimaryPanicked(_))) => {
+                    error
+                }
+                _ => unavailable,
+            });
+        }
         health.sync(&self.primary.device)?;
         let scores = scores?;
-        check_cancel(cancel)?;
         if state.position() != ticket.position
             || state.request() != ticket.request
-            || fork.position() != ticket.position
-            || fork.depth() != ticket.schedule.executed
+            || staged.0.schedule != ticket.schedule
             || self.schedule != ticket.schedule
         {
             return Err(LoopError::ForeignState.into());
         }
-        for (index, block) in fork.traces().enumerate() {
-            let depth = if index == 0 { Depth::Lead } else { Depth::Middle(index) };
-            state.inner.check_application(&block.row, depth, RowPass::Final)?;
-        }
-        state.inner.check_application(
-            &tail.row,
-            Depth::Tail { readout: self.schedule.readout },
-            RowPass::Final,
-        )?;
-        let (committed, _) = fork.into_inner().commit(tail.into_inner(), self.schedule);
-        *state.inner = committed;
+        state.inner.check_pending(&staged.0)?;
+        check_cancel(cancel)?;
+        let (committed, _) = staged.into_inner();
+        state.inner.commit(committed);
         self.stats.committed_tokens = self.stats.committed_tokens.saturating_add(1);
         Ok(scores)
     }
@@ -156,8 +144,13 @@ impl OffloadLm {
         if matches!(right, Err(OffloadError::WorkerStopped)) {
             self.worker_stopped = true;
         }
-        let left = left?;
-        let right = right?;
+        let (left, right) = match (left, right) {
+            (Err(error @ (OffloadError::DeviceLost(_) | OffloadError::PrimaryPanicked(_))), _) => {
+                return Err(error);
+            }
+            (_, Err(OffloadError::WorkerStopped)) => return Err(OffloadError::WorkerStopped),
+            (left, right) => (left?, right?),
+        };
         check_cancel(cancel)?;
         let mut logits = Vec::with_capacity(self.layout.vocab);
         logits.extend(left);

@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use burn::backend::ExecutionError;
+
 use crate::looped::MiddleWeights;
 use crate::looped::offload::{OffloadError, SplitExecution, VocabularyPlacement};
 
@@ -141,11 +143,12 @@ fn verify_interrupt(fixture: &Fixture, injection: Interrupt) {
         primary_read: Some(Arc::new({
             let gate = gate.clone();
             let cancel = cancel.clone();
-            move |health| {
+            move || {
                 if !armed.swap(false, Ordering::AcqRel) {
                     return Ok(());
                 }
-                gate.wait(CPU_ENTERED)?;
+                gate.wait(CPU_ENTERED)
+                    .map_err(|error| ExecutionError::generic(error.to_string()))?;
                 // The real hidden transfer and the primary logit read occurred.
                 // The worker still holds the pending job and cannot complete until released.
                 let result = match injection {
@@ -154,9 +157,11 @@ fn verify_interrupt(fixture: &Fixture, injection: Interrupt) {
                         Ok(())
                     }
                     Interrupt::Transfer => {
-                        Err(OffloadError::Transfer("injected readback failure".into()))
+                        Err(ExecutionError::generic("injected readback failure"))
                     }
-                    Interrupt::Lost => Err(health.lose("injected loss before readback acceptance")),
+                    Interrupt::Lost => {
+                        Err(ExecutionError::generic("cuMemcpy failed with status 702"))
+                    }
                 };
                 gate.mark(RELEASE_CPU);
                 result

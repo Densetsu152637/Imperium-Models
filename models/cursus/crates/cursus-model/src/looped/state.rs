@@ -256,6 +256,8 @@ impl LoopState {
 
     /// Duplicates the branch. Row tensors are immutable and may share storage until replaced.
     pub fn fork(&self) -> Self {
+        #[cfg(test)]
+        super::stream::observations::fork();
         self.clone()
     }
 
@@ -339,6 +341,10 @@ impl LoopState {
             Depth::Tail { readout: token.schedule.readout },
             RowPass::Final,
         )
+    }
+
+    pub(super) fn check_pending(&self, token: &CachedToken) -> Result<(), LoopError> {
+        self.validate_token(self.position, token)
     }
 
     pub(super) fn check_application(

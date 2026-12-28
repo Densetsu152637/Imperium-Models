@@ -52,6 +52,9 @@ pub enum OffloadError {
     /// The primary device or its execution context is terminal. The consumer must retire it.
     #[error("primary device lost: {0}")]
     DeviceLost(String),
+    /// A primary operation panicked without reporting device loss. The model is terminal.
+    #[error("primary inference worker panicked: {0}")]
+    PrimaryPanicked(String),
 }
 
 /// Cumulative calls at the projection, transfer and commit boundaries.
