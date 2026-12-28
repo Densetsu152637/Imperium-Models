@@ -193,6 +193,15 @@ fn reject_substitutions(case: &Case, directory: &Path) {
     );
     let missing = case.authority(&[]);
     assert!(case.launch(&missing, &verified, &path, false).is_err());
+    let mut substituted: Value = serde_json::from_slice(&case.grant).unwrap();
+    substituted["expires_unix"] = json!(999);
+    let substituted = serde_json::to_vec(&substituted).unwrap();
+    let substituted_pin = crate::manifest::sha256(&substituted);
+    let offered =
+        [crate::admission::TrustedGrant { bytes: &substituted, expected_sha256: &substituted_pin }];
+    let other_grant = case.authority(&offered);
+    assert!(case.plan.authorize(&other_grant, Purpose::Train).is_ok());
+    assert!(case.launch(&other_grant, &verified, &path, false).is_err());
     assert!(issuer.surveys().is_empty());
     assert!(!path.exists());
     issuer.fault(Fault::WrongSelector);
@@ -232,7 +241,7 @@ fn reject_wrong_object(case: &Case, path: &Path) {
     assert!(attempt.reason.is_some());
     assert!(attempt.samples.is_empty());
     assert_eq!(attempt.cost.input_read_bytes, bytes.len() as u64);
-    assert_eq!(attempt.cost.staged_bytes, 0);
+    assert_eq!(attempt.cost.staged_bytes, bytes.len() as u64);
 }
 
 #[test]
@@ -327,6 +336,51 @@ fn selected_evaluation_and_export_replay_committed_weights() {
         assert_eq!(logits[output.next_id].to_bits(), output.score_bits);
         assert!(logits.iter().all(|&value| value <= logits[output.next_id]));
     }
+}
+
+#[test]
+fn prepared_selected_publication_refusal_preserves_the_bound_frame() {
+    let case = Case::small(Mechanism::OneCorrection, None);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("selected");
+    let grants = [case.grant()];
+    let auth = case.authority(&grants);
+    let issuer = case.issuer();
+    let fit = connect(&issuer).unwrap();
+    let mut trainer = case.launch(&auth, &fit, &path, false).unwrap();
+    let staged = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
+    trainer.step(&auth, &staged, &mut no_cost).unwrap();
+    let committed = fs::read(&path).unwrap();
+    let previous = Checkpoint::read(&path).unwrap();
+    issuer.fault(Fault::WithdrawAtPublication);
+    assert!(matches!(
+        trainer.step(&auth, &staged, &mut no_cost),
+        Err(Error::Admission("independent fit approval was withdrawn"))
+    ));
+    let attempt = trainer.attempts().last().unwrap();
+    assert!(attempt.cost.work_macs > 0);
+    assert!(!attempt.commits_step());
+    assert_eq!(attempt.work.optimizer_states, 0);
+    assert_eq!(trainer.state(), &previous.header.state);
+    assert_eq!(fs::read(&path).unwrap(), committed);
+    drop(trainer);
+    drop(staged);
+
+    let issuer = case.issuer();
+    let fit = connect(&issuer).unwrap();
+    let mut damaged = committed.clone();
+    damaged[8] ^= 1;
+    fs::write(&path, damaged).unwrap();
+    assert!(case.launch(&auth, &fit, &path, true).is_err());
+    assert!(!issuer.surveys().contains(&json!("allocation")));
+    assert!(issuer.restores().is_empty());
+
+    fs::write(&path, committed).unwrap();
+    let fresh_issuer = case.issuer();
+    let fit = connect(&fresh_issuer).unwrap();
+    let resumed = case.launch(&auth, &fit, &path, true).unwrap();
+    assert_eq!(resumed.state(), &previous.header.state);
+    assert_eq!(fresh_issuer.restores().len(), 1);
 }
 
 #[test]

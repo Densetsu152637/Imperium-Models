@@ -124,8 +124,8 @@ pub struct GrantRecord {
 /// A matched run, input and receipt; selection and sampling also require current authority.
 #[derive(Clone)]
 pub struct Plan {
-    run: RunManifest,
-    input: InputManifest,
+    run: Arc<RunManifest>,
+    input: Arc<InputManifest>,
     digest: String,
     checked_input_sha256: String,
     open_text: Option<OpenTextPins>,
@@ -171,8 +171,8 @@ impl Plan {
         let open_text = receipt.check(&run, &input)?;
         let checked_input_sha256 = receipt::checked_input(&run.evidence_sha256, &input)?;
         Ok(Self {
-            run,
-            input,
+            run: Arc::new(run),
+            input: Arc::new(input),
             digest: sha256(run_bytes),
             checked_input_sha256,
             open_text,
@@ -183,6 +183,10 @@ impl Plan {
     pub(crate) fn with_selection(&self, inputs: SelectedInputs<'_>) -> Result<Self> {
         let selected = SelectedRun::parse(self, inputs)?;
         Ok(Self { selected: Some(Arc::new(selected)), ..self.clone() })
+    }
+
+    pub(crate) fn shared_run(&self) -> Arc<RunManifest> {
+        Arc::clone(&self.run)
     }
 
     pub(crate) fn checked_input_sha256(&self) -> &str {

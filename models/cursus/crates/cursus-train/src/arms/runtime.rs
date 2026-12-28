@@ -48,7 +48,16 @@ impl ArmRuntime {
     }
 
     pub fn inference<'a>(&self, model: &'a LoopLm, selected: &SelectedRun) -> Result<ModelArm<'a>> {
-        ModelArm::bind(model, &selected.spec, &self.values.detached())
+        // Match the autodiff context of the dense validation snapshot.
+        let weights = ArmWeights {
+            values: self
+                .values
+                .values
+                .iter()
+                .map(|(name, tensor)| (name.clone(), tensor.clone().without_autodiff()))
+                .collect(),
+        };
+        ModelArm::bind(model, &selected.spec, &weights)
     }
 
     pub fn forward(

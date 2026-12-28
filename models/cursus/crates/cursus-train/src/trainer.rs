@@ -220,26 +220,37 @@ impl Trainer {
     ) -> Result<Self> {
         let Launch { plan, authority, arm, capacity, ref fit, .. } = *launch;
         let run = plan.run();
-        fit.check(plan, authority, Purpose::Train)?;
-        fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
-        #[cfg(test)]
-        if let Some(session) = &fit.session {
-            session.allocate()?;
-        }
-        let device = make_device()?;
-        fit.check(plan, authority, Purpose::Train)?;
-        let model =
-            crate::parameters::seeded_model(&run.arm(arm).model, &device, run.seeds.weights)?;
+        let (model, device) = crate::parameters::seeded_model_on_device(
+            &run.arm(arm).model,
+            run.seeds.weights,
+            || {
+                fit.check(plan, authority, Purpose::Train)?;
+                fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
+                #[cfg(test)]
+                if let Some(session) = &fit.session {
+                    session.allocate()?;
+                }
+                let device = make_device()?;
+                fit.check(plan, authority, Purpose::Train)?;
+                Ok(device)
+            },
+        )?;
         let (model, optimizer, selected, state) = match checkpoint {
             Some(checkpoint) => {
-                fit.check(plan, authority, Purpose::Train)?;
+                if plan.selected.is_some() {
+                    fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
+                } else {
+                    fit.check(plan, authority, Purpose::Train)?;
+                }
                 checkpoint.restore(model, &device, plan.selected.as_deref())?
             }
             None => {
-                let selected = plan
-                    .selected
-                    .as_ref()
-                    .map(|selected| ArmRuntime::initialize(selected, model.config(), &device));
+                let selected = if let Some(selected) = &plan.selected {
+                    fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
+                    Some(ArmRuntime::initialize(selected, model.config(), &device))
+                } else {
+                    None
+                };
                 (model, Optimizer::new(), selected, State::new(run.seeds.data))
             }
         };

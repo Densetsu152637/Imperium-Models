@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +52,7 @@ struct Sidecar {
 
 /// Versioned sidecar for independent arm runs. A missing sidecar leaves all switches off.
 pub struct ArmManifest {
-    baseline: RunManifest,
+    baseline: Arc<RunManifest>,
     baseline_sha256: String,
     sidecar: Option<Sidecar>,
     sidecar_sha256: Option<String>,
@@ -61,11 +61,11 @@ pub struct ArmManifest {
 impl ArmManifest {
     /// Verifies the dense contract, then binds a separately versioned sidecar to its exact bytes.
     pub fn parse(baseline: &[u8], extension: Option<&[u8]>) -> Result<Self> {
-        Self::bind(RunManifest::parse(baseline)?, sha256(baseline), extension)
+        Self::bind(Arc::new(RunManifest::parse(baseline)?), sha256(baseline), extension)
     }
 
     pub(super) fn bind(
-        run: RunManifest,
+        run: Arc<RunManifest>,
         baseline_sha256: String,
         extension: Option<&[u8]>,
     ) -> Result<Self> {

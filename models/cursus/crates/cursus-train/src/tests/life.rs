@@ -476,6 +476,7 @@ fn loop_export_round_trip() {
         let trained = std::fs::read(&path).unwrap();
         assert!(trainer.export_weights(&auth, &path, &mut no_cost).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), trained);
+        let _initialization = crate::parameters::MODEL_INITIALIZE.lock().unwrap();
         // Both edits target the actual tagged file, preserving its header and tensor extents.
         let broken = dir.path().join("broken.safetensors");
         for (needle, index, replacement) in
@@ -522,6 +523,7 @@ fn native_import_mapping() {
     let device = Device::flex();
     let config = super::tiny(true);
     let m = crate::parameters::seeded_model(&config, &device, 1).unwrap();
+    let _initialization = crate::parameters::MODEL_INITIALIZE.lock().unwrap();
     let weights = m.save_weights().unwrap();
     let native = NativeControl::restore(config.clone(), weights.clone(), &device).unwrap();
     assert_eq!(

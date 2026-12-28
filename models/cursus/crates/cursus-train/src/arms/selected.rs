@@ -115,7 +115,7 @@ impl SelectedRun {
         let positions: Positions = serde_json::from_slice(positions)?;
         positions.verify(plan)?;
         let manifest =
-            ArmManifest::bind(plan.run().clone(), plan.digest().to_owned(), Some(arm_manifest))?;
+            ArmManifest::bind(plan.shared_run(), plan.digest().to_owned(), Some(arm_manifest))?;
         let spec: ArmSpec = serde_json::from_slice(arm_spec)?;
         let binding = SelectionBinding {
             version: 1,

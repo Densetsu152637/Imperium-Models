@@ -122,6 +122,7 @@ impl Trainer {
         let selected = self.plan.selected.as_ref().ok_or(Error::Invalid("no arm selected"))?;
         let runtime = self.runtime()?;
         let arm = runtime.selected.as_ref().ok_or(Error::Invalid("selected runtime is absent"))?;
+        self.live_at(authority, Purpose::Evaluate, crate::device::FitBoundary::Allocation)?;
         let model = runtime.model.valid();
         let limit = prompt.len() + steps - 1;
         let mut decoder =

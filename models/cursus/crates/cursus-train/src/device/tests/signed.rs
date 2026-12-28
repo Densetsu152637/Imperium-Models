@@ -32,6 +32,7 @@ pub(super) enum Fault {
     DeniedUpdate,
     DeniedRestore,
     LostAtSample,
+    WithdrawAtPublication,
 }
 
 pub(super) struct AuthorityFixture {
@@ -111,7 +112,9 @@ impl FitTransport for AuthorityFixture {
                     return Err(Error::Admission("operator connection withdrawn"));
                 }
                 let mut telemetry = self.telemetry.clone();
-                telemetry.withdrawn = matches!(mode.fault, Fault::Withdrawn) && value[1] == "use";
+                telemetry.withdrawn = (matches!(mode.fault, Fault::Withdrawn) && value[1] == "use")
+                    || (matches!(mode.fault, Fault::WithdrawAtPublication)
+                        && value[1] == "publication");
                 telemetry.device_lost = (matches!(mode.fault, Fault::LostAtUse)
                     && value[1] == "use")
                     || (matches!(mode.fault, Fault::LostAtSample) && value[1] == "sample");
