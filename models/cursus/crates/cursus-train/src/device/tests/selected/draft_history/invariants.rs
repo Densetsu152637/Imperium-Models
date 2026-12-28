@@ -155,49 +155,86 @@ fn draft_history_checks_each_committed_optimizer_extent() {
 #[test]
 fn draft_history_checks_stage_prefix_and_exact_reservation() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("stage");
+    check_stage_prefix(&dir.path().join("stage"));
+    check_export_reservation(&dir.path().join("export-state"), &dir.path().join("refused-export"));
+}
+
+fn check_stage_prefix(path: &Path) {
     let case = Case::small_draft(SMALL);
     let grants = [case.grant()];
     let auth = case.authority(&grants);
     let fit = connect(&case.issuer()).unwrap();
-    let mut trainer = case.launch(&auth, &fit, &path, false).unwrap();
+    let mut trainer = case.launch(&auth, &fit, path, false).unwrap();
     let train = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
     trainer.step(&auth, &train, &mut no_cost).unwrap();
+    let committed = trainer.state().clone();
+    let checkpoint = fs::read(path).unwrap();
     drop(train);
     assert!(matches!(
         trainer.stage(&auth, Purpose::Train, |_, _| Ok(Cursor::new([2u8, 3])), &mut no_cost),
         Err(Error::Admission("staged object is shorter than its approved size"))
     ));
-    let log = SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &fit, &path).unwrap();
+    let log = SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &fit, path).unwrap();
     let failed = log.records().last().unwrap();
     assert_eq!(
         (failed.operation, failed.cost.input_read_bytes, failed.cost.staged_bytes),
         (Operation::Stage, 2, 2)
     );
 
-    let original = snapshot(&case, &path);
+    let original = snapshot(&case, path);
     let mut forged = original.clone();
     forged.edit_attempt_for_test(failed.sequence, |row| row.cost.staged_bytes = 0);
-    forged.save_for_test(&path, None).unwrap();
-    assert_history_refuses(&case, &path, ROW_ERROR);
-    original.save_for_test(&path, None).unwrap();
+    forged.save_for_test(path, None).unwrap();
+    assert_history_refuses(&case, path, ROW_ERROR);
+    original.save_for_test(path, None).unwrap();
 
-    let mut resumed = case.launch(&auth, &fit, &path, true).unwrap();
-    let export = dir.path().join("refused-export");
+    let journal_path = path.with_extension("attempts.json");
+    let journal = fs::read(&journal_path).unwrap();
     assert!(matches!(
-        resumed.export_weights(&auth, &export, &mut stop_on_live),
+        case.launch(&auth, &fit, path, true),
+        Err(Error::Admission("failed fit configuration is withheld"))
+    ));
+    assert_eq!(trainer.state(), &committed);
+    assert_eq!(fs::read(path).unwrap(), checkpoint);
+    assert_eq!(fs::read(journal_path).unwrap(), journal);
+}
+
+fn check_export_reservation(path: &Path, export: &Path) {
+    let case = Case::small_draft(SMALL);
+    let grants = [case.grant()];
+    let auth = case.authority(&grants);
+    let start_fit = connect(&case.issuer()).unwrap();
+    let mut trainer = case.launch(&auth, &start_fit, path, false).unwrap();
+    let train = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
+    trainer.step(&auth, &train, &mut no_cost).unwrap();
+    let committed = trainer.state().clone();
+    let checkpoint = fs::read(path).unwrap();
+    drop(train);
+    drop(trainer);
+
+    let fit = connect(&case.issuer()).unwrap();
+    let mut resumed = case.launch(&auth, &fit, path, true).unwrap();
+    assert_eq!(resumed.state(), &committed);
+    let reservation = write_reservation(resumed.memory_ledger().save).unwrap();
+    assert!(matches!(
+        resumed.export_weights(&auth, export, &mut stop_on_live),
         Err(Error::Stop(StopReason::Cancelled))
     ));
-    let log = SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &fit, &path).unwrap();
+    let log = SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &fit, path).unwrap();
     let failed = log.records().last().unwrap();
-    assert_eq!(failed.operation, Operation::Export);
-    assert!(failed.cost.reserved_write_bytes > write_reservation(0).unwrap() + 1);
-    let mut forged = snapshot(&case, &path);
+    assert_eq!((failed.operation, failed.reason), (Operation::Export, Some(StopReason::Cancelled)));
+    assert_eq!(failed.cost.reserved_write_bytes, reservation);
+    assert!(failed.cost.write_debit_bytes >= reservation);
+    assert!(reservation > write_reservation(0).unwrap() + 1);
+    assert_eq!(resumed.state(), &committed);
+    assert_eq!(fs::read(path).unwrap(), checkpoint);
+
+    let mut forged = snapshot(&case, path);
     forged.edit_attempt_for_test(failed.sequence, |row| {
         row.cost.reserved_write_bytes = write_reservation(0).unwrap() + 1;
     });
-    forged.save_for_test(&path, None).unwrap();
-    assert_history_refuses(&case, &path, ROW_ERROR);
+    forged.save_for_test(path, None).unwrap();
+    assert_history_refuses(&case, path, ROW_ERROR);
     assert!(!export.exists());
 }
 
