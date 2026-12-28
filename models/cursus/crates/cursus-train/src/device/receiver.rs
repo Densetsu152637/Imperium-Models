@@ -21,7 +21,7 @@ use crate::{
 
 use super::{
     Backend, ProbePhase, VerifiedFit,
-    policy::{Audit, Binding, Boundary, Live, Monitor, Permit, Policy, Window},
+    policy::{Audit, Binding, Boundary, Live, Monitor, Permit, Policy, SelectedApproval, Window},
     reference::Driver,
     resources::{Bytes, Workload},
     savings::{Method, Saving},
@@ -52,8 +52,10 @@ pub trait FitTransport: Send + Sync {
 #[serde(rename_all = "snake_case")]
 enum Action {
     Configure,
+    ConfigureSelected,
     Survey,
     Consume,
+    Restore,
     Journal,
     Failed,
     Probe,
@@ -100,8 +102,15 @@ pub(super) struct Configuration {
     pub enabled: Vec<Method>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SelectedConfiguration {
+    pub fit: Configuration,
+    pub approval: SelectedApproval,
+}
+
 impl Configuration {
-    fn into_policy(self, monitor: Arc<dyn Monitor>) -> Policy {
+    fn into_policy(self, monitor: Arc<dyn Monitor>, selected: Option<SelectedApproval>) -> Policy {
         let Self {
             references,
             driver,
@@ -124,6 +133,7 @@ impl Configuration {
             savings,
             enabled,
             monitor,
+            selected,
         }
     }
 }
@@ -134,13 +144,23 @@ impl VerifiedFit {
     /// Trust comes from the deployment build's separately provisioned verification anchor.
     /// A build with no anchor, or an invalid one, refuses before calling the transport.
     pub fn connect(selector: &str, transport: Arc<dyn FitTransport>) -> Result<Self> {
-        let encoded = option_env!("CURSUS_FIT_VERIFIER_ED25519")
-            .ok_or(Error::Admission("independent fit verification key is unconfigured"))?;
-        let mut anchor = [0u8; 32];
-        hex::decode_to_slice(encoded, &mut anchor)
-            .map_err(|_| Error::Admission("independent fit verification key is invalid"))?;
-        connect_pinned(selector, transport, anchor)
+        connect_pinned(selector, transport, deployment_anchor()?)
     }
+
+    /// Receives a separately signed selected-run configuration. The same build-pinned anchor,
+    /// reply freshness and challenge checks apply as for the direct FIT route.
+    pub fn connect_selected(selector: &str, transport: Arc<dyn FitTransport>) -> Result<Self> {
+        connect_selected_pinned(selector, transport, deployment_anchor()?)
+    }
+}
+
+fn deployment_anchor() -> Result<[u8; 32]> {
+    let encoded = option_env!("CURSUS_FIT_VERIFIER_ED25519")
+        .ok_or(Error::Admission("independent fit verification key is unconfigured"))?;
+    let mut anchor = [0u8; 32];
+    hex::decode_to_slice(encoded, &mut anchor)
+        .map_err(|_| Error::Admission("independent fit verification key is invalid"))?;
+    Ok(anchor)
 }
 
 pub(super) fn connect_pinned(
@@ -148,17 +168,36 @@ pub(super) fn connect_pinned(
     transport: Arc<dyn FitTransport>,
     anchor: [u8; 32],
 ) -> Result<VerifiedFit> {
+    let receiver = receiver(selector, transport, anchor)?;
+    let configuration: Configuration = receiver.call(Action::Configure, ())?;
+    Ok(VerifiedFit::from_policy(configuration.into_policy(receiver, None)))
+}
+
+pub(super) fn connect_selected_pinned(
+    selector: &str,
+    transport: Arc<dyn FitTransport>,
+    anchor: [u8; 32],
+) -> Result<VerifiedFit> {
+    let receiver = receiver(selector, transport, anchor)?;
+    let SelectedConfiguration { fit, approval } = receiver.call(Action::ConfigureSelected, ())?;
+    approval.check_configuration(selector, &fit.references)?;
+    Ok(VerifiedFit::from_policy(fit.into_policy(receiver, Some(approval))))
+}
+
+fn receiver(
+    selector: &str,
+    transport: Arc<dyn FitTransport>,
+    anchor: [u8; 32],
+) -> Result<Arc<Receiver>> {
     if !is_digest(selector) {
         return Err(Error::Admission("invalid independent fit selector"));
     }
-    let receiver = Arc::new(Receiver {
+    Ok(Arc::new(Receiver {
         selector: selector.to_owned(),
         transport,
         anchor,
         unresolved: Mutex::new(Faults::default()),
-    });
-    let configuration: Configuration = receiver.call(Action::Configure, ())?;
-    Ok(VerifiedFit::from_policy(configuration.into_policy(receiver)))
+    }))
 }
 
 struct Receiver {
@@ -256,6 +295,10 @@ impl Monitor for Receiver {
             return Err(Error::Admission("fit invocation was already consumed"));
         }
         self.call(Action::Consume, binding)
+    }
+
+    fn restore(&self, state: &super::policy::RestoreRequest<'_>) -> Result<()> {
+        self.acknowledge(Action::Restore, state)
     }
 
     fn journal(&self, result: Audit) -> Result<()> {

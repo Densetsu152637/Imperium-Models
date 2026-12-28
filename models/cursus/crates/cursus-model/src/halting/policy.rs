@@ -1,9 +1,12 @@
+use serde::{Deserialize, Serialize};
+
 use crate::looped::DepthFork;
 
 use super::HaltingError;
 
 /// Middle-pass depths fixed before a request begins.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DepthBounds {
     /// Candidate depth for an early exit, starting at one.
     pub probe: usize,
@@ -14,7 +17,8 @@ pub struct DepthBounds {
 }
 
 /// Estimate of the current-token benefit of continuing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GainEstimator {
     /// Predict the signed correctness difference directly.
     Signed,
@@ -23,7 +27,8 @@ pub enum GainEstimator {
 }
 
 /// Frozen trade-off between current accuracy, later accuracy and middle work.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionRule {
     /// Current-token estimate to use.
     pub estimator: GainEstimator,
@@ -47,7 +52,7 @@ pub enum Decision {
 }
 
 /// Predictions made before continuation, all on the same population of candidate positions.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PredictedGains {
     /// Signed change in current-token correctness, in [-1, 1].
     pub signed: f64,
@@ -121,7 +126,8 @@ impl PredictedGains {
 }
 
 /// One frozen affine projection of the probe activation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AffineScore {
     /// One finite coefficient for each residual channel.
     pub weights: Vec<f64>,
@@ -149,7 +155,8 @@ impl AffineScore {
 ///
 /// Signed and later gains use tanh. Repair and damage are probabilities from a
 /// three-event softmax with zero logit for unchanged correctness.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrozenScorer {
     /// Direct current-token gain projection.
     pub signed: AffineScore,
@@ -207,7 +214,8 @@ impl ProbeFeatures {
 }
 
 /// Complete adaptive policy frozen when the reference arm is created.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdaptivePolicy {
     /// Feasible probe, fallback and continuation depths.
     pub bounds: DepthBounds,

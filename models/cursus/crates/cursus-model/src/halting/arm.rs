@@ -44,10 +44,15 @@ pub struct HaltTrace {
 pub struct HaltingArm<'a> {
     model: &'a LoopLm,
     mode: HaltingMode,
+    fixed_probe: Option<AdaptivePolicy>,
     owner: Arc<()>,
 }
 
 impl<'a> HaltingArm<'a> {
+    pub(super) fn model(&self) -> &LoopLm {
+        self.model
+    }
+
     /// Binds a frozen mode to a model.
     ///
     /// Adaptive execution requires shared middle weights and
@@ -65,14 +70,42 @@ impl<'a> HaltingArm<'a> {
                 }
             }
             HaltingMode::Adaptive(policy) => {
-                if !shared || policy.bounds.continuation > max {
-                    return Err(HaltingError::DepthBounds);
-                }
-                policy.rule.incremental_price(policy.bounds)?;
-                policy.scorer.validate(config.width)?;
+                Self::validate_policy(config, policy)?;
             }
         }
-        Ok(Self { model, mode, owner: Arc::new(()) })
+        Ok(Self { model, mode, fixed_probe: None, owner: Arc::new(()) })
+    }
+
+    /// Executes exactly one frozen causal score at each prescribed fixed-depth exit.
+    /// The discarded prediction never changes the executed or readout depth.
+    pub fn new_fixed_probe(
+        model: &'a LoopLm,
+        depth: usize,
+        policy: AdaptivePolicy,
+    ) -> Result<Self, HaltingError> {
+        if depth != policy.bounds.probe || depth >= policy.bounds.continuation {
+            return Err(HaltingError::DepthBounds);
+        }
+        Self::validate_policy(model.config(), &policy)?;
+        Ok(Self {
+            model,
+            mode: HaltingMode::Fixed(depth),
+            fixed_probe: Some(policy),
+            owner: Arc::new(()),
+        })
+    }
+
+    fn validate_policy(
+        config: &crate::looped::LoopConfig,
+        policy: &AdaptivePolicy,
+    ) -> Result<(), HaltingError> {
+        if config.middle_weights != MiddleWeights::Shared
+            || policy.bounds.continuation > config.middle_passes
+        {
+            return Err(HaltingError::DepthBounds);
+        }
+        policy.rule.incremental_price(policy.bounds)?;
+        policy.scorer.validate(config.width)
     }
 
     /// Starts an independent request capped at `max_positions` tokens.
@@ -85,7 +118,21 @@ impl<'a> HaltingArm<'a> {
     ) -> Result<HaltingState, HaltingError> {
         Ok(HaltingState {
             owner: Arc::clone(&self.owner),
-            cache: self.model.new_state(request, max_positions)?,
+            cache: self.model.new_segment_state(request, 0, max_positions)?,
+            limit: max_positions,
+        })
+    }
+
+    /// Starts an independent segment with checked reads of its retained rows.
+    pub fn new_segment_state(
+        &self,
+        request: u64,
+        segment: usize,
+        max_positions: usize,
+    ) -> Result<HaltingState, HaltingError> {
+        Ok(HaltingState {
+            owner: Arc::clone(&self.owner),
+            cache: self.model.new_segment_state(request, segment, max_positions)?,
             limit: max_positions,
         })
     }
@@ -180,8 +227,16 @@ impl<'a> HaltingArm<'a> {
                 (trace, Route::Disabled, None, 0)
             }
             HaltingMode::Fixed(depth) => {
-                let trace = self.fixed(&mut state.cache, token, *depth)?;
-                (trace, Route::Fixed, None, 0)
+                if let Some(policy) = &self.fixed_probe {
+                    let staged = self.model.stage(&state.cache, token, *depth)?;
+                    let (predictions, width) = Self::score(&staged, policy);
+                    let (cache, trace) = self.model.finish(staged, *depth)?;
+                    state.cache = cache;
+                    (trace, Route::Fixed, predictions, width)
+                } else {
+                    let trace = self.fixed(&mut state.cache, token, *depth)?;
+                    (trace, Route::Fixed, None, 0)
+                }
             }
             HaltingMode::Adaptive(policy) if policy.bounds.probe == policy.bounds.continuation => {
                 let trace = self.fixed(&mut state.cache, token, policy.bounds.continuation)?;
@@ -193,10 +248,11 @@ impl<'a> HaltingArm<'a> {
                 (trace, Route::Adaptive(decision), predictions, width)
             }
         };
-        let probed = matches!(
-            route,
-            Route::Adaptive(Decision::Stop | Decision::Continue | Decision::Fallback)
-        );
+        let probed = self.fixed_probe.is_some()
+            || matches!(
+                route,
+                Route::Adaptive(Decision::Stop | Decision::Continue | Decision::Fallback)
+            );
         let work =
             TokenWork::observe(&trace, state.cache.tokens().iter(), max, probed, scored_width);
         Ok(HaltTrace { token: trace, route, predictions, work })
@@ -211,6 +267,15 @@ impl<'a> HaltingArm<'a> {
         self.model.step(cache, token, Schedule { readout: depth, executed: depth })
     }
 
+    fn score(
+        staged: &crate::looped::DepthFork,
+        policy: &AdaptivePolicy,
+    ) -> (Option<PredictedGains>, usize) {
+        let features = ProbeFeatures::read(staged);
+        let predictions = features.as_ref().and_then(|features| policy.scorer.score(features));
+        (predictions, features.as_ref().map_or(0, ProbeFeatures::width))
+    }
+
     fn probe(
         &self,
         cache: &mut LoopState,
@@ -219,9 +284,7 @@ impl<'a> HaltingArm<'a> {
     ) -> Result<(TokenTrace, Decision, Option<PredictedGains>, usize), HaltingError> {
         let bounds = policy.bounds;
         let staged = self.model.stage(cache, token, bounds.probe)?;
-        let features = ProbeFeatures::read(&staged);
-        let predictions = features.as_ref().and_then(|features| policy.scorer.score(features));
-        let scored_width = features.as_ref().map_or(0, ProbeFeatures::width);
+        let (predictions, scored_width) = Self::score(&staged, policy);
         let decision = policy.rule.decide(bounds, predictions)?;
         let depth = match decision {
             Decision::Stop => bounds.probe,

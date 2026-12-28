@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use burn::tensor::Tensor;
 
-use super::super::{CachedToken, LoopState, RowTag, StateSnapshot};
+use super::super::{CachedToken, LoopState, ReadOrigin, RowTag, StateSnapshot};
 use super::FeedbackError;
 
 #[derive(Clone)]
 pub(super) struct DelayedSummary {
     pub(super) source: RowTag,
+    pub(super) origin: ReadOrigin,
     pub(super) value: Tensor<3>,
 }
 
@@ -123,6 +124,7 @@ fn check_summary(
         (None, _, None) | (Some(_), None, None) => Ok(()),
         (Some(width), Some(previous), Some(summary))
             if summary.source == previous.tail.tag
+                && summary.origin.matches(&previous.tail.origin())
                 && summary.source.position.checked_add(1) == Some(prefix.position())
                 && summary.value.dims() == [1, 1, width]
                 && summary.value.device() == *prefix.device()

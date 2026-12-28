@@ -1,6 +1,6 @@
 use std::rc::{Rc, Weak};
 
-use crate::looped::{BlockTrace, Depth, LoopState, RowTag};
+use crate::looped::{BlockTrace, Depth, LoopState, RowPass};
 
 use super::super::FeedbackError;
 
@@ -8,6 +8,15 @@ use super::super::FeedbackError;
 pub(super) enum Pass {
     Provisional,
     Final,
+}
+
+impl Pass {
+    pub(super) fn row_pass(self) -> RowPass {
+        match self {
+            Self::Provisional => RowPass::Provisional,
+            Self::Final => RowPass::Final,
+        }
+    }
 }
 
 /// Owns one immutable trace for this application, including the projected K/V.
@@ -35,14 +44,22 @@ impl Application {
         prefix: &LoopState,
         depth: Depth,
     ) -> Result<BlockTrace, FeedbackError> {
-        let expected = RowTag { request: prefix.request(), position: prefix.position(), depth };
-        if self.pass != Pass::Final
-            || self.trace.row.tag != expected
-            || !std::ptr::eq(self.receipt.as_ptr(), Rc::as_ptr(&self.trace))
-        {
+        self.validate(prefix, depth, Pass::Final)?;
+        Ok(Rc::unwrap_or_clone(self.trace))
+    }
+
+    pub(super) fn validate(
+        &self,
+        prefix: &LoopState,
+        depth: Depth,
+        pass: Pass,
+    ) -> Result<(), FeedbackError> {
+        if self.pass != pass || !std::ptr::eq(self.receipt.as_ptr(), Rc::as_ptr(&self.trace)) {
             return Err(FeedbackError::RowOrigin(prefix.position()));
         }
-        Ok(Rc::unwrap_or_clone(self.trace))
+        prefix
+            .check_application(&self.trace.row, depth, pass.row_pass())
+            .map_err(|_| FeedbackError::RowOrigin(prefix.position()))
     }
 
     #[cfg(test)]

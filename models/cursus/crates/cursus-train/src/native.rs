@@ -264,8 +264,13 @@ fn replay(
     pending.forecast(forecast)?;
     let mut attempted = 0;
     let unchanged = guarded(|| {
-        context.authorize_at(FitBoundary::Allocation)?;
-        let imported = NativeControl::restore(config.clone(), weights, &Device::flex())?;
+        let imported = {
+            let _lock = crate::parameters::MODEL_INITIALIZE
+                .lock()
+                .map_err(|_| Error::Invalid("model initialization is poisoned"))?;
+            context.authorize_at(FitBoundary::Allocation)?;
+            NativeControl::restore(config.clone(), weights, &Device::flex())?
+        };
         pending.record.prefill_tokens = Some(tokens.len());
         crate::evaluation::decode_checked(
             imported.model(),

@@ -8,6 +8,7 @@ use cursus_model::looped::LoopLm;
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose, StagedShards},
+    arms::runtime::ArmRuntime,
     checkpoint::{Checkpoint, Durability, ExpectedFrame, LockedJournal},
     device::{
         AdmittedFit, Backend, DeviceAdmission, FitBoundary, FitCheck, FitRequest, FitRoute,
@@ -24,6 +25,7 @@ pub use crate::state::{Observation, ObservationPhase, Observe, State, StopReason
 
 #[cfg(feature = "cuda")]
 mod cuda;
+mod selected;
 mod transaction;
 #[cfg(test)]
 pub(crate) use transaction::TestFault;
@@ -36,7 +38,7 @@ pub struct RunIo<'a> {
     pub observe: &'a mut Observe<'a>,
 }
 
-/// A live baseline session bound to one storage location. Publishing an optimizer frame replaces
+/// A live training session bound to one storage location. Publishing an optimizer frame replaces
 /// the live weights. A wall stop during settlement leaves the published weights in place.
 pub struct Trainer {
     pub(crate) plan: Plan,
@@ -63,6 +65,7 @@ pub struct Trainer {
 struct Runtime {
     model: LoopLm,
     optimizer: Optimizer,
+    selected: Option<ArmRuntime>,
     device: Device,
 }
 
@@ -102,7 +105,7 @@ impl Trainer {
     ) -> Result<Self> {
         let [batch, tokens] = cpu_capacity(plan);
         let request = FitRequest {
-            invocation: "cpu-baseline",
+            invocation: if plan.selected.is_some() { "cpu-selected" } else { "cpu-baseline" },
             device_index: 0,
             batch,
             tokens,
@@ -162,6 +165,9 @@ impl Trainer {
         let starting = if resume { Operation::Resume } else { Operation::Start };
         if let Some(session) = &fit.session {
             session.permit(&locked, plan, starting)?;
+            if resume {
+                session.authorize_restore(&locked, plan, authority)?;
+            }
         }
         let frame = locked.frame.as_ref().map(|frame| frame.digest.clone());
         if resume && frame.is_none() {
@@ -212,35 +218,47 @@ impl Trainer {
         checkpoint: Option<Checkpoint>,
         make_device: impl FnOnce() -> Result<Device>,
     ) -> Result<Self> {
-        static INITIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let Launch { plan, authority, arm, capacity, ref fit, .. } = *launch;
         let run = plan.run();
-        let lock =
-            INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
-        fit.check(plan, authority, Purpose::Train)?;
-        fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
-        #[cfg(test)]
-        if let Some(session) = &fit.session {
-            session.allocate()?;
-        }
-        let device = make_device()?;
-        fit.check(plan, authority, Purpose::Train)?;
-        device.seed(run.seeds.weights);
-        let model = LoopLm::new(run.arm(arm).model.clone(), &device)?;
-        crate::parameters::weights(&model)?;
-        drop(lock);
-        let (model, optimizer, state) = match checkpoint {
-            Some(checkpoint) => {
+        let (model, device) = crate::parameters::seeded_model_on_device(
+            &run.arm(arm).model,
+            run.seeds.weights,
+            || {
                 fit.check(plan, authority, Purpose::Train)?;
-                checkpoint.restore(model, &device)?
+                fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
+                #[cfg(test)]
+                if let Some(session) = &fit.session {
+                    session.allocate()?;
+                }
+                let device = make_device()?;
+                fit.check(plan, authority, Purpose::Train)?;
+                Ok(device)
+            },
+        )?;
+        let (model, optimizer, selected, state) = match checkpoint {
+            Some(checkpoint) => {
+                if plan.selected.is_some() {
+                    fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
+                } else {
+                    fit.check(plan, authority, Purpose::Train)?;
+                }
+                checkpoint.restore(model, &device, plan.selected.as_deref())?
             }
-            None => (model, Optimizer::new(), State::new(run.seeds.data)),
+            None => {
+                let selected = if let Some(selected) = &plan.selected {
+                    fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
+                    Some(ArmRuntime::initialize(selected, model.config(), &device))
+                } else {
+                    None
+                };
+                (model, Optimizer::new(), selected, State::new(run.seeds.data))
+            }
         };
         device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))?;
         Ok(Self {
             plan: plan.clone(),
             arm,
-            runtime: Some(Runtime { model, device, optimizer }),
+            runtime: Some(Runtime { model, device, optimizer, selected }),
             state,
             capacity,
             ledger: fit.memory.clone(),
@@ -322,6 +340,17 @@ impl Trainer {
         index: usize,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
+        let partition = match purpose.partition() {
+            Partition::Train => 0,
+            Partition::Development => 1,
+        };
+        if self.plan.selected.is_some()
+            && staged
+                .session_lease()
+                .is_none_or(|lease| !self.stage_leases[partition].ptr_eq(&Arc::downgrade(lease)))
+        {
+            return Err(Error::Admission("selected staging belongs to another session"));
+        }
         self.plan.sample_metered(
             authority,
             purpose,
@@ -397,18 +426,18 @@ impl Trainer {
         observe: &mut Observe<'_>,
     ) -> Result<Checkpoint> {
         self.perform(authority, Purpose::Train, Operation::Capture, 0, observe, |trainer, _, _| {
+            let runtime = trainer.runtime()?;
             Checkpoint::capture(
                 &trainer.plan,
                 trainer.arm,
                 trainer.capacity,
-                trainer.model()?,
-                &trainer.runtime()?.optimizer,
+                (&runtime.model, &runtime.optimizer, runtime.selected.as_ref()),
                 &trainer.state,
             )
         })
     }
 
-    /// Stages tagged cursus-loop-v1 weights and publishes them to a new file only.
+    /// Exports committed dense or selected weights through a metered no-clobber publication.
     pub fn export_weights(
         &mut self,
         authority: &dyn AuthorityProvider,
@@ -437,7 +466,24 @@ impl Trainer {
                     .tempfile_in(target.parent().ok_or(Error::Invalid("export parent"))?)?
                     .into_temp_path();
                 let staged_path: &Path = staged.as_ref();
-                trainer.model()?.save_checkpoint(staged_path)?;
+                let runtime = trainer.runtime()?;
+                match (&trainer.plan.selected, &runtime.selected) {
+                    (Some(selected), Some(side)) => {
+                        use std::io::Write as _;
+                        let file = std::fs::OpenOptions::new().write(true).open(staged_path)?;
+                        let mut writer = std::io::BufWriter::new(file);
+                        side.export(
+                            &mut writer,
+                            &runtime.model,
+                            selected,
+                            trainer.state.step,
+                            bound,
+                        )?;
+                        writer.flush()?;
+                    }
+                    (None, None) => runtime.model.save_checkpoint(staged_path)?,
+                    _ => return Err(Error::Invalid("selected export runtime differs")),
+                }
                 let actual = std::fs::OpenOptions::new().write(true).open(staged_path)?;
                 if actual.metadata()?.len() > bound {
                     return Err(Error::Invalid("export exceeded its reserved size"));
@@ -539,7 +585,7 @@ impl Trainer {
         staged: &StagedShards,
         state: &mut State,
         attempt: &mut AttemptRecord,
-    ) -> Result<Vec<Vec<usize>>> {
+    ) -> Result<Vec<(usize, Vec<usize>)>> {
         let indices: Vec<_> = self.plan.training_shards().collect();
         if indices.is_empty() {
             return Err(Error::Stop(StopReason::Input));
@@ -563,7 +609,7 @@ impl Trainer {
                         .collect())
                 })??;
             attempt.samples.push(SampleUse { index, draw, tokens: ids.len() });
-            lanes.push(ids);
+            lanes.push((index, ids));
         }
         state.cursor = state
             .cursor
@@ -589,7 +635,7 @@ pub(crate) fn storage_path(path: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
-fn cpu_capacity(plan: &Plan) -> [usize; 2] {
+pub(crate) fn cpu_capacity(plan: &Plan) -> [usize; 2] {
     let train = plan.training_shards().count();
     let tokens = plan
         .training_shards()

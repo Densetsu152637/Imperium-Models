@@ -4,7 +4,7 @@ use crate::cache::build_mask;
 use crate::layers::Rope;
 
 use super::block::DenseBlock;
-use super::{CachedToken, Depth, KvRow, LoopError, LoopLm, LoopState, Schedule};
+use super::{CachedToken, Depth, KvRow, LoopError, LoopLm, LoopState, RowPass, Schedule};
 
 /// One logical block application and the K/V rows consumed by its attention.
 #[derive(Clone, Debug)]
@@ -71,6 +71,7 @@ impl LoopLm {
         state.check_room(1)?;
         self.config.check_token(token)?;
         self.check_depth(depth, 1)?;
+        state.check_reads()?;
         let rope = self.rope(state.position(), 1, state.device());
         let input = self.embed(&[token], state.device());
         let lead = self.stream_block(&self.lead, Depth::Lead, input, state, &rope);
@@ -167,8 +168,21 @@ impl LoopLm {
         prefix: &LoopState,
         rope: &Rope,
     ) -> BlockTrace {
+        self.stream_block_for_pass(block, depth, input, prefix, rope, RowPass::Final)
+    }
+
+    pub(super) fn stream_block_for_pass(
+        &self,
+        block: &DenseBlock,
+        depth: Depth,
+        input: Tensor<3>,
+        prefix: &LoopState,
+        rope: &Rope,
+        pass: RowPass,
+    ) -> BlockTrace {
         let projection = block.project(&input, rope);
-        let row = prefix.row(depth, projection.key.clone(), projection.value.clone());
+        let row =
+            prefix.row_for_pass(depth, projection.key.clone(), projection.value.clone(), pass);
         let sources: Vec<_> = prefix
             .tokens()
             .iter()

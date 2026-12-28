@@ -21,7 +21,7 @@ use super::{
 };
 
 #[derive(Clone, Copy)]
-enum Fault {
+pub(super) enum Fault {
     None,
     WrongSelector,
     ExpiredResponse,
@@ -30,11 +30,15 @@ enum Fault {
     Withdrawn,
     LostAtUse,
     DeniedUpdate,
+    DeniedRestore,
+    LostAtSample,
+    WithdrawAtPublication,
 }
 
-struct AuthorityFixture {
+pub(super) struct AuthorityFixture {
     key: Ed25519KeyPair,
     configuration: Value,
+    selected: bool,
     telemetry: Live,
     mode: Mutex<Mode>,
 }
@@ -44,29 +48,50 @@ struct Mode {
     permit: Option<Binding>,
     grants: usize,
     failures: Vec<(String, bool)>,
+    restores: Vec<Value>,
+    surveys: Vec<Value>,
 }
 
 impl AuthorityFixture {
     fn new(configuration: Configuration, telemetry: Live) -> Arc<Self> {
+        Self::configured(serde_json::to_value(configuration).unwrap(), telemetry, false)
+    }
+
+    pub(super) fn selected(configuration: Value, telemetry: Live) -> Arc<Self> {
+        Self::configured(configuration, telemetry, true)
+    }
+
+    fn configured(configuration: Value, telemetry: Live, selected: bool) -> Arc<Self> {
         Arc::new(Self {
             key: Ed25519KeyPair::from_seed_unchecked(&[17u8; 32]).unwrap(),
-            configuration: serde_json::to_value(configuration).unwrap(),
+            configuration,
+            selected,
             telemetry,
             mode: Mutex::new(Mode {
                 fault: Fault::None,
                 permit: None,
                 grants: 0,
                 failures: vec![],
+                restores: vec![],
+                surveys: vec![],
             }),
         })
     }
 
-    fn anchor(&self) -> [u8; 32] {
+    pub(super) fn anchor(&self) -> [u8; 32] {
         self.key.public_key().as_ref().try_into().unwrap()
     }
 
-    fn fault(&self, fault: Fault) {
+    pub(super) fn fault(&self, fault: Fault) {
         self.mode.lock().unwrap().fault = fault;
+    }
+
+    pub(super) fn restores(&self) -> Vec<Value> {
+        self.mode.lock().unwrap().restores.clone()
+    }
+
+    pub(super) fn surveys(&self) -> Vec<Value> {
+        self.mode.lock().unwrap().surveys.clone()
     }
 }
 
@@ -79,14 +104,20 @@ impl FitTransport for AuthorityFixture {
         let value = &request["payload"];
         let mut mode = self.mode.lock().unwrap();
         let payload = match request["operation"].as_str().unwrap() {
-            "configure" => self.configuration.clone(),
+            "configure" if !self.selected => self.configuration.clone(),
+            "configure_selected" if self.selected => self.configuration.clone(),
             "survey" => {
+                mode.surveys.push(value[1].clone());
                 if matches!(mode.fault, Fault::Disconnected) {
                     return Err(Error::Admission("operator connection withdrawn"));
                 }
                 let mut telemetry = self.telemetry.clone();
-                telemetry.withdrawn = matches!(mode.fault, Fault::Withdrawn) && value[1] == "use";
-                telemetry.device_lost = matches!(mode.fault, Fault::LostAtUse) && value[1] == "use";
+                telemetry.withdrawn = (matches!(mode.fault, Fault::Withdrawn) && value[1] == "use")
+                    || (matches!(mode.fault, Fault::WithdrawAtPublication)
+                        && value[1] == "publication");
+                telemetry.device_lost = (matches!(mode.fault, Fault::LostAtUse)
+                    && value[1] == "use")
+                    || (matches!(mode.fault, Fault::LostAtSample) && value[1] == "sample");
                 telemetry.update_allowed = !matches!(mode.fault, Fault::DeniedUpdate);
                 serde_json::to_value(telemetry).unwrap()
             }
@@ -100,6 +131,10 @@ impl FitTransport for AuthorityFixture {
                     binding
                 };
                 json!({ "binding": binding, "expires_unix": 24 })
+            }
+            "restore" if self.selected => {
+                mode.restores.push(value.clone());
+                json!({ "accepted": !matches!(mode.fault, Fault::DeniedRestore) })
             }
             "journal" => json!({ "accepted": true }),
             "failed" => {

@@ -109,3 +109,25 @@ fn second_token_projection_failure_rolls_back_a_prefill_chunk() {
     assert_eq!(committed_summary.source, fork_summary.source);
     assert_tensor(&committed_summary.value, &fork_summary.value);
 }
+
+#[test]
+fn default_feedback_state_refuses_same_address_sibling_summary() {
+    let device = Device::flex();
+    let model = model(config(Some(2)), &device);
+    let feedback = Feedback::new(&model, FeedbackMode::Delayed(weights(&device, false))).unwrap();
+    let mut live = feedback.new_state(3, 3).unwrap();
+    let mut sibling = live.fork();
+    feedback.step(&mut live, 2).unwrap();
+    feedback.step(&mut sibling, 2).unwrap();
+    let mut mixed = live.snapshot();
+    let stale = sibling.summary.unwrap();
+    assert_eq!(live.summary.as_ref().unwrap().source, stale.source);
+    assert_tensor(&live.summary.as_ref().unwrap().value, &stale.value);
+    mixed.summary = Some(stale.clone());
+    assert!(matches!(live.restore(&mixed), Err(FeedbackError::Summary(1))));
+    let valid = live.snapshot();
+    live.summary = Some(stale);
+    assert!(matches!(feedback.stage(&live, 3), Err(FeedbackError::Summary(1))));
+    live.restore(&valid).unwrap();
+    assert!(feedback.step(&mut live, 3).is_ok());
+}

@@ -1,7 +1,8 @@
-//! Baseline-only Cursus trainer, manifest admission and attempt accounting.
+//! Cursus trainer, manifest admission and attempt accounting.
 
 mod accounting;
 pub mod admission;
+pub mod arms;
 pub mod checkpoint;
 pub mod contract;
 pub mod device;

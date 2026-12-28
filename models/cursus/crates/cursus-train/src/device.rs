@@ -69,6 +69,8 @@ pub struct FitInvocation<'a> {
     trial_step: Option<trials::TrialStep>,
     storage_sha256: Option<String>,
     nonce: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection_sha256: Option<&'a str>,
 }
 
 impl FitInvocation<'_> {
@@ -188,7 +190,7 @@ pub(crate) fn authorize_device(
     // Preserve input-grant refusal and its diagnostics before invoking any verifier or writer.
     plan.authorize(authority, request.purpose)?;
     let verified = fit.and_then(|candidate| candidate.verified_fit());
-    if verified.is_none() && !legacy_fixture(plan, route) {
+    if verified.is_none() && (plan.selected.is_some() || !legacy_fixture(plan, route)) {
         return Err(Error::Admission("independent live fit authority is unavailable"));
     }
     let nonce = receiver::fresh_challenge()?;
@@ -258,6 +260,7 @@ fn finish_admission(
         trial_step: trial_step.clone(),
         storage_sha256: storage.as_ref().map(|path| sha256(path.as_os_str().as_encoded_bytes())),
         nonce,
+        selection_sha256: plan.selected.as_ref().map(|selected| selected.digest.as_str()),
     };
     let (expires, session) = if let Some(verified) = verified {
         let session = verified.admit(plan, authority, &invocation, route)?;
@@ -300,6 +303,12 @@ fn build_ledger(
     )?;
     if *backend == Backend::Cpu {
         memory = memory.on_host()?;
+    }
+    if let Some(selected) = &plan.selected {
+        if *backend != Backend::Cpu || *route != FitRoute::Train {
+            return Err(Error::Admission("selected execution requires the reviewed CPU route"));
+        }
+        memory = selected.cpu_ledger(plan, memory, [request.batch, request.tokens])?;
     }
     if verified.is_some() {
         memory = memory.with_fit_transients()?;

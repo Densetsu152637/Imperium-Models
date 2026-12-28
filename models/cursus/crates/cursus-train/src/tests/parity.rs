@@ -1,5 +1,5 @@
 use burn::tensor::{Device, Tensor, TensorData, activation::log_softmax};
-use cursus_model::looped::{LoopLm, TrainingBatch, TrainingLane};
+use cursus_model::looped::{TrainingBatch, TrainingLane};
 
 use crate::parameters::grads;
 
@@ -32,7 +32,7 @@ pub(super) fn scalar_reference(
 
 fn gradients(shared: bool, dropped_lane: bool) -> (bool, bool) {
     let device = Device::flex().autodiff();
-    let model = LoopLm::new(super::tiny(shared), &device).unwrap();
+    let model = crate::parameters::seeded_model(&super::tiny(shared), &device, 1).unwrap();
     let first = TrainingLane::single(FIRST, &[true, false, true]);
     let second_mask = [true, !dropped_lane];
     let second = TrainingLane::single(SECOND, &second_mask);
