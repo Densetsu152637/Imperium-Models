@@ -321,7 +321,8 @@ fn rejects_dropped_active_arm_operations() {
     let untied = model(&device, MiddleWeights::Untied);
     let shapes = shapes::shapes(&shared, &untied, &device);
     let head = head(&device, FULL);
-    let controls: [(&str, fn(&mut StepWork)); 3] = [
+    type CostControl = (&'static str, fn(&mut StepWork));
+    let controls: [CostControl; 3] = [
         ("halting-adaptive", |work| work.halting_gates = 0),
         ("mix-gated", |work| work.extra_qkv_rows = 0),
         ("feedback-correction", |work| work.feedback_projections = 0),

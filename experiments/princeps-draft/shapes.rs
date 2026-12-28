@@ -18,7 +18,7 @@ use super::super::work::feedback_weights;
 enum Engine<'a> {
     Loop(Schedule),
     Halting(HaltingArm<'a>),
-    Feedback(Feedback<'a>),
+    Feedback(Box<Feedback<'a>>),
     Mix(DepthMix<'a>),
 }
 
@@ -83,7 +83,7 @@ impl<'a> Shape<'a> {
                 Parameters::feedback(weights)
             }
         };
-        let arm = Feedback::new(model, mode).unwrap();
+        let arm = Box::new(Feedback::new(model, mode).unwrap());
         Self::new(name, model, json!({"feedback": name}), extra, Engine::Feedback(arm))
     }
 
