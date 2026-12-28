@@ -9,7 +9,7 @@ use crate::{
     manifest::{InputManifest, Origin, Partition, RunManifest, is_digest, sha256},
 };
 
-/// The signed-off scoped checker adds these independent authorizations to the receipt body.
+/// The scoped checker binds these approvals for all corpus origins it admits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenTextPins {
     /// Digest of the source clearance held apart from the presented run.
@@ -57,7 +57,7 @@ impl EvidenceReceipt {
             input.sources.iter().any(|source| source.origin == Origin::OpenModelWritten);
         let scoped = match (&self.grant_sha256, &self.tokenizer_binding_sha256, model_text) {
             (None, None, false) => None,
-            (Some(grant), Some(binding), true) if is_digest(grant) && is_digest(binding) => {
+            (Some(grant), Some(binding), _) if is_digest(grant) && is_digest(binding) => {
                 Some(OpenTextPins {
                     grant_sha256: grant.clone(),
                     tokenizer_binding_sha256: binding.clone(),
@@ -123,10 +123,16 @@ pub(crate) fn partition_digest(input: &InputManifest, partition: Partition) -> R
     Ok(actual)
 }
 
+/// Bind the independently checked graph and builder output to the exact checker receipt.
+pub(super) fn checked_input(evidence_sha256: &str, input: &InputManifest) -> Result<String> {
+    digest(&json!({"evidence_sha256": evidence_sha256, "input": input}))
+}
+
 // N-EVIDENCE uses json.dumps(sort_keys=True,separators=(',',':'),ensure_ascii=True).
-// Object emitters above fix key order before this routine; strings may contain Unicode.
 pub(crate) fn digest(value: &impl Serialize) -> Result<String> {
-    let json = serde_json::to_string(value)?;
+    let mut canonical = serde_json::to_value(value)?;
+    canonical.sort_all_objects();
+    let json = serde_json::to_string(&canonical)?;
     let mut ascii = String::with_capacity(json.len());
     for ch in json.chars() {
         if ch <= '~' {

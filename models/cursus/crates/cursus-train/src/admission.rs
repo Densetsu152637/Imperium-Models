@@ -30,6 +30,8 @@ pub struct ManifestPins {
     pub code_revision: String,
     pub control_sha256: String,
     pub input_sha256: String,
+    /// Independent checker and builder evidence. Renewing the run envelope does not renew this pin.
+    pub checked_input_sha256: String,
     pub open_text: Option<OpenTextPins>,
 }
 
@@ -122,6 +124,7 @@ pub struct Plan {
     run: RunManifest,
     input: InputManifest,
     digest: String,
+    checked_input_sha256: String,
     open_text: Option<OpenTextPins>,
 }
 
@@ -147,7 +150,8 @@ impl Plan {
             return Err(Error::Admission("run and input identities differ"));
         }
         let open_text = receipt.check(&run, &input)?;
-        Ok(Self { run, input, digest: sha256(run_bytes), open_text })
+        let checked_input_sha256 = receipt::checked_input(&run.evidence_sha256, &input)?;
+        Ok(Self { run, input, digest: sha256(run_bytes), checked_input_sha256, open_text })
     }
 
     /// Returns the exact approved run configuration for this plan.
@@ -165,6 +169,14 @@ impl Plan {
 
     /// Validates all presented grant IDs and the exact stage, ancestry and intended use.
     pub fn authorize(&self, authority: &dyn AuthorityProvider, purpose: Purpose) -> Result<()> {
+        self.authorized_time(authority, purpose).map(|_| ())
+    }
+
+    pub(crate) fn authorized_time(
+        &self,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+    ) -> Result<u64> {
         let authority = authority.current()?;
         self.check_pins(authority.pins)?;
         if (self.run.stage == Stage::Synthetic && !cfg!(test))
@@ -199,10 +211,13 @@ impl Plan {
         {
             return Err(Error::Admission("required grant or separate permission is absent"));
         }
-        Ok(())
+        Ok(now)
     }
 
     fn check_pins(&self, pins: &ManifestPins) -> Result<()> {
+        if pins.checked_input_sha256 != self.checked_input_sha256 {
+            return Err(Error::Admission("independently checked input binding differs"));
+        }
         let run = &self.run;
         if pins.run_sha256 != self.digest
             || pins.protocol_sha256 != run.protocol_sha256

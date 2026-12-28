@@ -72,6 +72,7 @@ pub struct ByteRange {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Ordered record IDs and their source identities in one checked object.
+/// The same index in both arrays identifies one record-to-source edge.
 pub struct RecordShard {
     pub sha256: String,
     pub partition: Partition,
@@ -154,8 +155,7 @@ impl InputManifest {
                     .record_ids
                     .iter()
                     .any(|id| id.trim().is_empty() || !identifiers.insert(id))
-                || record.source_ids.is_empty()
-                || !unique(&record.source_ids)
+                || record.source_ids.len() != record.record_ids.len()
                 || record.source_ids.iter().any(|id| !sources.contains_key(id.as_str()))
             {
                 return Err(Error::Invalid("record shard provenance"));
@@ -203,8 +203,10 @@ fn check_ancestry(sources: &BTreeMap<&str, &Source>) -> Result<()> {
         }
         remaining.insert(id, source.ancestry.len());
         for parent in &source.ancestry {
-            if !sources.contains_key(parent.as_str()) {
-                return Err(Error::Invalid("missing ancestor"));
+            let ancestor =
+                sources.get(parent.as_str()).ok_or(Error::Invalid("missing ancestor"))?;
+            if ancestor.origin == Origin::OpenModelWritten && source.origin != ancestor.origin {
+                return Err(Error::Invalid("source conceals model-written ancestry"));
             }
             children.entry(parent).or_default().push(id);
         }
@@ -230,7 +232,17 @@ fn check_source(source: &Source) -> Result<()> {
     if !nonempty(&[&source.id, &source.revision, &source.transform])
         || !matches!(
             source.rights.as_str(),
-            "cc0-1.0" | "cc-by-4.0" | "cc-by-sa-4.0" | "pdm-1.0" | "apache-2.0" | "mit"
+            "cc0-1.0"
+                | "cc-by-4.0"
+                | "cc-by-sa-4.0"
+                | "pdm-1.0"
+                | "apache-2.0"
+                | "mit"
+                | "0bsd"
+                | "bsd-2-clause"
+                | "bsd-3-clause"
+                | "isc"
+                | "unlicense"
         )
         || [&source.sha256, &source.provenance_sha256, &source.clearance_sha256]
             .into_iter()

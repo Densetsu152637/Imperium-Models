@@ -18,6 +18,7 @@ pub(super) struct Fixture {
     pub receipt: Value,
     pub grant: Value,
     pub objects: Vec<Vec<u8>>,
+    pub checked_input_sha256: String,
 }
 
 impl Fixture {
@@ -43,7 +44,6 @@ impl Fixture {
         grant["receipt_sha256"] = json!(sha256(&self.receipt_bytes()));
         grant["evidence_sha256"] = self.receipt["receipt"].clone();
         grant["input_sha256"] = json!(sha256(&self.input_bytes()));
-        grant["sources"] = self.input["sources"].clone();
         serde_json::to_vec(&grant).unwrap()
     }
 
@@ -63,6 +63,7 @@ impl Fixture {
             control_sha256: self.run["control_sha256"].as_str().unwrap().into(),
             code_revision: "code-1".into(),
             input_sha256: sha256(&self.input_bytes()),
+            checked_input_sha256: self.checked_input_sha256.clone(),
             open_text: self.receipt.get("grant_sha256").map(|grant| OpenTextPins {
                 grant_sha256: grant.as_str().unwrap().into(),
                 tokenizer_binding_sha256: self.receipt["tokenizer_binding_sha256"]
@@ -94,7 +95,12 @@ fn checked() -> &'static Value {
 }
 
 pub(super) fn fixture() -> Fixture {
-    fixture_from(checked())
+    fixture_from(&checked()["ordinary"])
+}
+
+#[allow(dead_code)]
+pub(super) fn scoped_fixture(model_text: bool) -> Fixture {
+    fixture_from(&checked()[if model_text { "scoped-model" } else { "scoped-human" }])
 }
 
 fn fixture_from(data: &Value) -> Fixture {
@@ -103,39 +109,7 @@ fn fixture_from(data: &Value) -> Fixture {
         .map(|ids| ids.iter().flat_map(|id| id.to_le_bytes()).collect())
         .collect();
     let receipt = data["receipt"].clone();
-    let ids = data["records"].as_array().unwrap();
-    let mut sources = Vec::new();
-    let mut record_shards = Vec::new();
-    let mut token_shards = Vec::new();
-    for (index, id) in ids.iter().enumerate() {
-        let id = id.as_str().unwrap();
-        let origin = format!("source-{id}");
-        let root = format!("root-{id}");
-        let archive = format!("archive-{id}");
-        for (source, parents) in
-            [(&origin, vec![root.clone(), archive.clone()]), (&root, vec![]), (&archive, vec![])]
-        {
-            sources.push(
-                json!({"id":source,"revision":"fixture-1","sha256":sha256(source.as_bytes()),
-                "origin":"independent_synthetic","rights":"cc0-1.0","ancestry":parents,
-                "transform":"assemble-v1","provenance_sha256":D1,"clearance_sha256":D2}),
-            );
-        }
-        let partition = if index + 1 == ids.len() { "development" } else { "train" };
-        record_shards.push(json!({"sha256":receipt["shards"][index],"partition":partition,
-            "source_ids":[origin],"record_ids":[id],"bytes":data["sizes"][index]}));
-        let bytes = &objects[index];
-        token_shards.push(json!({"sha256":sha256(bytes),"bytes":bytes.len(),
-            "range":{"start":0,"end":bytes.len()},"partition":partition,"records":[receipt["shards"][index]],
-            "tokenizer_sha256":D1,"builder_revision":"builder-1"}));
-    }
-    let input = json!({"version":1,"control_sha256":D3,"lineage_sha256":receipt["lineage"],
-        "builder_revision":"builder-1","sources":sources,
-        "tokenizer":{"sha256":D1,"vocabulary_sha256":D2,"merges_sha256":D3,"vocab":16},
-        "record_shards":record_shards,
-        "partitions":[{"partition":"train","sha256":receipt["splits"]["training"]},
-                      {"partition":"development","sha256":receipt["splits"]["development"]}],
-        "token_shards":token_shards});
+    let input = data["input"].clone();
     let mut unshared = super::tiny(false);
     let equal_work = unshared.clone();
     unshared.middle_passes = 1;
@@ -161,5 +135,12 @@ fn fixture_from(data: &Value) -> Fixture {
         "receipt_sha256":D1,"evidence_sha256":D1,"exclusion_sha256":run["exclusion_sha256"],
         "input_sha256":D1,"sources":input["sources"],
         "uses":[{"purpose":"train","partition":"train"},{"purpose":"evaluate","partition":"development"}]});
-    Fixture { run, input, receipt, grant, objects }
+    Fixture {
+        run,
+        input,
+        receipt,
+        grant,
+        objects,
+        checked_input_sha256: data["checked_input_sha256"].as_str().unwrap().into(),
+    }
 }

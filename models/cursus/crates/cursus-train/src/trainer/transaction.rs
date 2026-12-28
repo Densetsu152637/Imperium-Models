@@ -71,6 +71,7 @@ impl Trainer {
         next.step = attempt.next_step;
         next.work.add(work);
         attempt.work = work;
+        self.live(authority, Purpose::Train)?;
         let mut checkpoint =
             Checkpoint::capture(&self.plan, self.arm, self.capacity, &model, &optimizer, &next)
                 .map_err(|_| Error::Stop(StopReason::Checkpoint))?;

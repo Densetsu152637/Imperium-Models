@@ -76,8 +76,7 @@ pub(crate) fn recheck(
     purpose: Purpose,
     expires: u64,
 ) -> Result<()> {
-    plan.authorize(authority, purpose)?;
-    if expires <= authority.current()?.time(plan.run().stage)? {
+    if expires <= plan.authorized_time(authority, purpose)? {
         return Err(Error::Admission("fit window expired"));
     }
     Ok(())

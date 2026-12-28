@@ -65,7 +65,7 @@ impl Trainer {
                 .configure(FloatDType::F32)
                 .map_err(|_| Error::Admission("device does not support f32"))?;
             recheck(plan, authority, Purpose::Train, fit.expires)?;
-            Self::make(plan, arm, capacity, fit, device, checkpoint)
+            Self::make(plan, authority, arm, capacity, fit, device, checkpoint)
         })
         .map_err(|_| Error::Stop(StopReason::DeviceLost))?;
         let mut trainer = created?;

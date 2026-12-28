@@ -96,7 +96,7 @@ impl Trainer {
         let capacity = [batch, tokens];
         let checkpoint = Self::load_resume(plan, authority, arm, capacity, path, fit.expires)?;
         recheck(plan, authority, Purpose::Train, fit.expires)?;
-        Self::make(plan, arm, capacity, fit, Device::flex().autodiff(), checkpoint)
+        Self::make(plan, authority, arm, capacity, fit, Device::flex().autodiff(), checkpoint)
     }
 
     fn load_resume(
@@ -119,6 +119,7 @@ impl Trainer {
 
     fn make(
         plan: &Plan,
+        authority: &dyn AuthorityProvider,
         arm: ArmId,
         capacity: [usize; 2],
         fit: AdmittedFit,
@@ -129,12 +130,14 @@ impl Trainer {
         let run = plan.run();
         let lock =
             INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
+        recheck(plan, authority, Purpose::Train, fit.expires)?;
         device.seed(run.seeds.weights);
         let model = LoopLm::new(run.arm(arm).model.clone(), &device)?;
         crate::parameters::weights(&model)?;
         drop(lock);
         let (model, optimizer, state, frame) = match checkpoint {
             Some((checkpoint, digest)) => {
+                recheck(plan, authority, Purpose::Train, fit.expires)?;
                 let (model, optimizer, state) = checkpoint.restore(model, &device)?;
                 (model, optimizer, state, Some(digest))
             }
@@ -331,10 +334,7 @@ impl Trainer {
         let start = draw.wrapping_add(state.cursor) % indices.len() as u64;
         let mut lanes = Vec::new();
         for offset in 0..self.capacity[0].min(indices.len()) {
-            if let Err(error) = self.live(authority, Purpose::Train) {
-                self.stop();
-                return Err(error);
-            }
+            self.live(authority, Purpose::Train)?;
             let index = indices[(start as usize + offset) % indices.len()];
             let ids: Vec<usize> =
                 self.plan.sample(authority, Purpose::Train, staged, index, |bytes| {

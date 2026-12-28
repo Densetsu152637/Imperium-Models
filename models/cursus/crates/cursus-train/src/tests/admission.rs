@@ -96,12 +96,15 @@ fn admission_vectors() {
         changed.input["sources"][1]["origin"] = json!(category);
         assert!(changed.plan().is_err(), "{category}");
     }
-    let mut altered = f.grant.clone();
-    altered["sources"] = f.input["sources"].clone();
+    let mut altered: serde_json::Value = serde_json::from_slice(&grant).unwrap();
     altered["sources"][1]["revision"] = json!("changed-revision");
     let bytes = serde_json::to_vec(&altered).unwrap();
-    let trusted = [TrustedGrant { bytes: &bytes, expected_sha256: &digest }];
-    assert!(plan.authorize(&Authority { grants: &trusted, ..accepted }, Purpose::Train).is_err());
+    let altered_digest = sha256(&bytes);
+    let trusted = [TrustedGrant { bytes: &bytes, expected_sha256: &altered_digest }];
+    assert!(matches!(
+        plan.authorize(&Authority { grants: &trusted, ..accepted }, Purpose::Train),
+        Err(crate::Error::Admission("grant identity, provenance, stage or validity differs"))
+    ));
 
     let mut unauthorized_model_text = fixture();
     unauthorized_model_text.input["sources"][0]["origin"] = json!("open_model_written");
@@ -174,60 +177,127 @@ fn permissions_are_separate() {
     for purpose in [Purpose::Tune, Purpose::Tokenizer, Purpose::Evaluate] {
         assert!(plan.authorize(&authority, purpose).is_err());
     }
-    f.input["token_shards"][0]["partition"] = json!("final");
-    assert!(f.plan().is_err());
+    for (purpose, partition) in [(Purpose::Tune, "development"), (Purpose::Tokenizer, "train")] {
+        let mut issued: serde_json::Value = serde_json::from_slice(&grant).unwrap();
+        issued["uses"] = json!([{"purpose":purpose,"partition":partition}]);
+        let bytes = serde_json::to_vec(&issued).unwrap();
+        let expected = sha256(&bytes);
+        let approved = [TrustedGrant { bytes: &bytes, expected_sha256: &expected }];
+        let separate = Authority { grants: &approved, ..authority };
+        assert!(plan.authorize(&separate, purpose).is_ok());
+        assert!(plan.authorize(&separate, Purpose::Train).is_err());
+    }
+    for partition in ["confirmation", "final"] {
+        f.input["token_shards"][0]["partition"] = json!(partition);
+        assert!(f.plan().is_err());
+    }
 }
 
 #[test]
+#[test]
 fn scoped_model_text_requires_both_independent_pins() {
+    use super::fixtures::scoped_fixture;
+    use super::life::{resume, start};
+    use crate::manifest::ArmId;
+
+    for model_text in [false, true] {
+        let f = scoped_fixture(model_text);
+        let plan = f.plan().unwrap();
+        let pins = f.pins();
+        let grant = f.grant_bytes();
+        let digest = sha256(&grant);
+        let approved = [TrustedGrant { bytes: &grant, expected_sha256: &digest }];
+        let authority = Authority { pins: &pins, grants: &approved, now_unix: 1 };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checked");
+        let arm = ArmId::FixedSharedMiddle;
+
+        let staged = plan.stage(&authority, Purpose::Train, |id, len| f.read(id, len)).unwrap();
+        assert_eq!(
+            plan.sample(&authority, Purpose::Train, &staged, 0, |bytes| bytes.len()).unwrap(),
+            16
+        );
+        let mut trainer = start(&plan, &authority, arm).unwrap();
+        trainer.step(&authority, &staged, &path, Default::default).unwrap();
+        let committed = std::fs::read(&path).unwrap();
+        assert_eq!(resume(&plan, &authority, arm, &path).unwrap().state().step, 1);
+
+        let substituted = ManifestPins { open_text: None, ..pins.clone() };
+        let wrong_scope = Authority { pins: &substituted, ..authority };
+        let stage_reads = Cell::new(0);
+        let samples = Cell::new(0);
+        assert!(plan.sample(&wrong_scope, Purpose::Train, &staged, 0, |_| samples.set(1)).is_err());
+        assert!(
+            plan.stage(&wrong_scope, Purpose::Train, |id, len| {
+                stage_reads.set(1);
+                f.read(id, len)
+            })
+            .is_err()
+        );
+        assert_eq!(samples.get(), 0);
+        assert_eq!(stage_reads.get(), 0);
+        assert!(
+            trainer
+                .step(&wrong_scope, &staged, &path, || panic!("observer called on refusal"))
+                .is_err()
+        );
+        assert!(resume(&plan, &wrong_scope, arm, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+
+        for (field, value) in [
+            ("stage", json!("pilot")),
+            ("uses", json!([{"purpose":"tokenizer","partition":"train"}])),
+            ("expires_unix", json!(1)),
+        ] {
+            let mut record: serde_json::Value = serde_json::from_slice(&grant).unwrap();
+            record[field] = value;
+            let bytes = serde_json::to_vec(&record).unwrap();
+            let digest = sha256(&bytes);
+            let issued = [TrustedGrant { bytes: &bytes, expected_sha256: &digest }];
+            let wrong_grant = Authority { grants: &issued, ..authority };
+            assert!(plan.authorize(&wrong_grant, Purpose::Train).is_err(), "{field}");
+            assert!(resume(&plan, &wrong_grant, arm, &path).is_err(), "{field}");
+        }
+
+        for change in 0..5 {
+            let mut presented = scoped_fixture(model_text);
+            match change {
+                0 => presented.input["record_shards"][0]["source_ids"][0] = json!("source-current"),
+                1 => presented.input["sources"][2]["ancestry"] = json!([]),
+                2 => presented.input["sources"][2]["clearance_sha256"] = json!(D3),
+                3 => presented.input["sources"][2]["rights"] = json!("mit"),
+                4 => {
+                    presented.input["tokenizer"]["merges_sha256"] = json!(D2);
+                    presented.run["tokenizer"] = presented.input["tokenizer"].clone();
+                }
+                _ => unreachable!(),
+            }
+            let changed_plan = presented.plan().unwrap();
+            let envelope = presented.pins();
+            let authority = Authority { pins: &envelope, ..authority };
+            let result = changed_plan.stage(
+                &authority,
+                Purpose::Train,
+                |_, _| -> std::io::Result<Cursor<Vec<u8>>> {
+                    panic!("opened a source with an altered checker-to-input binding");
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(crate::Error::Admission("independently checked input binding differs"))
+            ));
+        }
+    }
+}
+
+#[test]
+fn checker_binding_wire_examples() {
     use crate::admission::test_evidence_digest;
-    use std::collections::BTreeMap;
 
-    // Wire-contract fixture only. It deliberately uses a different source object and the two
-    // scoped fields. Ordinary checker issuance is exercised separately; N-3b owns scoped issuance.
-    let mut f = fixture();
-    f.input["sources"][0]["origin"] = json!("open_model_written");
-    f.input["sources"][0]["sha256"] = json!(sha256(b"synthetic model-authored passage"));
-    let shard = json!(sha256(b"independent open-text wire fixture"));
-    f.receipt["shards"][0] = shard.clone();
-    f.input["record_shards"][0]["sha256"] = shard.clone();
-    f.input["token_shards"][0]["records"][0] = shard;
-    f.receipt["grant_sha256"] = json!(D2);
-    f.receipt["tokenizer_binding_sha256"] = json!(D3);
-    let body = f
-        .receipt
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(key, _)| key.as_str() != "receipt")
-        .map(|(key, val)| (key.clone(), val.clone()))
-        .collect::<BTreeMap<_, _>>();
-    f.receipt["receipt"] = json!(test_evidence_digest(&body).unwrap());
-    let plan = f.plan().unwrap();
-    let pins = f.pins();
-    let grant = f.grant_bytes();
-    let digest = sha256(&grant);
-    let approved = [TrustedGrant { bytes: &grant, expected_sha256: &digest }];
-    let authority = Authority { pins: &pins, grants: &approved, now_unix: 1 };
-    let staged = plan.stage(&authority, Purpose::Train, |id, len| f.read(id, len)).unwrap();
-    assert_eq!(
-        plan.sample(&authority, Purpose::Train, &staged, 0, |bytes| bytes.len()).unwrap(),
-        16
-    );
-
-    let substituted = ManifestPins { open_text: None, ..pins.clone() };
-    let denied = Authority { pins: &substituted, ..authority };
-    let calls = Cell::new(0);
-    assert!(plan.sample(&denied, Purpose::Train, &staged, 0, |_| calls.set(1)).is_err());
-    assert_eq!(calls.get(), 0);
-    assert!(
-        plan.stage(&denied, Purpose::Train, |id, len| {
-            calls.set(1);
-            f.read(id, len)
-        })
-        .is_err()
-    );
-    assert_eq!(calls.get(), 0);
-    f.receipt.as_object_mut().unwrap().remove("tokenizer_binding_sha256");
-    assert!(f.plan().is_err());
+    let mut example =
+        json!({"receipt":"fictional","input":{"source":"café/😀\"\n","record_ids":["B","A"]}});
+    let digest = "d11cc935c2c07fc65d334cdfa88f3a077365dcb049d57fc7379950ed3c318277";
+    assert_eq!(test_evidence_digest(&example).unwrap(), digest);
+    example["input"]["record_ids"].as_array_mut().unwrap().swap(0, 1);
+    assert_ne!(test_evidence_digest(&example).unwrap(), digest);
 }

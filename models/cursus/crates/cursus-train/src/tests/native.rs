@@ -87,6 +87,12 @@ fn checked_native_and_reference_process_the_same_bytes() {
         arm["model"]["vocab"] = json!(baseline.config().vocab);
     }
     fixture.input["sources"][9]["sha256"] = json!(sha256(source_bytes.as_bytes()));
+    fixture.grant["sources"] = fixture.input["sources"].clone();
+    // This native-only fixture changes the control and vocabulary under its synthetic authority.
+    fixture.checked_input_sha256 = crate::admission::test_evidence_digest(
+        &json!({"evidence_sha256":fixture.receipt["receipt"],"input":fixture.input}),
+    )
+    .unwrap();
     with_plan(&fixture, |plan, authority, _| {
         let ask = |sample| NativeRequest {
             source_id: "source-orchard",
