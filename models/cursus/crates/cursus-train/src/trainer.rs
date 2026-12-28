@@ -33,7 +33,8 @@ pub struct RunIo<'a> {
     pub observe: &'a mut Observe<'a>,
 }
 
-/// A live baseline session bound to one storage location. Only a successful step replaces weights.
+/// A live baseline session bound to one storage location. Publishing an optimizer frame replaces
+/// the live weights. A wall stop during settlement leaves the published weights in place.
 pub struct Trainer {
     pub(crate) plan: Plan,
     pub(crate) arm: ArmId,

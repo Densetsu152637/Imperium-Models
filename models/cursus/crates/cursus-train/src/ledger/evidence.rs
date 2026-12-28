@@ -257,9 +257,9 @@ impl MeasurementEvidence {
 /// The independently assigned event that can complete a training trial.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Completion {
-    /// Commit the last scheduled optimizer step.
+    /// Successfully settle the last scheduled optimizer step.
     OptimizerTarget,
-    /// Complete this exact development decode after reaching the optimizer target.
+    /// Complete this exact development decode after the optimizer target settles successfully.
     Development { shard: usize, answer_tokens: usize },
 }
 

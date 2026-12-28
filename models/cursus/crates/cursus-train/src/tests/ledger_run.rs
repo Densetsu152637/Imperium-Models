@@ -381,3 +381,114 @@ fn assert_settlement_report(
     assert_eq!(report.resources[&cell].useful_targets > 0, completed);
     assert_eq!(report.resources[&cell].useful_source_bytes > 0, completed);
 }
+
+#[test]
+fn cumulative_wall_timeout_preserves_earlier_step_credit() {
+    let mut data = fixture();
+    data.run["schedule"]["steps"] = json!(2);
+    data.run["ceilings"]["fixed_shared_middle"]["wall_ms"] = json!(100);
+    // The second step visits a source range that the first step did not sample.
+    data.run["seeds"]["data"] = json!(18);
+    let arm = ArmId::FixedSharedMiddle;
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut trainer = start(&plan, &auth, arm, &path).unwrap();
+
+        let clock = Rc::new(Clock::new(40));
+        trainer.test_clock = Some(Rc::clone(&clock));
+        trainer.step(&auth, &staged, &mut no_cost).unwrap();
+        assert_eq!(trainer.state().cost.wall_ms, 40);
+
+        clock.set(59);
+        trainer.fault = Some(TestFault::SettlementWall(61));
+        assert!(matches!(
+            trainer.step(&auth, &staged, &mut no_cost),
+            Err(Error::Stop(StopReason::Wall))
+        ));
+        let frame = Checkpoint::read(&path).unwrap();
+        assert_eq!(&frame.header.state, trainer.state());
+        assert_eq!(frame.header.state.step, 2);
+        assert_eq!(frame.header.state.cost.wall_ms, 99);
+        assert_eq!(frame.header.state.work.optimizer_steps, 2);
+        assert!(frame.tensors.iter().any(|tensor| tensor.moment_step == 2));
+
+        assert!(matches!(resume(&plan, &auth, arm, &path), Err(Error::Stop(StopReason::Wall))));
+        let log = AttemptLog::read(&plan, &auth, arm, [2, 8], &path).unwrap();
+        let [_, first, second] = log.records() else {
+            panic!("expected start and two optimizer attempts")
+        };
+        assert_eq!(trainer.attempts(), &log.records()[1..]);
+        assert_eq!(first.reason, None);
+        assert_eq!(first.cost.wall_ms, 40);
+        assert_eq!(second.reason, Some(StopReason::Wall));
+        assert_eq!(second.frame_cost.unwrap().wall_ms, 59);
+        assert_eq!(second.cost.wall_ms, 61);
+        assert!(
+            second
+                .samples
+                .iter()
+                .any(|late| first.samples.iter().all(|on_time| on_time.index != late.index))
+        );
+
+        let credited_targets = u64::try_from(first.work.target_tokens).unwrap();
+        assert_cumulative_timeout_report(&plan, arm, &log, credited_targets);
+    });
+}
+
+fn assert_cumulative_timeout_report(
+    plan: &crate::admission::Plan,
+    arm: ArmId,
+    log: &AttemptLog,
+    credited_targets: u64,
+) {
+    let spans: Vec<_> = plan
+        .input()
+        .record_shards
+        .iter()
+        .zip(&plan.input().token_shards)
+        .map(|(record, shard)| {
+            json!({"shard_sha256":shard.sha256,"target_position":1,
+            "source_id":record.source_ids[0],"source_extent":8,"start":0,"end":2,"literal":true})
+        })
+        .collect();
+    let claims = serde_json::to_vec(&json!({
+        "version":1,"plan_sha256":plan.digest(),"tokenizer_sha256":plan.input().tokenizer.sha256,
+        "spans":spans
+    }))
+    .unwrap();
+    let credit = CreditMap::parse(plan, &claims, &sha256(&claims)).unwrap();
+    let trial = &plan.run().trial;
+    let cell = Cell {
+        arm,
+        task: trial.task.clone(),
+        length: trial.length,
+        source: trial.source.clone(),
+        seed: plan.run().seeds.data,
+        repeat: trial.repeat,
+    };
+    let assigned = [Assignment {
+        cell: cell.clone(),
+        run_sha256: plan.digest().into(),
+        attempt_sha256: Some(log.fingerprint().into()),
+        completion: Completion::OptimizerTarget,
+    }];
+    let submitted = BTreeMap::from([(
+        cell.clone(),
+        SubmittedCell::Attempted { plan, log, credit: &credit, telemetry: None },
+    )]);
+
+    let report = reconcile_logs(&assigned, &submitted).unwrap();
+    assert_eq!(report.denominators.attempted, 1);
+    assert_eq!(report.denominators.attempts, 3);
+    assert_eq!(report.denominators.completed, 0);
+    assert_eq!(report.denominators.cost.wall_ms, 101);
+    assert_eq!(report.denominators.cost_per_success_microusd, None);
+    assert_eq!(report.outcomes[&cell][1].outcome, Outcome::Progress);
+    assert_eq!(report.outcomes[&cell][2].outcome, Outcome::TimedOut);
+    assert_eq!(report.work[&cell].optimizer_steps, 2);
+    assert_eq!(report.work[&cell].skipped_steps, 0);
+    assert!(credited_targets > 0);
+    assert_eq!(report.resources[&cell].useful_targets, credited_targets);
+    assert_eq!(report.resources[&cell].useful_source_bytes, 4);
+}
