@@ -6,6 +6,7 @@ pub mod docs;
 pub mod error;
 pub mod hub;
 pub mod lock;
+pub mod long_context;
 pub mod manifest;
 pub mod princeps_source;
 pub mod sample;

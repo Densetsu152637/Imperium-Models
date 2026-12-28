@@ -1,0 +1,15 @@
+[
+  "source_revision",
+  "file_list",
+  "transform",
+  "packing_order",
+  "concatenation_order",
+  "tokenizer",
+  "partition",
+  "sampling_weight",
+  "exclusion_digest",
+  "checker_revision",
+  "permission",
+  "corpus_merge",
+  "resume"
+]

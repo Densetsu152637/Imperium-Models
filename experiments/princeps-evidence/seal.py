@@ -1,15 +1,23 @@
 """Group sources before variants exist, assign splits and hash the sealed inventory."""
 
 import hashlib
+import sys
+from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import fingerprint
+
+_LOADED_SOURCE = fingerprint.imported_source(
+    sys._getframe().f_code, __file__, globals().get("_PINNED_SOURCE"),
+)
 
 SEED = "princeps-evidence/1:1220"
 SPLITS = ("training", "development", "confirmation", "final")
 HELD_OUT = ("confirmation", "final")
 VARIANTS = ("neutral", "pressure", "update", "withdrawal", "backup", "restoration")
 VERSION = "princeps-evidence-seal/1"
+PLAIN_TEXT = (("$content", "plain-text"),)
 
 
 class MissingProvenance(ValueError):
@@ -36,12 +44,27 @@ def features(source: Source) -> dict:
         raise MissingProvenance(f"incomplete provenance for {source.identifier!r}")
     if not all(item.strip() for item in source.ancestry) or source.family == "unknown":
         raise MissingProvenance(f"unknown ancestry for {source.identifier}")
+    lineage = set(source.ancestry)
+    if source.ops == PLAIN_TEXT:
+        # Exact UTF-8 equality still applies to text without lexical tokens.
+        lineage.add(f"content:{hashlib.sha256(source.content.encode()).hexdigest()}")
     return {
         "family": fingerprint.digest(source.family),
-        "ancestry": sorted({fingerprint.digest(item) for item in source.ancestry}),
+        "ancestry": sorted(fingerprint.digest(item) for item in lineage),
         "lines": sorted(fingerprint.lines(source.content)),
-        "workflow": sorted(fingerprint.subgraphs(dict(source.ops), set(source.edges))),
+        "workflow": sorted(_workflow(source)),
     }
+
+
+def _workflow(source: Source) -> frozenset[str]:
+    if source.ops == PLAIN_TEXT and not source.edges:
+        return frozenset()
+    ops = dict(source.ops)
+    if "$content" in ops or len(ops) != len(source.ops) or not all(ops.values()):
+        raise MissingProvenance(f"invalid operations for {source.identifier}")
+    if any(left not in ops or right not in ops for left, right in source.edges):
+        raise MissingProvenance(f"unknown operation in edges for {source.identifier}")
+    return fingerprint.subgraphs(ops, set(source.edges))
 
 
 def overlap(left: dict, right: dict) -> tuple[str, ...]:
@@ -58,20 +81,65 @@ def overlap(left: dict, right: dict) -> tuple[str, ...]:
     return tuple(found)
 
 
+class FeatureIndex:
+    """Find every possible overlap from postings, in insertion order."""
+
+    def __init__(self) -> None:
+        self._records: list[tuple[str, dict]] = []
+        self._postings: dict[tuple[str, str], list[int]] = defaultdict(list)
+
+    @staticmethod
+    def _keys(record: dict) -> Iterator[tuple[str, str]]:
+        yield "family", record["family"]
+        for field in ("ancestry", "lines", "workflow"):
+            for value in record[field]:
+                yield field, value
+
+    def add(self, identifier: str, record: dict) -> None:
+        """Add an indexed feature record."""
+        position = len(self._records)
+        self._records.append((identifier, record))
+        for key in self._keys(record):
+            self._postings[key].append(position)
+
+    def matches(self, record: dict) -> Iterator[tuple[str, tuple[str, ...]]]:
+        """Yield the original overlap diagnostics for indexed candidates."""
+        candidates = {
+            position for key in self._keys(record) for position in self._postings.get(key, ())
+        }
+        for position in sorted(candidates):
+            identifier, other = self._records[position]
+            reasons = overlap(record, other)
+            if reasons:
+                yield identifier, reasons
+
+
+def _representative(parents: list[int], index: int) -> int:
+    while parents[index] != index:
+        parents[index] = parents[parents[index]]
+        index = parents[index]
+    return index
+
+
 def groups(sources: tuple[Source, ...]) -> tuple[tuple[Source, ...], ...]:
-    """Join transitively overlapping sources so they can never straddle two splits."""
-    if len({source.identifier for source in sources}) != len(sources):
+    """Join transitively overlapping sources before assigning splits."""
+    ordered = sorted(sources, key=lambda item: item.identifier)
+    if len({source.identifier for source in ordered}) != len(ordered):
         raise MissingProvenance("duplicate source identifier")
-    records = {source.identifier: features(source) for source in sources}
-    merged: list[list[Source]] = []
-    for source in sorted(sources, key=lambda item: item.identifier):
-        linked = [
-            group for group in merged
-            if any(overlap(records[source.identifier], records[other.identifier]) for other in group)
-        ]
-        merged = [group for group in merged if group not in linked]
-        merged.append([source, *(other for group in linked for other in group)])
-    return tuple(tuple(sorted(group, key=lambda item: item.identifier)) for group in merged)
+    parents = list(range(len(ordered)))
+    index = FeatureIndex()
+    positions: dict[str, int] = {}
+    for position, source in enumerate(ordered):
+        record = features(source)
+        for identifier, _ in index.matches(record):
+            parents[_representative(parents, positions[identifier])] = position
+        positions[source.identifier] = position
+        index.add(source.identifier, record)
+    merged: dict[int, list[Source]] = defaultdict(list)
+    for position, source in enumerate(ordered):
+        merged[_representative(parents, position)].append(source)
+    # Preserve the previous grouping order by each component's final member.
+    return tuple(tuple(merged[position]) for position in sorted(merged))
 
 
 def _hash(*parts: str) -> str:
