@@ -90,6 +90,12 @@ impl MemoryLedger {
         })
     }
 
+    pub(crate) fn with_input(mut self, bytes: u64) -> Result<Self> {
+        self.host_peak =
+            self.host_peak.checked_add(bytes).ok_or(Error::Invalid("input residency overflow"))?;
+        Ok(self)
+    }
+
     pub fn fits(&self, budget: Budget) -> bool {
         budget.present()
             && self.device_peak <= budget.device_bytes

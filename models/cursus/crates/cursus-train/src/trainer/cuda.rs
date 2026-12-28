@@ -11,7 +11,7 @@ use super::{StopReason, Trainer};
 use crate::{
     Error, Result,
     admission::{Authority, Plan},
-    checkpoint::Checkpoint,
+    checkpoint::{Checkpoint, unfinished_cost},
     device::{FitCheck, FitRequest, authorize_device},
     ledger::MemoryLedger,
     manifest::ArmId,
@@ -36,8 +36,15 @@ impl Trainer {
         }
         let (memory, approval) =
             authorize_device(plan, authority, arm, request, fit, write_ledger)?;
+        let path = checkpoint;
         let checkpoint =
-            checkpoint.map(|path| Checkpoint::read_bound(path, Some((plan, arm)))).transpose()?;
+            path.map(|path| Checkpoint::read_bound(path, Some((plan, arm)))).transpose()?;
+        let pending_cost = match (path, &checkpoint) {
+            (Some(path), Some(checkpoint)) => {
+                unfinished_cost(path, plan, arm, checkpoint.header.state.step.saturating_add(1))?
+            }
+            _ => Default::default(),
+        };
         let args =
             GpuArgs { max_core_offset: Some(0), max_memory_offset: Some(0), ..GpuArgs::default() };
         let start =
@@ -53,6 +60,8 @@ impl Trainer {
             .map_err(|_| Error::Admission("device does not support f32"))?;
         let mut trainer =
             Self::make(plan, arm, [request.batch, request.tokens], memory, device, checkpoint)?;
+        trainer.uncommitted_cost = pending_cost;
+        trainer.fit_expires_unix = Some(approval.expires_unix);
         trainer.guard = Some(Guard::new(GuardConfig {
             check_every: 1,
             step_budget_ms: Some(plan.run().budget(arm).wall_ms as f64),

@@ -3,6 +3,7 @@ mod contract;
 mod ledger;
 mod life;
 mod parity;
+mod scorer;
 
 use cursus_model::looped::{LoopConfig, MiddleWeights};
 

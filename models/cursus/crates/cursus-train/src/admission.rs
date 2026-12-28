@@ -12,6 +12,7 @@ use crate::{
 /// Independent pins supplied by the operator rather than the presented run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestPins {
+    pub run_sha256: String,
     pub protocol_sha256: String,
     pub exclusion_sha256: String,
     pub preregistration_sha256: String,
@@ -146,6 +147,14 @@ impl Plan {
         if !self.input.token_shards.iter().any(|shard| shard.partition == purpose.partition()) {
             return Err(Error::Admission("no shard for the requested partition"));
         }
+        let now = if self.run.stage == Stage::Synthetic {
+            authority.now_unix
+        } else {
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Admission("invalid trusted clock"))?;
+            authority.now_unix.max(wall.as_secs())
+        };
         let mut seen = BTreeSet::new();
         let mut allows_use = false;
         for candidate in authority.grants {
@@ -153,7 +162,7 @@ impl Plan {
                 return Err(Error::Admission("untrusted grant bytes"));
             }
             let grant: GrantRecord = serde_json::from_slice(candidate.bytes)?;
-            allows_use |= self.check_grant(&grant, authority.now_unix, purpose)?;
+            allows_use |= self.check_grant(&grant, now, purpose)?;
             if !seen.insert(grant.id) {
                 return Err(Error::Admission("duplicate grant ID"));
             }
@@ -169,7 +178,8 @@ impl Plan {
 
     fn check_pins(&self, pins: &ManifestPins) -> Result<()> {
         let run = &self.run;
-        if pins.protocol_sha256 != run.protocol_sha256
+        if pins.run_sha256 != self.digest
+            || pins.protocol_sha256 != run.protocol_sha256
             || pins.input_sha256 != run.input_sha256
             || pins.exclusion_sha256 != run.exclusion_sha256
             || pins.receipt_sha256 != run.receipt_sha256
@@ -244,6 +254,15 @@ impl Plan {
             .and_then(Option::as_deref)
             .ok_or(Error::Admission("the selected shard does not belong to this partition"))?;
         Ok(read(bytes))
+    }
+
+    pub(crate) fn training_bytes(&self) -> Result<u64> {
+        self.training_shards().try_fold(0u64, |total, index| {
+            let range = self.input.token_shards[index].range;
+            total
+                .checked_add((range.end - range.start) as u64)
+                .ok_or(Error::Invalid("input residency overflow"))
+        })
     }
 
     pub(crate) fn training_shards(&self) -> impl Iterator<Item = usize> + '_ {

@@ -20,7 +20,7 @@ def _existing_module(name, path):
 
 
 def grade(document):
-    fields = {"version", "decoded", "world", "turns", "receipt", "claim", "probes"}
+    fields = {"version", "decoded", "world", "turns", "receipt", "claim", "probes", "copy"}
     if set(document) != fields or document["version"] != 1:
         raise ValueError("decode evidence schema differs")
     probes = document["probes"]
@@ -39,10 +39,26 @@ def grade(document):
     experiments = Path(__file__).resolve().parents[5] / "experiments"
     scorer = _existing_module("cursus_trajectory_scorer", experiments / "princeps-evidence" / "scorer.py")
     task = scorer.task_from_world(document["world"])
+    copy = document["copy"]
+    if set(copy) != {"case", "prompt_text", "generated_text"} or len(copy["generated_text"]) != len(decoded["generated"]):
+        raise ValueError("literal copy observation differs from the decoded extent")
+    copy_root = experiments / "princeps-copy-trace"
+    sys.path.insert(0, str(copy_root))
+    try:
+        fixtures = _existing_module("fixtures", copy_root / "fixtures.py")
+        diagnose = _existing_module("cursus_copy_diagnostics", copy_root / "diagnose.py")
+    finally:
+        sys.path.pop(0)
+    case = fixtures.parse_case(copy["case"])
+    if copy["prompt_text"].encode("utf-8") != case.prefix:
+        raise ValueError("literal copy prompt differs from the pinned case")
+    committed_text = copy["prompt_text"] + "".join(copy["generated_text"])
+    record = fixtures.parse_record({"case": case.id, "output": committed_text})
     return {
         "grade": scorer.grade(task, document["turns"], document["receipt"], document["claim"]),
         "diagnoses": scorer.diagnose(task, document["turns"], document["receipt"]),
         "raw_probes": probes,
+        "copy_grade": diagnose.diagnose(case, record),
     }
 
 

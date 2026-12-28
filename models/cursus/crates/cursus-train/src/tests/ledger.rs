@@ -82,3 +82,25 @@ fn timing_schedule_balanced() {
     bad[0].candidate_first = true;
     assert!(validate_timing(9, &bad).is_err());
 }
+
+#[test]
+fn million_token_state_projection() {
+    let shape = dense_250m().unwrap().baseline;
+    let contexts = 1_000_000_u128;
+    let answer = 8192_u128;
+    let six_blocks = 6;
+    let eight_kv_heads = 8;
+    let width_per_head = 64;
+    let key_and_value = 2;
+    let f32_bytes = 4;
+    assert_eq!(shape.retained_positions as u128, contexts + answer);
+    assert_eq!(
+        shape.retained_state_bytes,
+        (contexts + answer)
+            * six_blocks
+            * eight_kv_heads
+            * width_per_head
+            * key_and_value
+            * f32_bytes
+    );
+}

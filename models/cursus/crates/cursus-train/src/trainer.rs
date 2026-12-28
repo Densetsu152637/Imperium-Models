@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     admission::{Authority, Plan, Purpose, StagedShards},
-    checkpoint::{Checkpoint, append_attempt},
+    checkpoint::{Checkpoint, append_attempt, lock_step, unfinished_cost},
     ledger::{Cost, MemoryLedger, Work},
     manifest::{ArmId, RunManifest, Stage},
     step::{Accumulated, Optimizer, apply},
@@ -108,9 +108,11 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptRecord {
+    pub run_sha256: String,
+    pub arm: ArmId,
     pub next_step: u64,
     pub reason: Option<StopReason>,
     pub cost: Cost,
@@ -128,8 +130,11 @@ pub struct Trainer {
     ledger: MemoryLedger,
     attempts: Vec<AttemptRecord>,
     stopped: bool,
+    uncommitted_cost: Cost,
     #[cfg(feature = "cuda")]
     guard: Option<cursus_guard::training::Guard>,
+    #[cfg(feature = "cuda")]
+    fit_expires_unix: Option<u64>,
 }
 
 impl Trainer {
@@ -152,7 +157,12 @@ impl Trainer {
         let capacity = cpu_capacity(plan);
         let ledger = check_capacity(plan, arm, capacity)?;
         let checkpoint = Checkpoint::read_bound(path, Some((plan, arm)))?;
-        Self::make(plan, arm, capacity, ledger, Device::flex().autodiff(), Some(checkpoint))
+        let uncommitted_cost =
+            unfinished_cost(path, plan, arm, checkpoint.header.state.step.saturating_add(1))?;
+        let mut trainer =
+            Self::make(plan, arm, capacity, ledger, Device::flex().autodiff(), Some(checkpoint))?;
+        trainer.uncommitted_cost = uncommitted_cost;
+        Ok(trainer)
     }
 
     fn make(
@@ -164,8 +174,13 @@ impl Trainer {
         checkpoint: Option<Checkpoint>,
     ) -> Result<Self> {
         let run = plan.run();
+        static INITIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let initial =
+            INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
         device.seed(run.seeds.weights);
         let model = LoopLm::new(run.arm(arm).model.clone(), &device)?;
+        crate::parameters::weights(&model)?;
+        drop(initial);
         let (model, optimizer, state) = match checkpoint {
             Some(checkpoint) => checkpoint.restore(model, &device)?,
             None => (model, Optimizer::new(), State::new(run.seeds.data)),
@@ -181,8 +196,11 @@ impl Trainer {
             ledger,
             attempts: Vec::new(),
             stopped: false,
+            uncommitted_cost: Cost::default(),
             #[cfg(feature = "cuda")]
             guard: None,
+            #[cfg(feature = "cuda")]
+            fit_expires_unix: None,
         })
     }
 
@@ -220,16 +238,32 @@ impl Trainer {
             return Err(Error::Stop(StopReason::Cancelled));
         }
         let mut attempt = AttemptRecord {
+            run_sha256: self.plan.digest().into(),
+            arm: self.arm,
             next_step: self.state.step.saturating_add(1),
             reason: None,
             cost: Cost::default(),
             work: Work::default(),
         };
-        let result = catch_device_loss(|| {
-            self.step_inner(authority, staged, path, &mut observe, &mut attempt)
-        })
-        .map_err(|_| Error::Stop(StopReason::DeviceLost))
-        .and_then(std::convert::identity);
+        let lock = self.plan.authorize(authority, Purpose::Train).and_then(|()| {
+            lock_step(path, &self.plan, self.arm, self.state.step).map_err(|error| match error {
+                Error::Admission(_) => error,
+                _ => Error::Stop(StopReason::Checkpoint),
+            })
+        });
+        let result = lock
+            .as_ref()
+            .map_err(|error| match error {
+                Error::Stop(reason) => Error::Stop(*reason),
+                _ => Error::Admission("authority or checkpoint publication refused"),
+            })
+            .and_then(|_| {
+                catch_device_loss(|| {
+                    self.step_inner(authority, staged, path, &mut observe, &mut attempt)
+                })
+                .map_err(|_| Error::Stop(StopReason::DeviceLost))
+                .and_then(std::convert::identity)
+            });
         if let Err(error) = &result {
             attempt.reason = Some(match error {
                 Error::Stop(reason) => *reason,
@@ -237,9 +271,12 @@ impl Trainer {
                 _ => StopReason::Input,
             });
             attempt.work.skipped_steps = 1;
+            attempt.work.optimizer_steps = 0;
+            attempt.work.changed_values = 0;
+            attempt.work.optimizer_states = 0;
             self.stopped = true;
         }
-        self.attempts.push(attempt);
+        self.attempts.push(attempt.clone());
         // The checkpoint is already committed on success. A failed journal write is surfaced
         // and the trainer cannot start another attempt until a new invocation.
         if let Err(error) = append_attempt(path, &attempt) {
@@ -248,6 +285,7 @@ impl Trainer {
                 return Err(error);
             }
         }
+        drop(lock);
         result
     }
 
@@ -290,14 +328,20 @@ impl Trainer {
         next.step = attempt.next_step;
         next.work.add(work);
         attempt.work = work;
-        next.cost = self.state.cost.total(attempt.cost);
+        next.cost = self.charged_cost().total(attempt.cost);
         let checkpoint = Checkpoint::capture(self, &model, &optimizer, &next)
             .map_err(|_| Error::Stop(StopReason::Checkpoint))?;
         self.poll(observe(), start, attempt)?;
-        next.cost = self.state.cost.total(attempt.cost);
+        next.cost = self.charged_cost().total(attempt.cost);
         let mut checkpoint = checkpoint;
         checkpoint.header.state.cost = next.cost;
-        checkpoint.save(path).map_err(|_| Error::Stop(StopReason::Checkpoint))?;
+        checkpoint.save(path, || self.poll(observe(), start, attempt)).map_err(
+            |error| match error {
+                Error::Stop(_) => error,
+                _ => Error::Stop(StopReason::Checkpoint),
+            },
+        )?;
+        self.uncommitted_cost = Cost::default();
         self.model = model;
         self.optimizer = optimizer;
         self.state = next;
@@ -326,7 +370,7 @@ impl Trainer {
             let batch = TrainingBatch::new(self.model.config(), &lanes)?;
             let mut forecast = attempt.work;
             forecast.add_batch(&batch)?;
-            if self.state.cost.work_macs.saturating_add(forecast.macs())
+            if self.charged_cost().work_macs.saturating_add(forecast.macs())
                 > self.plan.run().budget(self.arm).work_macs
             {
                 return Err(Error::Stop(StopReason::Work));
@@ -370,12 +414,24 @@ impl Trainer {
         Ok(lanes)
     }
 
+    fn charged_cost(&self) -> Cost {
+        self.state.cost.total(self.uncommitted_cost)
+    }
+
     fn poll(
         &self,
         observation: Observation,
         start: Instant,
         attempt: &mut AttemptRecord,
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(expiry) = self.fit_expires_unix
+            && std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(true, |now| now.as_secs() >= expiry)
+        {
+            return Err(Error::Stop(StopReason::Resource));
+        }
         let ceiling = self.plan.run().budget(self.arm);
         let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         attempt.cost.wall_ms = if self.plan.run().stage == Stage::Synthetic {
@@ -383,10 +439,11 @@ impl Trainer {
         } else {
             observation.cost.wall_ms.max(elapsed)
         };
-        attempt.cost.allocation_ms = observation.cost.allocation_ms;
-        attempt.cost.spend_microusd = observation.cost.spend_microusd;
+        attempt.cost.allocation_ms = attempt.cost.allocation_ms.max(observation.cost.allocation_ms);
+        attempt.cost.spend_microusd =
+            attempt.cost.spend_microusd.max(observation.cost.spend_microusd);
         attempt.cost.work_macs = attempt.cost.work_macs.max(observation.cost.work_macs);
-        let projected = self.state.cost.total(attempt.cost);
+        let projected = self.charged_cost().total(attempt.cost);
         let reason = if projected.wall_ms > ceiling.wall_ms || elapsed > ceiling.wall_ms {
             Some(StopReason::Wall)
         } else if projected.work_macs > ceiling.work_macs {
@@ -419,7 +476,8 @@ fn cpu_capacity(plan: &Plan) -> [usize; 2] {
 }
 
 fn check_capacity(plan: &Plan, arm: ArmId, [batch, tokens]: [usize; 2]) -> Result<MemoryLedger> {
-    let ledger = MemoryLedger::calculate(plan.run().arm(arm), batch, tokens)?;
+    let ledger = MemoryLedger::calculate(plan.run().arm(arm), batch, tokens)?
+        .with_input(plan.training_bytes()?)?;
     if !ledger.fits(plan.run().budget(arm)) {
         return Err(Error::Stop(StopReason::Resource));
     }

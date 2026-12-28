@@ -110,7 +110,7 @@ pub(crate) fn grads(model: &LoopLm, gradients: &Gradients) -> Result<Values> {
 }
 
 pub(crate) fn finite<const D: usize>(tensor: &Tensor<D>) -> bool {
-    tensor.clone().is_finite().all().into_scalar::<bool>()
+    tensor.clone().is_finite().all().into_data().iter::<bool>().all(|finite| finite)
 }
 
 struct Setter {
@@ -131,6 +131,7 @@ impl ModuleMapper for Setter {
             return param;
         };
         let (id, old, mapper) = param.consume();
+        let new = if old.is_autodiff() && !new.is_autodiff() { new.autodiff() } else { new };
         let value = new.reshape(old.dims()).detach().set_require_grad(old.is_require_grad());
         Param::from_mapped_value(id, value, mapper)
     }

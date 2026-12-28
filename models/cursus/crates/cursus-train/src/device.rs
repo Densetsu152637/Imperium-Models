@@ -1,10 +1,16 @@
 use serde::Serialize;
 
+#[cfg(any(test, feature = "cuda"))]
 use crate::{
-    Error, Result,
+    Error,
     admission::{Authority, Plan, Purpose},
+    manifest::is_digest,
+};
+
+use crate::{
+    Result,
     ledger::MemoryLedger,
-    manifest::{ArmId, Budget, is_digest, sha256},
+    manifest::{ArmId, Budget, sha256},
 };
 
 /// The fit checker validates a fresh invocation, workload and the independently authorized window.
@@ -45,7 +51,8 @@ pub trait FitCheck {
 
 /// Writes the full ledger before invoking the single affirmative admission hook. No
 /// device probe or allocation runs when authority, budget, peaks or fit approval is absent.
-pub fn prepare_device<T>(
+#[cfg(test)]
+pub(crate) fn prepare_device<T>(
     plan: &Plan,
     authority: &Authority<'_>,
     arm: ArmId,
@@ -58,6 +65,7 @@ pub fn prepare_device<T>(
     allocate()
 }
 
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) fn authorize_device(
     plan: &Plan,
     authority: &Authority<'_>,
@@ -67,7 +75,8 @@ pub(crate) fn authorize_device(
     write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
 ) -> Result<(MemoryLedger, FitApproval)> {
     plan.authorize(authority, Purpose::Train)?;
-    let memory = MemoryLedger::calculate(plan.run().arm(arm), request.batch, request.tokens)?;
+    let memory = MemoryLedger::calculate(plan.run().arm(arm), request.batch, request.tokens)?
+        .with_input(plan.training_bytes()?)?;
     write_ledger(&memory)?;
     let budget = plan.run().budget(arm);
     if request.invocation.trim().is_empty() || !memory.fits(budget) {

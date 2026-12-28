@@ -64,8 +64,9 @@
     },
     {
       "id": "R12",
-      "node": "N-crate",
-      "test": "native_control_labelled"
+      "node": "N-crate-OPT",
+      "reason": "Tokenizer choice needs a separate same-byte training arm.",
+      "reopen": "Both tokenizers preserve the eligible source bytes and the arm has a common work contract."
     },
     {
       "id": "R13",
@@ -82,20 +83,20 @@
     {
       "id": "R15",
       "node": "N-PILOT-AUDIT",
-      "reason": "Expensive feedback needs measured benefit.",
-      "reopen": "The inexpensive feedback comparison has a positive verdict."
+      "reason": "The high-cost feedback route needs stronger evidence.",
+      "reopen": "A simpler mixer measures a gain, the larger route fits, and the owner approves it."
     },
     {
       "id": "R16",
       "node": "N-PILOT-AUDIT",
-      "reason": "Auxiliary latent loss has no selected target or control.",
-      "reopen": "The ordinary comparison identifies a tested need for an auxiliary loss."
+      "reason": "The auxiliary path needs an identified failure and its own comparator.",
+      "reopen": "Collapse is diagnosed and an independent auxiliary control is admitted."
     },
     {
       "id": "R17",
       "node": "N-MAX",
-      "reason": "A sparse controller needs a selected route and capacity target.",
-      "reopen": "A reviewed pilot identifies a viable sparse control."
+      "reason": "The sparse controller needs a demonstrated adaptive-depth benefit.",
+      "reopen": "Adaptive depth improves over fixed, matched controls."
     },
     {
       "id": "R18",
@@ -107,55 +108,55 @@
       "id": "R19",
       "node": "N-CONTEXT",
       "reason": "Write reduction changes the cache contract.",
-      "reopen": "A measured cache-write cost dominates under the shortlisted shape."
+      "reopen": "Fixed reuse qualifies and measured cache writes justify reducing them."
     },
     {
       "id": "R20",
       "node": "N-CONTEXT",
       "reason": "Reduced precision can change replay decisions.",
-      "reopen": "A selected cache precision has a matched quality and memory test."
+      "reopen": "Measured cache memory falls short of the approved fit target."
     },
     {
       "id": "R21",
       "node": "N-FIT-CHECK",
-      "reason": "Backend bottlenecks require measurements from the actual backend.",
-      "reopen": "An approved device fit window has phase measurements."
+      "reason": "Backend optimization requires measurements of the real batched path.",
+      "reopen": "A measured bottleneck is localized in that path."
     },
     {
       "id": "R22",
-      "node": "N-6",
-      "reason": "The ordinary comparison needs a trained checkpoint.",
-      "reopen": "A frozen ordinary checkpoint and independent cases are approved."
+      "node": "N-7",
+      "reason": "The intervention comparison needs a fixed starting model.",
+      "reopen": "The unchanged N-6 checkpoint and independent cases are cleared."
     },
     {
       "id": "R23",
-      "node": "N-6",
-      "reason": "Evidence-pair supervision needs case admission.",
-      "reopen": "Independent paired partitions and provenance are cleared."
+      "node": "N-7",
+      "reason": "Evidence-pair supervision needs its own arm.",
+      "reopen": "Provenance and partitions are cleared for a comparison from the unchanged N-6 checkpoint."
     },
     {
       "id": "R24",
-      "node": "N-6",
-      "reason": "Additional objectives need a fixed weighting and independent control.",
-      "reopen": "The pair-only comparison produces a reviewable baseline."
+      "node": "N-7",
+      "reason": "The consistency objective needs a separately controlled loss arm.",
+      "reopen": "The loss weighting and controls from the unchanged N-6 checkpoint are pinned."
     },
     {
       "id": "R25",
-      "node": "N-6",
-      "reason": "Pair-versus-original quality needs matched exposures.",
-      "reopen": "Both arms have validated checkpoints and locked evaluation cases."
+      "node": "N-7",
+      "reason": "Pair-only supervision needs comparison with the original.",
+      "reopen": "Pair-only and unchanged N-6 runs have locked cases and matched exposure."
     },
     {
       "id": "R26",
-      "node": "N-6",
-      "reason": "Loss-versus-original quality needs matched work and exposure.",
-      "reopen": "Loss and ordinary configurations are preregistered."
+      "node": "N-7",
+      "reason": "The consistency-loss arm needs comparison with the original.",
+      "reopen": "The loss-only and unchanged N-6 runs have matched work and complete cells."
     },
     {
       "id": "R27",
-      "node": "N-6",
-      "reason": "The ordinary-loss comparison needs trained paired outcomes.",
-      "reopen": "A raw ordinary and loss-only comparison has complete cells."
+      "node": "N-7",
+      "reason": "The consistency loss needs an ordinary-loss control.",
+      "reopen": "Both runs start at the unchanged N-6 checkpoint and hold exposure and work fixed."
     },
     {
       "id": "R28",
@@ -177,15 +178,15 @@
     },
     {
       "id": "R31",
-      "node": "N-TIERS",
+      "node": "N-MAX",
       "reason": "Routing needs load and correctness evidence.",
-      "reopen": "A sparse candidate and independently matched baseline are approved."
+      "reopen": "A sparse candidate and matched baseline qualify; N-LT4 measures the policy after a positive dense verdict."
     },
     {
       "id": "R32",
-      "node": "N-LT4",
+      "node": "N-TIERS",
       "reason": "Placement needs approved hardware windows.",
-      "reopen": "Route, device and residency policy are nominated."
+      "reopen": "Placement, device and residency policy are nominated; N-LT4 measures them after a positive dense verdict."
     },
     {
       "id": "R33",
@@ -278,14 +279,15 @@
     {
       "id": "M12",
       "node": "N-crate",
-      "test": "ledger_250m_controls"
+      "test": "million_token_state_projection"
     }
   ],
   "decisions": [
     {
       "id": "D1a",
-      "node": "N-crate",
-      "test": "batched_forward_parity"
+      "node": "N-FIT-CHECK",
+      "reason": "Burn remains the training backend.",
+      "reopen": "Compare alternatives when parity, cost and time to matched quality can be measured at the admitted shape."
     },
     {
       "id": "D12",
@@ -296,14 +298,14 @@
     {
       "id": "D13",
       "node": "N-crate-OPT",
-      "reason": "Only a built-in optional head is in scope there.",
-      "reopen": "The head passes verification and measures a net benefit."
+      "reason": "Only the optional built-in head is in scope.",
+      "reopen": "Trained unforced acceptance, exact verification and measured net gain support an owner decision."
     },
     {
       "id": "D14",
       "node": "N-SCALE-FIT",
-      "reason": "Growth requires an eligible checkpoint and feasibility evidence.",
-      "reopen": "The unchanged native control and a separately authorized growth path are confirmed."
+      "reason": "Growth needs an eligible native checkpoint and a measured feasibility control.",
+      "reopen": "A controlled growth trial establishes feasibility and the candidate is confirmed."
     },
     {
       "id": "D15",

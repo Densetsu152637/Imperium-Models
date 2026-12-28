@@ -11,7 +11,7 @@ use serde_json::json;
 use super::admission::{Fixture, fixture};
 use crate::admission::{Authority, Plan, Purpose, StagedShards, TrustedGrant};
 use crate::checkpoint::{Checkpoint, replace_atomic};
-use crate::device::{FitRequest, prepare_device};
+use crate::device::{FitApproval, FitCheck, FitInvocation, FitRequest, prepare_device};
 use crate::evaluation::{DecodeRecord, decode};
 use crate::ledger::MemoryLedger;
 use crate::manifest::{ArmId, sha256};
@@ -91,6 +91,36 @@ fn no_admission_no_device() {
         );
         assert!(result.is_err());
         assert!(!allocated.get());
+        struct Check<'a>(&'a Cell<bool>);
+        impl FitCheck for Check<'_> {
+            fn admit(&self, invocation: &FitInvocation<'_>) -> crate::Result<FitApproval> {
+                assert!(self.0.get());
+                Ok(FitApproval {
+                    fingerprint: invocation.fingerprint()?,
+                    expires_unix: 10,
+                    device_limit: invocation.budget.device_bytes,
+                })
+            }
+        }
+        let ledger_written = Cell::new(false);
+        let rejected_probe = prepare_device(
+            &plan,
+            &auth,
+            ARM,
+            &request,
+            Some(&Check(&ledger_written)),
+            |ledger| {
+                assert!(ledger.device_peak > 0);
+                ledger_written.set(true);
+                Ok(())
+            },
+            || {
+                allocated.set(true);
+                Err::<(), _>(crate::Error::Admission("fixture stops short of device allocation"))
+            },
+        );
+        assert!(rejected_probe.is_err());
+        assert!(allocated.get() && ledger_written.get());
     });
 }
 
@@ -111,6 +141,11 @@ fn checkpoint_contents() {
         assert!(checkpoint.header.state.cost.work_macs > 0);
         assert!(checkpoint.tensors.iter().any(|t| t.moment_step == 1));
         assert!(checkpoint.tensors.iter().all(|t| !t.weight.is_empty()));
+        let mut modified = std::fs::read(&path).unwrap();
+        let index = modified.len() - 36;
+        modified[index] ^= 1;
+        std::fs::write(&path, &modified).unwrap();
+        assert!(Checkpoint::read(&path).is_err());
     });
 }
 
@@ -139,7 +174,10 @@ fn manifest_mismatch() {
         let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
         fixture_step(&mut t, &auth, &staged, &path);
         let expired = Authority { now_unix: 100, ..auth };
-        assert!(Trainer::resume_cpu(&plan, &expired, ARM, &path).is_err());
+        assert!(matches!(
+            Trainer::resume_cpu(&plan, &expired, ARM, &path),
+            Err(crate::Error::Admission(_))
+        ));
     });
     f.run["seeds"]["data"] = json!(20);
     with_plan(&f, |plan, auth, _| assert!(Trainer::resume_cpu(&plan, &auth, ARM, &path).is_err()));
@@ -154,11 +192,15 @@ fn resume_parity() {
     with_plan(&fixture(), |plan, auth, staged| {
         let mut first = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
         fixture_step(&mut first, &auth, &staged, &path);
+        std::fs::copy(&path, &full).unwrap();
         let mut resumed = Trainer::resume_cpu(&plan, &auth, ARM, &path).unwrap();
         let mut continuous = first;
         fixture_step(&mut resumed, &auth, &staged, &path);
         fixture_step(&mut continuous, &auth, &staged, &full);
         assert_eq!(resumed.checkpoint().unwrap(), continuous.checkpoint().unwrap());
+        assert!(continuous.step(&auth, &staged, &path, Observation::default).is_ok());
+        assert!(resumed.step(&auth, &staged, &path, Observation::default).is_err());
+        assert_eq!(resumed.state().step, 2);
     });
 }
 
@@ -222,6 +264,14 @@ fn trace_replay() {
     let no = decode(&model, &[1, 2, 3], 3, None).unwrap();
     assert_eq!(yes, no);
     assert_eq!(seen, yes.records);
+    let first = super::scorer::scored(&yes, false);
+    let second = super::scorer::scored(&no, false);
+    let negative = super::scorer::scored(&yes, true);
+    assert_eq!(first, second);
+    assert_eq!(first["grade"]["final"], true);
+    assert_eq!(negative["grade"]["final"], false);
+    assert_eq!(second["raw_probes"].as_object().unwrap().len(), 7);
+    assert_eq!(second["copy_grade"]["verdict"], "incorrect");
     assert!(seen.windows(2).all(|rows| rows[0].position + 1 == rows[1].position));
 }
 
@@ -304,6 +354,25 @@ fn native_import_mapping() {
         decode(&m, &[1, 2, 3], 2, None).unwrap(),
         decode(native.model(), &[1, 2, 3], 2, None).unwrap()
     );
+    let reference = crate::parameters::weights(&m).unwrap();
+    let mapped = crate::parameters::weights(native.model()).unwrap();
+    assert_eq!(reference.keys().collect::<Vec<_>>(), mapped.keys().collect::<Vec<_>>());
+    for (name, value) in reference {
+        assert_eq!(
+            value.to_data().to_vec::<f32>().unwrap(),
+            mapped[&name].to_data().to_vec::<f32>().unwrap()
+        );
+    }
+    let mut state = native.model().new_state(3, 8).unwrap();
+    let schedule = config.full_schedule();
+    native.model().step(&mut state, 1, schedule).unwrap();
+    let snapshot = state.snapshot();
+    let next = native.model().step(&mut state, 2, schedule).unwrap().logits;
+    state.restore(&snapshot).unwrap();
+    let rerun = native.model().step(&mut state, 2, schedule).unwrap().logits;
+    assert_eq!(next.to_data().to_vec::<f32>().unwrap(), rerun.to_data().to_vec::<f32>().unwrap());
+    let incompatible = cursus_model::looped::LoopConfig { ff: config.ff + 1, ..config.clone() };
+    assert!(NativeControl::restore(incompatible, weights.clone(), &device).is_err());
     let mut invalid = weights;
     invalid.tensors.truncate(invalid.tensors.len() / 2);
     assert!(NativeControl::restore(config, invalid, &device).is_err());
@@ -314,4 +383,32 @@ fn native_control_labelled() {
     assert_ne!(NativeStatus::Initialized, NativeStatus::Pretrained);
     assert_ne!(NativeStatus::Unavailable, NativeStatus::Initialized);
     assert_eq!(NativeStatus::available(None), NativeStatus::Unavailable);
+}
+
+#[test]
+fn cancellation_after_checkpoint_flush_preserves_frame_and_charge() {
+    let _lock = SEEDING.lock().unwrap();
+    with_plan(&fixture(), |plan, auth, staged| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state");
+        let mut t = Trainer::start_cpu(&plan, &auth, ARM).unwrap();
+        fixture_step(&mut t, &auth, &staged, &path);
+        let committed = std::fs::read(&path).unwrap();
+        let polls = Cell::new(0);
+        let failure = t.step(&auth, &staged, &path, || {
+            polls.set(polls.get() + 1);
+            Observation {
+                stop: (polls.get() == 5).then_some(StopReason::Cancelled),
+                cost: crate::ledger::Cost { spend_microusd: 17, ..Default::default() },
+                ..Default::default()
+            }
+        });
+        assert!(matches!(failure, Err(crate::Error::Stop(StopReason::Cancelled))));
+        assert_eq!(committed, std::fs::read(&path).unwrap());
+        assert_eq!(t.attempts().last().unwrap().work.changed_values, 0);
+        assert_eq!(t.state().step, 1);
+        let mut resumed = Trainer::resume_cpu(&plan, &auth, ARM, &path).unwrap();
+        fixture_step(&mut resumed, &auth, &staged, &path);
+        assert_eq!(resumed.state().cost.spend_microusd, 17);
+    });
 }

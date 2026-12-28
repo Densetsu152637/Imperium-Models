@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cursus_model::looped::{LoopConfig, MiddleWeights};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{Error, Result, parameters::shapes};
@@ -73,6 +73,7 @@ pub struct WeightMask {
 #[serde(deny_unknown_fields)]
 pub struct Arm {
     pub id: ArmId,
+    #[serde(deserialize_with = "parse_model")]
     pub model: LoopConfig,
     pub mask: WeightMask,
 }
@@ -268,4 +269,64 @@ pub(super) fn inventory<'a, T>(
         return Err(Error::Invalid("empty or duplicate inventory"));
     }
     Ok(index)
+}
+
+fn parse_model<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<LoopConfig, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Window {
+        Full(()),
+        Sliding(usize),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExactModel {
+        vocab: usize,
+        width: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        ff: usize,
+        middle_passes: usize,
+        middle_weights: MiddleWeights,
+        window: Window,
+        rope_base: f64,
+        rope_scale: f64,
+        norm_eps: f64,
+    }
+    let ExactModel {
+        vocab,
+        width,
+        heads,
+        kv_heads,
+        head_dim,
+        ff,
+        middle_passes,
+        middle_weights,
+        window,
+        rope_base,
+        rope_scale,
+        norm_eps,
+    } = ExactModel::deserialize(deserializer)?;
+    let window = match window {
+        Window::Full(()) => None,
+        Window::Sliding(width) => Some(width),
+    };
+    Ok(LoopConfig {
+        vocab,
+        width,
+        heads,
+        kv_heads,
+        head_dim,
+        ff,
+        middle_passes,
+        middle_weights,
+        window,
+        rope_base,
+        rope_scale,
+        norm_eps,
+    })
 }

@@ -42,6 +42,7 @@ impl Fixture {
 
     pub fn pins(&self) -> ManifestPins {
         ManifestPins {
+            run_sha256: sha256(&self.run_bytes()),
             protocol_sha256: D1.into(),
             exclusion_sha256: D2.into(),
             preregistration_sha256: D1.into(),
@@ -99,6 +100,9 @@ fn manifest_strict() {
         incomplete.as_object_mut().unwrap().remove(key);
         assert!(RunManifest::parse(incomplete.to_string().as_bytes()).is_err(), "{key}");
     }
+    let mut missing_window = f.run.clone();
+    missing_window["arms"][0]["model"].as_object_mut().unwrap().remove("window");
+    assert!(RunManifest::parse(missing_window.to_string().as_bytes()).is_err());
     let duplicate = f.run.to_string().replacen('{', r#"{"version":1,"#, 1);
     assert!(RunManifest::parse(duplicate.as_bytes()).is_err());
 }

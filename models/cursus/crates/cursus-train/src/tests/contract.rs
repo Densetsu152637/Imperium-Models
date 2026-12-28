@@ -6,6 +6,8 @@ use crate::{contract, manifest::RunManifest};
 fn routes_cover_register() {
     let valid: Value = serde_json::from_str(contract::PUBLIC_ROUTES).unwrap();
     assert!(contract::validate(&valid.to_string()).is_ok());
+    let repeated = valid.to_string().replacen(r#""id":"R01""#, r#""id":"OTHER","id":"R01""#, 1);
+    assert!(contract::validate(&repeated).is_err());
     for field in
         ["missing", "extra", "duplicate", "unrouted", "swapped", "payload_exchange", "digest"]
     {
