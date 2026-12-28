@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Arm, Comparison, MatchedCell, Panel, PanelCase, PcLimits, RouteFailure, Stage, Variant,
+    Arm, Comparison, MatchedReceipt, Panel, PanelCase, PcLimits, RouteFailure, Stage, Variant,
     VisionError, digest,
 };
 
@@ -135,7 +135,7 @@ impl Metering {
 /// Independently adjudicated record associated with one immutable driver receipt.
 pub struct ScoredCell<'a> {
     /// Issued only by a driver using this comparison registration.
-    pub receipt: &'a MatchedCell,
+    pub receipt: &'a MatchedReceipt,
     /// Exact bytes whose hash was independently sealed with the task.
     pub judgement: &'a [u8],
     /// Independent adjudication against the actual driver result.
@@ -276,7 +276,7 @@ fn check_cell(
         return Err(VisionError::Denied("unregistered receipt or sealed judgement"));
     }
     let permitted_outcome = matches!(
-        (cell.receipt.outcome(), &cell.outcome),
+        (cell.receipt.status(), &cell.outcome),
         (Ok(_), Outcome::Answered(_) | Outcome::Failed | Outcome::TimedOut)
             | (Err(RouteFailure::Execution), Outcome::Failed)
             | (Err(RouteFailure::TimedOut), Outcome::TimedOut)
@@ -298,7 +298,7 @@ fn check_cell(
 
 fn check_meter(
     comparison: &Comparison,
-    receipt: &MatchedCell,
+    receipt: &MatchedReceipt,
     meter: Metering,
 ) -> Result<(), VisionError> {
     if meter.limits != comparison.limits()

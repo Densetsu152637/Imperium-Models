@@ -1,10 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use burn::tensor::Device;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use tokenizers::decoders::DecoderWrapper;
+use tokenizers::models::ModelWrapper;
+use tokenizers::{PaddingDirection, PaddingStrategy};
 
 use super::budget::estimate_host_bytes;
 use super::features::Extractor;
@@ -223,16 +226,8 @@ pub fn admit(
     mut read_local: impl FnMut(Component, usize) -> io::Result<Vec<u8>>,
 ) -> Result<AdmittedRoute, VisionError> {
     let manifest = check_manifest(manifest_bytes, approval)?;
-    if manifest.stage == Stage::PretrainedControl {
-        return Err(VisionError::Unavailable(Component::Tokenizer));
-    }
-    if let Some((role, _)) =
-        manifest.components.iter().find(|(_, source)| source.kind != SourceKind::Initialized)
-    {
-        return Err(VisionError::Unavailable(*role));
-    }
-    manifest.tokenizer.validate(manifest.reasoner.vocab)?;
-    let estimated_host_bytes = estimate_host_bytes(&manifest)?;
+    let estimated_host_bytes =
+        supported_footprint(&manifest)?.ok_or(VisionError::Unavailable(Component::Tokenizer))?;
     if estimated_host_bytes > approval.max_host_bytes {
         return Err(VisionError::Bounds);
     }
@@ -299,33 +294,67 @@ pub(super) fn check_manifest(
     Ok(manifest)
 }
 
-/// Literal UTF-8 fixture tokenizer, with the special inventory pinned independently.
+/// The versioned tokenizer format expected by the approved checkpoints.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenizerFormat {
+    /// Byte IDs 0–255 plus three reserved IDs, for initialized correctness artifacts.
+    FixtureBytesV1,
+    /// Deterministic native ByteLevel BPE in tokenizer JSON format 1.0.
+    NativeByteBpeV1,
+    /// A recognized declaration of a tokenizer format without a supported local reader.
+    #[serde(other)]
+    Unsupported,
+}
+
+/// Independently reviewed native tokenizer format and reserved IDs.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenizerSpec {
-    /// The first literal byte ID; the restricted v1 fixture format starts at zero.
-    pub byte_offset: usize,
-    /// The padding ID, which never occupies an active position.
+    /// Wire format expected in the exact approved tokenizer bytes.
+    pub format: TokenizerFormat,
+    /// Padding ID, which never occupies an active position.
     pub pad_id: usize,
-    /// The three reserved IDs following the 256 byte IDs.
+    /// Full checkpoint-native map from reserved spelling to exact ID.
     pub special_ids: BTreeMap<String, usize>,
+}
+
+pub(super) fn supported_footprint(manifest: &RouteManifest) -> Result<Option<usize>, VisionError> {
+    match manifest.tokenizer.format {
+        TokenizerFormat::Unsupported => return Ok(None),
+        TokenizerFormat::FixtureBytesV1
+            if manifest.stage != Stage::Correctness
+                || manifest.components[&Component::Tokenizer].kind != SourceKind::Initialized =>
+        {
+            return Ok(None);
+        }
+        TokenizerFormat::FixtureBytesV1 | TokenizerFormat::NativeByteBpeV1 => {}
+    }
+    manifest.tokenizer.validate(manifest.reasoner.vocab)?;
+    if manifest.components[&Component::Tokenizer].byte_count > 16 * 1024 * 1024 {
+        return Err(VisionError::Bounds);
+    }
+    estimate_host_bytes(manifest).map(Some)
 }
 
 impl TokenizerSpec {
     fn validate(&self, vocab: usize) -> Result<(), VisionError> {
-        if self.byte_offset != 0
-            || vocab != 259
-            || self.special_ids.len() != 3
-            || self.special_ids.get("pad") != Some(&self.pad_id)
-            || !self.special_ids.contains_key("bos")
-            || !self.special_ids.contains_key("eos")
+        let reserved: BTreeSet<usize> = self.special_ids.values().copied().collect();
+        if reserved.len() != self.special_ids.len()
+            || !reserved.contains(&self.pad_id)
+            || reserved.iter().any(|&id| id >= vocab)
+            || self.special_ids.keys().any(|name| name.is_empty())
+        {
+            return Err(VisionError::Incompatible("native special or pad inventory"));
+        }
+        if self.format == TokenizerFormat::FixtureBytesV1
+            && (vocab != 259
+                || reserved != BTreeSet::from([256, 257, 258])
+                || self.special_ids.get("pad") != Some(&self.pad_id)
+                || !self.special_ids.contains_key("bos")
+                || !self.special_ids.contains_key("eos"))
         {
             return Err(VisionError::Incompatible("fixture tokenizer inventory"));
-        }
-        let mut ids = self.special_ids.values().copied().collect::<Vec<_>>();
-        ids.sort_unstable();
-        if ids != [256, 257, 258] {
-            return Err(VisionError::Incompatible("overlapping fixture tokenizer IDs"));
         }
         Ok(())
     }
@@ -333,29 +362,200 @@ impl TokenizerSpec {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Tokenizer {
+struct FixtureTokenizer {
     version: u32,
     spec: TokenizerSpec,
 }
 
+pub(super) enum Tokenizer {
+    FixtureBytes,
+    Native(Box<NativeTokenizer>),
+}
+
 impl Tokenizer {
     fn check(bytes: &[u8], expected: &TokenizerSpec, vocab: usize) -> Result<Self, VisionError> {
-        let tokenizer: Self = serde_json::from_slice(bytes)
-            .map_err(|_| VisionError::Incompatible("fixture byte tokenizer"))?;
-        if tokenizer.version != 1 || &tokenizer.spec != expected {
-            return Err(VisionError::Incompatible("fixture tokenizer descriptor"));
+        match expected.format {
+            TokenizerFormat::FixtureBytesV1 => {
+                let file: FixtureTokenizer = serde_json::from_slice(bytes)
+                    .map_err(|_| VisionError::Incompatible("fixture byte tokenizer"))?;
+                if file.version != 1 || &file.spec != expected {
+                    return Err(VisionError::Incompatible("fixture tokenizer descriptor"));
+                }
+                Ok(Self::FixtureBytes)
+            }
+            TokenizerFormat::NativeByteBpeV1 => NativeTokenizer::check(bytes, expected, vocab)
+                .map(|native| Self::Native(Box::new(native))),
+            TokenizerFormat::Unsupported => Err(VisionError::Unavailable(Component::Tokenizer)),
         }
-        tokenizer.spec.validate(vocab)?;
-        Ok(tokenizer)
     }
 
     pub(super) fn is_literal(&self, token: usize) -> bool {
-        token.checked_sub(self.spec.byte_offset).is_some_and(|token| token < 256)
+        match self {
+            Self::FixtureBytes => token < 256,
+            Self::Native(native) => token < native.vocab && !native.added.contains(&(token as u32)),
+        }
     }
 
-    pub(super) fn encode(&self, text: &str) -> Vec<usize> {
-        text.bytes().map(|byte| self.spec.byte_offset + usize::from(byte)).collect()
+    pub(super) fn encode(&self, text: &str) -> Result<Vec<usize>, VisionError> {
+        match self {
+            Self::FixtureBytes => Ok(text.bytes().map(usize::from).collect()),
+            Self::Native(native) => native.encode(text),
+        }
     }
+}
+
+#[derive(Deserialize)]
+struct NativeAdditions {
+    version: String,
+    added_tokens: Vec<NativeToken>,
+}
+
+#[derive(Deserialize)]
+struct NativeToken {
+    id: u32,
+    content: String,
+    special: bool,
+}
+
+pub(super) struct NativeTokenizer {
+    inner: tokenizers::Tokenizer,
+    added: BTreeSet<u32>,
+    symbols: BTreeMap<char, u8>,
+    vocab: usize,
+}
+
+impl NativeTokenizer {
+    fn check(bytes: &[u8], spec: &TokenizerSpec, vocab: usize) -> Result<Self, VisionError> {
+        let mut inner = tokenizers::Tokenizer::from_bytes(bytes)
+            .map_err(|_| VisionError::Incompatible("native tokenizer JSON"))?;
+        if inner.get_vocab_size(true) != vocab
+            || (0..vocab).any(|id| inner.id_to_token(id as u32).is_none())
+            || inner.get_normalizer().is_some()
+            || inner.get_truncation().is_some()
+            || !matches!(inner.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or(0.0) == 0.0)
+            || !matches!(inner.get_decoder(), Some(DecoderWrapper::ByteLevel(_)))
+        {
+            return Err(VisionError::Incompatible("native literal ByteLevel vocabulary"));
+        }
+        let added = check_native_additions(bytes, spec, &inner)?;
+        check_native_padding(spec, &inner)?;
+        let symbols = byte_symbols();
+        if symbols.keys().any(|symbol| {
+            inner.token_to_id(&symbol.to_string()).is_none_or(|id| added.contains(&id))
+        }) {
+            return Err(VisionError::Incompatible("incomplete native byte alphabet"));
+        }
+        inner.with_padding(None);
+        inner.set_encode_special_tokens(true);
+        let native = Self { inner, added, symbols, vocab };
+        drop(native.encode("A \té\n")?);
+        Ok(native)
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<usize>, VisionError> {
+        let encoding = self
+            .inner
+            .encode(text, false)
+            .map_err(|_| VisionError::Incompatible("native literal encoding"))?;
+        let mut source = text.bytes();
+        let ids = encoding.get_ids();
+        for &id in ids {
+            let token = self
+                .inner
+                .id_to_token(id)
+                .filter(|token| !token.is_empty() && !self.added.contains(&id))
+                .ok_or(VisionError::Incompatible("native literal added token"))?;
+            for symbol in token.chars() {
+                let byte = self
+                    .symbols
+                    .get(&symbol)
+                    .copied()
+                    .ok_or(VisionError::Incompatible("native literal byte symbol"))?;
+                if source.next() != Some(byte) {
+                    return Err(VisionError::Incompatible("native literal byte identity"));
+                }
+            }
+        }
+        if source.next().is_some()
+            || encoding.get_attention_mask().len() != ids.len()
+            || encoding.get_attention_mask().iter().any(|&active| active != 1)
+        {
+            return Err(VisionError::Incompatible("native literal length or padding"));
+        }
+        Ok(ids.iter().map(|&id| id as usize).collect())
+    }
+}
+
+fn check_native_additions(
+    bytes: &[u8],
+    spec: &TokenizerSpec,
+    tokenizer: &tokenizers::Tokenizer,
+) -> Result<BTreeSet<u32>, VisionError> {
+    let declared: NativeAdditions = serde_json::from_slice(bytes)
+        .map_err(|_| VisionError::Incompatible("native declared added tokens"))?;
+    let resolved = tokenizer.get_added_tokens_decoder();
+    if declared.version != "1.0" || declared.added_tokens.len() != resolved.len() {
+        return Err(VisionError::Incompatible("native tokenizer version or added tokens"));
+    }
+    let mut added = BTreeSet::new();
+    let mut reserved = BTreeMap::new();
+    for item in declared.added_tokens {
+        if !added.insert(item.id)
+            || tokenizer.token_to_id(&item.content) != Some(item.id)
+            || !resolved.get(&item.id).is_some_and(|actual| {
+                actual.content == item.content && actual.special == item.special
+            })
+        {
+            return Err(VisionError::Incompatible("native declared added-token identity"));
+        }
+        if item.special {
+            reserved.insert(item.content, item.id as usize);
+        }
+    }
+    if reserved != spec.special_ids {
+        return Err(VisionError::Incompatible("native special or pad inventory"));
+    }
+    Ok(added)
+}
+
+fn check_native_padding(
+    spec: &TokenizerSpec,
+    tokenizer: &tokenizers::Tokenizer,
+) -> Result<(), VisionError> {
+    const MAX: usize = 1_048_576;
+    let Some(padding) = tokenizer.get_padding() else { return Ok(()) };
+    let raw = match padding.strategy {
+        PaddingStrategy::Fixed(length) => length,
+        PaddingStrategy::BatchLongest => 0,
+    };
+    let rounded = match padding.pad_to_multiple_of {
+        Some(multiple) if (1..=MAX).contains(&multiple) => raw.checked_next_multiple_of(multiple),
+        Some(_) => None,
+        None => Some(raw),
+    };
+    if !matches!(padding.direction, PaddingDirection::Right)
+        || padding.pad_id as usize != spec.pad_id
+        || spec.special_ids.get(&padding.pad_token) != Some(&spec.pad_id)
+        || rounded.is_none_or(|length| length > MAX)
+    {
+        return Err(VisionError::Incompatible("native padding descriptor"));
+    }
+    Ok(())
+}
+
+// ByteLevel's reversible alphabet keeps printable ASCII and Latin-1 bytes and assigns
+// the remaining bytes to consecutive Unicode scalars above the byte range.
+pub(super) fn byte_symbols() -> BTreeMap<char, u8> {
+    let mut escaped = 256u32..;
+    (0..=u8::MAX)
+        .filter_map(|byte| {
+            let symbol = match byte {
+                b'!'..=b'~' | 0xa1..=0xac | 0xae..=0xff => Some(char::from(byte)),
+                _ => escaped.next().and_then(char::from_u32),
+            };
+            symbol.map(|symbol| (symbol, byte))
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]

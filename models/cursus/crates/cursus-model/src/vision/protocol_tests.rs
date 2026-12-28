@@ -87,7 +87,7 @@ impl Routes {
         panel: &Panel,
         comparison: &Comparison,
         probes: &[Probe],
-    ) -> Vec<[MatchedCell; 4]> {
+    ) -> Vec<[MatchedReceipt; 4]> {
         probes
             .iter()
             .map(|probe| {
@@ -98,6 +98,7 @@ impl Routes {
                     Ok(&self.native_route),
                     Ok(&self.adapter_route),
                     Arm::ALL,
+                    |cell| assert!(cell.outcome().is_ok()),
                 )
                 .unwrap()
             })
@@ -157,9 +158,20 @@ fn each_sealed_variant_executes_all_arms_through_both_drivers_and_preserves_orde
             Ok(&routes.native_route),
             Ok(&routes.adapter_route),
             reverse,
+            |cell| {
+                let receipt = cell.receipt();
+                let arm = receipt.arm();
+                let route = routes.route(arm);
+                let observation = cell.outcome().unwrap();
+                let count = if arm.has_image() && probe.rgb.is_some() { 2 } else { 0 };
+                assert_eq!(receipt.served(), Some(route.identity()));
+                assert_eq!(observation.served, route.identity());
+                assert_eq!(receipt.image_tokens(), count);
+                assert_eq!(logits(observation), known_readout(route, arm, probe));
+            },
         )
         .unwrap();
-        assert_eq!(rows.each_ref().map(MatchedCell::arm), reverse);
+        assert_eq!(rows.each_ref().map(MatchedReceipt::arm), reverse);
         let expected_text = probe.rgb.as_ref().map_or_else(
             || "L=?,R=?".to_owned(),
             |rgb| format!("L={}/{}/{};R={}/{}/{}", rgb[0], rgb[1], rgb[2], rgb[3], rgb[4], rgb[5]),
@@ -172,18 +184,14 @@ fn each_sealed_variant_executes_all_arms_through_both_drivers_and_preserves_orde
         for row in rows {
             let arm = row.arm();
             let route = routes.route(arm);
-            let observation = row.outcome().unwrap();
             let one =
                 run_matched_arm(&panel, &comparison, probe.request(), arm, Ok(route)).unwrap();
-            let count = if arm.has_image() && probe.rgb.is_some() { 2 } else { 0 };
-            assert_eq!(row.served(), Some(route.identity()));
-            assert_eq!(observation.served, route.identity());
-            assert_eq!(row.image_tokens(), count);
-            assert_eq!(one.image_tokens(), count);
-            assert_eq!(logits(observation), known_readout(route, arm, probe));
-            assert_eq!(logits(one.outcome().unwrap()), logits(observation));
+            assert_eq!(logits(one.outcome().unwrap()), known_readout(route, arm, probe));
+            let compact = one.into_receipt();
+            assert_eq!(compact.served(), row.served());
+            assert_eq!(compact.image_tokens(), row.image_tokens());
+            assert_eq!(compact.status(), row.status());
         }
-
         let changed = MatchedRequest { equivalent_text: "tampered", ..probe.request() };
         assert!(matches!(
             run_matched_arm(
@@ -203,7 +211,8 @@ fn each_sealed_variant_executes_all_arms_through_both_drivers_and_preserves_orde
                 changed,
                 Ok(&routes.native_route),
                 Ok(&routes.adapter_route),
-                reverse
+                reverse,
+                |_| panic!("unsealed task produced a readout"),
             ),
             Err(VisionError::Denied(_))
         ));
@@ -267,7 +276,8 @@ fn route_substitution_is_denied_and_unavailable_arms_remain_explicit() {
             probes[0].request(),
             Ok(&routes.adapter_route),
             Ok(&routes.native_route),
-            Arm::ALL
+            Arm::ALL,
+            |_| panic!("substituted route produced a readout"),
         ),
         Err(VisionError::Denied(_))
     ));
@@ -289,12 +299,13 @@ fn route_substitution_is_denied_and_unavailable_arms_remain_explicit() {
         Ok(&routes.native_route),
         Err(RouteFailure::Unavailable),
         Arm::ALL,
+        |_| {},
     )
     .unwrap();
-    assert!(unavailable[0].outcome().is_ok());
-    assert!(unavailable[1].outcome().is_ok());
-    assert!(matches!(unavailable[2].outcome(), Err(RouteFailure::Unavailable)));
-    assert!(matches!(unavailable[3].outcome(), Err(RouteFailure::Unavailable)));
+    assert!(unavailable[0].status().is_ok());
+    assert!(unavailable[1].status().is_ok());
+    assert!(matches!(unavailable[2].status(), Err(RouteFailure::Unavailable)));
+    assert!(matches!(unavailable[3].status(), Err(RouteFailure::Unavailable)));
     assert_eq!(unavailable[2].served(), None);
     assert_eq!(unavailable[3].served(), None);
 }
@@ -419,7 +430,7 @@ fn final_support_requires_each_family_and_a_unique_grounded_baseline() {
     ));
 }
 
-fn fixture_meter(receipt: &MatchedCell, comparison: &Comparison) -> Metering {
+fn fixture_meter(receipt: &MatchedReceipt, comparison: &Comparison) -> Metering {
     Metering {
         basis: MeterBasis::SyntheticFixture,
         limits: comparison.limits(),
@@ -434,7 +445,7 @@ fn fixture_meter(receipt: &MatchedCell, comparison: &Comparison) -> Metering {
 
 fn fixture_replay<'a>(
     probes: &'a [Probe],
-    captured: &'a [[MatchedCell; 4]],
+    captured: &'a [[MatchedReceipt; 4]],
     comparison: &Comparison,
 ) -> Vec<ScoredCell<'a>> {
     probes
@@ -465,7 +476,8 @@ fn scorer_preserves_failed_denominators_and_rejects_forged_observations() {
         Arm::NativeImage,
         Ok(&routes.native_route),
     )
-    .unwrap();
+    .unwrap()
+    .into_receipt();
     let captured = routes.capture(&panel, &comparison, &probes);
     let mut cells = fixture_replay(&probes, &captured, &comparison);
     let perfect = score(&panel, &comparison, &cells).unwrap();
@@ -549,4 +561,84 @@ fn scorer_preserves_failed_denominators_and_rejects_forged_observations() {
     assert!(!score(&panel, &comparison, &cells).unwrap().complete);
     cells[0].judgement = b"{}";
     assert!(matches!(score(&panel, &comparison, &cells), Err(VisionError::Denied(_))));
+}
+
+#[test]
+fn all_dispatch_paths_enforce_registered_footprint_even_when_the_peer_is_missing() {
+    let panel = panel();
+    let probes: Vec<Probe> = serde_json::from_str(PROBES).unwrap();
+    let routes = Routes::new();
+    let native_bytes = routes.native_route.estimated_host_bytes();
+    let adapter_bytes = routes.adapter_route.estimated_host_bytes();
+    let small = native_bytes.min(adapter_bytes) - 1;
+    assert!(matches!(routes.native.registration_with_ceiling(small), Err(VisionError::Bounds)));
+    assert!(matches!(routes.adapter.registration_with_ceiling(small), Err(VisionError::Bounds)));
+    let planted = Comparison::new(
+        &panel,
+        Partition::Final,
+        routes.native.registration().with_host_ceiling(small),
+        routes.adapter.registration().with_host_ceiling(small),
+        PcLimits { host_bytes: small as u64, ..Routes::limits() },
+    )
+    .unwrap();
+    for arm in Arm::ALL {
+        assert!(matches!(
+            run_matched_arm(&panel, &planted, probes[0].request(), arm, Ok(routes.route(arm))),
+            Err(VisionError::Bounds)
+        ));
+    }
+    let dispatches = [
+        (Ok(&routes.native_route), Err(RouteFailure::Unavailable)),
+        (Err(RouteFailure::Unavailable), Ok(&routes.adapter_route)),
+        (Ok(&routes.native_route), Ok(&routes.adapter_route)),
+    ];
+    for (native, adapter) in dispatches {
+        assert!(matches!(
+            run_matched(
+                &panel,
+                &planted,
+                probes[0].request(),
+                native,
+                adapter,
+                Arm::ALL,
+                |_| panic!("over-budget readout")
+            ),
+            Err(VisionError::Bounds)
+        ));
+    }
+
+    let exact = native_bytes.max(adapter_bytes);
+    let fitted = Comparison::new(
+        &panel,
+        Partition::Final,
+        routes.native.registration_with_ceiling(exact).unwrap(),
+        routes.adapter.registration_with_ceiling(exact).unwrap(),
+        PcLimits { host_bytes: exact as u64, ..Routes::limits() },
+    )
+    .unwrap();
+    for arm in Arm::ALL {
+        let receipt =
+            run_matched_arm(&panel, &fitted, probes[0].request(), arm, Ok(routes.route(arm)))
+                .unwrap()
+                .into_receipt();
+        assert!(receipt.status().is_ok());
+    }
+    for (native, adapter) in dispatches.into_iter().take(2) {
+        let receipts =
+            run_matched(&panel, &fitted, probes[0].request(), native, adapter, Arm::ALL, |_| {})
+                .unwrap();
+        assert_eq!(receipts.iter().filter(|receipt| receipt.status().is_ok()).count(), 2);
+    }
+    assert!(matches!(
+        run_matched(
+            &panel,
+            &fitted,
+            probes[0].request(),
+            Ok(&routes.native_route),
+            Ok(&routes.adapter_route),
+            Arm::ALL,
+            |_| panic!("combined budget exceeded")
+        ),
+        Err(VisionError::Bounds)
+    ));
 }

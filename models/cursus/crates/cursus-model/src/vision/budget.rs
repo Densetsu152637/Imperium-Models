@@ -1,4 +1,4 @@
-use super::{Component, RouteKind, RouteManifest, VisionError};
+use super::{Component, RouteKind, RouteManifest, TokenizerFormat, VisionError};
 
 pub(super) fn estimate_host_bytes(manifest: &RouteManifest) -> Result<usize, VisionError> {
     let layout = manifest.layout;
@@ -44,7 +44,13 @@ pub(super) fn estimate_host_bytes(manifest: &RouteManifest) -> Result<usize, Vis
     let logits = positions * config.vocab as u128;
     let feed_forward = positions * config.ff as u128 * 4;
     let features = regions as u128 * (encoder_width + width) + patch_width as u128;
-    let resident = 2 * source_bytes + 4 * unique;
+    let native_vocab = if manifest.tokenizer.format == TokenizerFormat::NativeByteBpeV1 {
+        config.vocab as u128 * 256
+            + manifest.components[&Component::Tokenizer].byte_count as u128 * 3
+    } else {
+        0
+    };
+    let resident = 2 * source_bytes + 4 * unique + native_vocab;
     let per_request =
         image_bytes as u128 + 4 * (saved_rows + attention + logits + feed_forward + features);
     usize::try_from(resident + layout.max_batch as u128 * per_request)

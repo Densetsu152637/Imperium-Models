@@ -17,11 +17,12 @@ mod tests;
 
 pub use admission::{
     Approval, BenchmarkExposure, Component, ComponentSource, Redistribution, RouteKind,
-    RouteManifest, SourceKind, Stage, TeacherExposure, TokenizerSpec, admit, digest,
+    RouteManifest, SourceKind, Stage, TeacherExposure, TokenizerFormat, TokenizerSpec, admit,
+    digest,
 };
 pub use driver::{
-    Arm, Comparison, MatchedCell, MatchedRequest, PcLimits, RegisteredRoute, RouteFailure,
-    run_matched, run_matched_arm,
+    Arm, Comparison, MatchedCell, MatchedReceipt, MatchedRequest, PcLimits, RegisteredRoute,
+    RouteFailure, run_matched, run_matched_arm,
 };
 pub use features::Preprocess;
 pub use panel::{Panel, PanelCase, Partition, RatioWorkflow, TrainingSource, Variant};
@@ -93,10 +94,14 @@ impl AdmittedRoute {
 
     /// Encodes identical UTF-8 bytes with this route's checked native tokenizer.
     pub fn encode(&self, text: &str) -> Result<Vec<usize>, VisionError> {
-        if text.len() > self.manifest.layout.max_positions {
+        if text.len() > 4096 {
             return Err(VisionError::Bounds);
         }
-        Ok(self.tokenizer.encode(text))
+        let tokens = self.tokenizer.encode(text)?;
+        if tokens.len() > self.manifest.layout.max_positions {
+            return Err(VisionError::Bounds);
+        }
+        Ok(tokens)
     }
 
     /// Starts an isolated synchronous batch with its own feature-cache scope.

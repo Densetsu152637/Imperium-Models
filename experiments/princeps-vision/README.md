@@ -16,14 +16,21 @@ opened bytes are verified before constructing the runtime. A missing source stay
 Substituted bytes, unreviewed rights, known distillation, invented teacher-free claims and
 stage mismatches are refused.
 
-Version one implements scoped initialized correctness bundles. The checkpoint is a Cursus Loop
-F32 safetensors file with its independent native version and full model configuration in the
-header. Admission checks the stored logical depth, RoPE and other parameters, then verifies the
-complete tied tensor inventory, shapes, dtypes and contiguous byte ranges before restoring the
-model. The restricted literal fixture tokenizer has 256 byte IDs and three reserved BOS, EOS and
-pad IDs. Its separate version and inventory must match the approval, and reserved IDs stay out of
-active text positions. Compatible genuine pretrained formats need an eligible loader and approval.
-Version one reports those unsupported arms as unavailable.
+Version one loads a compatible Cursus Loop F32 safetensors checkpoint with its independent
+native version and full model configuration in the header. Admission checks the stored logical
+depth, RoPE and other parameters, then verifies the complete tied tensor inventory, shapes,
+dtypes and contiguous byte ranges before restoring the model.
+
+The owner pins the checkpoint-native tokenizer format, special-token spellings and IDs, and pad
+ID independently. The supported native format is deterministic ByteLevel BPE in tokenizer JSON
+1.0. It requires the full byte alphabet and exact embedding vocabulary, with right padding only
+and no normalization, dropout or truncation. Literal text is checked against the original
+UTF-8 bytes after tokenization, with special tokens and padding excluded from active positions.
+The text control tokenizes its entire literal input so native merges span prompt segment boundaries.
+The separate 256-byte fixture vocabulary with three reserved IDs is restricted to initialized
+correctness artifacts. Approved pretrained controls use the compatible F32 checkpoint and checked
+native BPE. Unsupported tokenizer formats remain unavailable. The repository's controls use
+synthetic bytes and test grants.
 
 The native tower projects directly into the residual width. The adapted route projects into the
 encoder width and applies a separate learned projection. Both projection files contain row-major
@@ -35,15 +42,20 @@ causal window. An immutable cache binds the admitted route, exact image bytes, r
 ordered positions and batch instance.
 
 Open a `RegisteredRoute` from each independently approved manifest before opening any artifact.
+Registration checks a supported route's static footprint against the registered host ceiling.
 Create one `Comparison` for the sealed panel partition, with distinct route identities, common
-preprocessing and fixed host/device capacities for one PC. Use `run_matched_arm` to keep one
-route resident at a time on that machine. The four-arm convenience runner also checks the
-combined static footprint when both routes are resident. Use the same route registration for
-each control and record the predeclared counterbalanced order.
+preprocessing and fixed host/device capacities for one PC. Both drivers recheck each supplied
+route's identity and admitted footprint, even when the paired route is unavailable. The
+four-arm convenience runner also checks their combined footprint when both routes are resident.
 
-The driver verifies the sealed task bytes, runs each arm with fresh state, and issues an immutable
-receipt binding the comparison, case, arm, served identity, outcome and local timing. Compare
-external total elapsed time, extraction time, visual positions, fixed limits, observed host and
+Use `run_matched_arm` to keep one route resident at a time and inspect the transient readout.
+After adjudication, consume it with `MatchedCell::into_receipt` to release the tensors and cache.
+The four-arm `run_matched` runner calls the supplied observer one arm at a time, releases each
+readout, and returns four compact receipts. Keep the registered order, compact receipts,
+derived judgements and meters across tasks. The scoring path binds each receipt to its exact
+comparison, case, arm, served identity, local outcome, feature positions and timing.
+
+Compare external total elapsed time, extraction time, visual positions, fixed limits, observed host and
 device peaks and charged cost through `score`. Submit synthetic resource fields as
 `MeterBasis::SyntheticFixture` for correctness controls. Fixture meters never count as observed
 receipts. Static allocation estimates guide admission, and the independently observed peaks of
@@ -87,6 +99,6 @@ and common-case cost-per-success thresholds. Retired label-only runs supply hist
 `models/cursus/scripts/check.sh` selects the Rust CPU fixtures through
 `cargo test --workspace --locked`. They exercise both drivers and every sealed variant, using
 independent positional and text readouts. Planted controls cover native headers, depth and RoPE,
-tokenizer IDs, local read order, role substitutions, positions and caches, sealed bytes and
-derivatives, missing family support, machine and receipt mismatches, failed annotated cells, and
+tokenizer IDs and native byte merges, local read order, role substitutions, positions and caches, sealed bytes and
+derivatives, missing family support, exact-fit and over-budget paths, discarded readouts, foreign receipts, failed annotated cells, and
 unsupported claims. No UI behavior changes.

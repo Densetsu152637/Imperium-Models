@@ -40,8 +40,27 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new(route: RouteKind) -> Self {
+        Self::in_stage(route, Stage::Correctness)
+    }
+
+    pub(super) fn in_stage(route: RouteKind, stage: Stage) -> Self {
+        let (tokenizer, tokenizer_bytes, vocab) = if stage == Stage::PretrainedControl {
+            native_tokenizer()
+        } else {
+            let spec = TokenizerSpec {
+                format: TokenizerFormat::FixtureBytesV1,
+                pad_id: 258,
+                special_ids: BTreeMap::from([
+                    ("bos".into(), 256),
+                    ("eos".into(), 257),
+                    ("pad".into(), 258),
+                ]),
+            };
+            let json = serde_json::json!({ "version": 1, "spec": &spec });
+            (spec, serde_json::to_vec(&json).unwrap(), VOCAB)
+        };
         let config = LoopConfig {
-            vocab: VOCAB,
+            vocab,
             width: 8,
             heads: 2,
             kv_heads: 1,
@@ -62,20 +81,6 @@ impl Fixture {
             .metadata("cursus_format", format!("cursus-loop-v{LOOP_WEIGHTS_VERSION}"))
             .metadata("cursus_config", serde_json::to_string(&config).unwrap());
         model.save_into(&mut store).unwrap();
-        let tokenizer = TokenizerSpec {
-            byte_offset: 0,
-            pad_id: 258,
-            special_ids: BTreeMap::from([
-                ("bos".into(), 256),
-                ("eos".into(), 257),
-                ("pad".into(), 258),
-            ]),
-        };
-        let tokenizer_bytes = serde_json::to_vec(&serde_json::json!({
-            "version": 1,
-            "spec": &tokenizer,
-        }))
-        .unwrap();
         let encoder_width = if route == RouteKind::Native { 8 } else { 3 };
         let mut blobs = BTreeMap::from([
             (Component::Reasoner, store.get_bytes().unwrap()),
@@ -97,12 +102,26 @@ impl Fixture {
                         local_use: true,
                         redistribution: Redistribution::Permitted,
                         provenance: "Synthetic fixture".to_owned(),
-                        known_limits: "Initialized exercise only".to_owned(),
-                        kind: SourceKind::Initialized,
-                        teacher: TeacherExposure::Initialized,
-                        benchmark: BenchmarkExposure::Initialized,
+                        known_limits:
+                            "Synthetic bytes for the named test stage; no training result"
+                                .to_owned(),
+                        kind: if stage == Stage::Correctness {
+                            SourceKind::Initialized
+                        } else {
+                            SourceKind::Pretrained
+                        },
+                        teacher: if stage == Stage::Correctness {
+                            TeacherExposure::Initialized
+                        } else {
+                            TeacherExposure::Unknown
+                        },
+                        benchmark: if stage == Stage::Correctness {
+                            BenchmarkExposure::Initialized
+                        } else {
+                            BenchmarkExposure::Unknown
+                        },
                         claims_teacher_free: false,
-                        stage: Stage::Correctness,
+                        stage,
                         byte_count: bytes.len(),
                         sha256: digest(bytes),
                     },
@@ -112,7 +131,7 @@ impl Fixture {
         let manifest = RouteManifest {
             version: 1,
             route,
-            stage: Stage::Correctness,
+            stage,
             reasoner: config,
             encoder_width,
             tokenizer,
@@ -147,6 +166,15 @@ impl Fixture {
         fixture
     }
 
+    pub(super) fn registration_with_ceiling(
+        &self,
+        max_host_bytes: usize,
+    ) -> Result<RegisteredRoute, VisionError> {
+        let (bytes, mut approval) = self.signed();
+        approval.max_host_bytes = max_host_bytes;
+        RegisteredRoute::open(&bytes, &approval)
+    }
+
     pub(super) fn registration(&self) -> RegisteredRoute {
         let (bytes, approval) = self.signed();
         RegisteredRoute::open(&bytes, &approval).unwrap()
@@ -164,6 +192,53 @@ impl Fixture {
         admit(&manifest, &approval, &Device::flex(), |role, _| Ok(self.blobs[&role].clone()))
             .unwrap()
     }
+}
+
+fn native_tokenizer() -> (TokenizerSpec, Vec<u8>, usize) {
+    let mut vocab: BTreeMap<String, usize> = super::admission::byte_symbols()
+        .into_iter()
+        .map(|(symbol, byte)| (symbol.to_string(), usize::from(byte)))
+        .collect();
+    vocab.insert("AB".into(), 256);
+    let special_ids: BTreeMap<String, usize> =
+        BTreeMap::from([("<|bos|>".into(), 257), ("<|eos|>".into(), 258), ("<|pad|>".into(), 259)]);
+    vocab.extend(special_ids.iter().map(|(token, &id)| (token.clone(), id)));
+    let count = vocab.len();
+    let added: Vec<_> = special_ids
+        .iter()
+        .map(|(token, id)| {
+            serde_json::json!({
+                "id": id, "content": token, "single_word": false, "lstrip": false, "rstrip": false,
+                "normalized": false, "special": true,
+            })
+        })
+        .collect();
+    let byte_level = serde_json::json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true,
+    });
+    let json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": {
+            "strategy": {"Fixed": 8}, "direction": "Right", "pad_to_multiple_of": null,
+            "pad_id": 259, "pad_type_id": 0, "pad_token": "<|pad|>"
+        },
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": &byte_level,
+        "post_processor": null,
+        "decoder": &byte_level,
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
+            "ignore_merges": false, "vocab": vocab, "merges": [["A", "B"]]
+        }
+    });
+    (
+        TokenizerSpec { format: TokenizerFormat::NativeByteBpeV1, pad_id: 259, special_ids },
+        serde_json::to_vec(&json).unwrap(),
+        count,
+    )
 }
 
 fn projection_bytes(outputs: usize, inputs: usize) -> Vec<u8> {
@@ -450,4 +525,74 @@ fn reader_observes_only_exact_local_roles_and_stops_on_missing_or_substituted_by
             Err(VisionError::Unavailable(Component::Tokenizer))
         ));
     }
+}
+
+#[test]
+fn approved_native_bpe_and_f32_checkpoint_execute_each_nonfixture_route_contract() {
+    for kind in [RouteKind::Native, RouteKind::Adapter] {
+        // Synthetic bytes exercise a test-authorized inherited-source declaration.
+        // The grant and the data stay local to this unit test.
+        let mut fixture = Fixture::in_stage(kind, Stage::PretrainedControl);
+        let route = fixture.load();
+        assert_eq!(route.manifest().stage, Stage::PretrainedControl);
+        assert_eq!(route.encode("ABCé").unwrap(), [256, 67, 195, 169]);
+        let literal_special = route.encode("<|pad|>").unwrap();
+        assert_eq!(literal_special, [60, 124, 112, 97, 100, 124, 62]);
+        let text_slots: Vec<_> = route.encode("AB").unwrap().into_iter().map(Slot::Text).collect();
+        let text = Request { id: 6, slots: &text_slots, input: Input::Text };
+        let observed = route.batch().execute(&[image(0, RED_GREEN), text]).unwrap();
+        assert_eq!(observed[0].image_tokens, 2);
+        assert_eq!(observed[1].image_tokens, 0);
+        let direct = route.reasoner.forward(&[256]).unwrap();
+        assert_eq!(
+            logits(&observed[1]),
+            direct.logits.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+        );
+
+        fixture.manifest.reasoner.middle_passes += 1;
+        assert!(matches!(
+            try_load(&fixture),
+            Err(VisionError::Incompatible("stored decoder configuration"))
+        ));
+        fixture.manifest.reasoner.middle_passes -= 1;
+
+        let original = fixture.blobs[&Component::Tokenizer].clone();
+        let mut bad: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        bad["padding"]["pad_id"] = 258.into();
+        fixture.replace(Component::Tokenizer, serde_json::to_vec(&bad).unwrap());
+        assert!(matches!(
+            try_load(&fixture),
+            Err(VisionError::Incompatible("native padding descriptor"))
+        ));
+        fixture.replace(Component::Tokenizer, original);
+        fixture.manifest.tokenizer.special_ids.insert("<|bos|>".into(), 258);
+        fixture.manifest.tokenizer.special_ids.insert("<|eos|>".into(), 257);
+        assert!(matches!(
+            try_load(&fixture),
+            Err(VisionError::Incompatible("native special or pad inventory"))
+        ));
+    }
+}
+
+#[test]
+fn unknown_tokenizer_format_and_unapproved_native_route_never_open_a_component() {
+    let fixture = Fixture::in_stage(RouteKind::Native, Stage::PretrainedControl);
+    let (bytes, mut approval) = fixture.signed();
+    let mut unavailable: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    unavailable["tokenizer"]["format"] = "unknown_v2".into();
+    let unavailable = serde_json::to_vec(&unavailable).unwrap();
+    approval.manifest = digest(&unavailable);
+    assert!(matches!(
+        admit(&unavailable, &approval, &Device::flex(), |_, _| panic!(
+            "unknown tokenizer made a read"
+        )),
+        Err(VisionError::Unavailable(Component::Tokenizer))
+    ));
+    approval.components.remove(&Component::Reasoner);
+    assert!(matches!(
+        admit(&unavailable, &approval, &Device::flex(), |_, _| panic!(
+            "unapproved route made a read"
+        )),
+        Err(VisionError::Denied(_))
+    ));
 }
