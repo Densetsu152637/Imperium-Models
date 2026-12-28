@@ -1,3 +1,5 @@
+use std::mem::size_of;
+
 use cursus_model::{
     halting::{HaltingArm, HaltingState},
     looped::{
@@ -11,9 +13,9 @@ use super::{ArmOptions, ArmSpec, ModelArm};
 use crate::{Error, Result};
 
 pub(crate) enum SelectedDecoder<'a> {
-    Halt(HaltingArm<'a>, HaltingState),
-    Feedback(Feedback<'a>, FeedbackState),
-    Mix(DepthMix<'a>, MixState),
+    Halt(Box<(HaltingArm<'a>, HaltingState)>),
+    Feedback(Box<(Feedback<'a>, FeedbackState)>),
+    Mix(Box<(DepthMix<'a>, MixState)>),
 }
 
 pub(crate) struct DecodedToken {
@@ -30,30 +32,32 @@ impl<'a> SelectedDecoder<'a> {
                 let state = arm
                     .new_state(request, limit)
                     .map_err(|_| Error::Invalid("halting evaluation shape"))?;
-                Self::Halt(arm, state)
+                Self::Halt(Box::new((arm, state)))
             }
             ModelArm::Delayed(arm) | ModelArm::Correction(arm) => {
                 let state = arm
                     .new_state(request, limit)
                     .map_err(|_| Error::Invalid("feedback evaluation shape"))?;
-                Self::Feedback(arm, state)
+                Self::Feedback(Box::new((arm, state)))
             }
             ModelArm::Mixing(arm) => {
                 let state = arm.new_state(request, limit)?;
-                Self::Mix(arm, state)
+                Self::Mix(Box::new((arm, state)))
             }
         })
     }
 
     pub fn step(&mut self, token: usize) -> Result<DecodedToken> {
         Ok(match self {
-            Self::Halt(arm, state) => {
+            Self::Halt(decoder) => {
+                let (arm, state) = decoder.as_mut();
                 let value = arm
                     .step(state, token)
                     .map_err(|_| Error::Invalid("halting evaluation token"))?;
                 DecodedToken { trace: value.token, extra: value.work.gate_affine_macs, exact: None }
             }
-            Self::Feedback(arm, state) => {
+            Self::Feedback(decoder) => {
+                let (arm, state) = decoder.as_mut();
                 let value = arm
                     .step(state, token)
                     .map_err(|_| Error::Invalid("feedback evaluation token"))?;
@@ -63,7 +67,8 @@ impl<'a> SelectedDecoder<'a> {
                     exact: Some(value.work.forward_macs()),
                 }
             }
-            Self::Mix(arm, state) => {
+            Self::Mix(decoder) => {
+                let (arm, state) = decoder.as_mut();
                 let value = arm.step(state, token)?;
                 DecodedToken {
                     trace: value.output,
@@ -76,6 +81,18 @@ impl<'a> SelectedDecoder<'a> {
 }
 
 impl ArmSpec {
+    /// The single fixed-size decoder allocation, in addition to retained cache payload.
+    pub(super) fn decoder_payload(&self) -> u64 {
+        let bytes = match self.options {
+            ArmOptions::AdaptiveHalting { .. } => size_of::<(HaltingArm<'_>, HaltingState)>(),
+            ArmOptions::DelayedFeedback { .. } | ArmOptions::OneCorrection { .. } => {
+                size_of::<(Feedback<'_>, FeedbackState)>()
+            }
+            ArmOptions::DepthMixing => size_of::<(DepthMix<'_>, MixState)>(),
+        };
+        bytes as u64
+    }
+
     pub(crate) fn decode_forecast(
         &self,
         config: &LoopConfig,

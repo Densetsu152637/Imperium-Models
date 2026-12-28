@@ -152,7 +152,8 @@ impl SelectedRun {
             };
         let host =
             add(add(extra_workspace, self.metadata_bytes)?, add(3 * payload, retained_receipts)?)?;
-        memory = memory.with_input(host)?;
+        let decoder = self.spec.decoder_payload();
+        memory = memory.with_input(add(host, decoder)?)?;
         memory.weights = peaks.weight_bytes;
         memory.optimizer = add(base.optimizer, 2 * active)?;
         memory.gradients = add(base.gradients, active)?;
@@ -165,7 +166,7 @@ impl SelectedRun {
             .ok_or(Error::Invalid("selected trainable inventory overflow"))?;
         memory.frozen_values = add(base.frozen_values, (extra_weights - active) / 4)?;
         memory.activations = peaks.workspace_bytes;
-        memory.evaluation = peaks.evaluation_bytes;
+        memory.evaluation = add(peaks.evaluation_bytes, decoder)?;
         memory.save = add(memory.save, payload)?;
         memory.reload = add(memory.reload, 2 * payload)?;
         memory.ssd_peak = add(memory.ssd_peak, 2 * payload)?;

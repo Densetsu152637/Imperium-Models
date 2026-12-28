@@ -547,13 +547,12 @@ fn check_directory(
             return Err(Error::Invalid("checkpoint parameter names are unordered or duplicated"));
         }
         previous = &entry.name;
-        if let Some(names) = &mut expected_names {
-            if names
+        if let Some(names) = &mut expected_names
+            && names
                 .remove(&entry.name)
                 .is_none_or(|(shape, step)| shape != entry.shape || step != entry.moment_step)
-            {
-                return Err(Error::Invalid("checkpoint shape or optimizer step differs"));
-            }
+        {
+            return Err(Error::Invalid("checkpoint shape or optimizer step differs"));
         }
         let size = u64::try_from(extent(&entry.shape)?)
             .map_err(|_| Error::Invalid("checkpoint extent"))?;

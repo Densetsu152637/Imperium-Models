@@ -7,7 +7,7 @@ use cursus_model::{
 };
 use serde_json::{Value, json};
 
-use super::super::*;
+use super::*;
 use crate::{
     manifest::{ArmId, sha256},
     tests::fixtures::fixture,

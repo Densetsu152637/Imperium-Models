@@ -122,7 +122,13 @@ pub fn fit_synthetic_policy(
         .try_into_vec::<f32>()
         .map_err(|_| Error::Invalid("halting coefficient payload"))?;
     let projection = |head: usize| AffineScore {
-        weights: coeffs.chunks_exact(4).take(width - 1).map(|row| f64::from(row[head])).collect(),
+        weights: coeffs
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(width - 1)
+            .map(|row| f64::from(row[head]))
+            .collect(),
         bias: f64::from(coeffs[(width - 1) * 4 + head]),
     };
     let scorer = FrozenScorer {

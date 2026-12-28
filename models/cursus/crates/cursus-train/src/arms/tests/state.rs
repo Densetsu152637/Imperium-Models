@@ -103,8 +103,9 @@ fn arm_resume_and_restore() {
         let mut resumed = SyntheticArm::resume(m, options, CAPACITY, &bytes).unwrap();
         assert_eq!(bytes, resumed.checkpoint_bytes().unwrap());
         let variants = [TrainingLane::single(&SHORT, &[true, true])];
-        initial.step(&[&examples, &variants]).unwrap();
-        resumed.step(&[&examples, &variants]).unwrap();
+        let batches = [examples.as_slice(), variants.as_slice()];
+        initial.step(&batches).unwrap();
+        resumed.step(&batches).unwrap();
         assert_eq!(initial.checkpoint_bytes().unwrap(), resumed.checkpoint_bytes().unwrap());
 
         let m = manifest();

@@ -118,7 +118,11 @@ fn all_selected_mechanisms_and_controls_use_metered_steps() {
         let selected = observed(mechanism, None, Draw::Standard, true);
         for &treatment in controls {
             let control = observed(mechanism, Some(treatment), Draw::Standard, true);
-            assert_eq!(selected.validate_pair(&control, treatment), Ok(()));
+            assert_eq!(
+                selected.validate_pair(&control, treatment),
+                Ok(()),
+                "{mechanism:?} {treatment:?}"
+            );
         }
     }
     let active = observed(Mechanism::AdaptiveHalting, None, Draw::Standard, true);
