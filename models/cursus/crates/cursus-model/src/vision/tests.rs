@@ -659,3 +659,25 @@ fn native_bpe_replacement_has_no_cache_and_charges_its_transient_load() {
         }
     }
 }
+
+#[test]
+fn legacy_bpe_merges_preserve_literal_ids_and_reject_malformed_entries() {
+    let mut fixture = Fixture::in_stage(RouteKind::Native, Stage::PretrainedControl);
+    let pairs = fixture.load();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fixture.blobs[&Component::Tokenizer]).unwrap();
+    assert_eq!(document["model"]["merges"], serde_json::json!([["A", "B"]]));
+
+    document["model"]["merges"] = serde_json::json!(["#version: 0.2", "A B"]);
+    fixture.replace(Component::Tokenizer, serde_json::to_vec(&document).unwrap());
+    let legacy = fixture.load();
+    let literal = "ABé";
+    let expected = [256, 195, 169];
+    assert_eq!(pairs.encode(literal).unwrap(), expected);
+    assert_eq!(legacy.encode(literal).unwrap(), expected);
+    assert_eq!(legacy.tokenizer.native_bpe(), pairs.tokenizer.native_bpe());
+
+    document["model"]["merges"] = serde_json::json!(["#version: 0.2", "A B C"]);
+    fixture.replace(Component::Tokenizer, serde_json::to_vec(&document).unwrap());
+    assert!(matches!(try_load(&fixture), Err(VisionError::Incompatible("native tokenizer JSON"))));
+}
