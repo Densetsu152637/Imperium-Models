@@ -522,7 +522,11 @@ mod arm_oracles {
             let mut state = arm.new_state(10, ids.len() + 1).unwrap();
             let first = arm.prefill(&mut state, &ids[..cut]).unwrap();
             let prefix = state.snapshot();
-            arm.step(&mut state, 5).unwrap();
+            let edit = arm.step(&mut state, 5).unwrap();
+            let mut tokens = ids[..cut].to_vec();
+            tokens.push(5);
+            let alternative = explicit_exit(&model, &tokens, &policy).0;
+            matches(&edit.token.logits, &alternative.narrow(1, cut, 1));
             state.restore(&prefix).unwrap();
             let last = arm.prefill(&mut state, &ids[cut..]).unwrap();
             let rows = first.into_iter().chain(last).map(|out| out.token.logits).collect();
@@ -595,7 +599,11 @@ mod arm_oracles {
             let mut state = mix.new_state(10, ids.len() + 1).unwrap();
             let first = mix.prefill(&mut state, &ids[..cut]).unwrap();
             let prefix = state.snapshot();
-            mix.step(&mut state, 5).unwrap();
+            let edit = mix.step(&mut state, 5).unwrap();
+            let mut tokens = ids[..cut].to_vec();
+            tokens.push(5);
+            let alternative = explicit_mix(&model, &tokens, Tensor::full([1], 1.25, &device));
+            matches(&edit.output.logits, &alternative.narrow(1, cut, 1));
             state.restore(&prefix).unwrap();
             let last = mix.prefill(&mut state, &ids[cut..]).unwrap();
             let rows = first.into_iter().chain(last).map(|out| out.output.logits).collect();

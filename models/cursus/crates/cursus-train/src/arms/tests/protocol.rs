@@ -45,7 +45,14 @@ fn halting_fit_and_accounting() {
     fitted.step(&[&fixture_lanes]).unwrap();
     let bytes = fitted.export_bytes().unwrap();
     let admitted = manifest_with_policy(&result);
-    assert!(LoadedArm::load_cpu(&admitted, selected, &bytes).is_ok());
+    let cold = LoadedArm::load_cpu(&admitted, selected, &bytes).unwrap();
+    let decode = |view: ModelArm<'_>| {
+        let ModelArm::Halting(arm) = view else { unreachable!() };
+        let mut state = arm.new_state(3, 1).unwrap();
+        let out = arm.step(&mut state, 4).unwrap();
+        (values(&out.token.logits).into_iter().map(f32::to_bits).collect::<Vec<_>>(), out.route)
+    };
+    assert_eq!(decode(fitted.evaluator().unwrap()), decode(cold.evaluator().unwrap()));
 
     // The same source segments in a different lane order or with a different mask
     // are still training examples and cannot freeze a development result.

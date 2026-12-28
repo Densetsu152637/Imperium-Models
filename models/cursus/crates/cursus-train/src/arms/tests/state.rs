@@ -134,7 +134,12 @@ fn arm_export_round_trip() {
         let m = manifest();
         let loaded = LoadedArm::load_cpu(&m, spec(&m, mechanism, None), &bytes).unwrap();
         let actual = decode(loaded.evaluator().unwrap(), &IDS, 2);
-        assert_eq!(expected, actual, "{mechanism:?} exported logits differ");
+        let bits = |rows: Vec<Vec<f32>>| {
+            rows.into_iter()
+                .map(|row| row.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(expected), bits(actual), "{mechanism:?} exported logits differ");
         let mut corrupt = bytes.clone();
         corrupt[0] = b'X';
         assert!(LoadedArm::load_cpu(&m, spec(&m, mechanism, None), &corrupt).is_err());
