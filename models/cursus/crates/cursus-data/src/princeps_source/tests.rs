@@ -5,7 +5,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use cursus_model::looped::{LoopConfig, LoopLm, MiddleWeights};
 use serde_json::{Value, json};
 
-use super::admission::{BenchmarkExposure, Manifest, Redistribution, TeacherExposure};
+use super::admission::{Manifest, Redistribution};
 use super::checkpoint::{DType, TensorSpec};
 use super::native_tokenizer::NativeTokenizerSpec;
 use super::*;
@@ -86,9 +86,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_middle(MiddleWeights::Shared)
+    }
+
+    fn with_middle(middle_weights: MiddleWeights) -> Self {
         let tokenizer_json = native_tokenizer();
         let tokenizer = serde_json::to_vec(&tokenizer_json).unwrap();
-        let config = native_config(tokenizer_json["model"]["vocab"].as_object().unwrap().len());
+        let mut config = native_config(tokenizer_json["model"]["vocab"].as_object().unwrap().len());
+        config.middle_weights = middle_weights;
         let device = Device::flex();
         let original = LoopLm::new(config.clone(), &device)
             .unwrap()
@@ -130,6 +135,11 @@ impl Fixture {
             tensors: inventory(&checkpoint),
         };
         Self { original, manifest, checkpoint, tokenizer }
+    }
+
+    fn set_tokenizer(&mut self, tokenizer: &Value) {
+        self.tokenizer = serde_json::to_vec(tokenizer).unwrap();
+        self.manifest.tokenizer_sha256 = hex::encode(digest(&self.tokenizer));
     }
 
     fn check(&self) -> Result<CheckedSource, SourceError> {
@@ -185,7 +195,7 @@ fn untouched_checkpoint_restores_and_replays_with_and_without_padding() {
     let replay_ids: Vec<_> = cases
         .into_iter()
         .map(|(text, expected)| {
-            let encoding = checked.tokenizer.encode(text, false).unwrap();
+            let encoding = checked.tokenizer.encode_padded(text).unwrap();
             assert_eq!(encoding.get_ids().len(), 8);
             assert_eq!(
                 encoding.get_attention_mask().iter().filter(|&&value| value == 1).count(),
@@ -253,6 +263,24 @@ fn approval_and_eligibility_refusals_do_not_read_local_inputs() {
         });
     assert!(matches!(denied, Err(SourceError::Stage)));
 
+    fixture.manifest.stage = Stage::PretrainedControl;
+    let scope = serde_json::to_vec(&fixture.manifest).unwrap();
+    let reads = std::cell::Cell::new(0);
+    let read = || {
+        reads.set(reads.get() + 1);
+        Ok((fixture.checkpoint.clone(), fixture.tokenizer.clone()))
+    };
+    let denied = check_local_source(&scope, Some(digest(&scope)), Stage::PretrainedControl, read);
+    assert!(matches!(denied, Err(SourceError::Stage)));
+    assert_eq!(reads.get(), 0);
+
+    fixture.manifest.stage = Stage::Correctness;
+    let scope = serde_json::to_vec(&fixture.manifest).unwrap();
+    let checked =
+        check_local_source(&scope, Some(digest(&scope)), Stage::Correctness, read).unwrap();
+    assert_eq!(reads.get(), 1);
+    assert_eq!(checked.kind(), SourceKind::InitializedFixture);
+
     fixture.manifest.teacher_exposure = TeacherExposure::KnownDistilled;
     let refused = |manifest: &Manifest| {
         let bytes = serde_json::to_vec(manifest).unwrap();
@@ -280,7 +308,9 @@ fn unknown_lineage_remains_explicit_and_a_missing_local_source_stays_unavailable
     fixture.manifest.teacher_exposure = TeacherExposure::Unknown;
     fixture.manifest.benchmark_exposure = BenchmarkExposure::Unknown;
     let document = serde_json::to_vec(&fixture.manifest).unwrap();
-    assert!(fixture.check().is_ok());
+    let checked = fixture.check().unwrap();
+    assert_eq!(checked.teacher_exposure(), TeacherExposure::Unknown);
+    assert_eq!(checked.benchmark_exposure(), BenchmarkExposure::Unknown);
     let missing =
         check_local_source(&document, Some(digest(&document)), Stage::PretrainedControl, || {
             Err(std::io::Error::from(std::io::ErrorKind::NotFound))
@@ -363,25 +393,169 @@ fn same_size_tokenizer_substitutions_and_wrong_padding_are_refused() {
     fixture.tokenizer = swapped;
     assert!(matches!(fixture.check(), Err(SourceError::Identity("native tokenizer"))));
 
+    fixture.set_tokenizer(&native_tokenizer());
+    assert!(fixture.check().is_ok());
+
     let mut wrong_padding = native_tokenizer();
     wrong_padding["padding"]["direction"] = json!("Left");
-    fixture.tokenizer = serde_json::to_vec(&wrong_padding).unwrap();
-    fixture.manifest.tokenizer_sha256 = hex::encode(digest(&fixture.tokenizer));
+    fixture.set_tokenizer(&wrong_padding);
     assert!(
         matches!(fixture.check(), Err(SourceError::Tokenizer(message)) if message.contains("padding"))
     );
+    fixture.set_tokenizer(&native_tokenizer());
+    assert!(fixture.check().is_ok());
+}
+
+#[test]
+fn re_pinned_inventory_must_still_match_native_names_and_shapes() {
+    let mut fixture = Fixture::new();
+    let intact = fixture.checkpoint.clone();
+    let changes: [fn(&mut Value); 2] = [
+        |header| {
+            let tensors = header.as_object_mut().unwrap();
+            let tensor = tensors.remove("tail.attn.o.weight").unwrap();
+            tensors.insert("tail.attn.spare.weight".into(), tensor);
+        },
+        |header| header["tail.attn.o.weight"]["shape"] = json!([16]),
+    ];
+    for change in changes {
+        fixture.checkpoint = checkpoint_with_mutation(&intact, change);
+        fixture.manifest.checkpoint_sha256 = hex::encode(digest(&fixture.checkpoint));
+        fixture.manifest.tensors = inventory(&fixture.checkpoint);
+        assert!(
+            matches!(fixture.check(), Err(SourceError::Checkpoint(message)) if message.contains("native architecture"))
+        );
+    }
+    fixture.checkpoint = intact;
+    fixture.manifest.checkpoint_sha256 = hex::encode(digest(&fixture.checkpoint));
+    fixture.manifest.tensors = inventory(&fixture.checkpoint);
+    assert!(fixture.check().is_ok());
+    assert!(Fixture::with_middle(MiddleWeights::Untied).check().is_ok());
+}
+
+#[test]
+fn re_pinned_added_token_id_cannot_be_renumbered_on_load() {
+    let mut fixture = Fixture::new();
+    let mut changed = native_tokenizer();
+    changed["added_tokens"][0]["id"] = json!(0);
+    fixture.set_tokenizer(&changed);
+    assert!(
+        matches!(fixture.check(), Err(SourceError::Tokenizer(message)) if message.contains("added-token IDs"))
+    );
+    fixture.set_tokenizer(&native_tokenizer());
+    let repaired = fixture.check().unwrap();
+    assert_eq!(repaired.causal_tokens("aba").unwrap(), [80, 81, 80]);
+}
+
+#[test]
+fn normalization_and_bpe_dropout_are_refused_before_literal_encoding() {
+    let mut fixture = Fixture::new();
+    let mut changed = native_tokenizer();
+    changed["normalizer"] = json!({"type": "Lowercase"});
+    fixture.set_tokenizer(&changed);
+    assert!(
+        matches!(fixture.check(), Err(SourceError::Tokenizer(message)) if message.contains("deterministic BPE"))
+    );
+
+    let mut changed = native_tokenizer();
+    changed["model"]["dropout"] = json!(0.25);
+    fixture.set_tokenizer(&changed);
+    assert!(
+        matches!(fixture.check(), Err(SourceError::Tokenizer(message)) if message.contains("deterministic BPE"))
+    );
+    changed["model"]["dropout"] = json!(0.0);
+    fixture.set_tokenizer(&changed);
+    let repaired = fixture.check().unwrap();
+    let ids = repaired.causal_tokens("bc").unwrap();
+    assert_eq!(ids.len(), 1, "the native bc merge remains active");
+    assert_eq!(repaired.causal_tokens("bc").unwrap(), ids);
+}
+
+#[test]
+fn excessive_fixed_length_and_padding_multiple_are_refused_before_padding() {
+    let mut fixture = Fixture::new();
+    for (strategy, multiple) in [
+        (json!({"Fixed": 2_000_000}), Value::Null),
+        (json!("BatchLongest"), json!(2_000_000)),
+        (json!("BatchLongest"), json!(0)),
+        (json!({"Fixed": 1_048_575}), json!(1000)),
+    ] {
+        let mut changed = native_tokenizer();
+        changed["padding"]["strategy"] = strategy;
+        changed["padding"]["pad_to_multiple_of"] = multiple;
+        fixture.set_tokenizer(&changed);
+        assert!(
+            matches!(fixture.check(), Err(SourceError::Tokenizer(message)) if message.contains("padding"))
+        );
+        fixture.set_tokenizer(&native_tokenizer());
+        assert!(fixture.check().is_ok());
+    }
+    let mut changed = native_tokenizer();
+    changed["padding"]["strategy"] = json!("BatchLongest");
+    changed["padding"]["pad_to_multiple_of"] = json!(4);
+    fixture.set_tokenizer(&changed);
+    let repaired = fixture.check().unwrap();
+    let padded = repaired.tokenizer.encode_padded("aba").unwrap();
+    assert_eq!(padded.get_ids(), [80, 81, 80, 0]);
+    assert_eq!(padded.get_attention_mask(), [1, 1, 1, 0]);
+    assert_eq!(repaired.causal_tokens("aba").unwrap(), [80, 81, 80]);
+}
+
+fn synthetic_32k_tokenizer_bytes() -> Vec<u8> {
+    let mut layout: Value = serde_json::from_str(FIXTURE).unwrap();
+    let vocab = layout["model"]["vocab"].as_object_mut().unwrap();
+    for next in vocab.len()..32_000 {
+        vocab.insert(format!("fixture_target_only_{next}"), json!(next));
+    }
+    serde_json::to_vec(&layout).unwrap()
+}
+
+#[test]
+fn literal_replay_and_comparison_agree_and_added_ids_cannot_supply_text_rows() {
+    let mut fixture = Fixture::new();
+    let reference = synthetic_32k_tokenizer_bytes();
+    let target_digest = hex::encode(digest(&reference));
+    let literal = "<|im_end|>";
+    let source = fixture.check().unwrap();
+    let proof =
+        conversion::compare(&source, &reference, literal.as_bytes(), &target_digest).unwrap();
+    assert_eq!(
+        proof.native_ids.iter().map(|&id| id as usize).collect::<Vec<_>>(),
+        source.causal_tokens(literal).unwrap()
+    );
+    assert!(!proof.native_ids.contains(&3));
+    assert_eq!(source.control_token("<|im_end|>").unwrap(), 3);
+    assert!(source.control_token("a").is_err());
+    assert!(source.control_token("<|pad|>").is_err());
+
+    let mut changed = native_tokenizer();
+    changed["added_tokens"].as_array_mut().unwrap().push(json!({
+        "id": 80, "content": "a", "single_word": false, "lstrip": false, "rstrip": false,
+        "normalized": false, "special": false
+    }));
+    fixture.set_tokenizer(&changed);
+    let source = fixture.check().unwrap();
+    assert!(
+        matches!(source.causal_tokens("a"), Err(SourceError::Tokenizer(message)) if message.contains("literal bytes"))
+    );
+    assert!(
+        matches!(conversion::compare(&source, &reference, b"a", &target_digest), Err(SourceError::Tokenizer(message)) if message.contains("literal bytes"))
+    );
+    let unaffected = conversion::compare(&source, &reference, b"bc", &target_digest).unwrap();
+    assert_eq!(unaffected.native_row_by_target[80], None);
+
+    fixture.set_tokenizer(&native_tokenizer());
+    let repaired = fixture.check().unwrap();
+    let proof = conversion::compare(&repaired, &reference, b"a", &target_digest).unwrap();
+    assert_eq!(repaired.causal_tokens("a").unwrap(), [80]);
+    assert_eq!(proof.native_row_by_target[80], Some(80));
 }
 
 #[test]
 fn synthetic_32k_comparison_uses_identical_bytes_and_checks_rows_work_and_exposure() {
     let fixture = Fixture::new();
     let source = fixture.check().unwrap();
-    let mut layout: Value = serde_json::from_str(FIXTURE).unwrap();
-    let vocab = layout["model"]["vocab"].as_object_mut().unwrap();
-    for next in vocab.len()..32_000 {
-        vocab.insert(format!("fixture_target_only_{next}"), json!(next));
-    }
-    let bytes = serde_json::to_vec(&layout).unwrap();
+    let bytes = synthetic_32k_tokenizer_bytes();
     let target_digest = hex::encode(digest(&bytes));
     let text = b"aba";
     assert!(matches!(

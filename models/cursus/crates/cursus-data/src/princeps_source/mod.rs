@@ -14,10 +14,10 @@ mod tests;
 use admission::Manifest;
 use cursus_model::long_context::NATIVE_TOKENIZER_SHA256;
 use cursus_model::looped::LoopWeights;
+use native_tokenizer::NativeTokenizer;
 use sha2::{Digest, Sha256};
-use tokenizers::Tokenizer;
 
-pub use admission::{SourceKind, Stage};
+pub use admission::{BenchmarkExposure, SourceKind, Stage, TeacherExposure};
 pub use conversion::ConversionComparison;
 
 /// Refusals from source admission or the tokenizer comparison.
@@ -62,7 +62,7 @@ pub enum SourceError {
 pub struct CheckedSource {
     manifest: Manifest,
     weights: LoopWeights,
-    tokenizer: Tokenizer,
+    tokenizer: NativeTokenizer,
     tokenizer_bytes: Vec<u8>,
 }
 
@@ -88,7 +88,7 @@ pub fn check_local_source(
 
     let weights = checkpoint::check(checkpoint_bytes, &manifest.config, &manifest.tensors)?;
     let tokenizer =
-        native_tokenizer::check(&tokenizer_bytes, &manifest.tokenizer, weights.config.vocab)?;
+        NativeTokenizer::check(&tokenizer_bytes, &manifest.tokenizer, weights.config.vocab)?;
     Ok(CheckedSource { manifest, weights, tokenizer, tokenizer_bytes })
 }
 
@@ -103,16 +103,37 @@ impl CheckedSource {
         self.manifest.kind
     }
 
+    /// Upstream teacher exposure recorded by the approved manifest.
+    pub fn teacher_exposure(&self) -> TeacherExposure {
+        self.manifest.teacher_exposure
+    }
+
+    /// Upstream benchmark exposure recorded by the approved manifest.
+    pub fn benchmark_exposure(&self) -> BenchmarkExposure {
+        self.manifest.benchmark_exposure
+    }
+
     /// The exact original tokenizer file held by this control.
     pub fn native_tokenizer_bytes(&self) -> &[u8] {
         &self.tokenizer_bytes
     }
 
-    /// Encodes text using the untouched native tokenizer and its padding configuration, then
+    /// Encodes literal text with the native tokenizer and applies bounded right padding, then
     /// extracts the active prefix that the single-sequence Cursus loader consumes.
     pub fn causal_tokens(&self, text: &str) -> Result<Vec<usize>, SourceError> {
-        let encoding = self.tokenizer.encode(text, false).map_err(tokenizer_error)?;
-        native_tokenizer::active_ids(&encoding, self.manifest.tokenizer.pad_id)
+        self.tokenizer.causal_tokens(text)
+    }
+
+    /// Resolves a caller-selected structural marker from the approved special-token map.
+    /// Padding remains outside the active causal sequence.
+    pub fn control_token(&self, marker: &str) -> Result<usize, SourceError> {
+        self.manifest
+            .tokenizer
+            .special_ids
+            .get(marker)
+            .filter(|&&id| id != self.manifest.tokenizer.pad_id)
+            .map(|&id| id as usize)
+            .ok_or_else(|| tokenizer_error("expected an approved active special token"))
     }
 
     /// Retrieves the checked Cursus descriptor and unchanged safetensors payload for

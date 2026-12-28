@@ -27,20 +27,29 @@ pub enum Stage {
     PretrainedControl,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+/// Teacher exposure reported by the approved source description.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum TeacherExposure {
+pub enum TeacherExposure {
+    /// This artifact has initialized weights.
     Initialized,
+    /// No deliberate distillation is known from the available evidence.
     NoKnownDistillation,
+    /// Upstream evidence does not establish teacher exposure.
     Unknown,
+    /// The evidence reports known logit distillation.
     KnownDistilled,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+/// Benchmark exposure reported by the approved source description.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum BenchmarkExposure {
+pub enum BenchmarkExposure {
+    /// This artifact has initialized weights.
     Initialized,
+    /// Upstream benchmark exposure remains unknown.
     Unknown,
+    /// Some exposure was disclosed in the approved description.
     Documented,
 }
 

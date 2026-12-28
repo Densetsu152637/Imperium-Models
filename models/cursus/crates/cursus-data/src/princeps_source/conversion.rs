@@ -25,7 +25,8 @@ pub struct ConversionComparison {
     /// IDs from the target tokenizer on the shared sample.
     pub target_ids: Vec<u32>,
     /// Indexed by target ID. Each entry is a candidate native input and tied head row, matched by
-    /// token spelling and special-token role. None means a newly initialized row is required.
+    /// token spelling and special-token role. Native added IDs cannot supply ordinary text rows.
+    /// None means a newly initialized row is required.
     pub native_row_by_target: Vec<Option<u32>>,
     /// New rows whose IDs occur in the target encoding of this sample.
     pub new_rows_exposed_in_sample: Vec<u32>,
@@ -57,7 +58,7 @@ pub(super) fn compare(
     let text = std::str::from_utf8(sample).map_err(tokenizer_error)?;
     let target_ids =
         RawText::new(&target).and_then(|raw| raw.encode(text)).map_err(tokenizer_error)?;
-    let native_ids = native_literal_ids(&source.tokenizer, text)?;
+    let native_ids = source.tokenizer.literal_ids(text)?;
 
     let native_row_by_target = row_map(source, &target)?;
     let mut new_rows_exposed_in_sample: Vec<_> = target_ids
@@ -91,32 +92,13 @@ pub(super) fn compare(
     })
 }
 
-fn native_literal_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, SourceError> {
-    let mut native = tokenizer.clone();
-    native.with_padding(None);
-    native.set_encode_special_tokens(true);
-    let ids = native.encode(text, false).map_err(tokenizer_error)?.get_ids().to_vec();
-    let specials = native.get_added_tokens_decoder();
-    if ids.iter().any(|id| specials.get(id).is_some_and(|token| token.special))
-        || native.decode(&ids, false).map_err(tokenizer_error)?.as_bytes() != text.as_bytes()
-    {
-        return Err(tokenizer_error("native encoding did not preserve the literal bytes"));
-    }
-    Ok(ids)
-}
-
 fn row_map(source: &CheckedSource, target: &Tokenizer) -> Result<Vec<Option<u32>>, SourceError> {
     (0..TARGET_VOCAB)
         .map(|target_id| {
             let token = target
                 .id_to_token(target_id as u32)
                 .ok_or_else(|| tokenizer_error("target ID has no vocabulary row"))?;
-            let is_target_special = target_id < SPECIAL_TOKENS.len();
-            let is_native_special = source.manifest.tokenizer.special_ids.contains_key(&token);
-            Ok(source
-                .tokenizer
-                .token_to_id(&token)
-                .filter(|_| is_target_special == is_native_special))
+            Ok(source.tokenizer.row_for(&token, target_id < SPECIAL_TOKENS.len()))
         })
         .collect()
 }

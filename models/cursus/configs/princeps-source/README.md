@@ -6,7 +6,8 @@ including N-PILOT-GO. The initialized pilot has no pretrained baseline. A future
 comparison requires a newly approved source and a frozen native control for each architecture.
 Keep selective-versus-broader adaptation held until there is an approved common checkpoint.
 
-[Candidate ledger](candidates.md) records the screened leads and their open evidence. Candidate
+[Candidate ledger](candidates.md) records pinned metadata and outstanding compatibility evidence.
+Candidate
 eligibility, compatibility checks, successful native load, causal replay and target adaptation
 are distinct observations. Keep upstream teacher and benchmark exposure unknown where the
 upstream record cannot establish it. Known logit distillation excludes a checkpoint. The
@@ -32,12 +33,16 @@ A version 1 manifest includes these fields.
 | `provenance`, `teacher_exposure`, `claims_teacher_free`, `benchmark_exposure`, `known_limits` | Recorded training or initialization details and limits. Teacher exposure is `initialized`, `no_known_distillation`, `unknown` or `known_distilled`. Benchmark exposure is `initialized`, `unknown` or `documented`. Refuse known distillation and unsupported teacher-free claims. |
 | `checkpoint_sha256`, `tokenizer_sha256` | Full lower-case SHA-256 of the original checkpoint file and native tokenizer. |
 | `config`, `position_encoding`, `cache_layout`, `tied_input_output` | Complete Cursus loop descriptor. Current accepted invariants are `cursus_rope_absolute_v1`, `cursus_kv_per_logical_depth_v1` and input/output tying. RoPE base, scaling, attention window and logical pass schedule come from the exact descriptor. |
-| `tokenizer`, `tensors` | Every special token spelling and ID, native pad ID, and the complete name to shape/dtype inventory. Safetensors ranges must cover the payload exactly and bind one shared embedding/readout weight of shape vocabulary × width. |
+| `tokenizer`, `tensors` | Every special token spelling and ID, native pad ID, and the complete name to shape/dtype inventory. The pinned inventory and safetensors ranges must match the payload exactly. The native decoder layout independently determines every stored name and shape, including the shared embedding/readout weight. |
 
 The checked artifact retains the original tokenizer and checkpoint bytes. Use
 `LoopLm::restore_weights` for native restoration and record its observed result separately.
-The sequence path accepts a single unpadded sequence. `causal_tokens` uses the native tokenizer's
-right-padding mask to remove inactive trailing positions before either full or cached execution.
+The native file must declare the same added token IDs, spellings and roles that resolve after
+loading. Replay and 32k comparison share literal encoding. It requires deterministic BPE
+without normalization or truncation, a byte-exact decode, and text IDs outside the added-token
+set. A marker written as text stays literal. Call `control_token` to place an explicit
+structural marker in an active sequence. Right padding is checked and trimmed before execution.
+The encoder limits both declared and rounded padding to 1,048,576 positions.
 Keep the unmodified artifact and tokenizer as the control. The tiny fixture checks exact restored
 F32 logits against the original initialized model. It then compares the final cached step with
 full-prefix logits and all projected keys and values at that position for both padded and
@@ -50,6 +55,7 @@ unpadded inputs.
 tokenizers on the exact same UTF-8 sample and requires byte round trips. It records input digests,
 both ID sequences, the proposed input and tied output mapping for each target ID, and which new
 rows the sample actually used. Row matches use token spelling and whether the token is special.
+Ordinary target rows cannot reuse native added-token IDs.
 That is a proposal for copying rows. Behavior of copied rows still depends on their upstream
 training and surrounding segmentation.
 
