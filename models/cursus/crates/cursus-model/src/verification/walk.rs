@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use burn::tensor::Tensor;
 
@@ -153,6 +154,45 @@ pub struct Batch {
     pub end: End,
 }
 
+/// Executed target calls for one phase. Attempted calls that fail internally have
+/// no completed work trace. Their count and elapsed call time are still charged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StepWork {
+    /// Actual target step invocations, including a call returning an error.
+    pub attempted: usize,
+    /// Target step invocations that returned a work trace.
+    pub completed: usize,
+    /// Completed block applications, including provisional feedback work.
+    pub block_tokens: usize,
+    /// Completed target vocabulary readouts.
+    pub readouts: usize,
+    /// Adaptive halting gate evaluations.
+    pub halting_gates: usize,
+    /// Completed feedback compressions and expansions.
+    pub feedback_projections: usize,
+    /// Extra QKV projection rows executed by depth mixing.
+    pub extra_qkv_rows: u128,
+    /// Time inside target calls. Deferred device execution may finish outside this interval.
+    pub elapsed: Duration,
+}
+
+impl StepWork {
+    pub(super) fn record(&mut self, block_tokens: usize, readouts: usize) {
+        self.completed += 1;
+        self.block_tokens += block_tokens;
+        self.readouts += readouts;
+    }
+}
+
+/// Observed verification work, independent of which branch is published.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VerifyWork {
+    /// Proposals the verifier reached, including a token that returned an error.
+    pub examined: usize,
+    /// Invocations and completed work at the authoritative target.
+    pub target: StepWork,
+}
+
 pub(super) struct Frame {
     pub(super) state: DecoderState,
     pub(super) row: Arc<[f32]>,
@@ -169,6 +209,7 @@ impl Frame {
         request: Request,
         control: &Control,
         prompt: &[usize],
+        mut work: Option<&mut StepWork>,
     ) -> Result<Self, Error> {
         let (first, rest) = prompt.split_first().ok_or(Error::MissingControl)?;
         if !(1..=MAX_DRAFT).contains(&request.draft_limit)
@@ -178,11 +219,11 @@ impl Frame {
             return Err(Error::Bounds);
         }
         let mut state = target.new_state(request.id, request.max_positions)?;
-        let mut trace = target.step(&mut state, *first)?;
+        let mut trace = step(target, &mut state, *first, work.as_deref_mut())?;
         let [_, _, vocab] = trace.token.logits.dims();
         control.validate(prompt.len(), request.max_positions, vocab)?;
         for &token in rest {
-            trace = target.step(&mut state, token)?;
+            trace = step(target, &mut state, token, work.as_deref_mut())?;
         }
         Ok(Self {
             state,
@@ -221,8 +262,14 @@ impl Frame {
         self.sampling.choose(&scores)
     }
 
-    fn emit(&mut self, target: &Target<'_>, control: &Control, token: usize) -> Result<(), Error> {
-        let trace = target.step(&mut self.state, token)?;
+    fn emit(
+        &mut self,
+        target: &Target<'_>,
+        control: &Control,
+        token: usize,
+        work: Option<&mut StepWork>,
+    ) -> Result<(), Error> {
+        let trace = step(target, &mut self.state, token, work)?;
         self.row = Arc::from(read_logits(trace.token.logits)?);
         self.hidden = trace.token.hidden;
         self.schedule = trace.token.schedule;
@@ -232,15 +279,28 @@ impl Frame {
     }
 }
 
+fn step(
+    target: &Target<'_>,
+    state: &mut DecoderState,
+    token: usize,
+    work: Option<&mut StepWork>,
+) -> Result<super::decoder::Readout, Error> {
+    match work {
+        Some(work) => target.step_metered(state, token, work),
+        None => target.step(state, token),
+    }
+}
+
 pub(super) struct Walk<'a, 'model> {
     pub(super) target: &'a Target<'model>,
     pub(super) control: &'a Control,
     pub(super) request: Request,
+    pub(super) work: Option<&'a mut VerifyWork>,
 }
 
 impl Walk<'_, '_> {
     pub(super) fn run(
-        &self,
+        &mut self,
         frame: &mut Frame,
         proposals: Option<&[usize]>,
         options: Verify,
@@ -269,13 +329,16 @@ impl Walk<'_, '_> {
     }
 
     fn draft(
-        &self,
+        &mut self,
         frame: &mut Frame,
         batch: &mut Batch,
         proposals: &[usize],
         options: Verify,
     ) -> Result<(), Error> {
         for &proposal in proposals.iter().take(options.budget) {
+            if let Some(work) = self.work.as_deref_mut() {
+                work.examined += 1;
+            }
             if proposal >= frame.row.len() {
                 return Err(Error::Token(proposal));
             }
@@ -302,13 +365,14 @@ impl Walk<'_, '_> {
     }
 
     fn emit(
-        &self,
+        &mut self,
         frame: &mut Frame,
         batch: &mut Batch,
         proposal: Option<usize>,
     ) -> Result<(), Error> {
         let token = frame.choose(self.control)?;
-        frame.emit(self.target, self.control, token)?;
+        let work = self.work.as_deref_mut().map(|work| &mut work.target);
+        frame.emit(self.target, self.control, token, work)?;
         batch.tokens.push(token);
         if let Some(proposal) = proposal {
             if proposal == token {

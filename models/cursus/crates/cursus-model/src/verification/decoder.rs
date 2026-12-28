@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use burn::tensor::Tensor;
 
 use crate::halting::{HaltingArm, HaltingState, Route};
@@ -5,7 +7,7 @@ use crate::looped::depth_mix::{DepthMix, MixState};
 use crate::looped::feedback::{Feedback, FeedbackState};
 use crate::looped::{LoopLm, LoopState, Schedule, TokenTrace};
 
-use super::Error;
+use super::{Error, StepWork};
 
 pub(super) struct Readout {
     pub(super) token: TokenTrace,
@@ -57,16 +59,60 @@ impl Target<'_> {
     }
 
     pub(super) fn step(&self, state: &mut DecoderState, token: usize) -> Result<Readout, Error> {
+        self.step_inner(state, token, None)
+    }
+
+    pub(super) fn step_metered(
+        &self,
+        state: &mut DecoderState,
+        token: usize,
+        work: &mut StepWork,
+    ) -> Result<Readout, Error> {
+        work.attempted += 1;
+        let start = Instant::now();
+        let result = self.step_inner(state, token, Some(&mut *work));
+        work.elapsed += start.elapsed();
+        result
+    }
+
+    fn step_inner(
+        &self,
+        state: &mut DecoderState,
+        token: usize,
+        work: Option<&mut StepWork>,
+    ) -> Result<Readout, Error> {
         let trace = match (self, state) {
             (Self::Loop { model, schedule }, DecoderState::Loop(state)) => {
-                model.step(state, token, *schedule)?
+                let trace = model.step(state, token, *schedule)?;
+                if let Some(work) = work {
+                    work.record(trace.blocks.len(), 1);
+                }
+                trace
             }
             (Self::Halting(arm), DecoderState::Halting(state)) => {
                 let trace = arm.step(state, token)?;
+                if let Some(work) = work {
+                    work.record(trace.work.block_tokens, 1);
+                    work.halting_gates += trace.work.gate_evaluations;
+                }
                 return Ok(Readout { token: trace.token, halting: Some(trace.route) });
             }
-            (Self::Feedback(arm), DecoderState::Feedback(state)) => arm.step(state, token)?.trace,
-            (Self::DepthMix(arm), DecoderState::DepthMix(state)) => arm.step(state, token)?.output,
+            (Self::Feedback(arm), DecoderState::Feedback(state)) => {
+                let trace = arm.step(state, token)?;
+                if let Some(work) = work {
+                    work.record(trace.work.block_tokens, trace.work.readouts);
+                    work.feedback_projections += trace.work.compressions + trace.work.expansions;
+                }
+                trace.trace
+            }
+            (Self::DepthMix(arm), DecoderState::DepthMix(state)) => {
+                let trace = arm.step(state, token)?;
+                if let Some(work) = work {
+                    work.record(trace.output.blocks.len(), 1);
+                    work.extra_qkv_rows += trace.mix.extra_qkv_rows;
+                }
+                trace.output
+            }
             _ => return Err(Error::WrongTarget),
         };
         Ok(Readout { token: trace, halting: None })
