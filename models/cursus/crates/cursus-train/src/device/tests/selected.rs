@@ -6,13 +6,14 @@ use super::{signed::Fault, support::no_cost};
 use crate::{
     Error,
     admission::Purpose,
-    arms::{Control, Mechanism},
+    arms::Mechanism,
     checkpoint::Checkpoint,
     ledger::evidence::SelectedAttemptLog,
     state::{Operation, StopReason},
     trainer::{RunIo, TestFault, Trainer},
 };
 
+mod comparison;
 mod export;
 mod fixture;
 
@@ -247,51 +248,6 @@ fn reject_wrong_object(case: &Case, path: &Path) {
     assert!(attempt.samples.is_empty());
     assert_eq!(attempt.cost.input_read_bytes, bytes.len() as u64);
     assert_eq!(attempt.cost.staged_bytes, bytes.len() as u64);
-}
-
-#[test]
-fn all_selected_mechanisms_and_controls_use_metered_steps() {
-    use Control::*;
-    for (mechanism, controls) in [
-        (Mechanism::AdaptiveHalting, &[FixedSharedMiddle, WorkMatchedFixedDepth][..]),
-        (Mechanism::DelayedFeedback, &[ZeroInjection, NormMatchedShallow, ComputeAndDiscard]),
-        (Mechanism::OneCorrection, &[ZeroInjection, NormMatchedShallow, ComputeAndDiscard]),
-        (Mechanism::DepthMixing, &[Identity, EarlierInputWeights, ComputeAndDiscard]),
-    ] {
-        for control in std::iter::once(None).chain(controls.iter().copied().map(Some)) {
-            exercise_control(mechanism, control);
-        }
-    }
-}
-
-fn exercise_control(mechanism: Mechanism, control: Option<Control>) {
-    let case = Case::small(mechanism, control);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("selected");
-    let grants = [case.grant()];
-    let auth = case.authority(&grants);
-    let fit = connect(&case.issuer()).unwrap();
-    let mut trainer = case.launch(&auth, &fit, &path, false).unwrap();
-    let staged = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
-    trainer.step(&auth, &staged, &mut no_cost).unwrap();
-    let checkpoint = Checkpoint::read(&path).unwrap();
-    let expected_active = match mechanism {
-        Mechanism::AdaptiveHalting => false,
-        Mechanism::DelayedFeedback | Mechanism::OneCorrection => {
-            matches!(control, None | Some(Control::NormMatchedShallow))
-        }
-        Mechanism::DepthMixing => control.is_none(),
-    };
-    assert_eq!(
-        checkpoint.header.selected.as_ref().unwrap().active_steps,
-        u64::from(expected_active)
-    );
-    let receipt = trainer.attempts()[0].selected_work.as_ref().unwrap();
-    assert_eq!(receipt.stratum, "literal-copy");
-    if mechanism == Mechanism::AdaptiveHalting {
-        assert!(!receipt.exits.is_empty());
-        assert_eq!(receipt.gate_macs > 0, control != Some(Control::FixedSharedMiddle));
-    }
 }
 
 #[test]

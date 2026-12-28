@@ -137,7 +137,7 @@ impl Case {
             }),
         };
         let (arm_manifest, arm_spec, arm) =
-            treatment(bundle.run_json.as_bytes(), Mechanism::DelayedFeedback, None);
+            treatment(bundle.run_json.as_bytes(), Mechanism::DelayedFeedback, None, true);
         assert_eq!(bundle.staged_objects.len(), plan.input().token_shards.len());
         for (object, shard) in bundle.staged_objects.iter().zip(&plan.input().token_shards) {
             assert_eq!(&object.sha256, &shard.sha256);
@@ -161,7 +161,17 @@ impl Case {
     }
 
     pub(super) fn small(mechanism: Mechanism, control: Option<crate::arms::Control>) -> Self {
+        Self::small_with_recipe(mechanism, control, 17, true)
+    }
+
+    pub(super) fn small_with_recipe(
+        mechanism: Mechanism,
+        control: Option<crate::arms::Control>,
+        data_seed: u64,
+        stop: bool,
+    ) -> Self {
         let mut source = crate::tests::fixtures::fixture();
+        source.run["seeds"]["data"] = json!(data_seed);
         let original = source.plan().unwrap();
         let positions = serde_json::to_vec(&json!({
             "version":"princeps-pilot-positions/1",
@@ -191,7 +201,8 @@ impl Case {
         pins.preregistration_sha256 = sha256(&preregistration);
         let grant = source.grant_bytes();
         let grant_pin = sha256(&grant);
-        let (arm_manifest, arm_spec, arm) = treatment(&source.run_bytes(), mechanism, control);
+        let (arm_manifest, arm_spec, arm) =
+            treatment(&source.run_bytes(), mechanism, control, stop);
         let objects = source
             .objects
             .into_iter()
@@ -365,6 +376,7 @@ fn treatment(
     run: &[u8],
     mechanism: Mechanism,
     control: Option<crate::arms::Control>,
+    stop: bool,
 ) -> (Vec<u8>, Vec<u8>, ArmId) {
     let sidecar = serde_json::to_vec(&json!({
         "version": 1, "baseline_sha256": sha256(run),
@@ -380,7 +392,7 @@ fn treatment(
     let arm = manifest.baseline_arm(mechanism, control).unwrap();
     let options = match mechanism {
         Mechanism::AdaptiveHalting => ArmOptions::AdaptiveHalting {
-            policy: Box::new(crate::arms::tests::policy(&manifest, true)),
+            policy: Box::new(crate::arms::tests::policy(&manifest, stop)),
             matched_depth: (control == Some(crate::arms::Control::WorkMatchedFixedDepth))
                 .then_some(1),
         },

@@ -14,7 +14,7 @@ use crate::{
 
 type WeightBits = BTreeMap<String, Vec<u32>>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct Row {
     passes: usize,
     logits: Vec<u32>,
@@ -207,6 +207,6 @@ fn records_match(prediction: &Decoded, tokens: &[usize], rows: &[Row]) -> bool {
 
 fn logits_match(exported: &[Row], committed: &[Row]) -> bool {
     !committed.is_empty()
-        && committed.iter().all(|row| !row.logits.is_empty())
+        && committed.iter().all(|row| row.logits.len() == 16)
         && exported == committed
 }
