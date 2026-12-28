@@ -147,9 +147,15 @@ fn fresh_nonce() -> Result<String> {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Admission("invalid invocation clock"))?;
-    let sequence = COUNT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| Error::Admission("invocation identity exhausted"))?;
+    let mut current = COUNT.load(Ordering::Relaxed);
+    let sequence = loop {
+        let next =
+            current.checked_add(1).ok_or(Error::Admission("invocation identity exhausted"))?;
+        match COUNT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(previous) => break previous,
+            Err(observed) => current = observed,
+        }
+    };
     Ok(format!("{}-{}-{sequence}", std::process::id(), time.as_nanos()))
 }
 
