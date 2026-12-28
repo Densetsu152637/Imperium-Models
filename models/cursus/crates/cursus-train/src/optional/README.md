@@ -1,0 +1,64 @@
+# Optional trainer trials
+
+Callers select each trial independently. The default target path continues to use
+the ordinary optimizer and verifier. These adapters accept supplied weights,
+lanes, tokenizer artifacts and bytes. The admitted trainer and its budget,
+checkpoint and publication checks govern a live launch.
+
+## Completed order
+
+Load the v1 N-PAIR table from its bytes and the expected kind, code count,
+decoder width and digest. A loaded table starts disabled. Select the signed,
+signed-permutation, mean, signed-half, identity or work-sham readout. The table
+controls use the level-six residual after removing the earlier pooling levels.
+The sham computes the signed delta and discards it. The signed-half cue uses
+the literal span's first 16 text rows against its last 16.
+
+A closed span adds to the tied vocabulary readout from its closing position.
+Framing IDs keep their model positions and do not advance the span counter.
+Call once per isolated lane. A verified lane extends its tape only from the
+original slot's successful commits. Score traces are diagnostic readouts and
+do not change the verifier's target decisions. Start a fresh lane when editing
+a prefix. The supplied IDs, their positions and their decoder stay the same.
+
+## Draft head
+
+Supply a `DraftTrial` to the in-memory matched update to enable the auxiliary loss.
+A versioned layout bound to the independently pinned input manifest fixes each lane's
+ordered ID digest, segment boundaries and shifted observations. Binding supplied
+IDs does not allow a caller to replace those masks. Ordinary Adam uses the
+existing trainer's accumulation and normalization even
+when the draft objective is present. The head uses independent momentum SGD.
+Only the head receives auxiliary gradients. The extra causal target forward
+for each contributing segment uses frozen weights and is charged separately.
+
+The draft target at position `i` is eligible only when the shifted observation
+for `i - 1` is set in that document. The first row of a document is context only.
+Nonpadding teacher-forced rows may seed proposals. A rollout stops on the
+first ineligible target or boundary. The head aggregates unweighted loss
+sums over all lanes and microbatches, then applies its weight and divides
+by its own label count. A head update without a recurrent label retains the
+recurrent and token optimizer states.
+
+Save a sidecar for the exact target checkpoint digest. Resume requires the
+same digest and training configuration. The versioned auxiliary file carries
+head weights, momentum and counters. Deleting or omitting the sidecar requires
+no change to the target. Decode selection is per request. Matched evidence
+requires the exact input binding and independent proposal horizon and
+rejection threshold. The slot remains the sole authority for output IDs.
+
+## Tokenizers
+
+Compare a fresh, pinned lossless 32k byte BPE tokenizer with a separate pinned
+byte BPE artifact. Each gets the exact same UTF-8 source. Both preserve bytes
+and produce IDs in their own vocabulary. Consumers check each encoding against
+that arm's tokenizer digest and exact IDs. A cold arm encodes once and a warm
+arm first encodes the same sample to prime its own cache. Both arms use the
+same treatment and are dropped between runs.
+
+A caller-owned observer charges parse and cloning peaks and encode work,
+including the warm-up. For tokenizers 0.22.2 each BPE instance carries a
+10,000-entry default cache. The parse envelope covers the original and literal
+clone simultaneously. The meter receives both the cache capacity and
+the bytes read in each phase. It must observe the actual phase before a
+live launch can credit its resource claim.

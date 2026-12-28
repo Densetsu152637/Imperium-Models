@@ -10,6 +10,7 @@ pub mod ledger;
 pub mod manifest;
 pub mod native;
 mod operation;
+pub mod optional;
 mod parameters;
 mod reason;
 pub mod state;
