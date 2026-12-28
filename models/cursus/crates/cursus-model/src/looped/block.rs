@@ -103,3 +103,32 @@ impl DenseBlock {
         residual + update
     }
 }
+
+impl DenseBlock {
+    pub(super) fn forward_batch(
+        &self,
+        input: Tensor<3>,
+        rope: &Rope,
+        mask: Tensor<3, Bool>,
+    ) -> Tensor<3> {
+        let Projection { query, key, value } = self.project(&input, rope);
+        let [batch, heads, tokens, dim] = query.dims();
+        let [_, kv_heads, _, _] = key.dims();
+        let groups = heads / kv_heads;
+        let query = query.reshape([batch, kv_heads, groups * tokens, dim]);
+        let mask = mask
+            .repeat_dim(1, groups)
+            .reshape([batch, 1, groups * tokens, tokens])
+            .expand([batch, kv_heads, groups * tokens, tokens]);
+        let scores = (query.matmul(key.swap_dims(2, 3)) * (1.0 / (dim as f64).sqrt()))
+            .mask_fill(mask, f32::NEG_INFINITY);
+        let mixed = burn::tensor::activation::softmax(scores, 3)
+            .matmul(value)
+            .reshape([batch, heads, tokens, dim])
+            .swap_dims(1, 2)
+            .reshape([batch, tokens, heads * dim]);
+        let residual = input + self.attn.o.forward(mixed);
+        let update = self.mlp.forward(self.n2.forward(residual.clone()));
+        residual + update
+    }
+}

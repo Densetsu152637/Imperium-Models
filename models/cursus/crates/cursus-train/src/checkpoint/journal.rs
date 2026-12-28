@@ -1,0 +1,482 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    Error, Result,
+    accounting::{Cost, JOURNAL_LIMIT, JOURNAL_TRAILER_BYTES, Work},
+    admission::Plan,
+    manifest::{ArmId, is_digest},
+    state::{AttemptRecord, Operation, StopReason},
+};
+
+use super::{VerifiedFrame, atomic, verify_frame};
+
+const SETTLEMENT_BYTES: usize = 9;
+const ROW_ALLOWANCE: usize = 2_048;
+const SAMPLE_ALLOWANCE: usize = 128;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    sequence: u64,
+    operation: Operation,
+    reserved_write_bytes: u64,
+    unresolved: Option<Unresolved>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Unresolved {
+    reason: StopReason,
+    observed_cost_floor: Cost,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Prepared {
+    attempt: AttemptRecord,
+    frame: String,
+}
+
+/// Final wall sample, taken after the receipt body has been flushed.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Settlement {
+    pub wall_ms: u64,
+    pub late: bool,
+}
+
+impl Settlement {
+    fn encode(self) -> [u8; SETTLEMENT_BYTES] {
+        let mut bytes = [0; SETTLEMENT_BYTES];
+        bytes[..8].copy_from_slice(&self.wall_ms.to_le_bytes());
+        bytes[8] = u8::from(self.late);
+        bytes
+    }
+
+    fn decode(bytes: [u8; SETTLEMENT_BYTES]) -> Result<Self> {
+        let wall_ms = u64::from_le_bytes(*bytes.first_chunk::<8>().unwrap());
+        let late = match bytes[8] {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Journal("invalid settlement deadline marker")),
+        };
+        Ok(Self { wall_ms, late })
+    }
+
+    pub fn apply(self, attempt: &mut AttemptRecord) {
+        attempt.cost.wall_ms = attempt.cost.wall_ms.max(self.wall_ms);
+        if self.late && attempt.reason.is_none() {
+            if attempt.commits_step() {
+                attempt.reason = Some(StopReason::Wall);
+            } else {
+                attempt.roll_back(StopReason::Wall);
+            }
+        }
+    }
+}
+
+/// Bounded, checksummed operation history under the checkpoint's exclusive lock.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Journal {
+    version: u32,
+    run: String,
+    arm: ArmId,
+    shape: [usize; 2],
+    frame: Option<String>,
+    history: Vec<AttemptRecord>,
+    intent: Option<Intent>,
+    prepared: Option<Prepared>,
+}
+
+/// Frames supplied by a live model must still have the expected exact identity.
+pub(crate) enum ExpectedFrame<'a> {
+    Any,
+    Exact(Option<&'a str>),
+}
+
+pub(crate) struct LockedJournal {
+    lock: File,
+    pub journal: Journal,
+    pub frame: Option<VerifiedFrame>,
+    pub opened: Instant,
+}
+
+impl LockedJournal {
+    pub fn open(
+        path: &Path,
+        plan: &Plan,
+        arm: ArmId,
+        shape: [usize; 2],
+        expected: ExpectedFrame<'_>,
+    ) -> Result<Self> {
+        let opened = Instant::now();
+        let lock = atomic::lock(path)?;
+        let frame = verify_frame(path, plan, arm, shape)?;
+        let actual = frame.as_ref().map(|frame| frame.digest.as_str());
+        if let ExpectedFrame::Exact(expected) = expected
+            && actual != expected
+        {
+            return Err(Error::Admission("checkpoint identity changed before publication"));
+        }
+        let journal =
+            Journal::recover(path, plan, arm, shape, frame.as_ref(), lock.metadata()?.len() != 0)?;
+        Ok(Self { lock, journal, frame, opened })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rewrite_for_test(&self, path: &Path) -> Result<()> {
+        self.journal.save(path)
+    }
+
+    pub fn begin(
+        &mut self,
+        path: &Path,
+        operation: Operation,
+        reserved_write_bytes: u64,
+        max_samples: usize,
+    ) -> Result<AttemptRecord> {
+        self.journal.reserve_row(max_samples)?;
+        let next_step = self.frame.as_ref().map_or(1, |frame| frame.state.step + 1);
+        let sequence = self.journal.history.len() as u64 + 1;
+        self.journal.intent =
+            Some(Intent { sequence, operation, reserved_write_bytes, unresolved: None });
+        if self.lock.metadata()?.len() == 0 {
+            self.lock.seek(SeekFrom::Start(0))?;
+            self.lock.write_all(b"cursus operation history\n")?;
+            self.lock.sync_all()?;
+        }
+        self.journal.save(path)?;
+        let mut attempt = AttemptRecord::new(sequence, next_step, operation);
+        attempt.cost.reserved_write_bytes = reserved_write_bytes;
+        attempt.cost.write_debit_bytes = reserved_write_bytes;
+        Ok(attempt)
+    }
+}
+
+impl Journal {
+    fn recover(
+        path: &Path,
+        plan: &Plan,
+        arm: ArmId,
+        shape: [usize; 2],
+        actual: Option<&VerifiedFrame>,
+        initialized: bool,
+    ) -> Result<Self> {
+        let journal = Self::load(path, plan, arm, shape, initialized)?;
+        let actual_digest = actual.map(|frame| frame.digest.as_str());
+        if let Some(prepared) = &journal.prepared {
+            if actual_digest != Some(prepared.frame.as_str())
+                && actual_digest != journal.frame.as_deref()
+            {
+                return Err(Error::Journal(
+                    "interrupted publication matches neither recorded frame",
+                ));
+            }
+            return Err(Error::Journal("prepared frame publication lacks a durable settlement"));
+        }
+        if journal.intent.is_some() {
+            return Err(Error::Journal(
+                "an interrupted operation requires an external terminal cost receipt",
+            ));
+        }
+        if journal.frame.as_deref() != actual_digest {
+            return Err(Error::Journal("checkpoint is substituted or its journal is missing"));
+        }
+        journal.check_history(actual, plan.run().budget(arm).wall_ms)?;
+        Ok(journal)
+    }
+
+    fn check_history(&self, actual: Option<&VerifiedFrame>, wall_limit_ms: u64) -> Result<()> {
+        let mut step = 0;
+        let mut work = Work::default();
+        let mut cost = Cost::default();
+        let mut committed_cost = Cost::default();
+        for (index, attempt) in self.history.iter().enumerate() {
+            let committed = attempt.commits_step();
+            let settled_cost = cost.total(attempt.cost);
+            let late = settled_cost.wall_ms > wall_limit_ms;
+            let invalid_step_outcome = match (attempt.operation, attempt.reason) {
+                (Operation::Step, None) => !committed || late,
+                (Operation::Step, Some(StopReason::Wall)) => committed && !late,
+                _ => committed,
+            };
+            if attempt.sequence != index as u64 + 1
+                || attempt.next_step != step + 1
+                || attempt.cost.work_macs < attempt.work.macs()
+                || attempt.cost.write_debit_bytes
+                    < attempt.cost.ssd_write_bytes.max(attempt.cost.reserved_write_bytes)
+                || attempt.frame_cost.is_some() != committed
+                || invalid_step_outcome
+                || (committed && attempt.work.skipped_steps != 0)
+                || attempt.native.is_some()
+                    != (attempt.operation == Operation::Native && attempt.reason.is_none())
+                || attempt.native.as_ref().is_some_and(|receipt| !receipt.valid())
+                || attempt.evaluation_tokens.is_some_and(|tokens| {
+                    attempt.operation != Operation::Evaluate
+                        || attempt.reason.is_some()
+                        || attempt.samples.len() != 1
+                        || tokens == 0
+                })
+                || (attempt.operation == Operation::Evaluate
+                    && attempt.reason.is_none()
+                    && attempt.evaluation_tokens.is_none())
+                || attempt.work.optimizer_steps != u128::from(committed)
+                || (!committed
+                    && (attempt.work.changed_values != 0 || attempt.work.optimizer_states != 0))
+            {
+                return Err(Error::Journal("attempt sequence, counters or outcome differ"));
+            }
+            if let Some(anchor) = attempt.frame_cost {
+                if !anchor.covered_by(attempt.cost) {
+                    return Err(Error::Journal(
+                        "frame charge anchor exceeds settled operation cost",
+                    ));
+                }
+                step += 1;
+                work.add(attempt.work);
+                committed_cost = cost.total(anchor);
+            }
+            cost = settled_cost;
+        }
+        if let Some(frame) = actual {
+            if frame.state.step != step
+                || frame.state.cost != committed_cost
+                || frame.state.work != work
+            {
+                return Err(Error::Journal(
+                    "history does not reconcile with the committed optimizer boundary",
+                ));
+            }
+        } else if step != 0 {
+            return Err(Error::Journal("attempt history lacks the committed optimizer boundary"));
+        }
+        Ok(())
+    }
+
+    fn load(
+        path: &Path,
+        plan: &Plan,
+        arm: ArmId,
+        shape: [usize; 2],
+        initialized: bool,
+    ) -> Result<Self> {
+        let file = match File::open(atomic::sidecar(path, ".attempts.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !initialized => {
+                return Ok(Self {
+                    version: 3,
+                    run: plan.digest().into(),
+                    arm,
+                    shape,
+                    frame: None,
+                    history: Vec::new(),
+                    intent: None,
+                    prepared: None,
+                });
+            }
+            Err(_) => return Err(Error::Journal("required attempt history could not be opened")),
+        };
+        let mut bytes = Vec::new();
+        file.take(JOURNAL_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Journal("attempt history could not be read"))?;
+        if !initialized
+            || bytes.len() as u64 > JOURNAL_LIMIT
+            || bytes.len() <= JOURNAL_TRAILER_BYTES
+        {
+            return Err(Error::Journal("attempt history storage marker or extent differs"));
+        }
+        let (authenticated, checksum) = bytes.split_at(bytes.len() - 32);
+        if &Sha256::digest(authenticated)[..] != checksum {
+            return Err(Error::Journal("attempt history checksum differs"));
+        }
+        let (body, footer) = authenticated.split_at(authenticated.len() - SETTLEMENT_BYTES);
+        let mut journal: Self =
+            serde_json::from_slice(body).map_err(|_| Error::Journal("damaged attempt history"))?;
+        let settlement = Settlement::decode(
+            footer.try_into().map_err(|_| Error::Journal("invalid settlement footer"))?,
+        )?;
+        if settlement.late || settlement.wall_ms != 0 {
+            if journal.intent.is_some() || journal.prepared.is_some() {
+                return Err(Error::Journal("unsettled intent carries a final receipt"));
+            }
+            settlement.apply(
+                journal.history.last_mut().ok_or(Error::Journal("settlement has no attempt"))?,
+            );
+        }
+        if journal.version != 3
+            || journal.run != plan.digest()
+            || journal.arm != arm
+            || journal.shape != shape
+            || journal.frame.as_ref().is_some_and(|sha| !is_digest(sha))
+            || journal.prepared.as_ref().is_some_and(|prepared| {
+                !is_digest(&prepared.frame)
+                    || !prepared.attempt.commits_step()
+                    || prepared.attempt.reason.is_some()
+                    || journal.intent.as_ref().is_none_or(|intent| {
+                        intent.unresolved.is_some()
+                            || intent.sequence != prepared.attempt.sequence
+                            || intent.operation != Operation::Step
+                            || intent.reserved_write_bytes
+                                != prepared.attempt.cost.reserved_write_bytes
+                    })
+            })
+        {
+            return Err(Error::Journal("attempt history identity or preparation differs"));
+        }
+        Ok(journal)
+    }
+
+    pub fn history(&self) -> &[AttemptRecord] {
+        &self.history
+    }
+
+    pub fn cost(&self) -> Cost {
+        self.history.iter().fold(Cost::default(), |sum, attempt| sum.total(attempt.cost))
+    }
+
+    pub fn finish_settled(
+        &mut self,
+        path: &Path,
+        attempt: AttemptRecord,
+        frame: Option<&str>,
+        sample: impl FnOnce() -> Settlement,
+    ) -> Result<Settlement> {
+        if attempt.commits_step() != frame.is_some() {
+            return Err(Error::Journal("settlement frame and optimizer attempt differ"));
+        }
+        if let Some(frame) = frame {
+            let prepared =
+                self.prepared.as_ref().ok_or(Error::Journal("frame was not prepared"))?;
+            if prepared.frame != frame
+                || prepared.attempt.frame_cost != attempt.frame_cost
+                || attempt.reason.is_some()
+            {
+                return Err(Error::Journal("settlement differs from the prepared frame"));
+            }
+            self.frame = Some(frame.into());
+        }
+        self.prepared = None;
+        self.intent = None;
+        let index = self.history.len();
+        self.history.push(attempt);
+        let settlement = self.save_with(path, Some(sample))?;
+        // Later saves serialize the settled row in the body and replace the footer.
+        settlement.apply(&mut self.history[index]);
+        Ok(settlement)
+    }
+
+    pub fn mark_unresolved(&mut self, path: &Path, attempt: &AttemptRecord) -> Result<()> {
+        let intent = self.intent.as_mut().ok_or(Error::Journal("no open operation"))?;
+        intent.unresolved = Some(Unresolved {
+            reason: attempt.reason.unwrap_or(StopReason::Resource),
+            observed_cost_floor: attempt.cost,
+        });
+        self.save(path)
+    }
+
+    pub fn prepare(&mut self, path: &Path, attempt: AttemptRecord, frame: &str) -> Result<()> {
+        self.prepared = Some(Prepared { attempt, frame: frame.into() });
+        self.save(path)
+    }
+
+    fn reserve_row(&self, max_samples: usize) -> Result<()> {
+        let extension = max_samples
+            .checked_mul(SAMPLE_ALLOWANCE)
+            .and_then(|bytes| bytes.checked_add(ROW_ALLOWANCE))
+            .ok_or(Error::Journal("unbounded attempt sample inventory"))?;
+        let body = encode(self)?;
+        if body.len().saturating_add(extension).saturating_add(JOURNAL_TRAILER_BYTES)
+            > JOURNAL_LIMIT as usize
+        {
+            return Err(Error::Journal("attempt inventory cannot fit in the bounded journal"));
+        }
+        Ok(())
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        self.save_with(path, None::<fn() -> Settlement>).map(|_| ())
+    }
+
+    fn save_with(
+        &self,
+        path: &Path,
+        sample: Option<impl FnOnce() -> Settlement>,
+    ) -> Result<Settlement> {
+        let bytes = encode(self)?;
+        let write = || -> std::io::Result<(atomic::Durability, Settlement)> {
+            let target = atomic::sidecar(path, ".attempts.json");
+            let mut temp = atomic::temp(&target)?;
+            temp.write_all(&bytes)?;
+            let settlement = if let Some(sample) = sample {
+                temp.as_file().sync_data()?;
+                sample()
+            } else {
+                Settlement::default()
+            };
+            let footer = settlement.encode();
+            let mut checksum = Sha256::new();
+            checksum.update(&bytes);
+            checksum.update(footer);
+            temp.write_all(&footer)?;
+            temp.write_all(&checksum.finalize())?;
+            temp.as_file().sync_all()?;
+            Ok((atomic::publish(temp, &target)?, settlement))
+        };
+        match write() {
+            Ok((atomic::Durability::Synced, settlement)) => Ok(settlement),
+            _ => Err(Error::Journal("attempt history could not be durably published")),
+        }
+    }
+}
+
+fn encode(journal: &Journal) -> Result<Vec<u8>> {
+    let mut writer = super::BoundedBytes::new(JOURNAL_LIMIT as usize - JOURNAL_TRAILER_BYTES);
+    serde_json::to_writer(&mut writer, journal)
+        .map_err(|_| Error::Journal("attempt history exceeds its encoding bound"))?;
+    Ok(writer.into_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JOURNAL_LIMIT, SAMPLE_ALLOWANCE};
+    use crate::checkpoint::{ExpectedFrame, LockedJournal};
+    use crate::manifest::ArmId;
+    use crate::state::{Operation, SampleUse, StopReason};
+    use crate::tests::fixtures::fixture;
+
+    #[test]
+    fn journal_bounds_the_next_sample_inventory_before_creating_an_intent() {
+        let plan = fixture().plan().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let journal_path = dir.path().join("state.attempts.json");
+        let mut locked = LockedJournal::open(
+            &path,
+            &plan,
+            ArmId::FixedSharedMiddle,
+            [2, 8],
+            ExpectedFrame::Exact(None),
+        )
+        .unwrap();
+        let limit = JOURNAL_LIMIT as usize / SAMPLE_ALLOWANCE;
+        assert!(locked.begin(&path, Operation::Step, 100, limit).is_err());
+        assert!(!journal_path.exists());
+        // Keep a verified near-limit journal containing a resolved failed record, then
+        // test that the next bounded inventory is refused without replacing that record.
+        let mut row = locked.begin(&path, Operation::Step, 100, 0).unwrap();
+        row.roll_back(StopReason::Cancelled);
+        row.samples =
+            vec![SampleUse { index: usize::MAX, draw: u64::MAX, tokens: usize::MAX }; 9_000];
+        locked.journal.finish_settled(&path, row, None, super::Settlement::default).unwrap();
+        let previous = std::fs::read(&journal_path).unwrap();
+        assert!(locked.begin(&path, Operation::Step, 100, 3_000).is_err());
+        assert_eq!(std::fs::read(&journal_path).unwrap(), previous);
+    }
+}
