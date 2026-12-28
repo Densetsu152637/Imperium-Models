@@ -1,7 +1,7 @@
 //! Readout controls over completed groups of literal, committed text IDs.
 
 use burn::module::Module;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Device, IndexingUpdateOp, Int, Tensor, TensorData};
 use cursus_data::tokenizer::SPECIAL_TOKENS;
 use cursus_model::looped::{LoopLm, SequenceLayout};
 use cursus_model::verification::{Batch, Control, Request, Slot, Target, Verify, VerifyWork};
@@ -78,8 +78,12 @@ impl<'a> Arm<'a> {
         if !active {
             return Ok(logits);
         }
-        let closed = completed_spans(committed);
-        if closed.is_empty() {
+        let text_positions: Vec<_> = committed
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &id)| (id >= SPECIAL_TOKENS.len()).then_some(position))
+            .collect();
+        if text_positions.len() < SPAN {
             return Ok(logits);
         }
         let embedding = weights(&model)?
@@ -87,13 +91,14 @@ impl<'a> Arm<'a> {
             .ok_or(Error::Invalid("missing tied embedding"))?
             .reshape([config.vocab, config.width]);
         let basis = table.map(|_| span::basis());
-        for span in closed {
-            let end = committed.len().min(span.close + SPAN);
-            let delta = self.delta(&span, &embedding, basis.as_deref(), end - span.close, work)?;
+        for (index, text) in text_positions.chunks_exact(SPAN).enumerate() {
+            let close = (index + 1) * SPAN - 1;
+            let positions = &text_positions[close..text_positions.len().min(close + SPAN)];
+            let span = std::array::from_fn(|offset| committed[text[offset]]);
+            let delta = self.delta(&span, &embedding, basis.as_deref(), positions.len(), work)?;
             if !matches!(self, Self::WorkSham(_)) {
-                let region = [0..1, span.close..end, 0..config.vocab];
-                let updated = logits.clone().slice(region.clone()) + delta;
-                logits = logits.slice_assign(region, updated);
+                let indices = indices(positions, &embedding.device());
+                logits = logits.select_assign(1, indices, delta, IndexingUpdateOp::Add);
             }
         }
         Ok(logits)
@@ -119,7 +124,7 @@ impl<'a> Arm<'a> {
 
     fn delta(
         self,
-        span: &ClosedSpan,
+        span: &[usize; SPAN],
         embedding: &Tensor<2>,
         basis: Option<&[[f64; SPAN]]>,
         rows: usize,
@@ -127,10 +132,7 @@ impl<'a> Arm<'a> {
     ) -> Result<Tensor<3>> {
         let [vocab, width] = embedding.dims();
         let device = embedding.device();
-        let indices: Tensor<1, Int> = Tensor::from_data(
-            TensorData::new(span.ids.map(|id| id as i32).to_vec(), [SPAN]),
-            &device,
-        );
+        let indices = indices(span, &device);
         let inputs = embedding
             .clone()
             .select(0, indices)
@@ -169,27 +171,10 @@ impl<'a> Arm<'a> {
     }
 }
 
-struct ClosedSpan {
-    close: usize,
-    ids: [usize; SPAN],
-}
-
-fn completed_spans(committed: &[usize]) -> Vec<ClosedSpan> {
-    let mut ids = [0; SPAN];
-    let mut text_count = 0;
-    let mut closed = Vec::new();
-    for (position, &id) in committed.iter().enumerate() {
-        if id < SPECIAL_TOKENS.len() {
-            continue;
-        }
-        ids[text_count] = id;
-        text_count += 1;
-        if text_count == SPAN {
-            closed.push(ClosedSpan { close: position, ids });
-            text_count = 0;
-        }
-    }
-    closed
+fn indices(ids: &[usize], device: &Device) -> Tensor<1, Int> {
+    let ids: Vec<_> = ids.iter().map(|&id| id as i32).collect();
+    let len = ids.len();
+    Tensor::from_data(TensorData::new(ids, [len]), device)
 }
 
 /// A lane whose score tape extends only when the original target commits a branch.

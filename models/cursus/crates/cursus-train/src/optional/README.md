@@ -15,8 +15,8 @@ The sham computes the signed delta and discards it. The signed-half cue uses
 the literal span's first 16 text rows against its last 16.
 
 A closed span adds to the tied vocabulary readout from its closing position.
-Framing IDs keep their model positions and do not advance the span counter.
-Call once per isolated lane. A verified lane extends its tape only from the
+The correction advances by text ordinal and skips framing rows.
+Framing IDs retain their original model positions. Call once per isolated document. A verified lane extends its tape only from the
 original slot's successful commits. Score traces are diagnostic readouts and
 do not change the verifier's target decisions. Start a fresh lane when editing
 a prefix. The supplied IDs, their positions and their decoder stay the same.
@@ -40,19 +40,23 @@ sums over all lanes and microbatches, then applies its weight and divides
 by its own label count. A head update without a recurrent label retains the
 recurrent and token optimizer states.
 
-Save a sidecar for the exact target checkpoint digest. Resume requires the
-same digest and training configuration. The versioned auxiliary file carries
+Pin the exact digest returned when saving a sidecar for the target checkpoint.
+Resume verifies the pinned sidecar bytes, the target checkpoint digest, the head
+inventory and precision, and the configuration. The matched target optimizer
+binds its parameter subset at construction. The versioned auxiliary file carries
 head weights, momentum and counters. Deleting or omitting the sidecar requires
 no change to the target. Decode selection is per request. Matched evidence
-requires the exact input binding and independent proposal horizon and
-rejection threshold. The slot remains the sole authority for output IDs.
+uses the restored head publication digest and requires the exact input binding and independent proposal horizon and
+rejection threshold. The observation keeps every receipt, including refused
+comparisons, with measured prefill, proposal, reference replay and continuation work.
+The slot remains the sole authority for output IDs.
 
 ## Tokenizers
 
 Compare a fresh, pinned lossless 32k byte BPE tokenizer with a separate pinned
 byte BPE artifact. Each gets the exact same UTF-8 source. Both preserve bytes
-and produce IDs in their own vocabulary. Consumers check each encoding against
-that arm's tokenizer digest and exact IDs. A cold arm encodes once and a warm
+and produce IDs in their own vocabulary. Validate the selected sample digest and the
+two artifact digests and exact ID sequences together with the checked pair. A cold arm encodes once and a warm
 arm first encodes the same sample to prime its own cache. Both arms use the
 same treatment and are dropped between runs.
 

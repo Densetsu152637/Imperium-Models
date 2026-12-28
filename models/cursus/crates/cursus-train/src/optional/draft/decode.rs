@@ -1,9 +1,9 @@
 //! Independent decode selection and evidence on the existing authoritative slot.
 
 use cursus_model::{
-    draft::measurement::{Binding, Case, PairMeasurement, Policy, measure_pair},
+    draft::measurement::{Binding, Case, PairMeasurement, Policy, ReplayWork, measure_pair},
     draft::{DecodePath, DecodeWork, Inference, Published, decode},
-    verification::{Slot, StepWork, Verify},
+    verification::{Slot, Verify},
 };
 use serde::Serialize;
 
@@ -94,63 +94,61 @@ impl DecodeLedger {
     }
 }
 
-/// Additional successful reference target calls beyond the metered treatments.
-#[derive(Debug, Eq, PartialEq, Serialize)]
-pub struct ReplayWork {
-    /// Reference prefill calls.
-    pub prefill_rows: usize,
-    /// Reference calls replaying each emitted ID.
-    pub committed_rows: usize,
-    /// Candidate and reference target calls used for the cancelled continuation.
-    pub continuation_rows: usize,
+/// Observed comparison work, including attempts that cannot be credited.
+pub struct DecodeComparison {
+    pair: PairMeasurement,
 }
 
-/// Checked comparison evidence, with independent serial replay and controls.
-pub struct MatchedDecode {
+impl DecodeComparison {
+    /// All original receipts, including failed, incomplete and ineligible treatments.
+    pub fn evidence(&self) -> &PairMeasurement {
+        &self.pair
+    }
+
+    /// Checks the independent binding and policy before constructing matched evidence.
+    pub fn validate(&self, expected: &Binding, policy: Policy) -> Result<MatchedDecode<'_>> {
+        validate_pair(&self.pair, expected, policy)?;
+        let batches = std::array::from_fn(|arm| {
+            let mut start = expected.prompt.len();
+            self.pair.arms()[arm]
+                .batches
+                .iter()
+                .map(|batch| {
+                    let item = record(start, batch);
+                    start += batch.batch.tokens.len();
+                    item
+                })
+                .collect()
+        });
+        let replay = std::array::from_fn(|arm| self.pair.arms()[arm].replay);
+        Ok(MatchedDecode { pair: &self.pair, batches, replay })
+    }
+}
+
+/// Checked comparison evidence, including measured replay beyond the treatment calls.
+pub struct MatchedDecode<'a> {
     /// The original head-absent, head-off, and enabled receipts.
-    pub pair: PairMeasurement,
+    pub pair: &'a PairMeasurement,
     /// Per-arm rejection positions and authoritative corrections.
     pub batches: [Vec<BatchRecord>; 3],
-    /// Per-arm target work charged to independent verification replay.
+    /// Actual reference and continuation work for each measured arm.
     pub replay: [ReplayWork; 3],
 }
 
-/// Measures matched treatments on the same target and checks the intended binding and policy.
+/// Measures treatments on the same target. A failed arm's work stays in the returned observation.
+/// The head must come from a pinned sidecar. Invalid setup is refused before any treatment.
 pub fn measure(
     case: Case<'_>,
     trial: &DraftTrial,
     policy: Policy,
-    expected: &Binding,
     bytes: impl Fn(&[usize]) -> Option<Vec<u8>>,
-) -> Result<MatchedDecode> {
+) -> Result<DecodeComparison> {
+    if trial.publication.as_deref() != Some(case.identity.head_parameters.as_str()) {
+        return Err(Error::Invalid("draft comparison head differs from its pinned sidecar"));
+    }
     let pair = measure_pair(case, trial.head(), policy, bytes)
         .map_err(|_| Error::Invalid("invalid matched draft setup"))?;
-    validate_pair(&pair, expected, policy)?;
-    let batches = std::array::from_fn(|arm| {
-        let mut start = expected.prompt.len();
-        pair.arms()[arm]
-            .batches
-            .iter()
-            .map(|batch| {
-                let item = record(start, batch);
-                start += batch.batch.tokens.len();
-                item
-            })
-            .collect()
-    });
-    let replay = std::array::from_fn(|arm| {
-        let ids = &pair.arms()[arm].ids;
-        let position = expected.prompt.len() + ids.len();
-        let stop = expected.control.boundary.unwrap_or(expected.request.max_positions);
-        let terminal =
-            position >= stop || ids.last().is_some_and(|id| Some(*id) == expected.control.eos);
-        ReplayWork {
-            prefill_rows: expected.prompt.len(),
-            committed_rows: ids.len(),
-            continuation_rows: if terminal { 0 } else { 2 },
-        }
-    });
-    Ok(MatchedDecode { pair, batches, replay })
+    Ok(DecodeComparison { pair })
 }
 
 /// Checks independently expected proposal horizon and rejection limit as well as the exact input

@@ -121,23 +121,49 @@ impl EncodingArm {
         &self.ids
     }
 
-    /// Rejects a different tokenizer identity or substituted/remapped downstream IDs.
-    pub fn require_encoding(&self, tokenizer_sha256: &str, ids: &[u32]) -> Result<()> {
-        if self.tokenizer != tokenizer_sha256 || self.ids != ids {
-            return Err(Error::Invalid("tokenizer arm identity or emitted IDs differ"));
-        }
-        Ok(())
+    fn matches(&self, (digest, ids): (&str, &[u32])) -> bool {
+        self.tokenizer == digest && self.ids == ids
     }
 }
 
 /// Two verified tokenizations of exactly the same bytes, in separate ID spaces.
 pub struct SameBytes {
+    source_sha256: String,
+    reference: EncodingArm,
+    alternative: EncodingArm,
+}
+
+impl SameBytes {
     /// Digest of the sample checked on both arms.
-    pub source_sha256: String,
-    /// 32k control arm.
-    pub reference: EncodingArm,
-    /// Alternative arm.
-    pub alternative: EncodingArm,
+    pub fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    /// The 32k control's tokenizer binding and literal IDs.
+    pub fn reference(&self) -> &EncodingArm {
+        &self.reference
+    }
+
+    /// The alternative tokenizer binding and literal IDs.
+    pub fn alternative(&self) -> &EncodingArm {
+        &self.alternative
+    }
+
+    /// Checks the independently selected source and both named tokenizer/ID sets as one pair.
+    pub fn require_pair(
+        &self,
+        source_sha256: &str,
+        reference: (&str, &[u32]),
+        alternative: (&str, &[u32]),
+    ) -> Result<()> {
+        if self.source_sha256 != source_sha256
+            || !self.reference.matches(reference)
+            || !self.alternative.matches(alternative)
+        {
+            return Err(Error::Invalid("tokenizer pair source, artifacts or emitted IDs differ"));
+        }
+        Ok(())
+    }
 }
 
 /// Parses fresh instances for the two independent arms. No cache can survive this call.

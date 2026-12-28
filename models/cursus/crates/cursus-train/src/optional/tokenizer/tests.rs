@@ -43,19 +43,28 @@ fn tokenizer_arm_same_bytes() {
     let mut work = PairWork::default();
     let proof =
         pair(&control, &alternative, SAMPLE, CachePolicy::Cold, &mut observed, &mut work).unwrap();
-    assert_eq!(proof.source_sha256, sha256(SAMPLE));
-    assert_eq!(proof.reference.ids()[..2], [16 + b'a' as u32, 16 + b'b' as u32]);
-    assert_eq!(proof.alternative.ids()[0], 272);
-    assert_eq!(&proof.reference.ids()[2..], &proof.alternative.ids()[1..]);
-    assert!(!proof.reference.ids().contains(&3));
+    assert_eq!(proof.source_sha256(), sha256(SAMPLE));
+    assert_eq!(proof.reference().ids()[..2], [16 + b'a' as u32, 16 + b'b' as u32]);
+    assert_eq!(proof.alternative().ids()[0], 272);
+    assert_eq!(&proof.reference().ids()[2..], &proof.alternative().ids()[1..]);
+    assert!(!proof.reference().ids().contains(&3));
     assert!(
-        proof.alternative.require_encoding(&sha256(&alternative), proof.alternative.ids()).is_ok()
+        proof
+            .require_pair(
+                &sha256(SAMPLE),
+                (&sha256(&control), proof.reference().ids()),
+                (&sha256(&alternative), proof.alternative().ids()),
+            )
+            .is_ok()
     );
     assert!(
-        proof.alternative.require_encoding(&sha256(&alternative), proof.reference.ids()).is_err()
-    );
-    assert!(
-        proof.reference.require_encoding(&sha256(&alternative), proof.reference.ids()).is_err()
+        proof
+            .require_pair(
+                &sha256(SAMPLE),
+                (&sha256(&control), proof.reference().ids()),
+                (&sha256(&alternative), proof.reference().ids()),
+            )
+            .is_err()
     );
     assert_eq!(work.reference.encode_calls, 1);
     assert_eq!(work.alternative.encode_calls, 1);
@@ -66,11 +75,12 @@ fn tokenizer_arm_same_bytes() {
     let warm =
         pair(&control, &alternative, SAMPLE, CachePolicy::Warm, &mut observed, &mut warm_work)
             .unwrap();
-    assert_eq!(warm.reference.ids(), proof.reference.ids());
-    assert_eq!(warm.alternative.ids(), proof.alternative.ids());
+    assert_eq!(warm.reference().ids(), proof.reference().ids());
+    assert_eq!(warm.alternative().ids(), proof.alternative().ids());
     assert_eq!(warm_work.reference.encoded_bytes, 2 * SAMPLE.len());
     assert_eq!(warm_work.alternative.encoded_bytes, 2 * SAMPLE.len());
     assert_eq!(observed.phases.len(), 10);
+    refuses_spliced_pair(&control, &alternative, &proof);
     refusals(&control, &alternative);
 }
 
@@ -94,6 +104,43 @@ fn pair(
         meter,
         work,
     )
+}
+
+fn refuses_spliced_pair(control: &[u8], alternative: &[u8], first: &SameBytes) {
+    let second_bytes = "ac λ <|im_end|>\r\n".as_bytes();
+    let control_digest = sha256(control);
+    let alternative_digest = sha256(alternative);
+    let second = compare(
+        PairRequest {
+            reference: Artifact { bytes: control, sha256: &control_digest, vocab: CONTROL_VOCAB },
+            alternative: Artifact { bytes: alternative, sha256: &alternative_digest, vocab: 273 },
+            source: second_bytes,
+            source_sha256: &sha256(second_bytes),
+            cache: CachePolicy::Cold,
+            peak_limit: 16_000_000,
+        },
+        &mut Observation::default(),
+        &mut PairWork::default(),
+    )
+    .unwrap();
+    assert!(
+        second
+            .require_pair(
+                &sha256(second_bytes),
+                (&control_digest, second.reference().ids()),
+                (&alternative_digest, second.alternative().ids()),
+            )
+            .is_ok()
+    );
+    assert!(
+        first
+            .require_pair(
+                &sha256(SAMPLE),
+                (&control_digest, first.reference().ids()),
+                (&alternative_digest, second.alternative().ids()),
+            )
+            .is_err()
+    );
 }
 
 fn refusals(control: &[u8], alternative: &[u8]) {

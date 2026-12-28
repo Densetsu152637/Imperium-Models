@@ -9,7 +9,7 @@ use super::{DraftTrial, TrainConfig, optimizer::Inventory};
 use crate::{
     Error, Result,
     checkpoint::{Durability, publish_export},
-    manifest::is_digest,
+    manifest::{is_digest, sha256},
     parameters::Values,
 };
 
@@ -29,12 +29,22 @@ struct Header {
     momentum: Vec<String>,
 }
 
+/// Identity and durability of the exact bytes written to a new sidecar.
+#[derive(Debug)]
+pub struct SavedSidecar {
+    /// Digest of the complete file, including its embedded integrity trailer.
+    pub sha256: String,
+    /// A confirmed or unconfirmed directory commit.
+    pub durability: Durability,
+}
+
 impl DraftTrial {
     /// Serializes supplementary state bound to a separate, immutable target checkpoint digest.
     pub fn sidecar(&self, baseline_sha256: &str) -> Result<Vec<u8>> {
         if !is_digest(baseline_sha256) {
             return Err(Error::Invalid("draft sidecar requires a baseline digest"));
         }
+        Inventory::new(self.config.head).validate_head(&self.head)?;
         let weights = self
             .head
             .save_weights()
@@ -63,19 +73,22 @@ impl DraftTrial {
     }
 
     /// Saves a new sidecar next to a caller-owned checkpoint without overwriting any file.
-    pub fn save_sidecar(&self, path: &Path, baseline_sha256: &str) -> Result<Durability> {
+    pub fn save_sidecar(&self, path: &Path, baseline_sha256: &str) -> Result<SavedSidecar> {
         let bytes = self.sidecar(baseline_sha256)?;
         let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
         let mut temporary = tempfile::NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))?;
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
-        publish_export(temporary.into_temp_path(), path)
+        let sha256 = sha256(&bytes);
+        let durability = publish_export(temporary.into_temp_path(), path)?;
+        Ok(SavedSidecar { sha256, durability })
     }
 
-    /// Restores the head, training settings, momentum and counters after checking the pinned
-    /// baseline digest and expected settings. The target checkpoint is neither loaded nor changed.
+    /// Restores the pinned file, training settings, momentum and counters. The file digest is
+    /// taken from the original publication or an independent binding, never a fresh serialization.
     pub fn resume(
         bytes: &[u8],
+        sidecar_sha256: &str,
         baseline_sha256: &str,
         config: TrainConfig,
         device: &Device,
@@ -83,6 +96,9 @@ impl DraftTrial {
         config.validate()?;
         if !is_digest(baseline_sha256) || bytes.len() < 32 {
             return Err(Error::Invalid("invalid draft sidecar envelope"));
+        }
+        if sha256(bytes) != sidecar_sha256 {
+            return Err(Error::Invalid("draft sidecar differs from its publication digest"));
         }
         let (payload, digest) = bytes.split_at(bytes.len() - 32);
         let split = payload
@@ -99,6 +115,8 @@ impl DraftTrial {
         let (weights, state) = body
             .split_at_checked(header.weights_bytes)
             .ok_or(Error::Invalid("truncated draft sidecar weights"))?;
+        let inventory = Inventory::new(config.head);
+        check_weights(weights, &inventory)?;
         let velocity = decode_velocity(config, &header.momentum, state, device)?;
         let head = DraftHead::restore_weights(
             config.head,
@@ -110,7 +128,15 @@ impl DraftTrial {
             device,
         )
         .map_err(|_| Error::Invalid("draft head weights could not be restored"))?;
-        Ok(Self { config, head, velocity, updates: header.updates, labels: header.labels })
+        inventory.validate_head(&head)?;
+        Ok(Self {
+            config,
+            head,
+            velocity,
+            updates: header.updates,
+            labels: header.labels,
+            publication: Some(sidecar_sha256.into()),
+        })
     }
 }
 
@@ -170,4 +196,64 @@ fn decode_velocity(
         return Err(Error::Invalid("trailing draft momentum bytes"));
     }
     Ok(decoded)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WeightLayout {
+    dtype: String,
+    shape: [usize; 2],
+    data_offsets: [usize; 2],
+}
+
+fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
+    let (len, rest) =
+        weights.split_at_checked(8).ok_or(Error::Invalid("truncated draft weight envelope"))?;
+    let len: [u8; 8] = len.try_into().map_err(|_| Error::Invalid("invalid draft weight header"))?;
+    let header_len = usize::try_from(u64::from_le_bytes(len))
+        .map_err(|_| Error::Invalid("invalid draft weight header length"))?;
+    let (header, data) = rest
+        .split_at_checked(header_len)
+        .filter(|_| header_len <= HEADER_LIMIT)
+        .ok_or(Error::Invalid("invalid draft weight header length"))?;
+    let mut tensors: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(header)?;
+    tensors.remove("__metadata");
+    if tensors.len() != 4 {
+        return Err(Error::Invalid("incomplete draft weight inventory"));
+    }
+    let mut ranges = Vec::with_capacity(tensors.len());
+    for (name, record) in tensors {
+        let layout: WeightLayout = serde_json::from_value(record)?;
+        if layout.dtype != "F32" {
+            return Err(Error::Invalid("draft weights require f32 precision"));
+        }
+        let [start, end] = layout.data_offsets;
+        let [rows, columns] = layout.shape;
+        if inventory.shape(&name) != Some(layout.shape)
+            || end.checked_sub(start) != rows.checked_mul(columns).and_then(|n| n.checked_mul(4))
+            || data.get(start..end).is_none()
+        {
+            return Err(Error::Invalid("incompatible draft weight shape or offsets"));
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        if start != cursor {
+            return Err(Error::Invalid("noncontiguous draft weight offsets"));
+        }
+        cursor = end;
+    }
+    if cursor != data.len() {
+        return Err(Error::Invalid("trailing draft weight bytes"));
+    }
+    if data
+        .chunks_exact(4)
+        .any(|bytes| !f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).is_finite())
+    {
+        return Err(Error::Invalid("nonfinite draft weight"));
+    }
+    Ok(())
 }

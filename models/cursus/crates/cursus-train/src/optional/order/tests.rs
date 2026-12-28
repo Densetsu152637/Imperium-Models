@@ -76,6 +76,7 @@ fn completed_order_arm() {
     ids[SPAN + 1] = TOP;
     let (other_future, _) = logits(&model, Arm::Signed(&signed), &ids);
     assert_eq!(&changed[..SPAN * VOCAB], &other_future[..SPAN * VOCAB]);
+    interleaved_framing(&model, &signed);
     verify_rollback(&model, &signed);
 }
 
@@ -135,4 +136,29 @@ fn verify_rollback(model: &cursus_model::looped::LoopLm, signed: &PairTable) {
         before,
         values(edited.logits(Arm::Signed(signed), &mut OrderWork::default()).unwrap())
     );
+}
+
+fn interleaved_framing(model: &cursus_model::looped::LoopLm, table: &PairTable) {
+    let mut text = vec![TOP; 2 * SPAN];
+    for position in [1, SPAN - 1, SPAN + 1] {
+        text[position] = REJECT;
+    }
+    let mut framed = text.clone();
+    framed.insert(SPAN, 3);
+    framed.insert(2 * SPAN - 2, 2);
+    let (text_base, _) = logits(model, Arm::Identity, &text);
+    let (text_order, _) = logits(model, Arm::Signed(table), &text);
+    let (framed_base, _) = logits(model, Arm::Identity, &framed);
+    let (framed_order, work) = logits(model, Arm::Signed(table), &framed);
+    assert_eq!(work.completed_spans, 2);
+    for (ordinal, position) in [(32, 33), (62, 64), (63, 65)] {
+        let feature = text_order[ordinal * VOCAB + TOP] - text_base[ordinal * VOCAB + TOP];
+        let measured = framed_order[position * VOCAB + TOP] - framed_base[position * VOCAB + TOP];
+        assert!(feature.abs() > 0.5);
+        assert!((measured - feature).abs() < 1e-5);
+    }
+    for position in [SPAN, 2 * SPAN - 2] {
+        let row = position * VOCAB..(position + 1) * VOCAB;
+        assert_eq!(&framed_order[row.clone()], &framed_base[row]);
+    }
 }

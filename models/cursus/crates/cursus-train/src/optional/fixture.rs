@@ -40,7 +40,7 @@ impl ModuleMapper for Fixed {
         self.path.push(name.into());
     }
 
-    fn exit_module(&mut self, _: &str) {
+    fn exit_module(&mut self, _: &str, _: &str) {
         self.path.pop();
     }
 
@@ -101,7 +101,7 @@ impl ModuleVisitor for Probe<'_> {
         self.path.push(name.into());
     }
 
-    fn exit_module(&mut self, _: &str) {
+    fn exit_module(&mut self, _: &str, _: &str) {
         self.path.pop();
     }
 

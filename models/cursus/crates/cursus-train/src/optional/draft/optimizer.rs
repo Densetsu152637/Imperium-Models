@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
-use burn::tensor::{Gradients, Tensor};
+use burn::tensor::{DType, Gradients, Tensor};
 use cursus_model::draft::{DraftConfig, DraftHead};
 
 use crate::{
@@ -35,6 +35,19 @@ impl Inventory {
         result: &Gradients,
         recurrent: bool,
     ) -> Result<Values> {
+        self.read(head, Some(result), recurrent)
+    }
+
+    pub(super) fn validate_head(&self, head: &DraftHead) -> Result<()> {
+        self.read(head, None, false).map(|_| ())
+    }
+
+    fn read(
+        &self,
+        head: &DraftHead,
+        result: Option<&Gradients>,
+        recurrent: bool,
+    ) -> Result<Values> {
         let mut reader = ReadGradients {
             path: Vec::new(),
             shapes: self.shapes.clone(),
@@ -57,7 +70,7 @@ impl Inventory {
 struct ReadGradients<'a> {
     path: Vec<String>,
     shapes: BTreeMap<&'static str, [usize; 2]>,
-    result: &'a Gradients,
+    result: Option<&'a Gradients>,
     recurrent: bool,
     values: Values,
     error: Option<Error>,
@@ -68,7 +81,7 @@ impl ModuleVisitor for ReadGradients<'_> {
         self.path.push(name.into());
     }
 
-    fn exit_module(&mut self, _: &str) {
+    fn exit_module(&mut self, _: &str, _: &str) {
         self.path.pop();
     }
 
@@ -84,8 +97,18 @@ impl ModuleVisitor for ReadGradients<'_> {
             self.error = Some(Error::Invalid("unexpected draft parameter name or shape"));
             return;
         }
+        if value.dtype() != DType::F32 {
+            self.error = Some(Error::Invalid("draft weights require f32 precision"));
+            return;
+        }
+        let Some(result) = self.result else {
+            if !finite(&value) {
+                self.error = Some(Error::Invalid("nonfinite draft weight"));
+            }
+            return;
+        };
         let active = self.recurrent || matches!(name.as_str(), "input.weight" | "output.weight");
-        match (active, value.grad(self.result)) {
+        match (active, value.grad(result)) {
             (true, Some(grad)) if finite(&grad) => {
                 self.values.insert(name, grad.flatten(0, D - 1));
             }
@@ -159,7 +182,7 @@ impl ModuleMapper for Step<'_> {
         self.path.push(name.into());
     }
 
-    fn exit_module(&mut self, _: &str) {
+    fn exit_module(&mut self, _: &str, _: &str) {
         self.path.pop();
     }
 

@@ -3,8 +3,9 @@
 //! All arms borrow the same target, tokenizer function and frozen workload. The
 //! runner witnesses a serial continuation at every publication boundary. Receipt
 //! times cover the target prefill and decode operations, including their required
-//! score readbacks. The independent oracle, cache comparisons, tokenizer and
-//! report serialization run outside those intervals. Use the records to assess
+//! score readbacks. Reference steps and both cancelled continuations have separate
+//! metered work. Cache comparisons, tokenizer and report serialization run
+//! outside the target prefill and decode intervals. Use the records to assess
 //! correctness and work. Latency alone does not establish a speed improvement.
 
 mod branch;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::verification::{Control, Request, Slot, StepWork, Target, Verify};
+use crate::verification::{Control, Request, Slot, StepWork, Target, Verify, VerifyWork};
 
 use super::parity::{compare_prefixes, compare_slots};
 use super::{DecodeWork, DraftConfig, DraftHead, Drafting, Error, Inference, Published, decode};
@@ -149,6 +150,19 @@ pub struct HeadBinding {
     pub parameters: String,
 }
 
+/// Observed additional work for checking independent reference and candidate states.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ReplayWork {
+    /// Reference prompt prefill.
+    pub prefill: StepWork,
+    /// Serial target steps on the independently replayed committed IDs.
+    pub committed: VerifyWork,
+    /// Reference target work for the cancelled continuation.
+    pub reference_continuation: VerifyWork,
+    /// Candidate target work for the same cancelled continuation.
+    pub candidate_continuation: VerifyWork,
+}
+
 /// Work and exact output observed for one treatment of a bound input.
 #[derive(Clone, Debug, Serialize)]
 #[non_exhaustive]
@@ -165,6 +179,8 @@ pub struct Receipt {
     pub prefill_elapsed: Duration,
     /// All attempted and published decode work.
     pub decode: DecodeWork,
+    /// Additional work measured while checking parity, including incomplete replay.
+    pub replay: ReplayWork,
     /// Individual committed, corrected and discarded proposal traces.
     pub batches: Vec<Published>,
     /// Ordered committed target IDs.
@@ -186,6 +202,7 @@ impl Receipt {
             prefill: StepWork::default(),
             prefill_elapsed: Duration::ZERO,
             decode: DecodeWork::default(),
+            replay: ReplayWork::default(),
             batches: Vec::new(),
             ids: Vec::new(),
             bytes: Vec::new(),
@@ -255,7 +272,7 @@ fn replay(
     mode: &mut Inference<'_>,
     receipt: &mut Receipt,
 ) -> Result<(), Outcome> {
-    let mut reference = reference(case)?;
+    let mut reference = reference(case, &mut receipt.replay.prefill)?;
     compare_slots(slot, &reference).map_err(Outcome::Diverged)?;
     while receipt.ids.len() < case.output.budget && slot.prefix().terminal.is_none() {
         let options = Verify { budget: case.output.budget - receipt.ids.len(), ..case.output };
@@ -264,16 +281,16 @@ fn replay(
         receipt.ids.extend_from_slice(&published.batch.tokens);
         receipt.batches.push(published);
         let last = &receipt.batches[receipt.batches.len() - 1];
-        replay_boundary(slot, &mut reference, &last.batch.tokens)?;
+        replay_boundary(slot, &mut reference, &last.batch.tokens, &mut receipt.replay.committed)?;
         receipt.boundaries_checked += 1;
     }
-    continuation(slot, &mut reference)?;
+    continuation(slot, &mut reference, &mut receipt.replay)?;
     receipt.continuation_checked = true;
     Ok(())
 }
 
-fn reference(case: Case<'_>) -> Result<Slot<'_>, Outcome> {
-    Slot::new(case.target, case.request, Some(case.control.clone()), case.prompt)
+fn reference<'a>(case: Case<'a>, work: &mut StepWork) -> Result<Slot<'a>, Outcome> {
+    Slot::new_metered(case.target, case.request, Some(case.control.clone()), case.prompt, work)
         .map_err(|error| Outcome::ReferenceFailed(error.to_string()))
 }
 
@@ -281,13 +298,14 @@ pub(super) fn replay_boundary(
     candidate: &Slot<'_>,
     reference: &mut Slot<'_>,
     emitted: &[usize],
+    work: &mut VerifyWork,
 ) -> Result<(), Outcome> {
     if emitted.is_empty() {
         return Err(Outcome::Diverged(ParityError::Output));
     }
     for &id in emitted {
         let next = reference.begin(&reference.revision()).map_err(reference_error)?;
-        if reference.serial(&next, 1).map_err(reference_error)?.tokens != [id] {
+        if reference.serial_metered(&next, 1, work).map_err(reference_error)?.tokens != [id] {
             return Err(Outcome::Diverged(ParityError::Output));
         }
         reference.commit(&next).map_err(reference_error)?;
@@ -295,11 +313,19 @@ pub(super) fn replay_boundary(
     compare_slots(candidate, reference).map_err(Outcome::Diverged)
 }
 
-fn continuation(candidate: &mut Slot<'_>, reference: &mut Slot<'_>) -> Result<(), Outcome> {
+fn continuation(
+    candidate: &mut Slot<'_>,
+    reference: &mut Slot<'_>,
+    work: &mut ReplayWork,
+) -> Result<(), Outcome> {
     let expected = reference.begin(&reference.revision()).map_err(reference_error)?;
     let actual = candidate.begin(&candidate.revision()).map_err(reference_error)?;
-    let expected_batch = reference.serial(&expected, 1).map_err(reference_error)?;
-    let actual_batch = candidate.serial(&actual, 1).map_err(reference_error)?;
+    let expected_batch = reference
+        .serial_metered(&expected, 1, &mut work.reference_continuation)
+        .map_err(reference_error)?;
+    let actual_batch = candidate
+        .serial_metered(&actual, 1, &mut work.candidate_continuation)
+        .map_err(reference_error)?;
     if expected_batch != actual_batch {
         return Err(Outcome::Diverged(ParityError::Output));
     }

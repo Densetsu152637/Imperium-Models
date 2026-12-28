@@ -25,6 +25,7 @@ use crate::{
 
 pub use layout::{BoundStep, TrainingLayout, lane_digest};
 pub use objective::DraftWork;
+pub use sidecar::SavedSidecar;
 
 /// Fixed auxiliary objective and independent momentum SGD settings for the draft head.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -65,6 +66,7 @@ pub struct DraftTrial {
     velocity: Values,
     updates: u64,
     labels: u64,
+    publication: Option<String>,
 }
 
 impl DraftTrial {
@@ -73,7 +75,7 @@ impl DraftTrial {
         config.validate()?;
         let head = DraftHead::new(config.head, device)
             .map_err(|_| Error::Invalid("draft head initialization"))?;
-        Ok(Self { config, head, velocity: Values::new(), updates: 0, labels: 0 })
+        Ok(Self { config, head, velocity: Values::new(), updates: 0, labels: 0, publication: None })
     }
 
     /// The current standalone head, for an independently selected decode arm.
@@ -128,7 +130,7 @@ impl DraftTrial {
             self.config.momentum,
             self.config.learning_rate,
         )?;
-        Ok(Some(Self { config: self.config, head, velocity, updates, labels }))
+        Ok(Some(Self { config: self.config, head, velocity, updates, labels, publication: None }))
     }
 }
 
@@ -147,12 +149,23 @@ pub struct TargetStep<'a> {
 pub struct MatchedTrainer {
     model: LoopLm,
     optimizer: Optimizer,
+    selection: Selection,
 }
 
 impl MatchedTrainer {
-    /// Starts the ordinary target optimizer from the supplied weights.
-    pub fn new(model: LoopLm) -> Self {
-        Self { model, optimizer: Optimizer::new() }
+    /// Starts the ordinary optimizer with a fixed, validated target parameter subset.
+    pub fn new(model: LoopLm, selection: Selection) -> Result<Self> {
+        if let Selection::Only(selected) = &selection {
+            let inventory = crate::parameters::shapes(model.config())?;
+            let unique: std::collections::BTreeSet<_> = selected.iter().collect();
+            if selected.is_empty()
+                || unique.len() != selected.len()
+                || selected.iter().any(|name| !inventory.contains_key(name))
+            {
+                return Err(Error::Invalid("matched target parameter subset"));
+            }
+        }
+        Ok(Self { model, optimizer: Optimizer::new(), selection })
     }
 
     /// Borrows the current target. The draft head is deliberately external to this model.
@@ -173,6 +186,9 @@ impl MatchedTrainer {
         draft_work: &mut DraftWork,
     ) -> Result<Work> {
         validate_step(&settings)?;
+        if settings.selection != &self.selection {
+            return Err(Error::Invalid("matched target parameter subset changed"));
+        }
         let prior_loss = draft_work.loss_sum;
         let prior_scores = draft_work.head_scores;
         let mut baseline = Accumulated::default();
@@ -190,7 +206,7 @@ impl MatchedTrainer {
             baseline,
             settings.adam,
             settings.learning_rate,
-            settings.selection,
+            &self.selection,
         )?;
         if let Some(trial) = draft
             && let Some(next) = candidate
