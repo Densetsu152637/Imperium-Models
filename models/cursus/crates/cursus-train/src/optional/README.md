@@ -71,6 +71,16 @@ rejection threshold. The observation keeps every receipt, including refused
 comparisons, with measured prefill, proposal, reference replay and continuation work.
 The slot remains the sole authority for output IDs.
 
+Selected CPU resume checks live approval again after restoring the draft head
+and before restoring the dense target and Adam state. Resume and evidence reads
+reconcile both treatments against the approved sampler and document masks.
+Failed steps keep their attempted work. Their samples must form a prefix of
+the next draw sequence, and the recorded work must match a reachable phase of
+that attempt. Retrying starts from the last committed cursor. A prepared head
+update contributes to checkpoint progress only if its optimizer step commits.
+Both treatments use the selected arm's 128-byte task-label limit. The journal
+reservation covers labels that expand when JSON-escaped.
+
 ## Tokenizers
 
 Compare a fresh, pinned lossless 32k byte BPE tokenizer with a separate pinned

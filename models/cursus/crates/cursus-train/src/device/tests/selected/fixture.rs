@@ -171,11 +171,27 @@ impl Case {
         data_seed: u64,
         stop: bool,
     ) -> Self {
-        Self::small_for(mechanism, control, data_seed, stop, false)
+        Self::small_for(mechanism, control, data_seed, stop, None)
     }
 
     pub(super) fn small_draft(training: TrainConfig) -> Self {
-        Self::small_for(Mechanism::DelayedFeedback, None, 17, true, true).with_draft(Some(training))
+        Self::small_draft_batches(training, 1)
+    }
+
+    pub(super) fn small_draft_batches(training: TrainConfig, accumulation: usize) -> Self {
+        Self::small_for(
+            Mechanism::DelayedFeedback,
+            None,
+            17,
+            true,
+            Some(("literal-copy", accumulation)),
+        )
+        .with_draft(Some(training))
+    }
+
+    pub(super) fn small_draft_task(training: Option<TrainConfig>, task: &str) -> Self {
+        Self::small_for(Mechanism::DelayedFeedback, None, 17, true, Some((task, 1)))
+            .with_draft(training)
     }
 
     fn small_for(
@@ -183,10 +199,14 @@ impl Case {
         control: Option<crate::arms::Control>,
         data_seed: u64,
         stop: bool,
-        framed_training: bool,
+        draft_run: Option<(&str, usize)>,
     ) -> Self {
         let mut source = crate::tests::fixtures::fixture();
         source.run["seeds"]["data"] = json!(data_seed);
+        if let Some((task, accumulation)) = draft_run {
+            source.run["trial"]["task"] = json!(task);
+            source.run["accumulation"] = json!(accumulation);
+        }
         let original = source.plan().unwrap();
         let positions = serde_json::to_vec(&json!({
             "version":"princeps-pilot-positions/1",
@@ -196,7 +216,7 @@ impl Case {
             "train": original.training_shards().map(|index| {
                 let shard = &original.input().token_shards[index];
                 let tokens = (shard.range.end - shard.range.start) / 4;
-                let framing = framed_training && index == 0;
+                let framing = draft_run.is_some() && index == 0;
                 let mut observed = vec![true; tokens - 1];
                 if framing {
                     observed[0] = false;
@@ -313,7 +333,7 @@ impl Case {
             arm_sha256: canonical(&(run.arm(self.arm), digest)).unwrap(),
             schedule_sha256: canonical(&(
                 run.schedule,
-                1usize,
+                run.accumulation,
                 run.optimizer,
                 run.precision,
                 8usize,

@@ -20,6 +20,8 @@ pub use receipt::OpenTextPins;
 pub(crate) use receipt::digest as test_evidence_digest;
 pub(crate) use staging::StageEvent;
 
+pub(crate) const SELECTED_RECEIPT_METADATA_UNITS: usize = 12;
+
 /// Independent pins supplied by the operator rather than the presented run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestPins {
@@ -205,7 +207,11 @@ impl Plan {
         units_per_lane
             .and_then(|units| units.checked_mul(lanes))
             .and_then(|units| units.checked_mul(self.run.accumulation))
-            .and_then(|units| units.checked_add(if self.selected.is_some() { 12 } else { 0 }))
+            .and_then(|units| {
+                let overhead =
+                    self.selected.as_ref().map_or(0, |_| SELECTED_RECEIPT_METADATA_UNITS);
+                units.checked_add(overhead)
+            })
             .ok_or(Error::Stop(crate::state::StopReason::Resource))
     }
 

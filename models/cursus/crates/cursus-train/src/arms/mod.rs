@@ -30,4 +30,6 @@ pub use receipt::{DraftTrainingWork, ExitRoute, SelectedExit, SelectedWork};
 pub use selected::SelectedInputs;
 pub use session::SyntheticArm;
 pub use spec::{ArmOptions, ArmSpec};
+#[cfg(test)]
+pub(crate) use work::MAX_STRATUM_BYTES;
 pub use work::{ArmPeaks, ArmWork, Exit};

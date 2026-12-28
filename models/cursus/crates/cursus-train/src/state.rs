@@ -90,6 +90,11 @@ impl State {
         }
     }
 
+    pub(crate) fn draw_training_batch(&mut self, shard_count: usize) -> (u64, usize) {
+        let draw = self.rng.draw();
+        (draw, (draw.wrapping_add(self.cursor) % shard_count as u64) as usize)
+    }
+
     pub(crate) fn validate(
         &self,
         plan: &Plan,

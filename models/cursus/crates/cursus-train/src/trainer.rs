@@ -606,12 +606,11 @@ impl Trainer {
         if indices.is_empty() {
             return Err(Error::Stop(StopReason::Input));
         }
-        let draw = state.rng.draw();
-        let start = draw.wrapping_add(state.cursor) % indices.len() as u64;
+        let (draw, start) = state.draw_training_batch(indices.len());
         let mut lanes = Vec::new();
         for offset in 0..self.capacity[0].min(indices.len()) {
             self.live(authority, Purpose::Train)?;
-            let index = indices[(start as usize + offset) % indices.len()];
+            let index = indices[(start + offset) % indices.len()];
             let ids: Vec<usize> =
                 self.read_sample(authority, Purpose::Train, staged, index, |bytes| {
                     if bytes.len() / 4 > self.capacity[1] {

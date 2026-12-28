@@ -146,6 +146,18 @@ impl DraftWork {
         self.head_backward_macs = self.head_backward_macs.saturating_add(other.head_backward_macs);
     }
 
+    pub(crate) fn training_work(
+        self,
+        mut target: crate::accounting::Work,
+    ) -> crate::accounting::Work {
+        target.forward_macs = target.forward_macs.saturating_add(self.head_forward_macs);
+        target.backward_macs = target.backward_macs.saturating_add(self.head_backward_macs);
+        target.replay_macs = target.replay_macs.saturating_add(self.target_replay_macs);
+        target.auxiliary_targets = self.head_scores as u128;
+        target.auxiliary_loss_bits = self.loss_sum.to_bits();
+        target
+    }
+
     pub(crate) fn macs(self) -> u128 {
         self.target_replay_macs
             .saturating_add(self.head_forward_macs)

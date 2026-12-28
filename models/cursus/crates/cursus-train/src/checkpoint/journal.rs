@@ -11,10 +11,14 @@ use crate::{
     accounting::{Cost, JOURNAL_LIMIT, JOURNAL_TRAILER_BYTES, Work},
     admission::Plan,
     manifest::{ArmId, is_digest},
-    state::{AttemptRecord, Operation, State, StopReason},
+    state::{AttemptRecord, Operation, StopReason},
 };
 
-use super::{VerifiedFrame, atomic, verify_frame};
+use super::{
+    VerifiedFrame, atomic,
+    draft_history::{DraftHistory, check_attempt},
+    verify_frame,
+};
 
 const SETTLEMENT_BYTES: usize = 9;
 const ROW_ALLOWANCE: usize = 2_048;
@@ -240,7 +244,7 @@ impl Journal {
         {
             return Err(Error::Journal("draft training record has no settled attempt"));
         }
-        let mut sampler = State::new(plan.run().seeds.data);
+        let mut draft = DraftHistory::new(plan, self.shape);
         let mut step = 0;
         let mut work = Work::default();
         let mut cost = Cost::default();
@@ -249,45 +253,21 @@ impl Journal {
             let committed = attempt.commits_step();
             let settled_cost = cost.total(attempt.cost);
             let late = settled_cost.wall_ms > wall_limit_ms;
-            let invalid_step_outcome = match (attempt.operation, attempt.reason) {
-                (Operation::Step, None) => !committed || late,
-                (Operation::Step, Some(StopReason::Wall)) => committed && !late,
-                _ => committed,
-            };
             if attempt.sequence != index as u64 + 1
                 || attempt.next_step != step + 1
                 || attempt.selection_sha256.as_deref() != selected
                 || (selected.is_none() && attempt.selected_work.is_some())
                 || (selected.is_some() && committed && attempt.selected_work.is_none())
-                || !draft_work_matches(
+                || !check_attempt(
+                    draft.as_mut(),
                     attempt,
-                    plan,
                     self.draft_training.get(&attempt.sequence).copied(),
                 )
-                || (committed
-                    && plan.selected.as_ref().is_some_and(|selected| selected.draft.is_some())
-                    && !draft_sample_order(attempt, plan, self.shape[0], &mut sampler))
                 || attempt.cost.work_macs < attempt.work.macs()
                 || attempt.cost.write_debit_bytes
                     < attempt.cost.ssd_write_bytes.max(attempt.cost.reserved_write_bytes)
-                || attempt.frame_cost.is_some() != committed
-                || invalid_step_outcome
-                || (committed && attempt.work.skipped_steps != 0)
-                || attempt.native.is_some()
-                    != (attempt.operation == Operation::Native && attempt.reason.is_none())
-                || attempt.native.as_ref().is_some_and(|receipt| !receipt.valid())
-                || attempt.evaluation_tokens.is_some_and(|tokens| {
-                    attempt.operation != Operation::Evaluate
-                        || attempt.reason.is_some()
-                        || attempt.samples.len() != 1
-                        || tokens == 0
-                })
-                || (attempt.operation == Operation::Evaluate
-                    && attempt.reason.is_none()
-                    && attempt.evaluation_tokens.is_none())
-                || attempt.work.optimizer_steps != u128::from(committed)
-                || (!committed
-                    && (attempt.work.changed_values != 0 || attempt.work.optimizer_states != 0))
+                || !valid_optimizer_outcome(attempt, late)
+                || !valid_operation_evidence(attempt)
             {
                 return Err(Error::Journal("attempt sequence, counters or outcome differ"));
             }
@@ -307,6 +287,7 @@ impl Journal {
             if frame.state.step != step
                 || frame.state.cost != committed_cost
                 || frame.state.work != work
+                || draft.as_ref().is_some_and(|draft| !draft.matches_frame(frame))
             {
                 return Err(Error::Journal(
                     "history does not reconcile with the committed optimizer boundary",
@@ -517,6 +498,42 @@ impl Journal {
     }
 }
 
+fn valid_optimizer_outcome(attempt: &AttemptRecord, late: bool) -> bool {
+    let committed = attempt.commits_step();
+    let valid_step_outcome = match (attempt.operation, attempt.reason) {
+        (Operation::Step, None) => committed && !late,
+        (Operation::Step, Some(StopReason::Wall)) => !committed || late,
+        _ => !committed,
+    };
+    let valid_work = if committed {
+        attempt.work.skipped_steps == 0
+    } else {
+        attempt.work.changed_values == 0 && attempt.work.optimizer_states == 0
+    };
+    valid_step_outcome
+        && valid_work
+        && attempt.frame_cost.is_some() == committed
+        && attempt.work.optimizer_steps == u128::from(committed)
+}
+
+fn valid_operation_evidence(attempt: &AttemptRecord) -> bool {
+    let successful = attempt.reason.is_none();
+    let valid_native = match &attempt.native {
+        Some(receipt) => attempt.operation == Operation::Native && successful && receipt.valid(),
+        None => attempt.operation != Operation::Native || !successful,
+    };
+    let valid_evaluation = match attempt.evaluation_tokens {
+        Some(tokens) => {
+            attempt.operation == Operation::Evaluate
+                && successful
+                && attempt.samples.len() == 1
+                && tokens != 0
+        }
+        None => attempt.operation != Operation::Evaluate || !successful,
+    };
+    valid_native && valid_evaluation
+}
+
 fn encode(journal: &Journal) -> Result<Vec<u8>> {
     let mut writer = super::BoundedBytes::new(JOURNAL_LIMIT as usize - JOURNAL_TRAILER_BYTES);
     serde_json::to_writer(&mut writer, journal)
@@ -534,6 +551,19 @@ impl Journal {
         edit(self.draft_training.get_mut(&sequence).unwrap());
     }
 
+    pub(crate) fn edit_attempt_for_test(
+        &mut self,
+        sequence: u64,
+        edit: impl FnOnce(&mut AttemptRecord),
+    ) {
+        let row = self.history.iter_mut().find(|row| row.sequence == sequence).unwrap();
+        edit(row);
+    }
+
+    pub(crate) fn remove_draft_for_test(&mut self, sequence: u64) {
+        assert!(self.draft_training.remove(&sequence).is_some());
+    }
+
     pub(crate) fn save_for_test(&self, path: &Path, frame: Option<String>) -> Result<()> {
         let mut copy = self.clone();
         if let Some(frame) = frame {
@@ -543,86 +573,12 @@ impl Journal {
     }
 }
 
-fn draft_sample_order(
-    attempt: &AttemptRecord,
-    plan: &Plan,
-    capacity: usize,
-    sampler: &mut State,
-) -> bool {
-    let indices: Vec<_> = plan.training_shards().collect();
-    let lanes = capacity.min(indices.len());
-    if lanes == 0 || lanes.checked_mul(plan.run().accumulation) != Some(attempt.samples.len()) {
-        return false;
-    }
-    for rows in attempt.samples.chunks_exact(lanes) {
-        let draw = sampler.rng.draw();
-        let start = (draw.wrapping_add(sampler.cursor) % indices.len() as u64) as usize;
-        for (offset, sample) in rows.iter().enumerate() {
-            if sample.draw != draw || sample.index != indices[(start + offset) % indices.len()] {
-                return false;
-            }
-        }
-        sampler.cursor += lanes as u64;
-    }
-    true
-}
-
-fn draft_work_matches(
-    attempt: &AttemptRecord,
-    plan: &Plan,
-    recorded: Option<crate::arms::DraftTrainingWork>,
-) -> bool {
-    let recipe = plan.selected.as_ref().and_then(|selected| selected.draft);
-    let no_loss = attempt.work.auxiliary_targets == 0 && attempt.work.auxiliary_loss_bits == 0;
-    if attempt.operation != Operation::Step || recipe.is_none() {
-        return recorded.is_none() && no_loss;
-    }
-    let Some(work) = recorded else {
-        return !attempt.commits_step() && no_loss;
-    };
-    if attempt.commits_step()
-        && let Some(config) = recipe.and_then(|recipe| recipe.training)
-    {
-        let Some(selected) = &plan.selected else { return false };
-        let Ok((expected, ordinary)) = selected
-            .draft_forecast(config, attempt.samples.iter().map(|row| (row.index, row.tokens)))
-        else {
-            return false;
-        };
-        if ordinary != attempt.work.target_tokens
-            || expected.head_starts != work.head_starts
-            || expected.head_scores != work.head_scores
-            || expected.head_transitions != work.head_transitions
-            || expected.target_replay_macs != work.target_replay_macs
-            || expected.head_forward_macs != work.head_forward_macs
-            || expected.head_backward_macs != work.head_backward_bound
-            || work.prepared_update != (work.head_scores != 0)
-        {
-            return false;
-        }
-    }
-    match recipe.and_then(|recipe| recipe.training) {
-        None => work == crate::arms::DraftTrainingWork::default() && no_loss,
-        Some(config) => {
-            let loss = f64::from_bits(attempt.work.auxiliary_loss_bits);
-            work.horizon == config.horizon
-                && work.state_width == config.head.state_width
-                && work.head_starts <= work.head_scores
-                && work.head_transitions <= work.head_scores
-                && work.head_scores as u128 == attempt.work.auxiliary_targets
-                && work.target_replay_macs == attempt.work.replay_macs
-                && work.head_forward_macs <= attempt.work.forward_macs
-                && work.head_backward_bound <= attempt.work.backward_macs
-                && loss.is_finite()
-                && loss >= 0.0
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{JOURNAL_LIMIT, ROW_ALLOWANCE, SAMPLE_ALLOWANCE};
     use crate::accounting::{Cost, Work};
+    use crate::admission::SELECTED_RECEIPT_METADATA_UNITS;
+    use crate::arms::{DraftTrainingWork, MAX_STRATUM_BYTES, SelectedWork};
     use crate::checkpoint::{ExpectedFrame, LockedJournal};
     use crate::manifest::ArmId;
     use crate::state::{
@@ -630,8 +586,7 @@ mod tests {
     };
     use crate::tests::fixtures::fixture;
 
-    #[test]
-    fn scheduled_row_allowance_covers_widest_journal_fields() {
+    fn widest_attempt() -> AttemptRecord {
         let mut row = AttemptRecord::new(u64::MAX, u64::MAX, Operation::Evaluate);
         row.reason = Some(StopReason::NonFiniteGradient);
         row.cost = Cost {
@@ -672,12 +627,47 @@ mod tests {
             prefill_tokens: usize::MAX,
             answer_tokens: usize::MAX,
         });
-        let widest = serde_json::to_vec(&row).unwrap().len();
+        row
+    }
+
+    #[test]
+    fn scheduled_row_allowance_covers_widest_journal_fields() {
+        let widest = serde_json::to_vec(&widest_attempt()).unwrap().len();
         let sample = SampleUse { index: usize::MAX, draw: u64::MAX, tokens: usize::MAX };
         // Simultaneously setting all optional outcomes is not a valid row. It overbounds the
         // recognized v3 encodings and includes one separator for the row and each sample.
         assert!(widest < ROW_ALLOWANCE, "widest row uses {widest} bytes");
         assert!(serde_json::to_vec(&sample).unwrap().len() < SAMPLE_ALLOWANCE);
+    }
+
+    #[test]
+    fn scheduled_draft_allowance_covers_widest_escaped_receipt() {
+        #[derive(serde::Serialize)]
+        struct DraftEntries {
+            draft_training: std::collections::BTreeMap<u64, DraftTrainingWork>,
+        }
+        let mut row = widest_attempt();
+        row.selection_sha256 = Some("f".repeat(64));
+        let stratum = "\0".repeat(MAX_STRATUM_BYTES);
+        assert_eq!(serde_json::to_vec(&stratum).unwrap().len(), MAX_STRATUM_BYTES * 6 + 2);
+        row.selected_work = Some(SelectedWork::new(stratum));
+        let measured = DraftTrainingWork {
+            state_width: usize::MAX,
+            horizon: usize::MAX,
+            target_replay_macs: u128::MAX,
+            head_starts: usize::MAX,
+            head_scores: usize::MAX,
+            head_transitions: usize::MAX,
+            head_forward_macs: u128::MAX,
+            head_backward_bound: u128::MAX,
+            prepared_update: true,
+        };
+        let side = DraftEntries { draft_training: [(u64::MAX, measured)].into() };
+        let widest =
+            serde_json::to_vec(&row).unwrap().len() + serde_json::to_vec(&side).unwrap().len();
+        // Counting the field name and both map braces for every row also covers separators.
+        let reserved = ROW_ALLOWANCE + SELECTED_RECEIPT_METADATA_UNITS * SAMPLE_ALLOWANCE;
+        assert!(widest < reserved, "widest selected draft row uses {widest} bytes");
     }
 
     #[test]

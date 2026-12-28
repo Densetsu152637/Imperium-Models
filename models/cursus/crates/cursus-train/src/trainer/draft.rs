@@ -104,29 +104,14 @@ impl Trainer {
         draft: DraftWork,
         recipe: DraftSelection,
     ) {
-        let mut work = *target;
-        work.forward_macs = work.forward_macs.saturating_add(draft.head_forward_macs);
-        work.backward_macs = work.backward_macs.saturating_add(draft.head_backward_macs);
-        work.replay_macs = work.replay_macs.saturating_add(draft.target_replay_macs);
-        work.auxiliary_targets = draft.head_scores as u128;
-        work.auxiliary_loss_bits = draft.loss_sum.to_bits();
+        let work = draft.training_work(*target);
         pending.record.work = work;
         pending.record.cost.work_macs = pending.record.cost.work_macs.max(work.macs());
         pending
             .record
             .selected_work
             .get_or_insert_with(|| SelectedWork::new(self.plan.run().trial.task.clone()));
-        pending.draft_work = Some(DraftTrainingWork {
-            state_width: recipe.training.map_or(0, |config| config.head.state_width),
-            horizon: recipe.training.map_or(0, |config| config.horizon),
-            target_replay_macs: draft.target_replay_macs,
-            head_starts: draft.head_starts,
-            head_scores: draft.head_scores,
-            head_transitions: draft.head_transitions,
-            head_forward_macs: draft.head_forward_macs,
-            head_backward_bound: draft.head_backward_macs,
-            prepared_update: false,
-        });
+        pending.draft_work = Some(DraftTrainingWork::observed(recipe.training, draft, false));
     }
 
     pub(super) fn update_draft(

@@ -78,7 +78,7 @@ struct Positions {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Position {
+pub(crate) struct Position {
     shard_index: usize,
     object_sha256: String,
     range: ByteRange,
@@ -121,6 +121,7 @@ impl SelectedRun {
         let marker: serde_json::Value = serde_json::from_slice(arm_spec)?;
         let (spec, draft, dense_arm) = if marker.get("draft_version").is_some() {
             let draft: DraftSelection = serde_json::from_slice(arm_spec)?;
+            super::work::check_stratum(&plan.run().trial.task)?;
             if manifest.switches() != super::Switches::default() {
                 return Err(Error::Admission("draft selection requires the dense controls"));
             }
@@ -190,20 +191,14 @@ impl SelectedRun {
         for (index, len) in samples {
             let lane = self.position(index, len)?;
             ordinary += lane.observed.iter().filter(|&&observed| observed).count() as u128;
-            let mut start = 0;
-            for end in lane.segment_starts.iter().copied().chain(std::iter::once(lane.tokens)) {
-                work.add(DraftAccumulator::forecast_mask(
-                    target,
-                    config,
-                    &lane.observed[start..end - 1],
-                )?);
-                start = end;
+            for observed in lane.document_masks() {
+                work.add(DraftAccumulator::forecast_mask(target, config, observed)?);
             }
         }
         Ok((work, ordinary))
     }
 
-    fn position(&self, index: usize, tokens: usize) -> Result<&Position> {
+    pub(crate) fn position(&self, index: usize, tokens: usize) -> Result<&Position> {
         self.positions
             .binary_search_by_key(&index, |position| position.shard_index)
             .ok()
@@ -241,6 +236,17 @@ impl Positions {
 }
 
 impl Position {
+    pub(crate) fn document_masks(&self) -> impl Iterator<Item = &[bool]> {
+        self.segment_starts.iter().copied().chain(std::iter::once(self.tokens)).scan(
+            0,
+            |start, end| {
+                let observed = &self.observed[*start..end - 1];
+                *start = end;
+                Some(observed)
+            },
+        )
+    }
+
     fn verify(&self, index: usize, shard: &TokenShard) -> Result<()> {
         if self.shard_index != index
             || self.object_sha256 != shard.sha256

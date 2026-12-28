@@ -15,6 +15,7 @@ use crate::{
 
 mod comparison;
 mod draft;
+mod draft_history;
 mod export;
 mod fixture;
 

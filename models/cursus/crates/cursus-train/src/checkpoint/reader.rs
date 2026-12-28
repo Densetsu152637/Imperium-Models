@@ -77,6 +77,7 @@ impl Checkpoint {
 pub(crate) struct VerifiedFrame {
     pub digest: String,
     pub state: State,
+    pub selected_active_steps: Option<u64>,
 }
 
 pub(crate) fn verify_frame(
@@ -102,16 +103,9 @@ pub(crate) fn verify_frame(
         Some((plan, arm, shape)),
         trailer.payload_end - MAGIC.len() as u64,
     )?;
-    if let Some(pin) = draft {
-        let size = pin.bytes as u64;
-        file.seek(SeekFrom::Start(trailer.payload_end - size))?;
-        let mut payload = vec![0; pin.bytes];
-        file.read_exact(&mut payload)?;
-        check_draft_payload(plan, &header, &pin, &payload)?;
-    }
     let mut integrity = Sha256::new();
     file.seek(SeekFrom::Start(0))?;
-    let mut remaining = trailer.payload_end;
+    let mut remaining = trailer.payload_end - draft.as_ref().map_or(0, |pin| pin.bytes as u64);
     let mut buffer = [0; 16 * 1024];
     while remaining != 0 {
         let length = remaining.min(buffer.len() as u64) as usize;
@@ -119,13 +113,23 @@ pub(crate) fn verify_frame(
         integrity.update(&buffer[..length]);
         remaining -= length as u64;
     }
+    if let Some(pin) = draft {
+        let mut payload = vec![0; pin.bytes];
+        file.read_exact(&mut payload)?;
+        check_draft_payload(plan, &header, &pin, &payload)?;
+        integrity.update(payload);
+    }
     integrity.update(bytes);
     integrity.update(trailer.size.to_le_bytes());
     let computed = integrity.finalize();
     if computed[..] != trailer.fingerprint {
         return Err(Error::Invalid("checkpoint checksum differs"));
     }
-    Ok(Some(VerifiedFrame { digest: hex::encode(computed), state: header.state }))
+    Ok(Some(VerifiedFrame {
+        digest: hex::encode(computed),
+        state: header.state,
+        selected_active_steps: header.selected.map(|frame| frame.active_steps),
+    }))
 }
 
 struct FrameTrailer {

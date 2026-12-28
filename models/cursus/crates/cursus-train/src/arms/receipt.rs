@@ -37,6 +37,26 @@ pub struct DraftTrainingWork {
     pub prepared_update: bool,
 }
 
+impl DraftTrainingWork {
+    pub(crate) fn observed(
+        config: Option<crate::optional::draft::TrainConfig>,
+        work: crate::optional::draft::DraftWork,
+        prepared_update: bool,
+    ) -> Self {
+        Self {
+            state_width: config.map_or(0, |config| config.head.state_width),
+            horizon: config.map_or(0, |config| config.horizon),
+            target_replay_macs: work.target_replay_macs,
+            head_starts: work.head_starts,
+            head_scores: work.head_scores,
+            head_transitions: work.head_transitions,
+            head_forward_macs: work.head_forward_macs,
+            head_backward_bound: work.head_backward_macs,
+            prepared_update,
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !value
 }

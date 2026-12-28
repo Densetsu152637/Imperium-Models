@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod atomic;
+mod draft_history;
 mod journal;
 mod reader;
 
@@ -312,9 +313,25 @@ impl DraftCheckpoint {
             }
             _ => return Err(Error::Admission("selected frame and restore route differ")),
         };
+        if side.as_ref().is_some_and(|runtime| runtime.draft.is_some()) {
+            // Head restoration can outlast the previous allocation survey.
+            check()?;
+        }
+        #[cfg(test)]
+        DENSE_RESTORES.with(|count| count.set(count.get() + 1));
         let (weights, optimizer) = restore_tensors(dense, device);
         Ok((replace(model, weights)?, optimizer, side, self.target.header.state))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DENSE_RESTORES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn dense_restores_for_test() -> u64 {
+    DENSE_RESTORES.with(std::cell::Cell::get)
 }
 
 fn capture_tensors(

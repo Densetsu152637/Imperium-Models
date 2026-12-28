@@ -23,7 +23,7 @@ use crate::{
     trainer::{RunIo, TestFault, Trainer},
 };
 
-const TRAIN: TrainConfig = TrainConfig {
+pub(super) const TRAIN: TrainConfig = TrainConfig {
     head: DraftConfig { target_width: 8, state_width: 2, vocab: 286 },
     horizon: 4,
     weight: 0.8,
