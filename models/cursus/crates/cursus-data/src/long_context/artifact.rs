@@ -3,14 +3,14 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::tokenizer::RawText;
 use serde_json::{Value, json};
-use tokenizers::Tokenizer;
 
 use super::assemble::Document;
 use super::checker::Receipt;
 use super::model::{Plan, Storage, Trusted};
 use super::{invalid, json_sha256, sha256};
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 pub(super) const STRATA: &str =
     include_str!("../../../../configs/princeps-long-context/strata.json");
@@ -23,7 +23,7 @@ pub(super) struct Packed {
 pub(super) fn pack(
     plan: &Plan,
     documents: &BTreeMap<&str, Document>,
-    tokenizer: &Tokenizer,
+    tokenizer: &RawText,
     receipt: &Receipt,
     trusted: &Trusted<'_>,
 ) -> Result<Packed> {
@@ -92,13 +92,9 @@ pub(super) fn pack(
     Ok(Packed { manifest: encoded, token_shards })
 }
 
-fn encode(id: &str, tokenizer: &Tokenizer, text: &str, output: &mut Vec<u8>) -> Result<u64> {
-    let encoded =
-        tokenizer.encode(text, false).map_err(|error| Error::Tokenizer(error.to_string()))?;
-    let ids = encoded.get_ids();
-    let recovered =
-        tokenizer.decode(ids, false).map_err(|error| Error::Tokenizer(error.to_string()))?;
-    if recovered.as_bytes() != text.as_bytes() || ids.is_empty() {
+fn encode(id: &str, tokenizer: &RawText, text: &str, output: &mut Vec<u8>) -> Result<u64> {
+    let ids = tokenizer.encode(text)?;
+    if ids.is_empty() {
         return Err(invalid(format!("{id}: tokenizer byte round trip failed")));
     }
     output.extend(ids.iter().flat_map(|token| token.to_le_bytes()));

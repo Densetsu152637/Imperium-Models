@@ -3,6 +3,8 @@
 import hashlib
 import json
 import sys
+from dataclasses import dataclass
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 import fingerprint
@@ -11,19 +13,32 @@ import seal
 
 HERE = Path(__file__).resolve().parent
 CHECKER_SOURCES = ("collision.py", "fingerprint.py", "provenance.py", "seal.py")
+_PINNED_SOURCES: dict[str, str] | None = globals().get("_PINNED_SOURCES")
 RECORD_FIELDS = {"id", "family", "ancestry", "category", "content", "ops", "edges"}
+SCOPES = {
+    "training": ("training", ("pretraining", "pilot_pretraining")),
+    "development": ("evaluation", ("development_evaluation", "pilot_development")),
+}
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 class Collision(ValueError):
-    """A training-side record overlaps a held-out source, or a clearance no longer applies."""
+    """A source overlaps held-out material or a clearance no longer applies."""
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def checker_revision() -> str:
-    """Fingerprint the checker so a changed rule voids earlier clearances."""
+    """Fingerprint the exact modules used by the checker."""
     parts = []
     for name in CHECKER_SOURCES:
-        data = (HERE / name).read_bytes().replace(b"\r\n", b"\n")
-        parts.append(f"{name} {hashlib.sha256(data).hexdigest()}")
+        data = (
+            (HERE / name).read_bytes() if _PINNED_SOURCES is None else _PINNED_SOURCES[name].encode()
+        )
+        normalized = data.replace(b"\r\n", b"\n")
+        parts.append(f"{name} {_sha256(normalized)}")
     return fingerprint.digest(parts)
 
 
@@ -77,64 +92,163 @@ def require_exclusion(exclusion: dict, exclusion_digest: str) -> None:
                 isinstance(value, str) and provenance.SHA256.fullmatch(value) for value in values
             ):
                 raise Collision(f"invalid held-out {field} fingerprints")
+        if not entry["lines"]:
+            raise Collision("sealed exclusion has a lexical gap; reseal with exact content coverage")
 
 
-def _require_model_binding(record: dict, entry: dict, split: str, model: provenance.ModelCorpus) -> None:
-    binding = entry.get("material_binding")
-    if not isinstance(binding, str) or hashlib.sha256(binding.encode()).hexdigest() != model.fingerprint:
-        raise Collision("open model corpus material fingerprint differs")
-    version, identifier, item, family = json.loads(binding)
+@dataclass(frozen=True)
+class _Declaration:
+    item: dict
+    family: dict
+    parents: tuple[str, ...]
+
+
+def _bound_record(
+    record: dict, entry: dict, split: str, bindings: dict[str, str],
+    policy: provenance.ModelCorpusPolicy,
+) -> _Declaration:
+    identifier = record["id"]
+    version, declared_id, item, family, signed_parents = json.loads(entry["material_binding"])
     storage = item["storage"]
-    declared_parents = storage["parts"] if storage["kind"] == "concatenate" else storage["inputs"]
+    if storage["kind"] == "concatenate":
+        parents = storage["parts"]
+    elif storage["kind"] == "file":
+        parents = storage["inputs"]
+    else:
+        raise Collision("unknown bound storage")
     if (
-        version != "princeps-material/1" or identifier != record["id"]
+        version != "princeps-material/2" or declared_id != identifier
         or item["origin"] != record["category"] or item["family"] != record["family"]
-        or family["partition"] != split or declared_parents != entry.get("parents")
-        or item["transforms"] != entry["transforms"]
-        or item["content"]["sha256"] != model.content_sha256
-        or any(item[key] != getattr(model, key) for key in ("source", "revision", "licence"))
+        or family["partition"] != split or parents != entry.get("parents")
+        or signed_parents != [[parent, bindings.get(parent)] for parent in parents]
+        or any(item[key] != entry.get(key) for key in ("source", "revision", "licence", "transforms"))
     ):
-        raise Collision("open model corpus binding does not match record or lineage")
+        raise Collision(f"{identifier}: material binding does not match record or lineage")
+    _require_content_and_form(record, item)
+    _require_grant(record, entry, split, bindings[identifier], policy)
+    return _Declaration(item, family, tuple(parents))
 
 
-def _material(record: dict, entry: dict, split: str) -> provenance.Material:
-    if record["category"] != provenance.OPEN_MODEL_CORPUS:
-        if entry.get("model_corpus") is not None:
-            raise Collision("ordinary corpus record carries an open model corpus identity")
-        return provenance.Material(record["id"], record["category"], tuple(entry.get("parents", ())))
-    declared = entry.get("model_corpus")
-    if not declared:
-        raise Collision("missing open model corpus identity")
-    model = provenance.ModelCorpus(**declared)
-    _require_model_binding(record, entry, split, model)
-    if any(entry.get(key) != getattr(model, key) for key in ("source", "revision", "licence")):
-        raise Collision("open model corpus lineage identity differs")
-    if hashlib.sha256(record["content"].encode()).hexdigest() != model.content_sha256:
-        raise Collision("open model corpus content digest differs")
-    return provenance.Material(
-        record["id"], record["category"], tuple(entry.get("parents", ())), model_corpus=model,
-    )
+def _require_content_and_form(record: dict, item: dict) -> None:
+    text, pin, form = record["content"], item["content"], item["form"]
+    content = text.encode()
+    if (
+        _sha256(content) != pin["sha256"] or len(content) != pin["bytes"]
+        or len(text.removesuffix("\n").split("\n")) != pin["rows"]
+    ):
+        raise Collision(f"{record['id']}: bound content differs")
+    if form["kind"] == "plain_text":
+        ops, edges = list(map(list, seal.PLAIN_TEXT)), []
+    elif form["kind"] == "workflow":
+        ops, edges = [list(pair) for pair in sorted(form["ops"].items())], form["edges"]
+    else:
+        raise Collision("unknown bound record form")
+    if record["ops"] != ops or record["edges"] != edges:
+        raise Collision(f"{record['id']}: bound workflow or plain-text form differs")
+
+
+def _require_grant(
+    record: dict, entry: dict, split: str, binding: str, policy: provenance.ModelCorpusPolicy,
+) -> None:
+    purpose, allowed_stages = SCOPES[split]
+    stage = entry["stage"]
+    if entry["permission_use"] != purpose or stage not in allowed_stages:
+        raise Collision(f"{record['id']}: permission use or stage differs from partition")
+    if (
+        not provenance.REVISION.fullmatch(entry["revision"])
+        or entry["licence"] not in provenance.OPEN_LICENSES
+        or entry["source"].strip().lower() in {"", "unknown", "unavailable"}
+    ):
+        raise Collision(f"{record['id']}: incomplete immutable source rights")
+    category = record["category"]
+    if category == provenance.OPEN_MODEL_CORPUS:
+        model = provenance.ModelCorpus(**entry["model_corpus"])
+        if (
+            model.fingerprint != binding or model.content_sha256 != _sha256(record["content"].encode())
+            or any(entry[key] != getattr(model, key) for key in ("source", "revision", "licence"))
+        ):
+            raise Collision(f"{record['id']}: open model corpus identity differs")
+        policy.require(model, stage)
+    elif category in {"independent_human", "independent_synthetic"} and "model_corpus" not in entry:
+        policy.require_exact(binding, purpose, stage)
+    else:
+        raise Collision(f"{record['id']}: ineligible scoped category {category}")
+
+
+def _own_lineage(item: dict, family: dict) -> set[str]:
+    keys = {
+        f"family:{item['family']}", f"source:{item['source']}",
+        f"content:{item['content']['sha256']}",
+    }
+    for kind in ("repository", "template", "near_duplicate"):
+        if family[kind] is not None:
+            keys.add(f"{kind}:{family[kind]}")
+    if item["storage"]["kind"] == "file":
+        keys.add(f"local:{item['storage']['path'].translate(ASCII_LOWER)}")
+    return keys
+
+
+def _scoped_lineage(records: dict[str, dict], lineage: dict, partition: dict, policy: provenance.ModelCorpusPolicy) -> None:
+    if set(lineage) != set(records):
+        raise Collision("scoped lineage must describe exactly the records checked")
+    bindings = {identifier: _sha256(entry["material_binding"].encode()) for identifier, entry in lineage.items()}
+    declared = {
+        identifier: _bound_record(record, lineage[identifier], partition[identifier], bindings, policy)
+        for identifier, record in records.items()
+    }
+    graph = TopologicalSorter({identifier: item.parents for identifier, item in declared.items()})
+    ancestors: dict[str, set[str]] = {}
+    keys_by_id: dict[str, set[str]] = {}
+    for identifier in graph.static_order():
+        item = declared[identifier]
+        record = records[identifier]
+        parents = item.parents
+        inherited = set(parents).union(*(ancestors[parent] for parent in parents))
+        keys = _own_lineage(item.item, item.family).union(*(keys_by_id[parent] for parent in parents))
+        if sorted(inherited) != lineage[identifier]["inputs"] or sorted(keys) != record["ancestry"]:
+            raise Collision(f"{identifier}: bound resolved ancestry differs")
+        _require_derived(record, item, records, partition)
+        ancestors[identifier], keys_by_id[identifier] = inherited, keys
+
+
+def _require_derived(record: dict, item: _Declaration, records: dict[str, dict], partition: dict) -> None:
+    identifier = record["id"]
+    for parent in item.parents:
+        source = records[parent]
+        if partition[parent] != partition[identifier]:
+            raise Collision(f"{identifier}: lineage crosses partitions")
+        if source["category"] == provenance.OPEN_MODEL_CORPUS and record["category"] != provenance.OPEN_MODEL_CORPUS:
+            raise Collision(f"{identifier}: transformation concealed open model corpus ancestry")
+        if tuple(map(tuple, source["ops"])) != seal.PLAIN_TEXT and item.item["form"]["kind"] == "plain_text":
+            raise Collision(f"{identifier}: transformation concealed a workflow graph")
+    storage = item.item["storage"]
+    if storage["kind"] == "concatenate":
+        if record["category"] == provenance.OPEN_MODEL_CORPUS and not any(
+            records[parent]["category"] == provenance.OPEN_MODEL_CORPUS for parent in item.parents
+        ):
+            raise Collision(f"{identifier}: concatenation changed open model corpus ancestry")
+        separator = "\n" if storage["join"] == "line_feed" else ""
+        if separator.join(records[parent]["content"] for parent in item.parents) != record["content"]:
+            raise Collision(f"{identifier}: bound concatenation differs")
 
 
 def _observations(
     records: list[dict], lineage: dict, splits: dict[str, tuple[str, ...]],
     policy: provenance.ModelCorpusPolicy | None,
 ) -> dict[str, dict]:
-    sources = {record["id"]: _source(record, lineage) for record in records}
+    by_id = {record["id"]: record for record in records}
+    sources = {identifier: _source(record, lineage) for identifier, record in by_id.items()}
     partition = {identifier: split for split, ids in splits.items() for identifier in ids}
-    catalogue = {
-        record["id"]: _material(record, lineage[record["id"]], partition[record["id"]])
-        for record in records
-    }
-    observed = {}
-    for split, identifiers in splits.items():
-        pilot = "pilot_pretraining" if split == "training" else "pilot_development"
-        for identifier in identifiers:
-            material = catalogue[identifier]
-            stage = pilot if material.category == provenance.OPEN_MODEL_CORPUS else "pretraining"
-            provenance.admit(identifier, stage, catalogue, policy)
-            observed[identifier] = seal.features(sources[identifier])
-    return observed
+    if policy is not None:
+        _scoped_lineage(by_id, lineage, partition, policy)
+    else:
+        catalogue = {
+            identifier: provenance.Material(identifier, record["category"], tuple(lineage[identifier].get("parents", ())))
+            for identifier, record in by_id.items()
+        }
+        for identifier in by_id:
+            provenance.admit(identifier, "pretraining", catalogue)
+    return {identifier: seal.features(source) for identifier, source in sources.items()}
 
 
 def _require_disjoint(observed: dict[str, dict], splits: dict, exclusion: dict) -> None:
@@ -155,21 +269,33 @@ def _require_disjoint(observed: dict[str, dict], splits: dict, exclusion: dict) 
             raise Collision(f"{identifier} and {other} straddle the splits by {', '.join(reasons)}")
 
 
+def _tokenizer_approval(binding: str | None, policy: provenance.ModelCorpusPolicy) -> str:
+    if not isinstance(binding, str):
+        raise Collision("missing scoped tokenizer binding")
+    version, file = json.loads(binding)
+    if version != "princeps-tokenizer/1" or not provenance.SHA256.fullmatch(file["sha256"]):
+        raise Collision("invalid scoped tokenizer binding")
+    identity = _sha256(binding.encode())
+    policy.require_exact(identity, "build", "tokenizer")
+    return identity
+
+
 def check(
     shards: tuple[bytes, ...], lineage: dict, splits: dict[str, tuple[str, ...]], exclusion: dict,
     exclusion_digest: str, model_policy: provenance.ModelCorpusPolicy | None = None,
+    tokenizer_binding: str | None = None,
 ) -> dict:
     """Clear exact inputs or raise. The receipt carries hashes and counts only."""
     require_exclusion(exclusion, exclusion_digest)
     records = _records(shards)
-    if set(splits) != {"training", "development"}:
+    if set(splits) != set(SCOPES):
         raise Collision("both the training and development split manifests are required")
     assigned = [identifier for name in sorted(splits) for identifier in splits[name]]
     if sorted(assigned) != sorted(record["id"] for record in records):
         raise Collision("split manifests do not partition the shard records")
     _require_disjoint(_observations(records, lineage, splits, model_policy), splits, exclusion)
     body = {
-        "shards": [hashlib.sha256(shard).hexdigest() for shard in shards],
+        "shards": [_sha256(shard) for shard in shards],
         "lineage": fingerprint.digest(lineage),
         "splits": {name: fingerprint.digest(list(ids)) for name, ids in splits.items()},
         "exclusion_digest": exclusion_digest,
@@ -178,6 +304,7 @@ def check(
     }
     if model_policy is not None:
         body["grant_sha256"] = model_policy.digest
+        body["tokenizer_binding_sha256"] = _tokenizer_approval(tokenizer_binding, model_policy)
     return {**body, "receipt": fingerprint.digest(body)}
 
 
@@ -185,9 +312,10 @@ def verify(
     receipt: dict, shards: tuple[bytes, ...], lineage: dict,
     splits: dict[str, tuple[str, ...]], exclusion: dict, exclusion_digest: str,
     model_policy: provenance.ModelCorpusPolicy | None = None,
+    tokenizer_binding: str | None = None,
 ) -> None:
     """Reject a clearance presented for anything other than what was checked."""
-    current = check(shards, lineage, splits, exclusion, exclusion_digest, model_policy)
+    current = check(shards, lineage, splits, exclusion, exclusion_digest, model_policy, tokenizer_binding)
     if receipt != current:
         changed = sorted(key for key in current if receipt.get(key) != current[key])
         raise Collision(f"reused or stale clearance: {', '.join(changed)} differ")
@@ -204,7 +332,7 @@ def _protocol(request: dict) -> dict:
         request["grants"].encode("utf-8"), request["grant_sha256"], request["now_unix"],
     )
     shards = tuple(shard.encode("utf-8") for shard in request["shards"])
-    args = (shards, request["lineage"], request["splits"], exclusion, exclusion_digest, policy)
+    args = (shards, request["lineage"], request["splits"], exclusion, exclusion_digest, policy, request["tokenizer_binding"])
     if request["action"] == "build":
         receipt = check(*args)
     elif request["action"] == "verify":
@@ -215,11 +343,11 @@ def _protocol(request: dict) -> dict:
     return receipt
 
 
-if __name__ == "__main__":
+def main(request: dict) -> None:
+    """Run the scoped checker protocol without disclosing input data."""
     try:
-        result = _protocol(json.load(sys.stdin.buffer))
-    except (ValueError, TypeError, KeyError) as error:
-        # Never echo input text, raw paths or private checker data through this boundary.
+        result = _protocol(request)
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
         if isinstance(error, (Collision, provenance.Ineligible, seal.MissingProvenance)):
             message = str(error)
         else:
@@ -227,3 +355,7 @@ if __name__ == "__main__":
         print(message, file=sys.stderr)
         sys.exit(1)
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main(json.load(sys.stdin.buffer))

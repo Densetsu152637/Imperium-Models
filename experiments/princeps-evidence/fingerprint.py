@@ -54,6 +54,9 @@ def lines(text: str) -> frozenset[str]:
     if not meaningful:
         whole = tuple(token for part in parts for token in part)
         meaningful = [whole] if whole else []
+    if not meaningful and text.strip():
+        # Exact coverage still applies to scripts the lexical tokenizer cannot describe.
+        return frozenset({digest(["exact-utf8", hashlib.sha256(text.encode()).hexdigest()])})
     return frozenset(digest(list(part)) for part in meaningful)
 
 

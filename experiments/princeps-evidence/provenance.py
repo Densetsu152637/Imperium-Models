@@ -75,12 +75,20 @@ class ModelCorpusPolicy:
             and SHA256.fullmatch(model.content_sha256)
         ):
             raise Ineligible("incomplete open model corpus identity")
-        entry = self._entries.get((model.fingerprint, MODEL_CORPUS_STAGES.get(stage, ""), stage))
-        if entry is None or entry.get("model_corpus") != model.identity():
-            raise Ineligible("no matching scoped open model corpus grant")
+        if stage not in MODEL_CORPUS_STAGES:
+            raise Ineligible("open model corpus requires a permitted pilot stage")
+        self.require_exact(model.fingerprint, MODEL_CORPUS_STAGES[stage], stage, model.identity())
+
+    def require_exact(
+        self, material: str, permission_use: str, stage: str, model: dict[str, str] | None = None,
+    ) -> None:
+        """Check the exact scoped entry and its current expiry, including for ordinary material."""
+        entry = self._entries.get((material, permission_use, stage))
+        if entry is None or entry.get("model_corpus") != model:
+            raise Ineligible("no matching scoped corpus grant")
         expires = entry["expires_unix"]
         if type(expires) is not int or expires <= self._now:
-            raise Ineligible("expired open model corpus grant")
+            raise Ineligible("expired scoped corpus grant")
 
 
 def _known_source(source: str) -> bool:

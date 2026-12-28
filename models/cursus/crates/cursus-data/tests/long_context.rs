@@ -5,7 +5,10 @@ use std::cell::Cell;
 use cursus_data::long_context::{
     self as lc, LocalFile, LocalReader, Origin, Partition, PermissionUse, Reader, Stage, Storage,
 };
-use long_context_fixture::{ALPHA, BETA, DELTA, EXPIRY, Fixture, NOW, RENAME, Spy, denied};
+use cursus_data::tokenizer::{IM_END_ID, RawText, SPECIAL_TOKENS};
+use long_context_fixture::{
+    ALPHA, BETA, DELTA, EXPIRY, Fixture, NOW, RENAME, Spy, denied, synthetic_tokenizer,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -18,11 +21,11 @@ fn long_context_manifest_reproducible() {
     let manifest: Value = serde_json::from_slice(first.manifest()).unwrap();
     assert_eq!(manifest["families"]["train"]["source_bytes"], ALPHA.len() + BETA.len());
     assert_eq!(manifest["families"]["dev"]["source_bytes"], DELTA.len());
-    assert_eq!(
-        manifest["families"]["train"]["actual_lengths_tokens"],
-        json!([ALPHA.len() + BETA.len(), ALPHA.len()]),
-    );
-    assert_eq!(manifest["families"]["dev"]["packed_tokens"], DELTA.len());
+    let literal = RawText::new(&synthetic_tokenizer()).unwrap();
+    let lengths =
+        [format!("{ALPHA}{BETA}"), ALPHA.into()].map(|text| literal.encode(&text).unwrap().len());
+    assert_eq!(manifest["families"]["train"]["actual_lengths_tokens"], json!(lengths));
+    assert_eq!(manifest["families"]["dev"]["packed_tokens"], literal.encode(DELTA).unwrap().len());
     assert_eq!(manifest["tokenizer"]["sha256"], fixture.plan.tokenizer.sha256);
     assert_eq!(manifest["recipe"]["source"], "experiments/princeps-context/pins.json");
     assert_eq!(manifest["material"]["alpha"]["identity"]["licence"], "CC0-1.0");
@@ -45,8 +48,39 @@ fn long_context_manifest_reproducible() {
     band.reapprove();
     let built = band.build().unwrap();
     let manifest: Value = serde_json::from_slice(built.manifest()).unwrap();
-    assert_eq!(manifest["shards"][1]["records"][0]["tokens"], longer.len());
+    assert_eq!(
+        manifest["shards"][1]["records"][0]["tokens"],
+        literal.encode(&longer).unwrap().len()
+    );
     assert_eq!(manifest["shards"][1]["records"][0]["stratum"], "short_2k");
+    check_literal_packing();
+}
+
+fn check_literal_packing() {
+    let mut fixture = Fixture::new();
+    let text = format!("{}\n東京 café 🦀\n", SPECIAL_TOKENS.join(" "));
+    let joined = format!("{text}{BETA}");
+    fixture.replace("alpha", &text);
+    fixture.replace("assembled", &joined);
+    fixture.reapprove();
+    let built = fixture.build().unwrap();
+    let manifest: Value = serde_json::from_slice(built.manifest()).unwrap();
+    let (words, leftover) = built.token_shards()[0].as_chunks::<4>();
+    assert!(leftover.is_empty());
+    let ids: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+    let tokenizer = synthetic_tokenizer();
+    assert_eq!(tokenizer.encode("<|im_end|>", false).unwrap().get_ids(), [IM_END_ID]);
+    let raw = RawText::new(&tokenizer).unwrap();
+    let first = raw.encode(&joined).unwrap();
+    let next = raw.encode(&text).unwrap();
+    let offset = first.len();
+    assert_eq!(manifest["shards"][0]["records"][0]["tokens"], offset);
+    assert_eq!(manifest["shards"][0]["records"][1]["first_token"], offset);
+    assert_eq!(manifest["shards"][0]["records"][1]["tokens"], next.len());
+    assert_eq!(ids[..offset], first);
+    assert_eq!(ids[offset..], next);
+    assert_eq!(raw.decode(&ids[offset..]).unwrap(), text.as_bytes());
+    assert!(ids.iter().all(|id| *id as usize >= SPECIAL_TOKENS.len()));
 }
 
 #[test]
@@ -82,6 +116,7 @@ fn long_context_provenance() {
     denied(missing.build(), "missing lineage");
     assert!(missing.reader.opened.borrow().is_empty());
     check_open_model_corpus();
+    long_context_review::descendant_grants();
 }
 
 fn check_open_model_corpus() {
@@ -265,10 +300,7 @@ fn long_context_collision_receipt() {
     let mut renamed: Value = serde_json::from_str(evidence.record_shards[1].trim_end()).unwrap();
     renamed["content"] = json!(RENAME);
     evidence.record_shards[1] = format!("{renamed}\n");
-    denied(
-        fixture.checker.verify(&evidence, receipt, &fixture.trusted()),
-        "overlaps a held-out source by content",
-    );
+    denied(fixture.checker.verify(&evidence, receipt, &fixture.trusted()), "bound content differs");
     let mut evidence = checkpoint.collision.clone();
     evidence.lineage["alpha"]["transforms"][0] = json!("changed");
     denied(fixture.checker.verify(&evidence, receipt, &fixture.trusted()), "lineage");
@@ -296,6 +328,8 @@ fn long_context_collision_receipt() {
     fixture.replace("delta", RENAME);
     fixture.reapprove();
     denied(fixture.build(), "overlaps a held-out source by content");
+    long_context_review::scoped_checker();
+    long_context_review::isolated_checker_sources();
 }
 
 #[test]
@@ -421,3 +455,4 @@ fn long_context_sealed_partitions() {
 }
 
 mod long_context_mutations;
+mod long_context_review;

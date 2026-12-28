@@ -1,23 +1,26 @@
 //! Validate complete lineage, partition assignment and permissions before source I/O.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::authority::{Approval, Grants, local_path};
 use super::model::{
-    Form, Material, ModelIdentity, Origin, Partition, PermissionUse, Plan, Stage, Storage,
-    material_fingerprint, tokenizer_fingerprint,
+    Bindings, Form, Material, ModelIdentity, Origin, Partition, PermissionUse, Plan, Stage,
+    Storage, material_bindings, tokenizer_fingerprint,
 };
 use super::{invalid, valid_sha256};
 use crate::error::Result;
 
 pub(super) struct Admission<'a> {
-    pub(super) order: Vec<&'a str>,
+    pub(super) bindings: Bindings<'a>,
     pub(super) groups: BTreeMap<&'a str, Partition>,
     pub(super) materials: BTreeMap<&'a str, Approval>,
     pub(super) tokenizer: Approval,
 }
 
 impl Admission<'_> {
+    pub(super) fn earliest_expiry(&self) -> Approval {
+        self.materials.values().copied().fold(self.tokenizer, Approval::min)
+    }
     pub(super) fn require_live(&self, now: u64) -> Result<()> {
         self.tokenizer.require_live("tokenizer", now)?;
         for (&id, &approval) in &self.materials {
@@ -31,7 +34,7 @@ pub(super) fn validate<'a>(plan: &'a Plan, grants: &Grants) -> Result<Admission<
     check_stages(plan)?;
     let groups = check_packing(plan)?;
     let mut keys = BTreeMap::new();
-    let mut graph = Dependencies::default();
+    let bindings = material_bindings(plan)?;
     let mut materials = BTreeMap::new();
     for (&id, &partition) in &groups {
         let material = &plan.materials[id];
@@ -41,7 +44,7 @@ pub(super) fn validate<'a>(plan: &'a Plan, grants: &Grants) -> Result<Admission<
                 return Err(invalid(format!("{id}: lineage overlaps another partition")));
             }
         }
-        graph.add(id, validated_parents(plan, id, material)?);
+        validate_parents(plan, id, material)?;
         let model =
             (material.origin == Origin::OpenModelCorpus).then(|| ModelIdentity::from(material));
         let scope = plan.scope(partition)?;
@@ -52,7 +55,7 @@ pub(super) fn validate<'a>(plan: &'a Plan, grants: &Grants) -> Result<Admission<
             )));
         }
         let approval =
-            grants.require(id, &material_fingerprint(plan, id)?, scope, model.as_ref())?;
+            grants.require(id, &bindings.by_id[id].fingerprint, scope, model.as_ref())?;
         materials.insert(id, approval);
     }
     if !local_path(&plan.tokenizer.path)
@@ -72,7 +75,7 @@ pub(super) fn validate<'a>(plan: &'a Plan, grants: &Grants) -> Result<Admission<
             return Err(invalid("historical evidence gap requires a reason"));
         }
     }
-    Ok(Admission { order: graph.order()?, groups, materials, tokenizer })
+    Ok(Admission { bindings, groups, materials, tokenizer })
 }
 
 fn check_stages(plan: &Plan) -> Result<()> {
@@ -230,14 +233,10 @@ pub(super) fn identity_keys(plan: &Plan, material: &Material) -> Result<BTreeSet
     Ok(keys)
 }
 
-fn validated_parents<'a>(
-    plan: &'a Plan,
-    id: &str,
-    item: &'a Material,
-) -> Result<BTreeSet<&'a str>> {
+fn validate_parents(plan: &Plan, id: &str, item: &Material) -> Result<()> {
     let inputs = item.storage.inputs();
     if inputs.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(());
     }
     let inherits_model =
         inputs.iter().any(|parent| plan.materials[parent].origin == Origin::OpenModelCorpus);
@@ -255,41 +254,5 @@ fn validated_parents<'a>(
             "{id}: open model corpus ancestry was changed by transformation"
         )));
     }
-    Ok(inputs.iter().map(String::as_str).collect())
-}
-
-#[derive(Default)]
-struct Dependencies<'a> {
-    pending: BTreeMap<&'a str, usize>,
-    successors: BTreeMap<&'a str, Vec<&'a str>>,
-}
-
-impl<'a> Dependencies<'a> {
-    fn add(&mut self, id: &'a str, parents: BTreeSet<&'a str>) {
-        self.pending.insert(id, parents.len());
-        for parent in parents {
-            self.successors.entry(parent).or_default().push(id);
-        }
-    }
-
-    fn order(mut self) -> Result<Vec<&'a str>> {
-        let mut order = Vec::new();
-        let mut ready: BTreeSet<_> =
-            self.pending.iter().filter_map(|(&id, &count)| (count == 0).then_some(id)).collect();
-        while let Some(id) = ready.pop_first() {
-            order.push(id);
-            for child in self.successors.remove(id).into_iter().flatten() {
-                let count =
-                    self.pending.get_mut(child).ok_or_else(|| invalid("missing lineage node"))?;
-                *count -= 1;
-                if *count == 0 {
-                    ready.insert(child);
-                }
-            }
-        }
-        if order.len() != self.pending.len() {
-            return Err(invalid("cyclic material ancestry"));
-        }
-        Ok(order)
-    }
+    Ok(())
 }

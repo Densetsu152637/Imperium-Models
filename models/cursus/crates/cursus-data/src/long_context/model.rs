@@ -1,11 +1,11 @@
 //! Input declarations and authority taken from the caller's separate records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{invalid, json_sha256, sha256};
+use super::{invalid, sha256};
 use crate::error::Result;
 
 /// A family is assigned to one partition before its material or packing is read.
@@ -285,22 +285,102 @@ pub fn utc_now() -> u64 {
         .map_or(u64::MAX, |elapsed| elapsed.as_secs())
 }
 
-/// Fingerprint the entire immutable declaration and its preassigned family.
+/// Fingerprint an immutable declaration, its family and all resolved ordered inputs.
 pub fn material_fingerprint(plan: &Plan, id: &str) -> Result<String> {
-    Ok(sha256(material_binding(plan, id)?.as_bytes()))
+    fingerprint_materials(plan)?.remove(id).ok_or_else(|| invalid(format!("missing material {id}")))
 }
 
-pub(super) fn material_binding(plan: &Plan, id: &str) -> Result<String> {
-    let material =
-        plan.materials.get(id).ok_or_else(|| invalid(format!("missing material {id}")))?;
-    let family = plan
-        .families
-        .get(&material.family)
-        .ok_or_else(|| invalid(format!("missing family {}", material.family)))?;
-    Ok(serde_json::to_string(&("princeps-material/1", id, material, family))?)
+/// Compute all grant fingerprints in dependency order with one pass over the material graph.
+pub fn fingerprint_materials(plan: &Plan) -> Result<BTreeMap<String, String>> {
+    Ok(material_bindings(plan)?
+        .by_id
+        .into_iter()
+        .map(|(id, material)| (id.to_owned(), material.fingerprint))
+        .collect())
+}
+
+pub(super) struct MaterialBinding {
+    pub(super) fingerprint: String,
+    pub(super) declaration: String,
+}
+
+pub(super) struct Bindings<'a> {
+    pub(super) order: Vec<&'a str>,
+    pub(super) by_id: BTreeMap<&'a str, MaterialBinding>,
+}
+
+pub(super) fn material_bindings(plan: &Plan) -> Result<Bindings<'_>> {
+    let mut graph = Dependencies::default();
+    for (id, material) in &plan.materials {
+        let inputs: BTreeSet<_> = material.storage.inputs().iter().map(String::as_str).collect();
+        if let Some(missing) = inputs.iter().find(|&&input| !plan.materials.contains_key(input)) {
+            return Err(invalid(format!("{id}: missing lineage material {missing}")));
+        }
+        graph.add(id, inputs);
+    }
+    let order = graph.order()?;
+    let mut by_id = BTreeMap::<&str, MaterialBinding>::new();
+    for &id in &order {
+        let item = &plan.materials[id];
+        let family = plan
+            .families
+            .get(&item.family)
+            .ok_or_else(|| invalid(format!("missing family {}", item.family)))?;
+        let parents: Vec<_> = item
+            .storage
+            .inputs()
+            .iter()
+            .map(|parent| (parent, &by_id[parent.as_str()].fingerprint))
+            .collect();
+        let declaration =
+            serde_json::to_string(&("princeps-material/2", id, item, family, parents))?;
+        let fingerprint = sha256(declaration.as_bytes());
+        by_id.insert(id, MaterialBinding { fingerprint, declaration });
+    }
+    Ok(Bindings { order, by_id })
 }
 
 /// Fingerprint the exact separate tokenizer read.
 pub fn tokenizer_fingerprint(tokenizer: &LocalFile) -> Result<String> {
-    json_sha256(&("princeps-tokenizer/1", tokenizer))
+    Ok(sha256(tokenizer_binding(tokenizer)?.as_bytes()))
+}
+
+pub(super) fn tokenizer_binding(tokenizer: &LocalFile) -> Result<String> {
+    Ok(serde_json::to_string(&("princeps-tokenizer/1", tokenizer))?)
+}
+
+#[derive(Default)]
+struct Dependencies<'a> {
+    pending: BTreeMap<&'a str, usize>,
+    successors: BTreeMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> Dependencies<'a> {
+    fn add(&mut self, id: &'a str, parents: BTreeSet<&'a str>) {
+        self.pending.insert(id, parents.len());
+        for parent in parents {
+            self.successors.entry(parent).or_default().push(id);
+        }
+    }
+
+    fn order(mut self) -> Result<Vec<&'a str>> {
+        let mut order = Vec::new();
+        let mut ready: BTreeSet<_> =
+            self.pending.iter().filter_map(|(&id, &count)| (count == 0).then_some(id)).collect();
+        while let Some(id) = ready.pop_first() {
+            order.push(id);
+            for child in self.successors.remove(id).into_iter().flatten() {
+                let count =
+                    self.pending.get_mut(child).ok_or_else(|| invalid("missing lineage node"))?;
+                *count -= 1;
+                if *count == 0 {
+                    ready.insert(child);
+                }
+            }
+        }
+        if order.len() != self.pending.len() {
+            return Err(invalid("cyclic material ancestry"));
+        }
+        Ok(order)
+    }
 }

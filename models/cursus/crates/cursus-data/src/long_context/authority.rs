@@ -24,6 +24,10 @@ pub(super) struct Approval {
 }
 
 impl Approval {
+    pub(super) fn min(self, other: Self) -> Self {
+        Self { expires_unix: self.expires_unix.min(other.expires_unix) }
+    }
+
     pub(super) fn require_live(self, subject: &str, now: u64) -> Result<()> {
         if self.expires_unix <= now {
             return Err(invalid(format!("{subject}: expired grant")));

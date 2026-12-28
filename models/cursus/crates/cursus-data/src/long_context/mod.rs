@@ -16,10 +16,11 @@ pub use checker::{Checker, Evidence, Receipt};
 pub use model::{
     ContentPin, Family, Form, Grant, GrantRecord, Join, LocalFile, Material, ModelIdentity, Origin,
     Partition, PermissionUse, Plan, Sample, Shard, Stage, Storage, Trusted, Unavailable,
-    UnavailableStatus, material_fingerprint, tokenizer_fingerprint, utc_now,
+    UnavailableStatus, fingerprint_materials, material_fingerprint, tokenizer_fingerprint, utc_now,
 };
 
 use crate::error::{Error, Result};
+use crate::tokenizer::RawText;
 
 /// Private checkpoint. It includes granted source text and must be stored separately from metadata.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -34,6 +35,7 @@ pub struct Checkpoint {
 /// Artifacts that completed provenance, permissions, collision and byte round-trip checks.
 pub struct VerifiedBuild {
     checkpoint: Checkpoint,
+    approval: authority::Approval,
 }
 
 impl VerifiedBuild {
@@ -62,6 +64,8 @@ pub fn builder_revision() -> Result<String> {
         include_bytes!("assemble.rs").as_slice(),
         include_bytes!("authority.rs").as_slice(),
         include_bytes!("checker.rs").as_slice(),
+        include_bytes!("checker_bootstrap.py").as_slice(),
+        include_bytes!("../tokenizer.rs").as_slice(),
         include_bytes!("model.rs").as_slice(),
         artifact::STRATA.as_bytes(),
         include_bytes!("../../../../configs/princeps-long-context/recheck-triggers.json")
@@ -96,8 +100,10 @@ pub fn build(
     let collision = checker::evidence(plan, &admission, &documents)?;
     let receipt = checker.clear(&collision, trusted)?;
     let packed = artifact::pack(plan, &documents, &tokenizer, &receipt, trusted)?;
-    admission.require_live(trusted.now_unix())?;
+    let approval = admission.earliest_expiry();
+    approval.require_live("build", trusted.now_unix())?;
     Ok(VerifiedBuild {
+        approval,
         checkpoint: Checkpoint {
             manifest: packed.manifest,
             collision,
@@ -107,7 +113,7 @@ pub fn build(
     })
 }
 
-fn lossless_tokenizer(bytes: &[u8]) -> Result<Tokenizer> {
+fn lossless_tokenizer(bytes: &[u8]) -> Result<RawText> {
     let config: serde_json::Value = serde_json::from_slice(bytes)?;
     let dropout = &config["model"]["dropout"];
     if config["model"]["type"] != "BPE"
@@ -117,7 +123,9 @@ fn lossless_tokenizer(bytes: &[u8]) -> Result<Tokenizer> {
     {
         return Err(invalid("tokenizer requires deterministic BPE without padding or truncation"));
     }
-    Tokenizer::from_bytes(bytes).map_err(|error| Error::Tokenizer(error.to_string()))
+    let tokenizer =
+        Tokenizer::from_bytes(bytes).map_err(|error| Error::Tokenizer(error.to_string()))?;
+    RawText::new(&tokenizer)
 }
 
 /// Rebuild and compare every persisted byte. Stale or incomplete checkpoints cannot be consumed.
@@ -138,6 +146,7 @@ pub fn resume(
     if &rebuilt.checkpoint != checkpoint {
         return Err(invalid("stale checkpoint after complete rebuild"));
     }
+    rebuilt.approval.require_live("resume", trusted.now_unix())?;
     Ok(rebuilt)
 }
 

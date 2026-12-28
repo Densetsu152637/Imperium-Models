@@ -73,6 +73,28 @@ class LongContextIndex(unittest.TestCase):
             with self.subTest(source=source.ops), self.assertRaises(seal.MissingProvenance):
                 self._clear(plain_second, source)
 
+    def test_lexically_empty_workflow_has_exact_coverage_across_forms(self):
+        first, second, *_ = fixtures.sources()
+        held = seal.features(replace(first, content="東京"))
+        self.assertEqual(len(held["lines"]), 1)
+        candidate = replace(second, content="東京", ops=seal.PLAIN_TEXT, edges=())
+        exclusion = {"version": seal.VERSION, "entries": [held]}
+        with self.assertRaisesRegex(collision.Collision, "held-out source by content"):
+            self._check_against(candidate, exclusion)
+        distinct = replace(candidate, content="大阪")
+        self._check_against(distinct, exclusion)
+        legacy = {"version": seal.VERSION, "entries": [{**held, "lines": []}]}
+        with self.assertRaisesRegex(collision.Collision, "lexical gap"):
+            self._check_against(distinct, legacy)
+
+    @staticmethod
+    def _check_against(candidate: seal.Source, exclusion: dict) -> None:
+        item = record(candidate)
+        collision.check(
+            (shard(item),), lineage(item), {"training": (candidate.identifier,), "development": ()},
+            exclusion, fingerprint.digest(exclusion),
+        )
+
     @staticmethod
     def _clear(first: seal.Source, second: seal.Source) -> None:
         left, right = record(first), record(second)

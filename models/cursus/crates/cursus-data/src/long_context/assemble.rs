@@ -21,7 +21,7 @@ pub(super) fn assemble<'a>(
     trusted: &Trusted<'_>,
 ) -> Result<BTreeMap<&'a str, Document>> {
     let mut documents = BTreeMap::new();
-    for &id in &admitted.order {
+    for &id in &admitted.bindings.order {
         let item = &plan.materials[id];
         let mut lineage_keys = identity_keys(plan, item)?;
         let mut ancestry = BTreeSet::from([id.to_owned()]);

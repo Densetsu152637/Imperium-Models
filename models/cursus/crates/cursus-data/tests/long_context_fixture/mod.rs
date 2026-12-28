@@ -13,7 +13,7 @@ use cursus_data::long_context::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+use tokenizers::Tokenizer;
 
 pub const ALPHA: &str =
     "Harbor lanterns guide the midnight ferry.\nKeeper records waves beneath the pier.\n";
@@ -163,25 +163,11 @@ pub fn checker_directory() -> PathBuf {
 }
 
 fn tokenizer_bytes() -> Vec<u8> {
-    let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
-    alphabet.sort_unstable();
-    let vocab: BTreeMap<_, _> =
-        alphabet.into_iter().enumerate().map(|(id, ch)| (ch.to_string(), id as u32)).collect();
-    let byte_level = json!({
-        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false,
-    });
-    serde_json::to_vec(&json!({
-        "version": "1.0",
-        "truncation": null, "padding": null, "added_tokens": [],
-        "normalizer": null, "pre_tokenizer": byte_level,
-        "post_processor": null, "decoder": byte_level,
-        "model": {
-            "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
-            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
-            "ignore_merges": false, "vocab": vocab, "merges": [],
-        },
-    }))
-    .unwrap()
+    include_bytes!("../../../../../../experiments/princeps-text/fixture/tokenizer.json").to_vec()
+}
+
+pub fn synthetic_tokenizer() -> Tokenizer {
+    Tokenizer::from_bytes(tokenizer_bytes()).unwrap()
 }
 
 pub fn family(name: &str, partition: Partition) -> Family {
@@ -246,6 +232,7 @@ pub fn grants_for(plan: &Plan) -> Vec<Grant> {
         expires_unix: EXPIRY,
         model_corpus: None,
     }];
+    let fingerprints = lc::fingerprint_materials(plan).unwrap();
     for (id, material) in &plan.materials {
         let (permission_use, stage) = match plan.families[&material.family].partition {
             Partition::Training => (PermissionUse::Training, plan.training_stage),
@@ -253,7 +240,7 @@ pub fn grants_for(plan: &Plan) -> Vec<Grant> {
             Partition::Confirmation | Partition::Final => continue,
         };
         grants.push(Grant {
-            fingerprint: lc::material_fingerprint(plan, id).unwrap(),
+            fingerprint: fingerprints[id].clone(),
             permission_use,
             stage,
             expires_unix: EXPIRY,

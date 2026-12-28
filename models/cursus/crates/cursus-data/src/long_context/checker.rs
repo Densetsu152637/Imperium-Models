@@ -10,13 +10,12 @@ use serde_json::{Value, json};
 
 use super::admission::Admission;
 use super::assemble::Document;
-use super::model::{
-    Form, ModelIdentity, Origin, Partition, Plan, Trusted, material_binding, material_fingerprint,
-};
+use super::model::{Form, ModelIdentity, Origin, Partition, Plan, Trusted, tokenizer_binding};
 use super::{invalid, json_sha256, normalized_sha256, sha256};
 use crate::error::{IoContext, Result};
 
 const CHECKER_SOURCES: [&str; 4] = ["collision.py", "fingerprint.py", "provenance.py", "seal.py"];
+const BOOTSTRAP: &str = include_str!("checker_bootstrap.py");
 const PLAIN_TEXT: [(&str, &str); 1] = [("$content", "plain-text")];
 
 /// Exact training-side JSONL and metadata carried in a private checkpoint.
@@ -24,6 +23,7 @@ const PLAIN_TEXT: [(&str, &str); 1] = [("$content", "plain-text")];
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub record_shards: Vec<String>,
+    pub tokenizer_binding: String,
     pub lineage: Value,
     pub splits: BTreeMap<String, Vec<String>>,
 }
@@ -39,6 +39,7 @@ pub struct Receipt {
     pub checker_revision: String,
     pub records: usize,
     pub grant_sha256: String,
+    pub tokenizer_binding_sha256: String,
     pub receipt: String,
 }
 
@@ -56,15 +57,7 @@ impl Checker {
 
     /// Recompute the compiled-by-convention checker revision from the four local sources.
     pub fn source_revision(directory: &Path) -> Result<String> {
-        let inventory = CHECKER_SOURCES
-            .into_iter()
-            .map(|name| {
-                let bytes =
-                    std::fs::read(directory.join(name)).ctx("reading pinned checker source")?;
-                Ok(format!("{name} {}", normalized_sha256(&bytes)))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        json_sha256(&inventory)
+        sources_revision(&sources(directory)?)
     }
 
     pub(super) fn preflight(&self, trusted: &Trusted<'_>) -> Result<()> {
@@ -75,7 +68,8 @@ impl Checker {
         Ok(())
     }
 
-    pub(super) fn clear(&self, evidence: &Evidence, trusted: &Trusted<'_>) -> Result<Receipt> {
+    /// Check exact scoped evidence and return a collision receipt without token artifacts.
+    pub fn clear(&self, evidence: &Evidence, trusted: &Trusted<'_>) -> Result<Receipt> {
         self.collision("build", evidence, trusted, None)
     }
 
@@ -103,6 +97,7 @@ impl Checker {
         let mut payload = request(action, trusted);
         payload["shards"] = json!(evidence.record_shards);
         payload["lineage"] = evidence.lineage.clone();
+        payload["tokenizer_binding"] = json!(evidence.tokenizer_binding);
         payload["splits"] = json!(evidence.splits);
         payload["receipt"] = json!(receipt);
         payload["grants"] = json!(
@@ -119,6 +114,7 @@ impl Checker {
             || receipt.exclusion_digest != trusted.exclusion_sha256
             || receipt.checker_revision != trusted.checker_revision
             || receipt.grant_sha256 != trusted.grants_sha256
+            || receipt.tokenizer_binding_sha256 != sha256(evidence.tokenizer_binding.as_bytes())
         {
             return Err(invalid("collision receipt does not describe the exact pinned request"));
         }
@@ -126,19 +122,13 @@ impl Checker {
     }
 
     fn invoke(&self, payload: &Value, expected_revision: &str) -> Result<Value> {
-        if Self::source_revision(&self.directory)? != expected_revision {
+        let sources = sources(&self.directory)?;
+        if sources_revision(&sources)? != expected_revision {
             return Err(invalid("collision checker source revision differs from trusted pin"));
         }
-        let bytes = serde_json::to_vec(payload)?;
-        let script = self.directory.join("collision.py");
-        // A regular file cannot hold import cache entries. Verify and execute source bytes.
-        let mut cache = std::ffi::OsString::from("pycache_prefix=");
-        cache.push(&script);
+        let bytes = serde_json::to_vec(&json!({ "sources": sources, "payload": payload }))?;
         let mut child = Command::new(&self.python)
-            .args(["-B", "-E", "-S", "-X"])
-            .arg(cache)
-            .arg("--")
-            .arg(script)
+            .args(["-I", "-S", "-B", "-c", BOOTSTRAP, expected_revision])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -159,6 +149,25 @@ impl Checker {
     }
 }
 
+fn sources(directory: &Path) -> Result<BTreeMap<&'static str, String>> {
+    CHECKER_SOURCES
+        .into_iter()
+        .map(|name| {
+            let source = std::fs::read_to_string(directory.join(name))
+                .ctx("reading pinned checker source")?;
+            Ok((name, source))
+        })
+        .collect()
+}
+
+fn sources_revision(sources: &BTreeMap<&str, String>) -> Result<String> {
+    let inventory: Vec<_> = CHECKER_SOURCES
+        .iter()
+        .map(|&name| format!("{name} {}", normalized_sha256(sources[name].as_bytes())))
+        .collect();
+    json_sha256(&inventory)
+}
+
 fn request(action: &str, trusted: &Trusted<'_>) -> Value {
     json!({
         "action": action,
@@ -176,7 +185,7 @@ pub(super) fn evidence(
     let mut shards = [String::new(), String::new()];
     let mut ids = [Vec::new(), Vec::new()];
     let mut lineage = serde_json::Map::new();
-    for &id in &admission.order {
+    for &id in &admission.bindings.order {
         let item = &plan.materials[id];
         let document = &documents[id];
         let split = match admission.groups[id] {
@@ -189,9 +198,10 @@ pub(super) fn evidence(
         shards[split].push_str(&serde_json::to_string(&record(id, item, document))?);
         shards[split].push('\n');
         ids[split].push(id.to_owned());
-        lineage.insert(id.to_owned(), lineage_entry(plan, id, document)?);
+        lineage.insert(id.to_owned(), lineage_entry(plan, admission, id, document)?);
     }
     Ok(Evidence {
+        tokenizer_binding: tokenizer_binding(&plan.tokenizer)?,
         record_shards: shards.into_iter().filter(|shard| !shard.is_empty()).collect(),
         lineage: Value::Object(lineage),
         splits: ["training".to_owned(), "development".to_owned()].into_iter().zip(ids).collect(),
@@ -214,9 +224,19 @@ fn record(id: &str, item: &super::model::Material, document: &Document) -> Value
     })
 }
 
-fn lineage_entry(plan: &Plan, id: &str, document: &Document) -> Result<Value> {
+fn lineage_entry(
+    plan: &Plan,
+    admission: &Admission<'_>,
+    id: &str,
+    document: &Document,
+) -> Result<Value> {
     let item = &plan.materials[id];
+    let binding = &admission.bindings.by_id[id];
+    let (permission_use, stage) = plan.scope(admission.groups[id])?;
     let mut lineage = json!({
+        "material_binding": binding.declaration,
+        "permission_use": permission_use,
+        "stage": stage,
         "source": item.source,
         "revision": item.revision,
         "licence": item.licence,
@@ -226,9 +246,8 @@ fn lineage_entry(plan: &Plan, id: &str, document: &Document) -> Result<Value> {
     });
     if item.origin == Origin::OpenModelCorpus {
         let mut corpus = json!(ModelIdentity::from(item));
-        corpus["fingerprint"] = json!(material_fingerprint(plan, id)?);
+        corpus["fingerprint"] = json!(binding.fingerprint);
         lineage["model_corpus"] = corpus;
-        lineage["material_binding"] = json!(material_binding(plan, id)?);
     }
     Ok(lineage)
 }

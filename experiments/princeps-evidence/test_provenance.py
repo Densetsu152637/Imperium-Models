@@ -138,6 +138,11 @@ class ScopedModelCorpus(unittest.TestCase):
             with self.subTest(stage=stage), self.assertRaises(Ineligible):
                 provenance.admit("open", stage, catalogue(self.material), policy)
 
+    def test_model_corpus_refuses_a_pinned_but_invalid_nonpilot_scope(self):
+        policy = self.verified({**self.grant, "permission_use": "", "stage": "pretraining"})
+        with self.assertRaisesRegex(Ineligible, "permitted pilot stage"):
+            provenance.admit("open", "pretraining", catalogue(self.material), policy)
+
     def test_public_corpus_category_cannot_hide_teacher_or_transitive_origin(self):
         policy = self.verified(self.grant)
         for origin in ("teacher_output", "distillation_target", "ratio", "model_written", "legacy_emperor"):

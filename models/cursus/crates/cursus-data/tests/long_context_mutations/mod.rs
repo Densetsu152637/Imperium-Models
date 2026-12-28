@@ -37,6 +37,7 @@ fn long_context_change_requires_recheck() {
     exclusions_and_permission_require_recheck();
     checker_change_requires_recheck();
     resume_requires_recheck();
+    super::long_context_review::final_expiry();
 }
 
 fn plan_change_requires_recheck(trigger: &str, change: Mutation) {
