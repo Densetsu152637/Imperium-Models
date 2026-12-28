@@ -13,6 +13,7 @@ pub enum NativeStatus {
 }
 
 impl NativeStatus {
+    /// Preserves explicit source availability without an initialized substitute.
     pub fn available(source: Option<Self>) -> Self {
         source.unwrap_or(Self::Unavailable)
     }
@@ -34,6 +35,7 @@ impl NativeControl {
         Ok(Self { model })
     }
 
+    /// Borrows the unchanged causal decoder.
     pub fn model(&self) -> &LoopLm {
         &self.model
     }

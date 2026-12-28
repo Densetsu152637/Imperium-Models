@@ -28,7 +28,8 @@ impl Trainer {
         path: Option<&Path>,
         write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
     ) -> Result<Self> {
-        if request.resume != path.is_some()
+        if request.purpose != Purpose::Train
+            || request.resume != path.is_some()
             || request.device_index != 0
             || request.tokens < plan.run().max_eval_positions
         {

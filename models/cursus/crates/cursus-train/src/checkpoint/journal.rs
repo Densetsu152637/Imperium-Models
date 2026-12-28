@@ -158,12 +158,18 @@ impl Journal {
         Ok(journal)
     }
 
+    pub fn history(&self) -> &[AttemptRecord] {
+        &self.history
+    }
+
     pub fn failed_cost(&self) -> Cost {
         self.history
             .iter()
             .rev()
             .take_while(|attempt| attempt.reason.is_some())
-            .fold(Cost::default(), |total, attempt| total.total(attempt.cost))
+            .fold(Cost::default(), |total, attempt| {
+                total.total(attempt.cost).total(attempt.evaluation_cost)
+            })
     }
 
     pub fn begin(&mut self, path: &Path, step: u64) -> Result<AttemptRecord> {

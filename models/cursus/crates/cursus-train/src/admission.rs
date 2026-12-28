@@ -14,6 +14,8 @@ mod staging;
 
 use receipt::EvidenceReceipt;
 pub use receipt::OpenTextPins;
+#[cfg(test)]
+pub(crate) use receipt::digest as test_evidence_digest;
 
 /// Independent pins supplied by the operator rather than the presented run.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,6 +94,7 @@ impl Purpose {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
+/// One permitted purpose and its specific partition.
 pub struct GrantUse {
     pub purpose: Purpose,
     pub partition: Partition,
@@ -147,12 +150,15 @@ impl Plan {
         Ok(Self { run, input, digest: sha256(run_bytes), open_text })
     }
 
+    /// Returns the exact approved run configuration for this plan.
     pub fn run(&self) -> &RunManifest {
         &self.run
     }
+    /// Returns the checked input description without reading source bytes.
     pub fn input(&self) -> &InputManifest {
         &self.input
     }
+    /// SHA-256 identity of the exact raw run manifest.
     pub fn digest(&self) -> &str {
         &self.digest
     }

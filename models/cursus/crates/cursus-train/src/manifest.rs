@@ -12,6 +12,7 @@ pub use input::{
     Tokenizer,
 };
 
+/// Returns the lowercase hex digest of exact artifact bytes.
 pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -22,6 +23,7 @@ pub(crate) fn is_digest(value: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// The three ordinary dense pilot controls.
 pub enum ArmId {
     UntiedEqualWeights,
     UntiedEqualWork,
@@ -35,6 +37,7 @@ impl ArmId {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// The production pilot scope and the isolated synthetic test scope.
 pub enum Stage {
     Pilot,
     Synthetic,
@@ -42,12 +45,14 @@ pub enum Stage {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// Numerical precision supported by the baseline engine.
 pub enum Precision {
     F32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// The complete parameter set or an explicit stable-name subset.
 pub enum Selection {
     All,
     Only(Vec<String>),
@@ -64,6 +69,7 @@ impl Selection {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Versioned parameter update selection.
 pub struct WeightMask {
     pub version: u32,
     pub selection: Selection,
@@ -71,6 +77,7 @@ pub struct WeightMask {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Model architecture and update mask for one control arm.
 pub struct Arm {
     pub id: ArmId,
     #[serde(deserialize_with = "parse_model")]
@@ -105,6 +112,7 @@ impl Arm {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Parameters for the baseline bias-corrected Adam update.
 pub struct Adam {
     pub beta1: f64,
     pub beta2: f64,
@@ -113,6 +121,7 @@ pub struct Adam {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// The bounded baseline optimizer schedule.
 pub struct Schedule {
     pub learning_rate: f64,
     pub steps: u64,
@@ -120,6 +129,7 @@ pub struct Schedule {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Separate streams for model initialization, sample order and timing.
 pub struct Seeds {
     pub weights: u64,
     pub data: u64,
@@ -128,12 +138,14 @@ pub struct Seeds {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Independent per-arm cost and physical peak limits.
 pub struct Budget {
     pub wall_ms: u64,
     pub work_macs: u128,
     pub device_bytes: u64,
     pub host_bytes: u64,
     pub ssd_bytes: u64,
+    pub ssd_write_bytes: u64,
     pub spend_microusd: u64,
 }
 
@@ -144,6 +156,7 @@ impl Budget {
             && self.device_bytes > 0
             && self.host_bytes > 0
             && self.ssd_bytes > 0
+            && self.ssd_write_bytes > 0
     }
 }
 
@@ -179,6 +192,7 @@ pub struct RunManifest {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// All three arm ceilings, in the required baseline inventory.
 pub struct Ceilings {
     untied_equal_weights: Budget,
     untied_equal_work: Budget,
@@ -239,6 +253,7 @@ impl RunManifest {
         self.tokenizer.validate()
     }
 
+    /// Selects the named arm in a validated run inventory.
     pub fn arm(&self, id: ArmId) -> &Arm {
         &self.arms[match id {
             ArmId::UntiedEqualWeights => 0,
@@ -247,6 +262,7 @@ impl RunManifest {
         }]
     }
 
+    /// Returns the independently pinned ceiling for an arm.
     pub fn budget(&self, id: ArmId) -> Budget {
         match id {
             ArmId::UntiedEqualWeights => self.ceilings.untied_equal_weights,

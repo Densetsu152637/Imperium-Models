@@ -31,6 +31,7 @@ pub struct MemoryLedger {
 }
 
 impl MemoryLedger {
+    /// Estimates phase peaks for a fixed padded shape before any device allocation.
     pub fn calculate(arm: &Arm, batch: usize, tokens: usize) -> Result<Self> {
         arm.validate()?;
         if batch == 0 || tokens < 2 || batch > i32::MAX as usize || tokens > i32::MAX as usize {
@@ -96,6 +97,12 @@ impl MemoryLedger {
         self.host_peak =
             self.host_peak.checked_add(bytes).ok_or(Error::Invalid("input residency overflow"))?;
         Ok(self)
+    }
+
+    pub(crate) fn step_write_reservation(&self) -> Result<u64> {
+        self.save
+            .checked_add(2 * crate::checkpoint::JOURNAL_LIMIT)
+            .ok_or(Error::Invalid("checkpoint and journal write bound overflow"))
     }
 
     pub(crate) fn on_host(mut self) -> Result<Self> {

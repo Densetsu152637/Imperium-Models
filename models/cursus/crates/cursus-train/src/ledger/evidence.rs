@@ -1,0 +1,370 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Error, Result,
+    admission::{AuthorityProvider, Plan, Purpose},
+    checkpoint::{LockedJournal, current_digest},
+    manifest::{ArmId, is_digest, sha256},
+    state::{AttemptRecord, StopReason},
+};
+
+use super::{Attempt, Cell, Cost, Denominators, Outcome, ResourceRecord, Work, reconcile};
+
+/// Complete durable history resolved against the committed frame under its publication lock.
+pub struct AttemptLog {
+    plan_sha256: String,
+    arm: ArmId,
+    records: Vec<AttemptRecord>,
+    digest: String,
+}
+
+impl AttemptLog {
+    /// Reads the trainer's bounded journal using fresh approval. A substituted frame or missing
+    /// durable intent is rejected. This operation does not open a device.
+    pub fn read(
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        arm: ArmId,
+        capacity: [usize; 2],
+        path: &Path,
+    ) -> Result<Self> {
+        plan.authorize(authority, Purpose::Train)?;
+        let frame = current_digest(path)?;
+        let locked = LockedJournal::open(path, plan, arm, capacity, frame.as_deref())?;
+        let records = locked.journal.history().to_vec();
+        let digest = sha256(&serde_json::to_vec(&(plan.digest(), arm, capacity, &records))?);
+        Ok(Self { plan_sha256: plan.digest().into(), arm, records, digest })
+    }
+
+    /// A separately captured receipt pin used to reconcile the complete assigned cell.
+    pub fn fingerprint(&self) -> &str {
+        &self.digest
+    }
+
+    /// Physical optimizer attempts in durable order.
+    pub fn records(&self) -> &[AttemptRecord] {
+        &self.records
+    }
+}
+
+/// A byte span independently traced back from one target position to the literal source.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditSpan {
+    pub shard_sha256: String,
+    pub target_position: usize,
+    pub source_id: String,
+    pub source_extent: usize,
+    pub start: usize,
+    pub end: usize,
+    pub literal: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CreditDocument {
+    version: u32,
+    plan_sha256: String,
+    tokenizer_sha256: String,
+    spans: Vec<CreditSpan>,
+}
+
+/// Validated N-3b-style independent source-byte attribution. Producer and tokenizer identities
+/// must be fixed before either measured or unmeasured work receives byte credit.
+pub struct CreditMap {
+    plan_sha256: String,
+    spans: Vec<CreditSpan>,
+}
+
+impl CreditMap {
+    /// Checks the exact independent approval and range ownership, then holds immutable credit spans.
+    pub fn parse(plan: &Plan, bytes: &[u8], expected_sha256: &str) -> Result<Self> {
+        if sha256(bytes) != expected_sha256 {
+            return Err(Error::Admission("credit map pin differs"));
+        }
+        let doc: CreditDocument = serde_json::from_slice(bytes)?;
+        if doc.version != 1
+            || doc.plan_sha256 != plan.digest()
+            || doc.tokenizer_sha256 != plan.input().tokenizer.sha256
+        {
+            return Err(Error::Admission("credit map input or tokenizer differs"));
+        }
+        let mut slots = BTreeSet::new();
+        for span in &doc.spans {
+            let shard = plan
+                .input()
+                .token_shards
+                .iter()
+                .find(|shard| shard.sha256 == span.shard_sha256)
+                .ok_or(Error::Invalid("credit references an unknown shard"))?;
+            let tokens = (shard.range.end - shard.range.start) / 4;
+            let owns_source = plan.input().record_shards.iter().any(|record| {
+                shard.records.contains(&record.sha256)
+                    && record.source_ids.contains(&span.source_id)
+            });
+            if !slots.insert((&span.shard_sha256, span.target_position))
+                || !owns_source
+                || span.target_position == 0
+                || span.target_position >= tokens
+                || span.start > span.end
+                || span.end > span.source_extent
+                || (span.literal && span.start == span.end)
+                || (!span.literal && span.start != span.end)
+            {
+                return Err(Error::Invalid("credit source, range or target differs"));
+            }
+        }
+        Ok(Self { plan_sha256: doc.plan_sha256, spans: doc.spans })
+    }
+
+    fn count(&self, plan: &Plan, samples: &BTreeSet<usize>) -> Result<u64> {
+        let mut by_source: BTreeMap<&str, Vec<Range<usize>>> = BTreeMap::new();
+        for span in &self.spans {
+            let included = samples
+                .iter()
+                .any(|&index| plan.input().token_shards[index].sha256 == span.shard_sha256);
+            if span.literal && included {
+                by_source.entry(&span.source_id).or_default().push(span.start..span.end);
+            }
+        }
+        let mut total = 0u64;
+        for ranges in by_source.values_mut() {
+            ranges.sort_unstable_by_key(|range| (range.start, range.end));
+            let mut end = 0;
+            for range in ranges {
+                let new = range.end.saturating_sub(range.start.max(end)) as u64;
+                total =
+                    total.checked_add(new).ok_or(Error::Invalid("source byte totals overflow"))?;
+                end = end.max(range.end);
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// Resource measurements held apart from the submitted attempts and bound to their full digest.
+pub struct MeasurementEvidence {
+    attempt_sha256: String,
+    measurements: super::Measurements,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeasurementDocument {
+    version: u32,
+    attempt_sha256: String,
+    measurements: super::Measurements,
+}
+
+impl MeasurementEvidence {
+    /// Reconciles physical records against the complete set of billed attempts.
+    pub fn parse(log: &AttemptLog, receipt: &[u8], expected_sha256: &str) -> Result<Self> {
+        if sha256(receipt) != expected_sha256 {
+            return Err(Error::Admission("measurement receipt pin differs"));
+        }
+        let document: MeasurementDocument = serde_json::from_slice(receipt)?;
+        let cost = log.records.iter().fold(Cost::default(), |sum, attempt| {
+            sum.total(attempt.cost).total(attempt.evaluation_cost)
+        });
+        let measurements = document.measurements;
+        if document.version != 1
+            || document.attempt_sha256 != log.digest
+            || measurements.billed_microusd != cost.spend_microusd
+            || measurements.ssd_write_bytes < cost.ssd_write_bytes
+            || measurements.elapsed_ms < cost.wall_ms
+            || measurements.allocation_ms < cost.allocation_ms
+        {
+            return Err(Error::Admission("resource receipt omits charged attempt work"));
+        }
+        Ok(Self { attempt_sha256: document.attempt_sha256, measurements })
+    }
+}
+
+/// Independently assigned cell and exact run identity. The receipt pin is held outside the
+/// presented evidence and includes failed as well as successful attempts.
+pub struct Assignment {
+    pub cell: Cell,
+    pub run_sha256: String,
+    pub attempt_sha256: Option<String>,
+}
+
+/// One represented cell. Unrun/refused cells retain their explanatory outcome.
+pub enum SubmittedCell<'a> {
+    Attempted {
+        plan: &'a Plan,
+        log: &'a AttemptLog,
+        credit: &'a CreditMap,
+        telemetry: Option<&'a MeasurementEvidence>,
+    },
+    Unrun {
+        reason: String,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+/// Reconciled assignments, including resource summaries derived from actual sampled ranges.
+pub struct Reconciled {
+    pub denominators: Denominators,
+    pub work: BTreeMap<Cell, Work>,
+    pub resources: BTreeMap<Cell, ResourceRecord>,
+}
+
+/// Requires one independently assigned row per cell and a full, pinned journal for every run.
+pub fn reconcile_logs(
+    assigned: &[Assignment],
+    submitted: &BTreeMap<Cell, SubmittedCell<'_>>,
+) -> Result<Reconciled> {
+    let mut entries = BTreeMap::new();
+    let mut work = BTreeMap::new();
+    let mut resources = BTreeMap::new();
+    let keys: BTreeSet<_> = assigned.iter().map(|entry| &entry.cell).collect();
+    if keys.len() != assigned.len() || !keys.into_iter().eq(submitted.keys()) {
+        return Err(Error::Invalid("the assigned cell inventory differs"));
+    }
+    for assignment in assigned {
+        let cell = &assignment.cell;
+        if !is_digest(&assignment.run_sha256) {
+            return Err(Error::Invalid("missing independent run pin"));
+        }
+        match &submitted[cell] {
+            SubmittedCell::Attempted { plan, log, credit, telemetry } => {
+                if assignment.run_sha256 != plan.digest()
+                    || log.plan_sha256 != plan.digest()
+                    || credit.plan_sha256 != plan.digest()
+                    || cell.arm != log.arm
+                    || assignment.attempt_sha256.as_deref() != Some(log.fingerprint())
+                {
+                    return Err(Error::Admission(
+                        "run, arm, credit or complete attempt evidence differs",
+                    ));
+                }
+                let mut report = derive(plan, cell, log, credit)?;
+                if let Some(evidence) = telemetry {
+                    if evidence.attempt_sha256 != log.digest
+                        || plan.run().stage == crate::manifest::Stage::Synthetic
+                    {
+                        return Err(Error::Admission(
+                            "measurement receipt belongs to a different or unmeasured run",
+                        ));
+                    }
+                    report.resource.measurements = Some(evidence.measurements.clone());
+                    report.resource.validate()?;
+                }
+                entries.insert(cell.clone(), report.attempts);
+                work.insert(cell.clone(), report.work);
+                resources.insert(cell.clone(), report.resource);
+            }
+            SubmittedCell::Unrun { reason } | SubmittedCell::Refused { reason } => {
+                if assignment.attempt_sha256.is_some() || reason.is_empty() {
+                    return Err(Error::Invalid(
+                        "omitted pinned attempt or missing exclusion reason",
+                    ));
+                }
+                let outcome = if matches!(submitted[cell], SubmittedCell::Unrun { .. }) {
+                    Outcome::Unrun
+                } else {
+                    Outcome::Refused
+                };
+                entries.insert(
+                    cell.clone(),
+                    vec![Attempt { outcome, reason: reason.clone(), cost: Cost::default() }],
+                );
+            }
+        }
+    }
+    let cells: Vec<_> = assigned.iter().map(|entry| entry.cell.clone()).collect();
+    Ok(Reconciled { denominators: reconcile(&cells, &entries)?, work, resources })
+}
+
+struct Derived {
+    attempts: Vec<Attempt>,
+    work: Work,
+    resource: ResourceRecord,
+}
+
+fn derive(plan: &Plan, cell: &Cell, log: &AttemptLog, credit: &CreditMap) -> Result<Derived> {
+    let mut total_work = Work::default();
+    let mut lengths = Vec::new();
+    let mut samples = BTreeSet::new();
+    let mut completed = 0;
+    let mut attempts = Vec::new();
+    for attempt in log.records() {
+        total_work.add(attempt.work);
+        for sample in &attempt.samples {
+            let shard = plan
+                .input()
+                .token_shards
+                .get(sample.index)
+                .ok_or(Error::Invalid("attempt shard index differs"))?;
+            if (shard.range.end - shard.range.start) / 4 != sample.tokens {
+                return Err(Error::Invalid("attempt sampled length differs"));
+            }
+            lengths.push(sample.tokens);
+            if attempt.reason.is_none() {
+                samples.insert(sample.index);
+            }
+        }
+        let (outcome, reason) = match attempt.reason {
+            None => {
+                completed += 1;
+                if completed == plan.run().schedule.steps {
+                    (Outcome::Completed, String::new())
+                } else {
+                    (Outcome::Progress, "published optimizer step".into())
+                }
+            }
+            Some(reason) => (outcome(reason), format!("{reason:?}")),
+        };
+        attempts.push(Attempt {
+            outcome,
+            reason,
+            cost: attempt.cost.total(attempt.evaluation_cost),
+        });
+    }
+    if lengths.iter().any(|&length| length > cell.length) || attempts.is_empty() {
+        return Err(Error::Invalid("attempt extent is outside its assignment"));
+    }
+    if lengths.is_empty() {
+        lengths.push(cell.length);
+    }
+    let resource = ResourceRecord {
+        arm: cell.arm,
+        initialized: true,
+        lengths,
+        prefill_split: 0,
+        useful_targets: u64::try_from(
+            log.records()
+                .iter()
+                .filter(|record| record.reason.is_none())
+                .map(|record| record.work.target_tokens)
+                .sum::<u128>(),
+        )
+        .map_err(|_| Error::Invalid("target count overflow"))?,
+        useful_source_bytes: credit.count(plan, &samples)?,
+        measurements: None,
+    };
+    resource.validate()?;
+    Ok(Derived { attempts, work: total_work, resource })
+}
+
+fn outcome(reason: StopReason) -> Outcome {
+    match reason {
+        StopReason::Wall => Outcome::TimedOut,
+        StopReason::Admission => Outcome::Refused,
+        StopReason::Checkpoint => Outcome::RolledBack,
+        StopReason::Cancelled
+        | StopReason::Resource
+        | StopReason::Work
+        | StopReason::ScheduleComplete => Outcome::Stopped,
+        StopReason::NonFiniteLoss
+        | StopReason::NonFiniteGradient
+        | StopReason::DeviceLost
+        | StopReason::Input => Outcome::Failed,
+    }
+}

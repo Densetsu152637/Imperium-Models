@@ -5,6 +5,7 @@ use crate::Result;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Executed baseline work and effective optimizer changes.
 pub struct Work {
     pub target_tokens: u128,
     pub padded_positions: u128,
@@ -20,9 +21,11 @@ pub struct Work {
     pub optimizer_steps: u128,
     pub skipped_steps: u128,
     pub auxiliary_targets: u128,
+    pub auxiliary_loss_bits: u64,
 }
 
 impl Work {
+    /// Exact sum of the recorded forward, backward and replay MACs.
     pub fn macs(self) -> u128 {
         self.forward_macs.saturating_add(self.backward_macs).saturating_add(self.replay_macs)
     }
@@ -60,10 +63,14 @@ impl Work {
         self.optimizer_steps = self.optimizer_steps.saturating_add(next.optimizer_steps);
         self.skipped_steps = self.skipped_steps.saturating_add(next.skipped_steps);
         self.auxiliary_targets = self.auxiliary_targets.saturating_add(next.auxiliary_targets);
+        self.auxiliary_loss_bits = (f64::from_bits(self.auxiliary_loss_bits)
+            + f64::from_bits(next.auxiliary_loss_bits))
+        .to_bits();
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+/// Analytical matched-control work and retained KV payload.
 pub struct ShapeCost {
     pub weights: usize,
     pub work: u128,
@@ -91,6 +98,7 @@ impl ShapeCost {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+/// Matched baseline, equal-weight and equal-work control costs.
 pub struct ControlLedger {
     pub baseline: ShapeCost,
     pub equal_weights: ShapeCost,
@@ -98,15 +106,18 @@ pub struct ControlLedger {
 }
 
 impl ControlLedger {
+    /// Relative discrepancy on the matched weight axis.
     pub fn weight_deviation(self) -> f64 {
         self.equal_weights.weights.abs_diff(self.baseline.weights) as f64
             / self.baseline.weights as f64
     }
 
+    /// Relative discrepancy on the matched work axis.
     pub fn work_deviation(self) -> f64 {
         self.equal_work.work.abs_diff(self.baseline.work) as f64 / self.baseline.work as f64
     }
 
+    /// Reports whether either prescribed comparison misses its bound.
     pub fn attribution_withheld(self) -> bool {
         self.baseline.weights == 0
             || self.baseline.work == 0

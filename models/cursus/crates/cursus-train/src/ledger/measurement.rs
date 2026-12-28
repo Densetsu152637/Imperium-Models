@@ -4,6 +4,7 @@ use crate::{Error, Result, manifest::ArmId};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Independently metered time, transfer, phase and device observations.
 pub struct Measurements {
     pub prefill_ms: u64,
     pub decode_ms: u64,
@@ -24,6 +25,7 @@ pub struct Measurements {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// The measured resource peaks for one execution phase.
 pub struct PhasePeak {
     pub phase: String,
     pub device_bytes: u64,
@@ -33,6 +35,7 @@ pub struct PhasePeak {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Exact input and resource records, with measurement when available.
 pub struct ResourceRecord {
     pub arm: ArmId,
     pub initialized: bool,
@@ -45,6 +48,7 @@ pub struct ResourceRecord {
 }
 
 impl ResourceRecord {
+    /// Constructs a synthetic, explicitly unmeasured resource fixture.
     pub fn synthetic(
         arm: ArmId,
         lengths: &[usize],
@@ -64,6 +68,7 @@ impl ResourceRecord {
         Ok(result)
     }
 
+    /// Refuses inconsistent lengths and incomplete or inconsistent measurements.
     pub fn validate(&self) -> Result<()> {
         if self.lengths.is_empty()
             || self.lengths.contains(&0)
@@ -90,6 +95,7 @@ impl ResourceRecord {
         Ok(())
     }
 
+    /// Returns useful token and lossless source-byte rates when measured.
     pub fn throughput(&self) -> Option<(f64, f64)> {
         let elapsed = self.measurements.as_ref()?.elapsed_ms;
         (elapsed > 0).then(|| {

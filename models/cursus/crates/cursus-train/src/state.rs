@@ -106,10 +106,14 @@ impl State {
             || self.rng.state
                 != run.seeds.data.wrapping_add(self.rng.draws.wrapping_mul(RNG_INCREMENT))
             || self.work.optimizer_steps != u128::from(self.step)
+            || self.work.auxiliary_targets != 0
+            || self.work.auxiliary_loss_bits != 0
             || self.work.macs() > self.cost.work_macs
             || self.cost.work_macs > budget.work_macs
             || self.cost.wall_ms > budget.wall_ms
             || self.cost.spend_microusd > budget.spend_microusd
+            || self.cost.ssd_write_bytes.max(self.cost.reserved_write_bytes)
+                > budget.ssd_write_bytes
         {
             return Err(Error::Invalid("checkpoint counters, sampling shape, RNG or budget"));
         }
@@ -136,6 +140,7 @@ pub struct AttemptRecord {
     pub cost: Cost,
     pub work: Work,
     pub samples: Vec<SampleUse>,
+    pub evaluation_cost: Cost,
 }
 
 impl AttemptRecord {
@@ -147,6 +152,7 @@ impl AttemptRecord {
             cost: Cost::default(),
             work: Work::default(),
             samples: Vec::new(),
+            evaluation_cost: Cost::default(),
         }
     }
 

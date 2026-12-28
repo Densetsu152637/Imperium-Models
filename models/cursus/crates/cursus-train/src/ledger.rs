@@ -1,27 +1,30 @@
+pub mod evidence;
 mod measurement;
 mod memory;
+pub mod timing;
 mod work;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Error, Result,
-    manifest::{ArmId, is_digest},
-};
+use crate::{Error, Result, manifest::ArmId};
 
-pub use measurement::ResourceRecord;
+pub use measurement::{Measurements, PhasePeak, ResourceRecord};
 pub use memory::MemoryLedger;
+pub use timing::{TimingPair, validate_timing};
 pub use work::{ControlLedger, Work, dense_250m};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Charged time, work, storage and monetary totals.
 pub struct Cost {
     pub wall_ms: u64,
     pub allocation_ms: u64,
     pub work_macs: u128,
     pub spend_microusd: u64,
+    pub ssd_write_bytes: u64,
+    pub reserved_write_bytes: u64,
 }
 
 impl Cost {
@@ -31,12 +34,17 @@ impl Cost {
             allocation_ms: self.allocation_ms.saturating_add(next.allocation_ms),
             work_macs: self.work_macs.saturating_add(next.work_macs),
             spend_microusd: self.spend_microusd.saturating_add(next.spend_microusd),
+            ssd_write_bytes: self.ssd_write_bytes.saturating_add(next.ssd_write_bytes),
+            reserved_write_bytes: self
+                .reserved_write_bytes
+                .saturating_add(next.reserved_write_bytes),
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
+/// One independently assigned arm, source, task, length, seed and repeat.
 pub struct Cell {
     pub arm: ArmId,
     pub task: String,
@@ -48,8 +56,10 @@ pub struct Cell {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// Outcome used in reporting attempted and unrun assignments.
 pub enum Outcome {
     Completed,
+    Progress,
     Failed,
     TimedOut,
     Refused,
@@ -62,6 +72,7 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// A single outcome and its charged work.
 pub struct Attempt {
     pub outcome: Outcome,
     pub reason: String,
@@ -69,6 +80,7 @@ pub struct Attempt {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+/// Assigned, attempted and completed counts with all costs.
 pub struct Denominators {
     pub assigned: usize,
     pub attempted: usize,
@@ -80,7 +92,7 @@ pub struct Denominators {
 
 /// Reconciles against a separately preregistered list of cells. Missing assignments and outcomes
 /// are refused. Every attempted outcome contributes its cost, including unsuccessful ones.
-pub fn reconcile(
+pub(crate) fn reconcile(
     assigned: &[Cell],
     entries: &BTreeMap<Cell, Vec<Attempt>>,
 ) -> Result<Denominators> {
@@ -126,41 +138,4 @@ pub fn reconcile(
     totals.cost_per_success_microusd =
         (totals.completed > 0).then(|| totals.cost.spend_microusd as f64 / totals.completed as f64);
     Ok(totals)
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TimingPair {
-    pub source: String,
-    pub seed: u64,
-    pub pair: u32,
-    pub candidate_first: bool,
-    /// Reset contract covers allocations, RNG, cache and trainer state.
-    pub reset_sha256: String,
-}
-
-/// At least six pairs with balanced order per source and seed and the same pinned reset.
-pub fn validate_timing(schedule_seed: u64, pairs: &[TimingPair]) -> Result<()> {
-    let mut groups: BTreeMap<(&str, u64), Vec<&TimingPair>> = BTreeMap::new();
-    for pair in pairs {
-        if pair.source.is_empty() || pair.seed == schedule_seed || !is_digest(&pair.reset_sha256) {
-            return Err(Error::Invalid("timing schedule identity"));
-        }
-        groups.entry((&pair.source, pair.seed)).or_default().push(pair);
-    }
-    if groups.is_empty() {
-        return Err(Error::Invalid("empty timing schedule"));
-    }
-    for group in groups.values() {
-        let keys: BTreeSet<_> = group.iter().map(|pair| pair.pair).collect();
-        let first = group.iter().filter(|pair| pair.candidate_first).count();
-        if first < 3
-            || first * 2 != group.len()
-            || keys.len() != group.len()
-            || group.iter().any(|pair| pair.reset_sha256 != group[0].reset_sha256)
-        {
-            return Err(Error::Invalid("incomplete pairs, timing order or reset"));
-        }
-    }
-    Ok(())
 }

@@ -78,7 +78,7 @@ fn routes_cover_measurements_and_decisions() {
 
 #[test]
 fn excluded_keys_refused() {
-    let fixture = super::admission::fixture();
+    let fixture = super::fixtures::fixture();
     assert!(RunManifest::parse(&fixture.run_bytes()).is_ok());
     for key in [
         "block_generator",

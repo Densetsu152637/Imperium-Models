@@ -13,6 +13,7 @@ use crate::{
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// One committed input/readout row from the decoder.
 pub struct DecodeRecord {
     pub position: usize,
     pub observed_id: usize,
@@ -23,12 +24,14 @@ pub struct DecodeRecord {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// The exact greedy generated IDs and the full committed transcript.
 pub struct Decoded {
     pub generated: Vec<usize>,
     pub records: Vec<DecodeRecord>,
 }
 
 /// Greedy causal replay. Observers receive committed rows and cannot supply tokens or modify state.
+#[cfg(test)]
 pub(crate) fn decode(
     model: &LoopLm,
     prompt: &[usize],
@@ -38,7 +41,7 @@ pub(crate) fn decode(
     decode_checked(model, prompt, steps, observer, |_| Ok(()))
 }
 
-fn decode_checked(
+pub(crate) fn decode_checked(
     model: &LoopLm,
     prompt: &[usize],
     steps: usize,

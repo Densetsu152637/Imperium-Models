@@ -26,6 +26,8 @@ pub struct FitRequest<'a> {
     pub batch: usize,
     pub tokens: usize,
     pub resume: bool,
+    pub purpose: Purpose,
+    pub extra_host_bytes: u64,
 }
 
 /// A process-generated invocation identity plus the immutable work and peak envelope.
@@ -90,9 +92,13 @@ pub(crate) fn authorize_device(
     fit: Option<&dyn FitCheck>,
     write_ledger: impl FnOnce(&MemoryLedger) -> Result<()>,
 ) -> Result<AdmittedFit> {
-    plan.authorize(authority, Purpose::Train)?;
+    plan.authorize(authority, request.purpose)?;
     let mut memory = MemoryLedger::calculate(plan.run().arm(arm), request.batch, request.tokens)?
-        .with_input(plan.input_residency()?)?;
+        .with_input(
+        plan.input_residency()?
+            .checked_add(request.extra_host_bytes)
+            .ok_or(Error::Invalid("operation residency overflow"))?,
+    )?;
     if backend == Backend::Cpu {
         memory = memory.on_host()?;
     }
@@ -100,14 +106,17 @@ pub(crate) fn authorize_device(
     let budget = plan.run().budget(arm);
     if request.invocation.trim().is_empty()
         || !memory.fits(budget)
-        || plan.training_shards().any(|index| {
-            let range = plan.input().token_shards[index].range;
-            (range.end - range.start) / 4 > request.tokens
-        })
+        || (request.purpose == Purpose::Train
+            && memory.step_write_reservation()? > budget.ssd_write_bytes)
+        || (request.purpose == Purpose::Train
+            && plan.training_shards().any(|index| {
+                let range = plan.input().token_shards[index].range;
+                (range.end - range.start) / 4 > request.tokens
+            }))
     {
         return Err(Error::Admission("unbounded device request or insufficient budget"));
     }
-    plan.authorize(authority, Purpose::Train)?;
+    plan.authorize(authority, request.purpose)?;
     let invocation = FitInvocation {
         manifest_sha256: plan.digest(),
         arm,
@@ -125,7 +134,7 @@ pub(crate) fn authorize_device(
     {
         return Err(Error::Admission("device fit approval is mismatched or insufficient"));
     }
-    recheck(plan, authority, Purpose::Train, approval.expires_unix)?;
+    recheck(plan, authority, request.purpose, approval.expires_unix)?;
     Ok(AdmittedFit {
         memory,
         expires: approval.expires_unix,

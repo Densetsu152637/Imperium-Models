@@ -35,6 +35,7 @@ pub struct Trainer {
     attempts: Vec<AttemptRecord>,
     stopped: bool,
     frame: Option<String>,
+    durability: Durability,
     fit_expires_unix: u64,
     pub(crate) evaluation_cost: Cost,
     #[cfg(feature = "cuda")]
@@ -80,6 +81,8 @@ impl Trainer {
             batch,
             tokens,
             resume: path.is_some(),
+            purpose: Purpose::Train,
+            extra_host_bytes: 0,
         };
         let fit = authorize_device(
             plan,
@@ -149,6 +152,7 @@ impl Trainer {
             attempts: Vec::new(),
             stopped: false,
             frame,
+            durability: Durability::Synced,
             fit_expires_unix: fit.expires,
             evaluation_cost: Cost::default(),
             #[cfg(feature = "cuda")]
@@ -169,6 +173,11 @@ impl Trainer {
     /// Attempt records from this live session. Earlier attempts can be read from its journal.
     pub fn attempts(&self) -> &[AttemptRecord] {
         &self.attempts
+    }
+
+    /// Durability of the last publication. A directory-sync failure terminates the session.
+    pub fn durability(&self) -> Durability {
+        self.durability
     }
 
     pub(crate) fn model(&self) -> &LoopLm {
@@ -232,6 +241,9 @@ impl Trainer {
         mut observe: impl FnMut() -> Observation,
     ) -> Result<()> {
         self.live(authority, Purpose::Train)?;
+        if self.state.step >= self.plan.run().schedule.steps {
+            return Err(Error::Stop(StopReason::ScheduleComplete));
+        }
         let locked =
             LockedJournal::open(path, &self.plan, self.arm, self.capacity, self.frame.as_deref());
         let mut locked = match locked {
@@ -243,6 +255,13 @@ impl Trainer {
         };
         let start = Instant::now();
         let prior = self.state.cost.total(locked.journal.failed_cost()).total(self.evaluation_cost);
+        let reservation = self.ledger.step_write_reservation()?;
+        if prior.reserved_write_bytes.checked_add(reservation).is_none_or(|next| {
+            next.max(prior.ssd_write_bytes) > self.plan.run().budget(self.arm).ssd_write_bytes
+        }) {
+            self.stop();
+            return Err(Error::Stop(StopReason::Resource));
+        }
         let mut attempt = match locked.journal.begin(path, self.state.step.saturating_add(1)) {
             Ok(attempt) => attempt,
             Err(error) => {
@@ -250,6 +269,8 @@ impl Trainer {
                 return Err(error);
             }
         };
+        attempt.evaluation_cost = self.evaluation_cost;
+        attempt.cost.reserved_write_bytes = reservation;
         let input = transaction::StepInput { authority, staged, prior, start };
         let result = catch_device_loss(|| {
             self.step_inner(&input, path, &mut observe, &mut attempt, &mut locked.journal)
@@ -261,6 +282,7 @@ impl Trainer {
                 self.optimizer = commit.optimizer;
                 self.state = commit.state;
                 self.frame = Some(commit.digest);
+                self.durability = commit.durability;
                 self.evaluation_cost = Cost::default();
                 if commit.durability == Durability::DirectoryUnconfirmed {
                     self.stop();
@@ -273,6 +295,7 @@ impl Trainer {
                 self.attempts.push(attempt.clone());
                 self.stop();
                 locked.journal.record_failure(path, attempt)?;
+                self.evaluation_cost = Cost::default();
                 Err(error)
             }
         }
@@ -337,12 +360,16 @@ impl Trainer {
             attempt.cost.spend_microusd.max(observation.cost.spend_microusd);
         attempt.cost.work_macs =
             attempt.cost.work_macs.max(observation.cost.work_macs).max(attempt.work.macs());
+        attempt.cost.ssd_write_bytes =
+            attempt.cost.ssd_write_bytes.max(observation.cost.ssd_write_bytes);
         let projected = prior.total(attempt.cost);
         let reason = if projected.wall_ms > ceiling.wall_ms || elapsed > ceiling.wall_ms {
             Some(StopReason::Wall)
         } else if projected.work_macs > ceiling.work_macs {
             Some(StopReason::Work)
-        } else if projected.spend_microusd > ceiling.spend_microusd
+        } else if projected.ssd_write_bytes.max(projected.reserved_write_bytes)
+            > ceiling.ssd_write_bytes
+            || projected.spend_microusd > ceiling.spend_microusd
             || observation.device_bytes > ceiling.device_bytes
             || observation.host_bytes > ceiling.host_bytes
             || observation.ssd_bytes > ceiling.ssd_bytes

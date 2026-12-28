@@ -8,7 +8,7 @@ use cursus_model::imported::{NativeControl, NativeStatus};
 use cursus_model::looped::LoopLm;
 use serde_json::json;
 
-use super::admission::{Fixture, fixture};
+use super::fixtures::{Fixture, fixture};
 use crate::admission::{Authority, AuthorityProvider, Plan, Purpose, StagedShards, TrustedGrant};
 use crate::checkpoint::{Checkpoint, replace_atomic};
 use crate::device::{FitApproval, FitCheck, FitInvocation, FitRequest, prepare_device};
@@ -31,7 +31,7 @@ pub(super) fn with_plan(f: &Fixture, run: impl FnOnce(Plan, Authority<'_>, Stage
     run(plan, auth, staged);
 }
 
-struct FixtureFit;
+pub(super) struct FixtureFit;
 
 impl FitCheck for FixtureFit {
     fn admit(&self, invocation: &FitInvocation<'_>) -> crate::Result<FitApproval> {
@@ -108,6 +108,8 @@ fn no_admission_no_device() {
             batch: 2,
             tokens: 8,
             resume: false,
+            purpose: Purpose::Train,
+            extra_host_bytes: 0,
         };
         let result = prepare_device(
             &plan,
@@ -298,21 +300,25 @@ fn evaluation_no_drift() {
 
 #[test]
 fn trace_replay() {
-    let model = LoopLm::new(super::tiny(true), &Device::flex()).unwrap();
+    use super::scorer::{fixed_choice, refuses_substitution, scored};
+    let model = fixed_choice(1);
     let mut seen = Vec::<DecodeRecord>::new();
-    let yes = decode(&model, &[1, 2, 3], 3, Some(&mut |row| seen.push(row.clone()))).unwrap();
-    let no = decode(&model, &[1, 2, 3], 3, None).unwrap();
+    let yes = decode(&model, &[0], 1, Some(&mut |row| seen.push(row.clone()))).unwrap();
+    let no = decode(&model, &[0], 1, None).unwrap();
+    let negative = decode(&fixed_choice(2), &[0], 1, None).unwrap();
     assert_eq!(yes, no);
     assert_eq!(seen, yes.records);
-    let first = super::scorer::scored(&yes, false);
-    let second = super::scorer::scored(&no, false);
-    let negative = super::scorer::scored(&yes, true);
-    assert_eq!(first, second);
-    assert_eq!(first["grade"]["final"], true);
-    assert_eq!(negative["grade"]["final"], false);
-    assert_eq!(second["raw_probes"].as_object().unwrap().len(), 7);
-    assert_eq!(second["copy_grade"]["verdict"], "incorrect");
-    assert!(seen.windows(2).all(|rows| rows[0].position + 1 == rows[1].position));
+    assert_eq!(yes.generated, [1]);
+    assert_eq!(negative.generated, [2]);
+    let positive = scored(&yes);
+    assert_eq!(positive, scored(&no));
+    assert_eq!(positive["grade"]["final"], true);
+    assert_eq!(positive["copy_grade"]["verdict"], "correct");
+    let lost = scored(&negative);
+    assert_eq!(lost["grade"]["final"], false);
+    assert_eq!(lost["copy_grade"]["verdict"], "incorrect");
+    assert_eq!(lost["raw_probes"].as_object().unwrap().len(), 7);
+    refuses_substitution(&yes);
 }
 
 #[test]
@@ -470,5 +476,58 @@ fn cancellation_after_checkpoint_flush_preserves_frame_and_charge() {
         let mut resumed = resume(&plan, &auth, ARM, &path).unwrap();
         fixture_step(&mut resumed, &auth, &staged, &path);
         assert_eq!(resumed.state().cost.spend_microusd, 17);
+    });
+}
+
+#[test]
+fn old_fit_receipts_cannot_be_replayed_for_the_same_invocation_label() {
+    struct Replay(std::cell::RefCell<Option<String>>);
+    impl FitCheck for Replay {
+        fn admit(&self, invocation: &FitInvocation<'_>) -> crate::Result<FitApproval> {
+            let mut remembered = self.0.borrow_mut();
+            let fingerprint = if let Some(old) = &*remembered {
+                old.clone()
+            } else {
+                let fresh = invocation.fingerprint()?;
+                *remembered = Some(fresh.clone());
+                fresh
+            };
+            Ok(FitApproval {
+                fingerprint,
+                expires_unix: 100,
+                device_limit: invocation.budget.device_bytes,
+            })
+        }
+    }
+    with_plan(&fixture(), |plan, authority, _| {
+        let request = FitRequest {
+            invocation: "duplicate-label",
+            device_index: 0,
+            batch: 2,
+            tokens: 8,
+            resume: false,
+            purpose: Purpose::Train,
+            extra_host_bytes: 0,
+        };
+        let check = Replay(std::cell::RefCell::new(None));
+        let reached = Cell::new(0);
+        for _ in 0..2 {
+            assert!(
+                prepare_device(
+                    &plan,
+                    &authority,
+                    ARM,
+                    &request,
+                    Some(&check),
+                    |_| Ok(()),
+                    || {
+                        reached.set(reached.get() + 1);
+                        Err::<(), _>(crate::Error::Admission("fixture stops short of allocation"))
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(reached.get(), 1);
     });
 }

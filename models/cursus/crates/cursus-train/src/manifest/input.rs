@@ -15,6 +15,7 @@ pub enum Partition {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// The admitted corpus origins, distinguished from test fixtures.
 pub enum Origin {
     OpenHumanWritten,
     IndependentSynthetic,
@@ -23,6 +24,7 @@ pub enum Origin {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Immutable source identity and all named parents.
 pub struct Source {
     pub id: String,
     pub revision: String,
@@ -37,6 +39,7 @@ pub struct Source {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Tokenizer file, vocabulary and merge identities.
 pub struct Tokenizer {
     pub sha256: String,
     pub vocabulary_sha256: String,
@@ -60,6 +63,7 @@ impl Tokenizer {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// A half-open byte range in an immutable token object.
 pub struct ByteRange {
     pub start: usize,
     pub end: usize,
@@ -67,6 +71,7 @@ pub struct ByteRange {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Ordered record IDs and their source identities in one checked object.
 pub struct RecordShard {
     pub sha256: String,
     pub partition: Partition,
@@ -77,6 +82,7 @@ pub struct RecordShard {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// Canonical digest of an ordered sealed partition.
 pub struct PartitionPin {
     pub partition: Partition,
     pub sha256: String,
@@ -84,6 +90,7 @@ pub struct PartitionPin {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// A token-file range with exact record and builder bindings.
 pub struct TokenShard {
     pub sha256: String,
     pub bytes: usize,
@@ -110,6 +117,7 @@ pub struct InputManifest {
 }
 
 impl InputManifest {
+    /// Parses the complete producer schema and checks ancestry and ranges.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let input: Self = serde_json::from_slice(bytes)?;
         if input.version != 1

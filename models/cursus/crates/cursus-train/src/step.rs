@@ -108,21 +108,3 @@ fn update(
     }
     Ok((next, Moments { first, second, time }))
 }
-
-#[cfg(test)]
-pub(crate) fn sgd_reference_step(
-    model: &LoopLm,
-    batch: &TrainingBatch,
-    rate: f64,
-) -> Result<(LoopLm, Work)> {
-    let mut accumulated = Accumulated::default();
-    accumulated.add(model, batch)?;
-    let mut updates = Values::new();
-    let rate = rate / accumulated.work.target_tokens as f64;
-    for (name, value) in weights(model)? {
-        let gradient =
-            accumulated.values.remove(&name).ok_or(Error::Invalid("SGD gradient inventory"))?;
-        updates.insert(name, value.detach() - gradient * rate);
-    }
-    Ok((replace(model.clone(), updates)?, accumulated.work))
-}

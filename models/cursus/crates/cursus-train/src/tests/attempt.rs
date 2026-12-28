@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    admission::fixture,
+    fixtures::fixture,
     life::{resume, start, with_plan},
 };
 
@@ -158,4 +158,68 @@ fn cpu_memory_peaks_are_host_resident() {
         ..plan.run().budget(ARM)
     };
     assert!(!host.fits(limit));
+}
+
+#[test]
+fn exhausted_write_ceiling_stops_before_checkpoint_work() {
+    let mut data = fixture();
+    let plan = data.plan().unwrap();
+    let peak = crate::ledger::MemoryLedger::calculate(plan.run().arm(ARM), 2, 8).unwrap();
+    data.run["ceilings"]["fixed_shared_middle"]["ssd_write_bytes"] =
+        json!(peak.step_write_reservation().unwrap());
+    with_plan(&data, |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut trainer = start(&plan, &auth, ARM).unwrap();
+        plain(&mut trainer, &auth, &staged, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let observations = Cell::new(0);
+        assert!(matches!(
+            trainer.step(&auth, &staged, &path, || {
+                observations.set(observations.get() + 1);
+                Observation::default()
+            }),
+            Err(Error::Stop(StopReason::Resource))
+        ));
+        assert_eq!(observations.get(), 0);
+        assert_eq!(trainer.state().step, 1);
+        assert_eq!(trainer.attempts().len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    });
+}
+
+#[test]
+fn valid_checksum_cannot_bypass_counter_or_second_moment_checks() {
+    with_plan(&fixture(), |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("previous");
+        let mut trainer = start(&plan, &auth, ARM).unwrap();
+        plain(&mut trainer, &auth, &staged, &path).unwrap();
+        let original = Checkpoint::read(&path).unwrap();
+        let wrong = dir.path().join("forged");
+        let mut counter = original.clone();
+        counter.header.state.cursor += 1;
+        counter.stage(&wrong).unwrap().seal(counter.header).unwrap().publish(&wrong).unwrap();
+        assert!(Checkpoint::read_bound(&wrong, Some((&plan, ARM, [2, 8]))).is_err());
+
+        let mut moment = original;
+        moment.tensors.iter_mut().find(|item| !item.second.is_empty()).unwrap().second[0] =
+            (-1.0f32).to_bits();
+        moment.stage(&wrong).unwrap().seal(moment.header).unwrap().publish(&wrong).unwrap();
+        assert!(Checkpoint::read_bound(&wrong, Some((&plan, ARM, [2, 8]))).is_err());
+    });
+}
+
+#[test]
+fn denied_publication_lock_does_not_append_history() {
+    with_plan(&fixture(), |plan, auth, staged| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let lock = std::fs::File::create(dir.path().join("state.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let mut trainer = start(&plan, &auth, ARM).unwrap();
+        assert!(matches!(plain(&mut trainer, &auth, &staged, &path), Err(Error::Admission(_))));
+        assert!(trainer.attempts().is_empty());
+        assert!(!dir.path().join("state.attempts.json").exists());
+    });
 }

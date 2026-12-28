@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::ledger::{
-    Attempt, Cell, Cost, Outcome, ResourceRecord, TimingPair, dense_250m, reconcile,
-    validate_timing,
+    Attempt, Cell, Cost, Outcome, ResourceRecord, dense_250m, reconcile, validate_timing,
 };
 use crate::manifest::ArmId;
 
@@ -65,22 +64,59 @@ fn resource_record_complete() {
 
 #[test]
 fn timing_schedule_balanced() {
-    let base = TimingPair {
-        source: "fixture".into(),
-        seed: 7,
-        pair: 0,
-        candidate_first: false,
-        reset_sha256: "a".repeat(64),
+    use crate::ledger::timing::{ResetEvidence, Side, TimedResult, execute, schedule};
+    use std::cell::RefCell;
+    let reset = ResetEvidence {
+        allocation_sha256: "a".repeat(64),
+        rng_sha256: "b".repeat(64),
+        cache_sha256: "c".repeat(64),
+        state_sha256: "d".repeat(64),
     };
-    let schedule: Vec<_> = (0..6)
-        .map(|pair| TimingPair { pair, candidate_first: pair % 2 == 1, ..base.clone() })
-        .collect();
-    assert!(validate_timing(9, &schedule).is_ok());
-    assert!(validate_timing(7, &schedule).is_err());
-    assert!(validate_timing(9, &schedule[..5]).is_err());
-    let mut bad = schedule;
-    bad[0].candidate_first = true;
-    assert!(validate_timing(9, &bad).is_err());
+    let pairs = schedule(18, "fixture", 7, 8, &reset).unwrap();
+    assert_eq!(pairs, schedule(18, "fixture", 7, 8, &reset).unwrap());
+    assert!((19..90).any(|seed| pairs != schedule(seed, "fixture", 7, 8, &reset).unwrap()));
+    assert!(schedule(18, "fixture", 7, 5, &reset).is_err());
+    assert!(validate_timing(7, &pairs).is_err());
+    assert!(validate_timing(18, &pairs[..5]).is_err());
+    let mut bad = pairs.clone();
+    for pair in &mut bad {
+        pair.candidate_first = true;
+    }
+    assert!(validate_timing(18, &bad).is_err());
+    let mutable = RefCell::new(([3u8; 4], Vec::new()));
+    let report = execute(
+        18,
+        &pairs,
+        |pair, side| {
+            mutable.borrow_mut().0 = [0; 4];
+            if pair.pair == 1 && side == Side::Candidate {
+                return Ok(ResetEvidence { cache_sha256: "e".repeat(64), ..reset.clone() });
+            }
+            Ok(reset.clone())
+        },
+        |pair, side| {
+            let mut state = mutable.borrow_mut();
+            assert_eq!(state.0, [0; 4]);
+            state.0 = [9; 4];
+            state.1.push((pair.pair, side));
+            Ok(None)
+        },
+    )
+    .unwrap();
+    assert!(
+        report[0]
+            .results
+            .iter()
+            .all(|(_, trial)| matches!(trial, TimedResult::Completed { elapsed_ms: None }))
+    );
+    assert!(report[1].results.iter().any(|(_, trial)| matches!(trial, TimedResult::Failed(_))));
+    assert!(!mutable.borrow().1.contains(&(1, Side::Candidate)));
+    for observation in report {
+        assert_eq!(
+            observation.assignment.candidate_first,
+            observation.results[0].0 == Side::Candidate
+        );
+    }
 }
 
 #[test]

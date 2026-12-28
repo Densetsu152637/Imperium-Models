@@ -1,20 +1,19 @@
 use burn::tensor::{Device, Tensor, TensorData, activation::log_softmax};
 use cursus_model::looped::{LoopLm, TrainingBatch, TrainingLane};
 
-use crate::parameters::{grads, weights};
-use crate::step::sgd_reference_step;
+use crate::parameters::grads;
 
-const FIRST: &[usize] = &[1, 4, 7, 3];
-const SECOND: &[usize] = &[2, 5, 9];
+pub(super) const FIRST: &[usize] = &[1, 4, 7, 3];
+pub(super) const SECOND: &[usize] = &[2, 5, 9];
 
-fn assert_close(a: &[f32], b: &[f32]) {
+pub(super) fn assert_close(a: &[f32], b: &[f32]) {
     assert_eq!(a.len(), b.len());
     for (i, (a, b)) in a.iter().zip(b).enumerate() {
         assert!((a - b).abs() <= 1e-4, "{i} {a} != {b}");
     }
 }
 
-fn scalar_reference(
+pub(super) fn scalar_reference(
     logits: Tensor<3>,
     tokens: &[usize],
     observed: &[bool],
@@ -76,27 +75,4 @@ fn planted_parity_error() {
     for shared in [false, true] {
         assert_eq!(gradients(shared, true), (false, true));
     }
-}
-
-#[test]
-fn ordinary_update_reference() {
-    let device = Device::flex().autodiff();
-    let model = LoopLm::new(super::tiny(false), &device).unwrap();
-    let observed = &[true, false, true];
-    let batch =
-        TrainingBatch::new(model.config(), &[TrainingLane::single(FIRST, observed)]).unwrap();
-    let oracle = scalar_reference(model.forward(FIRST).unwrap().logits, FIRST, observed, &device);
-    let explicit = grads(&model, &oracle.backward()).unwrap();
-    let before = weights(&model).unwrap();
-    let (next, stats) = sgd_reference_step(&model, &batch, 0.01).unwrap();
-    assert_eq!(stats.target_tokens, 2);
-    let after = weights(&next).unwrap();
-    for (name, initial) in &before {
-        let initial = initial.to_data().try_to_vec::<f32>().unwrap();
-        let grad = explicit[name].to_data().try_to_vec::<f32>().unwrap();
-        let expected: Vec<_> = initial.iter().zip(grad).map(|(w, g)| w - 0.005 * g).collect();
-        assert_close(&after[name].to_data().try_to_vec::<f32>().unwrap(), &expected);
-    }
-    let no_targets = TrainingLane::single(FIRST, &[false; 3]);
-    assert!(TrainingBatch::new(model.config(), &[no_targets]).is_err());
 }

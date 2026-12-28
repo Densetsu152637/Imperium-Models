@@ -13,6 +13,7 @@ pub struct TrainingLane<'a> {
 }
 
 impl<'a> TrainingLane<'a> {
+    /// Constructs a lane with one segment and an explicit shifted-target mask.
     pub fn single(tokens: &'a [usize], observed: &'a [bool]) -> Self {
         Self { tokens, observed, segment_starts: &[] }
     }
@@ -31,6 +32,7 @@ pub struct TrainingBatch {
 }
 
 impl TrainingBatch {
+    /// Validates lanes and builds the right-padded mask before touching a device.
     pub fn new(config: &LoopConfig, lanes: &[TrainingLane<'_>]) -> Result<Self, LoopError> {
         config.weights()?;
         let tokens = lanes.iter().map(|lane| lane.tokens.len()).max().ok_or(LoopError::Bounds)?;
@@ -109,9 +111,11 @@ impl TrainingBatch {
         Ok(())
     }
 
+    /// The batch size and padded position count.
     pub fn shape(&self) -> [usize; 2] {
         self.shape
     }
+    /// Number of eligible shifted targets in this batch.
     pub fn observed(&self) -> usize {
         self.observed
     }
