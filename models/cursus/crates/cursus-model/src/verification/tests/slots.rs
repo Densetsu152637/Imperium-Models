@@ -235,7 +235,7 @@ fn compare_prefix(got: Prefix<'_>, want: Prefix<'_>) {
 fn publish_serial(slot: &mut Slot<'_>) -> Batch {
     let branch = slot.begin(&slot.revision()).unwrap();
     let batch = slot.serial(&branch, 1).unwrap();
-    assert_eq!(slot.commit(&branch).unwrap(), [batch.clone()]);
+    assert_eq!(slot.commit(&branch).unwrap().as_slice(), std::slice::from_ref(&batch));
     batch
 }
 
