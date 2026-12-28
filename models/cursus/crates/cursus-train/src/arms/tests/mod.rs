@@ -80,7 +80,12 @@ fn policy(m: &ArmManifest, stop: bool) -> FrozenPolicy {
                 signed: head(if stop { -2.0 } else { 2.0 }),
                 repair: head(0.0),
                 damage: head(0.0),
-                later: head(0.0),
+                // This score responds to the causal feature while leaving the
+                // signed-only route and its gate work invariant.
+                later: AffineScore {
+                    weights: (0..width).map(|index| 0.5 / (index + 1) as f64).collect(),
+                    bias: 0.0,
+                },
             },
         },
         horizon: 1,

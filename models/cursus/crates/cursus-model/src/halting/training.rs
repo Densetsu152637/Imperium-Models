@@ -23,19 +23,20 @@ impl HaltingArm<'_> {
         batch.forward_segments(self.model(), |segment| {
             let mut state =
                 self.new_segment_state(segment.lane as u64, segment.segment, segment.tokens.len())?;
-            let (logits, work) = self
-                .prefill(&mut state, segment.tokens)?
-                .into_iter()
-                .map(|trace| {
-                    let entry = ExitWork {
-                        route: trace.route,
-                        depth: trace.token.schedule.executed,
-                        predictions: trace.predictions,
-                        work: trace.work,
-                    };
-                    (trace.token.logits, entry)
-                })
-                .unzip();
+            let mut logits = Vec::with_capacity(segment.tokens.len());
+            let mut work = Vec::with_capacity(segment.tokens.len());
+            for &id in segment.tokens {
+                let trace = self.step(&mut state, id)?;
+                work.push(ExitWork {
+                    route: trace.route,
+                    depth: trace.token.schedule.executed,
+                    predictions: trace.predictions,
+                    work: trace.work,
+                });
+                // Keep differentiable logits and compact receipts. Source history
+                // handles belong only to this token and its active cache.
+                logits.push(trace.token.logits);
+            }
             Ok((Tensor::cat(logits, 1), work))
         })
     }

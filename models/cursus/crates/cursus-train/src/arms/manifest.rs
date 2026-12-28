@@ -133,6 +133,7 @@ impl ArmManifest {
 
     /// Produces a fresh exact sidecar with the failed mechanism disabled and its reason retained.
     /// Existing checkpoints remain bound to the earlier switch set and sidecar digest.
+    /// A still-enabled halting mechanism needs a fresh fit and pin for the changed scope.
     pub fn disable_bytes(&self, arm: Mechanism, reason: String) -> Result<Vec<u8>> {
         let mut sidecar = self.sidecar.clone().ok_or(Error::Invalid("no arm sidecar"))?;
         match arm {
@@ -142,9 +143,8 @@ impl ArmManifest {
             Mechanism::DepthMixing => sidecar.switches.depth_mixing = false,
         }
         sidecar.controls.remove(&arm);
-        if arm == Mechanism::AdaptiveHalting {
-            sidecar.halting_policy_sha256 = None;
-        }
+        // All switches and retained controls are part of the fitted policy scope.
+        sidecar.halting_policy_sha256 = None;
         sidecar.disabled.insert(arm, reason);
         sidecar.validate(&self.baseline_sha256)?;
         Ok(serde_json::to_vec(&sidecar)?)

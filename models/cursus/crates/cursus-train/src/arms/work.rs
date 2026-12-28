@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use cursus_model::{
     halting::{ExitWork, PredictedGains, Route},
     looped::{
@@ -8,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{ArmManifest, ArmOptions, ArmSpec, weights::inventory};
 use crate::{Error, Result, accounting::Work, ledger::MemoryLedger};
+
+const MAX_STRATUM_BYTES: usize = 128;
+const SOURCE_HANDLE_BYTES: u128 = 512;
 
 /// Shape-derived arm allowances in addition to the baseline's ordinary memory ledger.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -22,6 +27,8 @@ pub struct ArmPeaks {
     pub scorer_bytes: u64,
     /// Host and CPU device payload at the largest declared execution phase.
     pub host_peak_bytes: u64,
+    /// Largest token-local source trace, including concurrent staged branch handles.
+    pub trace_bytes: u64,
 }
 
 impl ArmPeaks {
@@ -31,8 +38,12 @@ impl ArmPeaks {
         spec: &ArmSpec,
         [lanes, tokens]: [usize; 2],
     ) -> Result<Self> {
-        let arm = manifest.baseline().arm(spec.validate(manifest)?);
-        let base = MemoryLedger::calculate(arm, lanes, tokens)?;
+        let run = manifest.baseline();
+        if run.trial.task.len() > MAX_STRATUM_BYTES {
+            return Err(Error::Admission("arm stratum exceeds the label bound"));
+        }
+        let arm = run.arm(spec.validate(manifest)?);
+        let base = MemoryLedger::calculate(arm, lanes, tokens)?.on_host()?;
         let cfg = &arm.model;
         let positions = lanes as u128 * tokens as u128;
         let extra: u128 = inventory(spec, cfg)
@@ -44,7 +55,21 @@ impl ArmPeaks {
             ArmOptions::AdaptiveHalting { .. } => 2 * 4 * (cfg.width as u128 + 1) * 8,
             _ => 0,
         };
-        let receipts = positions * (cfg.middle_passes as u128 + 2) * 192;
+        let layers = cfg.middle_passes as u128 + 2;
+        // Keep only the current token's trace. The oldest full-window row is
+        // still materialized before eviction, so it occupies a score slot.
+        let keys = cfg.window.unwrap_or(tokens).min(tokens.saturating_sub(1)) as u128 + 1;
+        let trace = 4 * layers * SOURCE_HANDLE_BYTES * (keys + 1);
+        // Current cache plus concurrent original/staged/restored branch handles.
+        let cache_receipts = 4 * positions * layers * (SOURCE_HANDLE_BYTES / 2);
+        let exits = if matches!(spec.options, ArmOptions::AdaptiveHalting { .. }) {
+            let microbatches = run.accumulation as u128;
+            // Compact exits retained in the step ledger and one label per microbatch.
+            positions * (512 + 512 * microbatches) + microbatches * (MAX_STRATUM_BYTES as u128 + 32)
+        } else {
+            0
+        };
+        let receipts = trace + cache_receipts + exits;
         let workspace = match spec.options {
             ArmOptions::AdaptiveHalting { .. } => positions * cfg.width as u128 * 4,
             ArmOptions::DelayedFeedback { bottleneck } => {
@@ -61,8 +86,7 @@ impl ArmPeaks {
         // reload allowances, and host staging. Side weights, gradients, accumulation,
         // moments, replacement, snapshots and optimizer scratch add to that bound.
         let side_scratch = 24 * extra_bytes;
-        let host_peak =
-            u128::from(base.on_host()?.host_peak) + workspace + side_scratch + receipts + scorer;
+        let host_peak = u128::from(base.host_peak) + workspace + side_scratch + receipts + scorer;
         let bytes = |n| u64::try_from(n).map_err(|_| Error::Invalid("arm peak overflow"));
         Ok(Self {
             weight_bytes: bytes(u128::from(base.weights) + extra_bytes)?,
@@ -74,6 +98,7 @@ impl ArmPeaks {
             evaluation_bytes: bytes(u128::from(base.evaluation) + workspace + receipts + scorer)?,
             scorer_bytes: bytes(scorer)?,
             host_peak_bytes: bytes(host_peak)?,
+            trace_bytes: bytes(trace)?,
         })
     }
 }
@@ -84,7 +109,7 @@ pub struct Exit {
     pub lane: usize,
     pub segment: usize,
     pub position: usize,
-    pub stratum: String,
+    pub stratum: Arc<str>,
     pub depth: usize,
     pub route: Route,
     /// Predictions actually read for this depth, including compute-and-discard controls.
@@ -132,6 +157,10 @@ impl ArmWork {
         reports: Vec<Vec<ExitWork>>,
         stratum: &str,
     ) -> Result<()> {
+        if stratum.len() > MAX_STRATUM_BYTES {
+            return Err(Error::Admission("arm stratum exceeds the label bound"));
+        }
+        let stratum: Arc<str> = Arc::from(stratum);
         for (segment, work) in batch.zip(reports) {
             let schedules: Vec<_> = work
                 .iter()
@@ -142,7 +171,7 @@ impl ArmWork {
                 .work(&vec![cfg.full_schedule(); work.len()], SequenceLayout::Streaming, 4)?
                 .forward_macs();
             for (relative, exit) in work.into_iter().enumerate() {
-                self.add_exit(segment, relative, exit, stratum);
+                self.add_exit(segment, relative, exit, &stratum);
             }
         }
         Ok(())
@@ -153,7 +182,7 @@ impl ArmWork {
         segment: ArmSegment<'_>,
         relative: usize,
         exit: ExitWork,
-        stratum: &str,
+        stratum: &Arc<str>,
     ) {
         self.skipped_middle += exit.work.inactive_middle as u128;
         self.gate_macs += exit.work.gate_affine_macs;
@@ -162,7 +191,7 @@ impl ArmWork {
             lane: segment.lane,
             segment: segment.segment,
             position: segment.start + relative,
-            stratum: stratum.into(),
+            stratum: Arc::clone(stratum),
             depth: exit.depth,
             route: exit.route,
             predictions: exit.predictions,

@@ -9,6 +9,7 @@ use cursus_model::{
     looped::{ArmTrainingBatch, LoopLm},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{ArmManifest, Mechanism};
 use crate::{
@@ -76,6 +77,7 @@ pub fn fit_synthetic_policy(
         || development.partition != Partition::Development
         || training.batch.shape_positions() > 4096
         || development.batch.shape_positions() > 4096
+        || settings.horizon == 0
         || settings.updates == 0
         || settings.updates > 1024
         || settings.rule.incremental_price(settings.bounds).is_err()
@@ -84,7 +86,9 @@ pub fn fit_synthetic_policy(
     }
     let train_examples = super::manifest::examples_digest(training.batch)?;
     let dev_examples = super::manifest::examples_digest(development.batch)?;
-    if !source_identities(training.batch)?.is_disjoint(&source_identities(development.batch)?) {
+    let training_sources = source_identities(training.batch, settings.horizon)?;
+    let development_sources = source_identities(development.batch, settings.horizon)?;
+    if !training_sources.is_disjoint(&development_sources) {
         return Err(Error::Admission("development and training example inventory coincide"));
     }
     let train = collect(model, training.batch, &settings)?;
@@ -142,11 +146,27 @@ pub fn fit_synthetic_policy(
     Ok(result)
 }
 
-fn source_identities(batch: &ArmTrainingBatch<'_>) -> Result<BTreeSet<String>> {
+fn source_identities(batch: &ArmTrainingBatch<'_>, horizon: usize) -> Result<BTreeSet<String>> {
+    let required = horizon.checked_add(1).ok_or(Error::Invalid("halting suffix horizon"))?;
     let mut lanes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut identities = BTreeSet::new();
     for segment in batch.segments() {
         identities.insert(sha256(&serde_json::to_vec(segment.tokens)?));
+        let mut prefix = Sha256::new();
+        let mut observed_run = 0;
+        for (position, &id) in segment.tokens.iter().enumerate() {
+            prefix.update((id as u64).to_le_bytes());
+            if position != 0 {
+                observed_run =
+                    if segment.target(position - 1).is_some() { observed_run + 1 } else { 0 };
+            }
+            // A training feature at query q and its horizon use the causal
+            // prefix through the target at q + horizon + 1. Extra masked
+            // suffix IDs cannot give this same example a new identity.
+            if observed_run >= required {
+                identities.insert(hex::encode(prefix.clone().finalize()));
+            }
+        }
         lanes.entry(segment.lane).or_default().extend_from_slice(segment.tokens);
     }
     for tokens in lanes.into_values() {

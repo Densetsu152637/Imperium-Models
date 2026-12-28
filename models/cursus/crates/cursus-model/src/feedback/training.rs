@@ -13,9 +13,15 @@ impl Feedback<'_> {
         batch.forward_segments(self.model, |segment| {
             let mut state =
                 self.new_segment_state(segment.lane as u64, segment.segment, segment.tokens.len())?;
-            let output = self.prefill(&mut state, segment.tokens)?;
-            let (logits, work) =
-                output.into_iter().map(|output| (output.trace.logits, output.work)).unzip();
+            let mut logits = Vec::with_capacity(segment.tokens.len());
+            let mut work = Vec::with_capacity(segment.tokens.len());
+            for &id in segment.tokens {
+                let output = self.step(&mut state, id)?;
+                // The differentiable graph remains attached to the logits.
+                // Drop the descriptive source list before staging the next token.
+                logits.push(output.trace.logits);
+                work.push(output.work);
+            }
             Ok((Tensor::cat(logits, 1), work))
         })
     }

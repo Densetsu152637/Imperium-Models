@@ -88,6 +88,21 @@ fn halting_fit_and_accounting() {
         .is_err()
     );
 
+    let prefix = [TrainingLane::single(&[1, 4, 7], &[true, true])];
+    let trailing_masked = [TrainingLane::single(&[1, 4, 7, 3], &[true, true, false])];
+    let train = batch(model.config(), &prefix);
+    let dev = batch(model.config(), &trailing_masked);
+    assert!(matches!(
+        fit_synthetic_policy(
+            &model,
+            &m,
+            FitPartition { partition: Partition::Train, batch: &train },
+            FitPartition { partition: Partition::Development, batch: &dev },
+            settings()
+        ),
+        Err(crate::Error::Admission("development and training example inventory coincide"))
+    ));
+
     let mut invalid = preselected.policy;
     invalid.scorer.repair.weights.fill(f64::MAX);
     let forced = crate::parameters::weights(&model)
@@ -109,13 +124,22 @@ fn halting_fit_and_accounting() {
     let input = batch(arm.model.config(), &examples);
     let work = arm.forward(&input).unwrap().work;
     assert_eq!(work.exits.len(), IDS.len() + SHORT.len());
-    assert!(work.exits.iter().all(|exit| exit.depth == 1 && exit.stratum == "literal-copy"));
+    assert!(
+        work.exits.iter().all(|exit| exit.depth == 1 && exit.stratum.as_ref() == "literal-copy")
+    );
     assert_eq!(work.skipped_middle as usize, work.exits.len());
     assert!(work.gate_macs > 0 && work.full_depth_macs > work.dense.forward_macs);
 }
 
 #[test]
 fn negative_controls_matched() {
+    retained_projection_controls();
+    probe_matched_fixed_depth();
+    refuses_unmatched_adaptive_work();
+    retained_dense_controls();
+}
+
+fn retained_projection_controls() {
     let examples = lanes();
     for mechanism in [Mechanism::DelayedFeedback, Mechanism::OneCorrection, Mechanism::DepthMixing]
     {
@@ -135,10 +159,13 @@ fn negative_controls_matched() {
             }
         }
     }
+}
 
+fn probe_matched_fixed_depth() {
+    let examples = lanes();
     let active = start(Mechanism::AdaptiveHalting, None);
     let prepared = batch(active.model.config(), &examples);
-    let chosen = active.compare_initial(&prepared).unwrap();
+    let mut chosen = active.compare_initial(&prepared).unwrap();
     let fixed = start(Mechanism::AdaptiveHalting, Some(Control::WorkMatchedFixedDepth));
     let prepared = batch(fixed.model.config(), &examples);
     let mut matched = fixed.compare_initial(&prepared).unwrap();
@@ -160,10 +187,49 @@ fn negative_controls_matched() {
     .unwrap();
     assert!(grad.iter().all(|(name, value)| close(&values(value), &values(&checked[name]))));
 
-    let ArmOptions::AdaptiveHalting { policy, .. } = &fixed.spec.options else { unreachable!() };
+    assert!(independent_fixed_probe_matches(&fixed, &prepared, &matched));
+    let exits = &matched.forward().work.exits;
+    let first = exits[0].predictions.unwrap().later;
+    let stale = exits
+        .iter()
+        .map(|exit| exit.predictions.unwrap().later)
+        .find(|&later| (later - first).abs() > 1e-8)
+        .expect("different probe features produce distinct later scores");
+    let route = exits[0].route;
+    let gates = exits[0].gate_evaluations;
+    matched.replace_later_for_test(0, stale);
+    assert_eq!(matched.forward().work.exits[0].route, route);
+    assert_eq!(matched.forward().work.exits[0].gate_evaluations, gates);
+    assert_eq!(matched.forward().work.gate_macs, 288);
+    assert_eq!(matched.forward().work.dense.forward_macs, 16_608);
+    assert!(chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).is_err());
+
+    // A common feature substitution can leave the two executions in agreement.
+    // The independent feature replay must reject it even if the pair still matches.
+    chosen.replace_later_for_test(0, stale);
+    chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).unwrap();
+    assert!(!independent_fixed_probe_matches(&fixed, &prepared, &matched));
+
+    chosen.replace_later_for_test(0, first);
+    matched.replace_later_for_test(0, first);
+    chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).unwrap();
+    matched.omit_probe_for_test();
+    assert_eq!(matched.forward().work.dense.forward_macs, 16_608);
+    assert!(chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).is_err());
+}
+
+fn independent_fixed_probe_matches(
+    fixed: &SyntheticArm,
+    prepared: &ArmTrainingBatch<'_>,
+    matched: &ArmComparison,
+) -> bool {
+    let ArmOptions::AdaptiveHalting { policy: frozen, .. } = &fixed.spec.options else {
+        unreachable!()
+    };
     for (segment, receipts) in prepared.segments().zip(
         matched.forward().work.exits.chunks_by(|a, b| (a.lane, a.segment) == (b.lane, b.segment)),
     ) {
+        assert_eq!(segment.tokens.len(), receipts.len());
         let mut prefix = fixed
             .model
             .new_segment_state(segment.lane as u64, segment.segment, segment.tokens.len())
@@ -171,7 +237,7 @@ fn negative_controls_matched() {
         for (&id, exit) in segment.tokens.iter().zip(receipts) {
             let stage = fixed.model.stage(&prefix, id, 1).unwrap();
             let row = values(&stage.traces().last().unwrap().activation);
-            let p = &policy.policy.scorer;
+            let p = &frozen.policy.scorer;
             let [signed, repair, damage, later] =
                 [&p.signed, &p.repair, &p.damage, &p.later].map(|head| {
                     row.iter().zip(&head.weights).map(|(&x, &w)| f64::from(x) * w).sum::<f64>()
@@ -187,15 +253,19 @@ fn negative_controls_matched() {
                 (reported.repair, repair / denominator),
                 (reported.damage, damage / denominator),
             ] {
-                assert!((actual - expected).abs() < 1e-12);
+                let error = (actual - expected).abs();
+                if !error.is_finite() || error >= 1e-12 {
+                    return false;
+                }
             }
             (prefix, _) = fixed.model.finish(stage, 1).unwrap();
         }
     }
-    matched.omit_probe_for_test();
-    assert_eq!(matched.forward().work.dense.forward_macs, 16_608);
-    assert!(chosen.validate_work(&matched, Control::WorkMatchedFixedDepth).is_err());
+    true
+}
 
+fn refuses_unmatched_adaptive_work() {
+    let examples = lanes();
     let continued = policy(&unpinned_manifest(), false);
     let control = |kind| {
         let m = manifest_with_policy(&continued);
@@ -216,7 +286,10 @@ fn negative_controls_matched() {
     let ordinary = control(Some(Control::FixedSharedMiddle));
     assert_eq!(ordinary.forward().work.dense.forward_macs, 21_376);
     assert_eq!(ordinary.forward().work.gate_macs, 0);
+}
 
+fn retained_dense_controls() {
+    let examples = lanes();
     // Run the retained dense constructions on the same shifted targets.
     let m = manifest();
     for dense in [ArmId::FixedSharedMiddle, ArmId::UntiedEqualWeights, ArmId::UntiedEqualWork] {
@@ -310,6 +383,35 @@ fn failed_arm_keeps_baseline() {
         .unwrap();
     let m = ArmManifest::parse(&bytes, Some(&failed_bytes)).unwrap();
     let mut failed: Value = serde_json::from_slice(&failed_bytes).unwrap();
+    let retained = [Mechanism::DelayedFeedback, Mechanism::OneCorrection, Mechanism::DepthMixing];
+    let old_spec = spec(&enabled, Mechanism::AdaptiveHalting, None);
+    let ordinary = baseline(&enabled);
+    let train_examples = [TrainingLane::single(&[1, 4, 7, 3], &[true; 3])];
+    let dev_examples = [TrainingLane::single(&[5, 9, 2, 8], &[true; 3])];
+    let train = batch(ordinary.config(), &train_examples);
+    let dev = batch(ordinary.config(), &dev_examples);
+    for mechanism in retained {
+        let switched = enabled.disable_bytes(mechanism, "held after failure".into()).unwrap();
+        let changed = ArmManifest::parse(&bytes, Some(&switched)).unwrap();
+        assert!(changed.halting_policy_sha256().is_none());
+        assert!(old_spec.validate(&changed).is_err());
+        let settings = policy(&changed, true).policy;
+        let fitted = fit_synthetic_policy(
+            &ordinary,
+            &changed,
+            FitPartition { partition: Partition::Train, batch: &train },
+            FitPartition { partition: Partition::Development, batch: &dev },
+            FitSettings { bounds: settings.bounds, rule: settings.rule, horizon: 1, updates: 1 },
+        )
+        .unwrap();
+        let pinned = changed.pin_halting_policy(&fitted).unwrap();
+        let updated = ArmManifest::parse(&bytes, Some(&pinned)).unwrap();
+        let fresh = ArmSpec {
+            options: ArmOptions::AdaptiveHalting { policy: Box::new(fitted), matched_depth: None },
+            control: None,
+        };
+        assert!(SyntheticArm::start(updated, fresh, CAPACITY).is_ok());
+    }
     assert_eq!(
         m.disabled_reason(Mechanism::DelayedFeedback),
         Some("held after projection failure")
@@ -336,7 +438,11 @@ fn arm_limits_refuse_raw_mask_and_one_byte_under_complete_host_peak() {
     ));
     assert_eq!(arm.checkpoint_step(), 0);
     assert_eq!(arm.rng.draws, 0);
-    let exact = arm.peaks().host_peak_bytes;
+    // Independent from the reported peak: 3,400,560 dense CPU bytes,
+    // 49,920 correction workspace, 3,072 side Adam and tensor scratch,
+    // 49,152 retained cache receipts, and 40,960 current-token trace bytes.
+    let exact = 3_543_664;
+    assert_eq!(arm.peaks().host_peak_bytes, exact);
     let with_limit = |bound| {
         let mut source = fixture();
         source.run["ceilings"]["untied_equal_work"]["host_bytes"] = json!(bound);
@@ -350,5 +456,65 @@ fn arm_limits_refuse_raw_mask_and_one_byte_under_complete_host_peak() {
     assert!(matches!(
         with_limit(exact - 1),
         Err(crate::Error::Admission("synthetic arm payload exceeds the host ceiling"))
+    ));
+}
+
+fn halting_bound_fixture(
+    window: Option<usize>,
+    task: &str,
+    host_bytes: u64,
+) -> (ArmManifest, ArmSpec) {
+    let mut source = fixture();
+    let config = &mut source.run["arms"][2]["model"];
+    for (key, value) in [
+        ("width", 2),
+        ("head_dim", 2),
+        ("ff", 2),
+        ("heads", 1),
+        ("kv_heads", 1),
+        ("middle_passes", 64),
+    ] {
+        config[key] = json!(value);
+    }
+    config["window"] = json!(window);
+    source.run["trial"]["task"] = json!(task);
+    source.run["ceilings"]["fixed_shared_middle"]["host_bytes"] = json!(host_bytes);
+    let baseline = source.run_bytes();
+    let extension = serde_json::to_vec(&sidecar(&baseline)).unwrap();
+    let unpinned = ArmManifest::parse(&baseline, Some(&extension)).unwrap();
+    let policy = policy(&unpinned, true);
+    let pinned = unpinned.pin_halting_policy(&policy).unwrap();
+    let manifest = ArmManifest::parse(&baseline, Some(&pinned)).unwrap();
+    let spec = ArmSpec {
+        control: Some(Control::FixedSharedMiddle),
+        options: ArmOptions::AdaptiveHalting { policy: Box::new(policy), matched_depth: None },
+    };
+    (manifest, spec)
+}
+
+#[test]
+fn arm_limits_bound_full_and_windowed_histories_and_reject_long_labels() {
+    // 66 blocks, 256 positions and one resident token trace. The full
+    // prefix contributes 256 sources per block; window three contributes
+    // four, including the oldest masked slot. A copied trace per token
+    // would take 69,476,352 bytes for inline RowTag values alone.
+    for (window, trace_bytes, host_bytes) in
+        [(None, 34_738_176, 109_879_936), (Some(3), 675_840, 75_817_600)]
+    {
+        let (manifest, spec) = halting_bound_fixture(window, "synthetic", host_bytes - 1);
+        assert!(matches!(
+            SyntheticArm::start(manifest, spec, [1, 256]),
+            Err(crate::Error::Admission("synthetic arm payload exceeds the host ceiling"))
+        ));
+        let (manifest, spec) = halting_bound_fixture(window, "synthetic", host_bytes);
+        let run = SyntheticArm::start(manifest, spec, [1, 256]).unwrap();
+        assert_eq!(run.peaks().trace_bytes, trace_bytes);
+        assert_eq!(run.peaks().host_peak_bytes, host_bytes);
+    }
+    let label = "é".repeat(65);
+    let (manifest, spec) = halting_bound_fixture(None, &label, 109_879_936);
+    assert!(matches!(
+        SyntheticArm::start(manifest, spec, [1, 256]),
+        Err(crate::Error::Admission("arm stratum exceeds the label bound"))
     ));
 }

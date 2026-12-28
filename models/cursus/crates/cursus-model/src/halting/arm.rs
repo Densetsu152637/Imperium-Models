@@ -70,11 +70,7 @@ impl<'a> HaltingArm<'a> {
                 }
             }
             HaltingMode::Adaptive(policy) => {
-                if !shared || policy.bounds.continuation > max {
-                    return Err(HaltingError::DepthBounds);
-                }
-                policy.rule.incremental_price(policy.bounds)?;
-                policy.scorer.validate(config.width)?;
+                Self::validate_policy(config, policy)?;
             }
         }
         Ok(Self { model, mode, fixed_probe: None, owner: Arc::new(()) })
@@ -90,10 +86,26 @@ impl<'a> HaltingArm<'a> {
         if depth != policy.bounds.probe || depth >= policy.bounds.continuation {
             return Err(HaltingError::DepthBounds);
         }
-        let mut arm = Self::new(model, HaltingMode::Adaptive(policy.clone()))?;
-        arm.mode = HaltingMode::Fixed(depth);
-        arm.fixed_probe = Some(policy);
-        Ok(arm)
+        Self::validate_policy(model.config(), &policy)?;
+        Ok(Self {
+            model,
+            mode: HaltingMode::Fixed(depth),
+            fixed_probe: Some(policy),
+            owner: Arc::new(()),
+        })
+    }
+
+    fn validate_policy(
+        config: &crate::looped::LoopConfig,
+        policy: &AdaptivePolicy,
+    ) -> Result<(), HaltingError> {
+        if config.middle_weights != MiddleWeights::Shared
+            || policy.bounds.continuation > config.middle_passes
+        {
+            return Err(HaltingError::DepthBounds);
+        }
+        policy.rule.incremental_price(policy.bounds)?;
+        policy.scorer.validate(config.width)
     }
 
     /// Starts an independent request capped at `max_positions` tokens.

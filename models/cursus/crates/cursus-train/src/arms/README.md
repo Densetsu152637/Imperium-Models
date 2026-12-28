@@ -9,7 +9,10 @@ Select a single mechanism and treatment for each comparison. A change to the
 sidecar requires fresh state.
 
 The arm forward accepts validated lanes, including segment boundaries and
-right-padded lengths. Position q predicts q+1 only when that target is
+right-padded lengths. Halting and feedback release each descriptive token trace
+after extracting differentiable logits and compact work records. The planner
+bounds the current source history and retains one bounded exit label per
+microbatch. Position q predicts q+1 only when that target is
 observed inside the same segment. Feedback and halting use token-ordered
 execution and depth mixing uses an independent parallel forward per segment.
 Use the matching model reference to decode and to capture or restore a
@@ -19,7 +22,9 @@ summary. Restoring a different request or an earlier reset epoch fails.
 Adaptive replay uses the policy from the detached probe objective. The objective
 fits signed gain, repair or damage events, and paired later probability.
 The synthetic fit rejects segment-content overlap between training and
-development even when lanes or masks are rearranged. Pin the frozen policy
+development even when lanes or masks are rearranged. It also rejects a reused
+eligible causal prefix through the labelled suffix even if later masked tokens
+differ. Pin the frozen policy
 digest in the sidecar before using it. The policy binds the fit scope with
 its own pin omitted, so fitting and pinning cannot create a hash cycle. Only the
 selected dense path contributes the language-model gradient. The hard decision

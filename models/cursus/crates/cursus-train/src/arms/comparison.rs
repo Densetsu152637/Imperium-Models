@@ -83,6 +83,11 @@ impl ArmComparison {
         self.measured.work.exits[0].gate_evaluations = 0;
     }
 
+    #[cfg(test)]
+    pub(super) fn replace_later_for_test(&mut self, position: usize, stale_prediction: f64) {
+        self.measured.work.exits[position].predictions.as_mut().unwrap().later = stale_prediction;
+    }
+
     fn validate_gates(&self, fixed: &Self) -> Result<()> {
         let active = &self.measured.work;
         let matched = &fixed.measured.work;
