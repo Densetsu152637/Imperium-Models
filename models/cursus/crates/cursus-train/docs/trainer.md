@@ -1,4 +1,4 @@
-# Cursus baseline trainer
+# Cursus trainer
 
 The trainer supports fixed shared middle and the two ordinary untied controls. The workspace
 Cursus check uses Flex CPU and fictional fixtures. The analytical controls use the released
@@ -58,6 +58,13 @@ once by the observed count. Stable named parameter masks control the Adam update
 hosted oracle compares weights and moments for both decoder layouts. The next step call uses
 the same checkpoint path already bound to the session.
 
+Explicit selected CPU sessions use `VerifiedFit::connect_selected` and
+`Trainer::start_selected_cpu` or `Trainer::resume_selected_cpu`. Follow the
+[arm contract](../src/arms/README.md) for the versioned input, policy and frame
+bindings. A signed selected configuration identifies the original run and
+checked positions, the arm and control, the work accounting revision, the
+exact allowed grant digests and the separately pinned FIT reference bytes.
+
 ## Checkpoint storage and recovery
 
 The checkpoint path, lock marker and checksummed attempt history form one run. Give each
@@ -101,7 +108,7 @@ a prepared but unsettled frame requires external reconciliation, even if it was 
 The checksum detects damage. Recovery assumes the approved directory supplies the current
 sidecar. An older internally consistent copy requires external freshness evidence.
 A directory sync failure after frame replacement stops the live trainer. Export publishes
-trained cursus-loop-v1 bytes to a new destination under the same run's write budget.
+trained cursus-loop-v1 bytes, or a selected arm extension of those bytes, to a new destination under the same run's write budget.
 
 ## Evaluation and evidence
 

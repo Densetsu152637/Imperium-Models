@@ -7,7 +7,7 @@ use crate::{
     manifest::ArmId,
 };
 
-pub use crate::reason::StopReason;
+pub use crate::{arms::SelectedWork, reason::StopReason};
 
 const RNG_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -200,6 +200,12 @@ pub struct AttemptRecord {
     pub evaluation_tokens: Option<usize>,
     /// Settled native outcome from a separate replay journal.
     pub native: Option<NativeReceipt>,
+    /// The selection bound by independent fit, when this attempt is on the selected route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_sha256: Option<String>,
+    /// Selected mechanism work, including executed work from a failed optimizer attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_work: Option<SelectedWork>,
 }
 
 impl AttemptRecord {
@@ -216,6 +222,8 @@ impl AttemptRecord {
             frame_cost: None,
             evaluation_tokens: None,
             native: None,
+            selection_sha256: None,
+            selected_work: None,
         }
     }
 

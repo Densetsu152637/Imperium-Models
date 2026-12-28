@@ -102,6 +102,7 @@ pub(crate) enum ExpectedFrame<'a> {
 
 pub(crate) struct LockedJournal {
     lock: File,
+    selection_sha256: Option<String>,
     pub journal: Journal,
     pub frame: Option<VerifiedFrame>,
     pub opened: Instant,
@@ -154,7 +155,8 @@ impl LockedJournal {
         }
         let journal =
             Journal::recover(path, plan, arm, shape, frame.as_ref(), lock.metadata()?.len() != 0)?;
-        Ok(Self { lock, journal, frame, opened })
+        let selection_sha256 = plan.selected.as_ref().map(|selection| selection.digest.clone());
+        Ok(Self { lock, selection_sha256, journal, frame, opened })
     }
 
     #[cfg(test)]
@@ -181,6 +183,7 @@ impl LockedJournal {
         }
         self.journal.save(path)?;
         let mut attempt = AttemptRecord::new(sequence, next_step, operation);
+        attempt.selection_sha256 = self.selection_sha256.clone();
         attempt.cost.reserved_write_bytes = reserved_write_bytes;
         attempt.cost.write_debit_bytes = reserved_write_bytes;
         Ok(attempt)
@@ -216,11 +219,17 @@ impl Journal {
         if journal.frame.as_deref() != actual_digest {
             return Err(Error::Journal("checkpoint is substituted or its journal is missing"));
         }
-        journal.check_history(actual, plan.run().budget(arm).wall_ms)?;
+        let selected = plan.selected.as_ref().map(|selected| selected.digest.as_str());
+        journal.check_history(actual, plan.run().budget(arm).wall_ms, selected)?;
         Ok(journal)
     }
 
-    fn check_history(&self, actual: Option<&VerifiedFrame>, wall_limit_ms: u64) -> Result<()> {
+    fn check_history(
+        &self,
+        actual: Option<&VerifiedFrame>,
+        wall_limit_ms: u64,
+        selected: Option<&str>,
+    ) -> Result<()> {
         let mut step = 0;
         let mut work = Work::default();
         let mut cost = Cost::default();
@@ -236,6 +245,9 @@ impl Journal {
             };
             if attempt.sequence != index as u64 + 1
                 || attempt.next_step != step + 1
+                || attempt.selection_sha256.as_deref() != selected
+                || (selected.is_none() && attempt.selected_work.is_some())
+                || (selected.is_some() && committed && attempt.selected_work.is_none())
                 || attempt.cost.work_macs < attempt.work.macs()
                 || attempt.cost.write_debit_bytes
                     < attempt.cost.ssd_write_bytes.max(attempt.cost.reserved_write_bytes)
@@ -299,7 +311,7 @@ impl Journal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !initialized => {
                 return Ok(Self {
                     version: 3,
-                    run: plan.digest().into(),
+                    run: plan.journal_digest().into(),
                     arm,
                     shape,
                     frame: None,
@@ -339,7 +351,7 @@ impl Journal {
             );
         }
         if journal.version != 3
-            || journal.run != plan.digest()
+            || journal.run != plan.journal_digest()
             || journal.arm != arm
             || journal.shape != shape
             || journal.frame.as_ref().is_some_and(|sha| !is_digest(sha))

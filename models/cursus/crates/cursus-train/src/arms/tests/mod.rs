@@ -65,7 +65,7 @@ fn manifest() -> ArmManifest {
     manifest_with_policy(&policy(&unpinned_manifest(), true))
 }
 
-fn policy(m: &ArmManifest, stop: bool) -> FrozenPolicy {
+pub(crate) fn policy(m: &ArmManifest, stop: bool) -> FrozenPolicy {
     let width = m.baseline().arm(ArmId::FixedSharedMiddle).model.width;
     let head = |bias| AffineScore { weights: vec![0.0; width], bias };
     let mut result = FrozenPolicy {

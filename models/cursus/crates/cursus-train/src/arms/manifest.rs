@@ -61,8 +61,14 @@ pub struct ArmManifest {
 impl ArmManifest {
     /// Verifies the dense contract, then binds a separately versioned sidecar to its exact bytes.
     pub fn parse(baseline: &[u8], extension: Option<&[u8]>) -> Result<Self> {
-        let run = RunManifest::parse(baseline)?;
-        let baseline_sha256 = sha256(baseline);
+        Self::bind(RunManifest::parse(baseline)?, sha256(baseline), extension)
+    }
+
+    pub(super) fn bind(
+        run: RunManifest,
+        baseline_sha256: String,
+        extension: Option<&[u8]>,
+    ) -> Result<Self> {
         let sidecar = extension.map(serde_json::from_slice::<Sidecar>).transpose()?;
         if let Some(sidecar) = &sidecar {
             sidecar.validate(&baseline_sha256)?;

@@ -521,7 +521,7 @@ fn loop_export_round_trip() {
 fn native_import_mapping() {
     let device = Device::flex();
     let config = super::tiny(true);
-    let m = LoopLm::new(config.clone(), &device).unwrap();
+    let m = crate::parameters::seeded_model(&config, &device, 1).unwrap();
     let weights = m.save_weights().unwrap();
     let native = NativeControl::restore(config.clone(), weights.clone(), &device).unwrap();
     assert_eq!(

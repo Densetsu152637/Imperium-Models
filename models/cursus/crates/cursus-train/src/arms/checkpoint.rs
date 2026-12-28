@@ -128,7 +128,7 @@ impl SyntheticArm {
     }
 }
 
-fn valid_activity(spec: &ArmSpec, step: u64, active_steps: u64) -> bool {
+pub(super) fn valid_activity(spec: &ArmSpec, step: u64, active_steps: u64) -> bool {
     if !spec.side_gradients(true) {
         return active_steps == 0;
     }

@@ -39,7 +39,7 @@ fn synthesize() -> NativeFixture {
     }
     let reference = serde_json::to_vec(&reference).unwrap();
     let config = cursus_model::looped::LoopConfig { vocab, ..super::tiny(true) };
-    let model = LoopLm::new(config.clone(), &Device::flex()).unwrap();
+    let model = crate::parameters::seeded_model(&config, &Device::flex(), 1).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let checkpoint_path = dir.path().join("native.safetensors");
     model.save_checkpoint(&checkpoint_path).unwrap();

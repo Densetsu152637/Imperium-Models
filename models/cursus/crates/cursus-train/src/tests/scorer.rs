@@ -13,7 +13,7 @@ use crate::{
 pub(super) fn fixed_choice(choice: usize) -> LoopLm {
     let device = Device::flex();
     let config = super::tiny(true);
-    let model = LoopLm::new(config.clone(), &device).unwrap();
+    let model = crate::parameters::seeded_model(&config, &device, 1).unwrap();
     let mut params = weights(&model).unwrap();
     for (name, tensor) in &mut params {
         let [size] = tensor.dims();

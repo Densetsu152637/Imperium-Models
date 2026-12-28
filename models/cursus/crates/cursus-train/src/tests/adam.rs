@@ -91,7 +91,7 @@ fn independently_update(
 fn ordinary_update_reference() {
     for shared in [false, true] {
         let device = Device::flex().autodiff();
-        let mut model = LoopLm::new(super::tiny(shared), &device).unwrap();
+        let mut model = crate::parameters::seeded_model(&super::tiny(shared), &device, 1).unwrap();
         let mut optimizer = Optimizer::new();
         let mut oracle = ScalarMoments::new();
         for time in 1..=2 {
@@ -124,7 +124,7 @@ fn ordinary_update_reference() {
 #[test]
 fn nonfinite_execution_separates_forward_from_backward() {
     let device = Device::flex().autodiff();
-    let model = LoopLm::new(super::tiny(true), &device).unwrap();
+    let model = crate::parameters::seeded_model(&super::tiny(true), &device, 1).unwrap();
     let mut invalid = weights(&model).unwrap();
     let [len] = invalid["emb.weight"].dims();
     invalid.insert(

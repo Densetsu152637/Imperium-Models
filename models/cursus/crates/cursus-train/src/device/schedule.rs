@@ -35,11 +35,7 @@ impl ScheduleLimits {
         Checkpoint::check_header_bound(plan, arm, capacity)?;
         let limits = self.operations(plan)?;
         let rows = limits.iter().map(|&(_, count)| count).try_fold(0, add)?;
-        let samples_per_step = capacity[0]
-            .min(plan.training_shards().count())
-            .checked_mul(plan.run().accumulation)
-            .ok_or(Error::Admission("unbounded step sample inventory"))?
-            as u64;
+        let samples_per_step = plan.step_receipt_units(capacity)? as u64;
         let samples = add(mul(self.steps(plan)?, samples_per_step)?, self.evaluations)?;
         LockedJournal::planned_bytes(rows, samples, samples_per_step.max(1))?;
         reserve_remaining(&limits, &[], ledger.save, 0, budget)

@@ -42,9 +42,36 @@ resume and arm export through bounded in-memory fixtures. Its checkpoint contain
 the global update counter, a shared conditional side Adam update count,
 exact f32 bits, per-name moments, seeds, switches and selector identity. The
 versioned arm export extends the dense loop descriptor and restores the
-corresponding reference model for decode. Production stage, sample, fit,
-journal and publication require the existing metered trainer integration and
-independent authority.
+corresponding reference model for decode.
+
+To run a selected CPU session, supply the original checked plan, exact input
+preregistration and positions, exact version 1 arm manifest and serialized
+`ArmSpec` through `SelectedInputs`. Obtain the independently selected verifier
+with `VerifiedFit::connect_selected` and pass it to
+`Trainer::start_selected_cpu` or `Trainer::resume_selected_cpu`. The
+preregistration uses `princeps-pilot-input-preregistration/1`. It links the
+checked input, grant IDs and exact `princeps-pilot-positions/1` bytes to the
+original run. The independent verifier pins both the selected inputs and a
+separate strict FIT reference set. The signed `configure_selected` reply
+supplies the regular fit configuration under `fit` and a separate `approval`.
+The approval carries the version 1 selection, the hash of the sorted exact
+grant digests and the hash of the serialized references. For selected cases,
+the work revision is `cursus-selected-arm-macs-v1`. The case arm pin hashes
+the compact serialized pair of the dense arm and the selection digest. The
+selection digest hashes its typed, serialized record. The independent
+`restore` reply acknowledges the committed frame digest, selection, spent
+cost, step and new invocation binding before device construction.
+
+The metered trainer stages and verifies objects by digest, samples the checked
+ranges, and uses their exact boundaries and observed masks for the chosen
+forward and shared Adam update. Its selected checkpoint binds the selector,
+source layout, controls and policy to the dense and arm parameters, conditional
+Adam times, sampling cursor and random stream. A new permit and separately
+signed frame receipt are required on resume. The run must stage its inputs
+again. A published update and its charge survive late settlement. Evaluation
+needs an independent development grant and approved schedule capacity, and
+uses the matching native arm. Exports publish the committed tagged weights to
+a new destination under the approved schedule.
 
 Work receipts separate actual loop applications, gate and skipped work, feedback
 projections and mixing work. Shape-derived optimizer, accumulation, workspace

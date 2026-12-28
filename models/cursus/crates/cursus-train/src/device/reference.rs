@@ -94,7 +94,10 @@ impl Reference {
             code_revision: run.code_revision.clone(),
             driver,
             control_sha256: run.control_sha256.clone(),
-            arm_sha256: canonical(run.arm(invocation.arm))?,
+            arm_sha256: match &plan.selected {
+                Some(selected) => canonical(&(run.arm(invocation.arm), &selected.digest))?,
+                None => canonical(run.arm(invocation.arm))?,
+            },
             schedule_sha256: canonical(&(
                 run.schedule,
                 run.accumulation,
@@ -103,7 +106,11 @@ impl Reference {
                 run.max_eval_positions,
                 run.max_decode_tokens,
             ))?,
-            work_revision: WORK_REVISION.into(),
+            work_revision: plan
+                .selected
+                .as_ref()
+                .map_or(WORK_REVISION, |selected| &selected.binding.work_revision)
+                .into(),
             seeds_sha256: canonical(&run.seeds)?,
             case_sha256: canonical(&run.trial)?,
             input_sha256: run.input_sha256.clone(),

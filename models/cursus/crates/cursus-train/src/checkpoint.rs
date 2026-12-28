@@ -11,7 +11,8 @@ use crate::{
     Error, Result,
     accounting::{Cost, HEADER_LIMIT, Work},
     admission::Plan,
-    manifest::{ArmId, WeightMask},
+    arms::{runtime::ArmRuntime, selected::SelectedRun},
+    manifest::{ArmId, WeightMask, is_digest},
     parameters::{Values, replace, shapes, weights},
     state::{Rng, State},
     step::{Moments, Optimizer},
@@ -26,6 +27,8 @@ pub(crate) use journal::{ExpectedFrame, LockedJournal, Settlement};
 
 const MAGIC: &[u8; 8] = b"CURCKP02";
 const TRAILER: u64 = 40;
+const DENSE_VERSION: u32 = 2;
+const SELECTED_VERSION: u32 = 3;
 const CHUNK_VALUES: usize = 4096;
 
 /// Metadata committed atomically with its model and optimizer tensors.
@@ -39,6 +42,19 @@ pub struct Header {
     pub mask: WeightMask,
     pub capacity: [usize; 2],
     pub state: State,
+    /// Extension identity and conditional Adam history in a selected frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<SelectedFrame>,
+}
+
+/// Selected metadata covered by the same frame checksum as the model and Adam tensors.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedFrame {
+    /// Digest of the exact approved selector, artifacts, policy and parameter recipe.
+    pub selection_sha256: String,
+    /// Number of committed updates in which the conditional parameters received gradients.
+    pub active_steps: u64,
 }
 
 /// Exact f32 bits of a named parameter and both Adam moments, if selected.
@@ -74,25 +90,40 @@ struct FileHeader {
     tensors: Vec<DirectoryEntry>,
 }
 
+type DenseState = (LoopLm, Optimizer, Option<ArmRuntime>, State);
+
 impl Checkpoint {
     pub(crate) fn check_header_bound(plan: &Plan, arm: ArmId, capacity: [usize; 2]) -> Result<()> {
         let selected = plan.run().arm(arm);
-        let tensors = shapes(&selected.model)?
+        let mut expected: std::collections::BTreeMap<_, _> = shapes(&selected.model)?
             .into_iter()
             .map(|(name, shape)| {
                 let moment_step =
                     if selected.mask.selection.contains(&name) { u64::MAX } else { 0 };
-                DirectoryEntry { name, shape, moment_step }
+                (name, (shape, moment_step))
             })
             .collect();
+        let selection = plan.selected.as_ref().map(|run| {
+            expected.extend(
+                run.inventory(&selected.model)
+                    .into_iter()
+                    .map(|(name, shape)| (name, (shape, u64::MAX))),
+            );
+            SelectedFrame { selection_sha256: run.digest.clone(), active_steps: u64::MAX }
+        });
+        let tensors = expected
+            .into_iter()
+            .map(|(name, (shape, moment_step))| DirectoryEntry { name, shape, moment_step })
+            .collect();
         let header = Header {
-            version: 2,
+            version: if selection.is_some() { SELECTED_VERSION } else { DENSE_VERSION },
             manifest_sha256: plan.digest().into(),
             protocol_revision: plan.run().protocol_revision.clone(),
             arm,
             mask: selected.mask.clone(),
             capacity,
             state: widest_state(),
+            selected: selection,
         };
         encode_header(&FileHeader { header, tensors }).map(drop)
     }
@@ -101,37 +132,38 @@ impl Checkpoint {
         plan: &Plan,
         arm: ArmId,
         capacity: [usize; 2],
-        model: &LoopLm,
-        optimizer: &Optimizer,
+        runtime: (&LoopLm, &Optimizer, Option<&ArmRuntime>),
         state: &State,
     ) -> Result<Self> {
+        let (model, optimizer, side) = runtime;
         let run = plan.run();
-        let shapes = shapes(model.config())?;
-        let mut tensors = Vec::with_capacity(shapes.len());
-        for (name, value) in weights(model)? {
-            let shape = shapes.get(&name).ok_or(Error::Invalid("checkpoint shape"))?.clone();
-            let (moment_step, first, second) = if let Some(moments) = optimizer.get(&name) {
-                (moments.time, bits(&moments.first)?, bits(&moments.second)?)
-            } else {
-                (0, Vec::new(), Vec::new())
-            };
-            tensors.push(TensorState {
-                name,
-                shape,
-                weight: bits(&value)?,
-                moment_step,
-                first,
-                second,
-            });
-        }
+        let mut tensors = capture_tensors(weights(model)?, shapes(model.config())?, optimizer)?;
+        let selection = match (&plan.selected, side) {
+            (None, None) => None,
+            (Some(selected), Some(side)) => {
+                let extra = capture_tensors(
+                    side.values.values.clone(),
+                    selected.inventory(model.config()),
+                    &side.optimizer,
+                )?;
+                tensors.extend(extra);
+                tensors.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+                Some(SelectedFrame {
+                    selection_sha256: selected.digest.clone(),
+                    active_steps: side.active_steps,
+                })
+            }
+            _ => return Err(Error::Invalid("selected checkpoint runtime is absent or unexpected")),
+        };
         let header = Header {
-            version: 2,
+            version: if selection.is_some() { SELECTED_VERSION } else { DENSE_VERSION },
             manifest_sha256: plan.digest().into(),
             protocol_revision: run.protocol_revision.clone(),
             arm,
             mask: run.arm(arm).mask.clone(),
             capacity,
             state: state.clone(),
+            selected: selection,
         };
         Ok(Self { header, tensors })
     }
@@ -199,24 +231,69 @@ impl Checkpoint {
         self,
         model: LoopLm,
         device: &Device,
-    ) -> Result<(LoopLm, Optimizer, State)> {
-        let mut weights = Values::new();
-        let mut optimizer = Optimizer::new();
-        for TensorState { name, weight, moment_step, first, second, .. } in self.tensors {
-            weights.insert(name.clone(), tensor_from_bits(weight, device));
-            if moment_step > 0 {
-                optimizer.insert(
-                    name,
-                    Moments {
-                        first: tensor_from_bits(first, device),
-                        second: tensor_from_bits(second, device),
-                        time: moment_step,
-                    },
-                );
+        selected: Option<&SelectedRun>,
+    ) -> Result<DenseState> {
+        let (dense, side) = match (selected, &self.header.selected) {
+            (None, None) => (self.tensors, None),
+            (Some(selected), Some(frame)) if selected.digest == frame.selection_sha256 => {
+                let inventory = selected.inventory(model.config());
+                let (side, dense): (Vec<_>, _) = self
+                    .tensors
+                    .into_iter()
+                    .partition(|tensor| inventory.contains_key(&tensor.name));
+                let (values, optimizer) = restore_tensors(side, device);
+                (dense, Some(ArmRuntime::restore(values, optimizer, frame.active_steps)))
             }
-        }
-        Ok((replace(model, weights)?, optimizer, self.header.state))
+            _ => return Err(Error::Admission("selected frame and restore route differ")),
+        };
+        let (weights, optimizer) = restore_tensors(dense, device);
+        Ok((replace(model, weights)?, optimizer, side, self.header.state))
     }
+}
+
+fn capture_tensors(
+    values: Values,
+    mut shapes: std::collections::BTreeMap<String, Vec<usize>>,
+    optimizer: &Optimizer,
+) -> Result<Vec<TensorState>> {
+    values
+        .into_iter()
+        .map(|(name, value)| {
+            let shape = shapes.remove(&name).ok_or(Error::Invalid("checkpoint shape"))?;
+            let (moment_step, first, second) = if let Some(moments) = optimizer.get(&name) {
+                (moments.time, bits(&moments.first)?, bits(&moments.second)?)
+            } else {
+                (0, Vec::new(), Vec::new())
+            };
+            Ok(TensorState { name, shape, weight: bits(&value)?, moment_step, first, second })
+        })
+        .collect::<Result<Vec<_>>>()
+        .and_then(|tensors| {
+            if shapes.is_empty() {
+                Ok(tensors)
+            } else {
+                Err(Error::Invalid("checkpoint tensor is missing"))
+            }
+        })
+}
+
+fn restore_tensors(tensors: Vec<TensorState>, device: &Device) -> (Values, Optimizer) {
+    let mut weights = Values::new();
+    let mut optimizer = Optimizer::new();
+    for TensorState { name, weight, moment_step, first, second, .. } in tensors {
+        weights.insert(name.clone(), tensor_from_bits(weight, device));
+        if moment_step > 0 {
+            optimizer.insert(
+                name,
+                Moments {
+                    first: tensor_from_bits(first, device),
+                    second: tensor_from_bits(second, device),
+                    time: moment_step,
+                },
+            );
+        }
+    }
+    (weights, optimizer)
 }
 
 fn encode_header(header: &FileHeader) -> Result<Vec<u8>> {
@@ -415,7 +492,14 @@ fn check_directory(
     expected: Option<(&Plan, ArmId, [usize; 2])>,
     payload: u64,
 ) -> Result<()> {
-    if header.version != 2 || tensors.is_empty() {
+    let valid_version = match (header.version, &header.selected) {
+        (DENSE_VERSION, None) => true,
+        (SELECTED_VERSION, Some(frame)) => {
+            is_digest(&frame.selection_sha256) && frame.active_steps <= header.state.step
+        }
+        _ => false,
+    };
+    if !valid_version || tensors.is_empty() {
         return Err(Error::Invalid("training checkpoint version or inventory"));
     }
     let mut expected_names = None;
@@ -431,7 +515,30 @@ fn check_directory(
             return Err(Error::Admission("training checkpoint manifest or sampling shape differs"));
         }
         header.state.validate(plan, arm, capacity)?;
-        expected_names = Some(shapes(&config.model)?);
+        let mut expected: std::collections::BTreeMap<_, _> = shapes(&config.model)?
+            .into_iter()
+            .map(|(name, shape)| {
+                let step =
+                    if header.mask.selection.contains(&name) { header.state.step } else { 0 };
+                (name, (shape, step))
+            })
+            .collect();
+        match (&plan.selected, &header.selected) {
+            (None, None) => {}
+            (Some(selected), Some(frame))
+                if selected.digest == frame.selection_sha256
+                    && selected.valid_activity(header.state.step, frame.active_steps) =>
+            {
+                expected.extend(
+                    selected
+                        .inventory(&config.model)
+                        .into_iter()
+                        .map(|(name, shape)| (name, (shape, frame.active_steps))),
+                );
+            }
+            _ => return Err(Error::Admission("selected checkpoint identity or Adam time differs")),
+        }
+        expected_names = Some(expected);
     }
     let mut bytes = 0u64;
     let mut previous = "";
@@ -441,9 +548,9 @@ fn check_directory(
         }
         previous = &entry.name;
         if let Some(names) = &mut expected_names {
-            let step =
-                if header.mask.selection.contains(&entry.name) { header.state.step } else { 0 };
-            if names.remove(&entry.name).as_ref() != Some(&entry.shape) || entry.moment_step != step
+            if names
+                .remove(&entry.name)
+                .is_none_or(|(shape, step)| shape != entry.shape || step != entry.moment_step)
             {
                 return Err(Error::Invalid("checkpoint shape or optimizer step differs"));
             }

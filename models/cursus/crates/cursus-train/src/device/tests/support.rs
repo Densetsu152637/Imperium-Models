@@ -280,6 +280,7 @@ pub(super) fn policy(sim: &Arc<Sim>, references: Vec<u8>, workload: Workload) ->
         savings: vec![],
         enabled: vec![],
         monitor: sim.clone(),
+        selected: None,
     }
 }
 

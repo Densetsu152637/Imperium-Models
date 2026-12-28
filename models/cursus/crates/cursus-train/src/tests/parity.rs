@@ -32,7 +32,7 @@ pub(super) fn scalar_reference(
 
 fn gradients(shared: bool, dropped_lane: bool) -> (bool, bool) {
     let device = Device::flex().autodiff();
-    let model = LoopLm::new(super::tiny(shared), &device).unwrap();
+    let model = crate::parameters::seeded_model(&super::tiny(shared), &device, 1).unwrap();
     let first = TrainingLane::single(FIRST, &[true, false, true]);
     let second_mask = [true, !dropped_lane];
     let second = TrainingLane::single(SECOND, &second_mask);

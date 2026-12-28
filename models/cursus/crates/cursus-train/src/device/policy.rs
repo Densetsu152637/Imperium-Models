@@ -7,10 +7,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
+    accounting::Cost,
     admission::{Authority, AuthorityProvider, Plan, Purpose},
+    arms::{
+        SelectedInputs,
+        selected::{SelectionBinding, WORK_REVISION},
+    },
     checkpoint::LockedJournal,
     ledger::MemoryLedger,
-    manifest::{ArmId, Budget, Stage, is_digest},
+    manifest::{ArmId, Budget, Stage, is_digest, sha256},
     state::{Operation, StopReason},
 };
 
@@ -39,6 +44,28 @@ pub(super) struct Policy {
     pub savings: Vec<Saving>,
     pub enabled: Vec<Method>,
     pub monitor: Arc<dyn Monitor>,
+    pub selected: Option<SelectedApproval>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SelectedApproval {
+    pub selection: SelectionBinding,
+    pub grants_sha256: String,
+    pub references_sha256: String,
+}
+
+impl SelectedApproval {
+    pub(super) fn check_configuration(&self, selector: &str, references: &[u8]) -> Result<()> {
+        if self.selection.version != 1
+            || self.selection.selector != selector
+            || !is_digest(&self.grants_sha256)
+            || self.references_sha256 != sha256(references)
+        {
+            return Err(Error::Admission("selected FIT configuration pin differs"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -112,6 +139,9 @@ pub(crate) enum Boundary {
 pub(super) trait Monitor: Send + Sync {
     fn survey(&self, binding: &Binding, boundary: Boundary) -> Result<Live>;
     fn consume(&self, binding: &Binding) -> Result<Permit>;
+    fn restore(&self, _: &RestoreRequest<'_>) -> Result<()> {
+        Err(Error::Admission("selected FIT restore authority is unavailable"))
+    }
     fn journal(&self, result: Audit) -> Result<()>;
     fn failed(&self, binding: &Binding, poison: bool);
     fn probe(
@@ -124,6 +154,15 @@ pub(super) trait Monitor: Send + Sync {
     fn complete_probe(&self, binding: &Binding) -> Result<()>;
     #[cfg(test)]
     fn allocate(&self) -> Result<()>;
+}
+
+#[derive(Serialize)]
+pub(super) struct RestoreRequest<'a> {
+    binding: &'a Binding,
+    frame_sha256: &'a str,
+    selection_sha256: &'a str,
+    settled: Cost,
+    step: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -145,6 +184,36 @@ impl VerifiedFit {
 impl VerifiedFit {
     pub(super) fn from_policy(policy: Policy) -> Self {
         Self(Arc::new(policy))
+    }
+
+    pub(crate) fn check_selected_inputs(
+        &self,
+        plan: &Plan,
+        inputs: &SelectedInputs<'_>,
+    ) -> Result<()> {
+        let Some(approval) = &self.0.selected else {
+            return Err(Error::Admission("independent selected FIT authority is absent"));
+        };
+        let pin = &approval.selection;
+        if inputs.metadata_bytes()? >= plan.run().budget(pin.dense_arm).host_bytes
+            || pin.version != 1
+            || pin.selector != inputs.selector
+            || pin.work_revision != WORK_REVISION
+            || pin.run_sha256 != plan.digest()
+            || pin.input_sha256 != plan.run().input_sha256
+            || pin.evidence_sha256 != plan.run().evidence_sha256
+            || pin.receipt_sha256 != plan.run().receipt_sha256
+            || pin.checked_input_sha256 != plan.checked_input_sha256()
+            || pin.preregistration_sha256 != sha256(inputs.preregistration)
+            || pin.positions_sha256 != sha256(inputs.positions)
+            || pin.arm_manifest_sha256 != sha256(inputs.arm_manifest)
+            || pin.arm_spec_sha256 != sha256(inputs.arm_spec)
+        {
+            return Err(Error::Admission(
+                "selected metadata differs from independent FIT approval",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn ledger(
@@ -224,11 +293,14 @@ impl VerifiedFit {
         policy.verify_route(route, invocation)?;
         let actual =
             Reference::actual(plan, invocation, route, policy.driver.clone(), &policy.workload)?;
-        let reference =
-            ReferenceSet::verify(&policy.references, &plan.run().preregistration_sha256, &actual)?;
+        let pin = policy.reference_pin(plan, invocation)?;
+        let reference = ReferenceSet::verify(&policy.references, pin, &actual)?;
         let (observed_floor, overhead) =
             check_savings(&policy.savings, &policy.enabled, &actual.control_sha256, &reference)?;
         let now = current(plan, authority, invocation.request.purpose)?;
+        if policy.selected.as_ref().is_some_and(|approval| approval.grants_sha256 != now.grants) {
+            return Err(Error::Admission("selected grant set differs from independent approval"));
+        }
         let mut peak = policy
             .workload
             .peak(invocation.memory, invocation.request.batch)?
@@ -356,6 +428,29 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn authorize_restore(
+        &self,
+        locked: &LockedJournal,
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+    ) -> Result<()> {
+        if let Some(selected) = &plan.selected {
+            let frame = locked
+                .frame
+                .as_ref()
+                .ok_or(Error::Admission("no committed selected frame is available to resume"))?;
+            self.fit.0.monitor.restore(&RestoreRequest {
+                binding: &self.binding,
+                frame_sha256: &frame.digest,
+                selection_sha256: &selected.digest,
+                settled: locked.journal.cost(),
+                step: frame.state.step,
+            })?;
+            self.check(plan, authority, Purpose::Train)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn permit(
         &self,
         locked: &LockedJournal,
@@ -430,6 +525,25 @@ impl Session {
 }
 
 impl Policy {
+    fn reference_pin<'a>(
+        &'a self,
+        plan: &'a Plan,
+        invocation: &FitInvocation<'_>,
+    ) -> Result<&'a str> {
+        match (&self.selected, &plan.selected) {
+            (None, None) => Ok(&plan.run().preregistration_sha256),
+            (Some(approval), Some(selected))
+                if approval.selection == selected.binding
+                    && invocation.arm == selected.binding.dense_arm
+                    && invocation.backend == Backend::Cpu
+                    && invocation.route == FitRoute::Train =>
+            {
+                Ok(&approval.references_sha256)
+            }
+            _ => Err(Error::Admission("selected FIT route or artifact identity differs")),
+        }
+    }
+
     fn binding(
         &self,
         invocation: &FitInvocation<'_>,

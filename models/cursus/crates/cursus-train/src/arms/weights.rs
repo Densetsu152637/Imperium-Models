@@ -16,7 +16,7 @@ const DOWN: &str = "feedback.down";
 const UP: &str = "feedback.up";
 const GAIN: &str = "mix.gain";
 
-pub(super) type Inventory = BTreeMap<String, Vec<usize>>;
+pub(crate) type Inventory = BTreeMap<String, Vec<usize>>;
 
 pub(super) fn inventory(spec: &ArmSpec, config: &LoopConfig) -> Inventory {
     let width = config.width;
@@ -33,7 +33,7 @@ pub(super) fn inventory(spec: &ArmSpec, config: &LoopConfig) -> Inventory {
 }
 
 #[derive(Clone)]
-pub(super) struct ArmWeights {
+pub(crate) struct ArmWeights {
     pub values: Values,
 }
 

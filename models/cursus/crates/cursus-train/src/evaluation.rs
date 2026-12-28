@@ -1,4 +1,4 @@
-use burn::module::Module;
+use burn::{module::Module, tensor::Tensor};
 use cursus_model::looped::{LoopLm, SequenceLayout};
 use serde::{Deserialize, Serialize};
 
@@ -45,24 +45,39 @@ pub(crate) fn decode_checked(
     model: &LoopLm,
     prompt: &[usize],
     steps: usize,
-    mut observer: Option<&mut dyn FnMut(&DecodeRecord)>,
+    observer: Option<&mut dyn FnMut(&DecodeRecord)>,
     mut before_token: impl FnMut(usize) -> Result<()>,
 ) -> Result<Decoded> {
+    let limit = decode_limit(prompt, steps)?;
+    let mut state = model.new_state(0, limit)?;
+    let schedule = model.config().full_schedule();
+    decode_with(prompt, steps, limit, observer, |position, token| {
+        before_token(position)?;
+        Ok((model.step(&mut state, token, schedule)?.logits, schedule.executed))
+    })
+}
+
+fn decode_limit(prompt: &[usize], steps: usize) -> Result<usize> {
     if prompt.is_empty() || steps == 0 {
         return Err(Error::Invalid("decode requires a prompt and a positive answer bound"));
     }
-    let limit = prompt.len().checked_add(steps - 1).ok_or(Error::Invalid("decode extent"))?;
-    let mut state = model.new_state(0, limit)?;
-    let schedule = model.config().full_schedule();
+    prompt.len().checked_add(steps - 1).ok_or(Error::Invalid("decode extent"))
+}
+
+pub(crate) fn decode_with(
+    prompt: &[usize],
+    steps: usize,
+    limit: usize,
+    mut observer: Option<&mut dyn FnMut(&DecodeRecord)>,
+    mut read: impl FnMut(usize, usize) -> Result<(Tensor<3>, usize)>,
+) -> Result<Decoded> {
     let mut records = Vec::with_capacity(limit);
     let mut generated = Vec::with_capacity(steps);
     let mut next = prompt[0];
     for position in 0..limit {
-        before_token(position)?;
         let token = prompt.get(position).copied().unwrap_or(next);
-        let logits = model
-            .step(&mut state, token, schedule)?
-            .logits
+        let (logits, logical_passes) = read(position, token)?;
+        let logits = logits
             .to_data()
             .try_to_vec::<f32>()
             .map_err(|_| Error::Invalid("decode precision differs"))?;
@@ -73,7 +88,7 @@ pub(crate) fn decode_checked(
             observed_id: token,
             next_id: next,
             score_bits: score.to_bits(),
-            logical_passes: schedule.executed,
+            logical_passes,
         };
         if position >= prompt.len() - 1 {
             generated.push(next);
@@ -138,8 +153,10 @@ impl Trainer {
             |trainer, pending, observe| {
                 let config = trainer.model()?.config();
                 let schedules = vec![config.full_schedule(); total - 1];
-                let forecast =
-                    config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs();
+                let forecast = match &trainer.plan.selected {
+                    Some(selected) => selected.spec.decode_forecast(config, &schedules)?,
+                    None => config.work(&schedules, SequenceLayout::Streaming, 4)?.forward_macs(),
+                };
                 pending.forecast(forecast)?;
                 let ids: Vec<_> =
                     trainer.read_sample(authority, Purpose::Evaluate, staged, shard, |bytes| {
@@ -153,6 +170,19 @@ impl Trainer {
                 pending.record.samples.push(SampleUse { index: shard, draw: 0, tokens: ids.len() });
                 trainer.live(authority, Purpose::Evaluate)?;
                 pending.record.prefill_tokens = Some(ids.len());
+                if trainer.plan.selected.is_some() {
+                    let result = trainer.decode_selected(
+                        authority,
+                        observe,
+                        pending,
+                        (&ids, steps, trace),
+                        forecast,
+                    );
+                    if let Ok(decoded) = &result {
+                        pending.record.evaluation_tokens = Some(decoded.generated.len());
+                    }
+                    return result;
+                }
                 let mut attempted = 0;
                 let result = guarded(|| {
                     let model = trainer.model()?.valid();
