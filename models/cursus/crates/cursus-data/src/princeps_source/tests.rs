@@ -195,7 +195,7 @@ fn untouched_checkpoint_restores_and_replays_with_and_without_padding() {
     let replay_ids: Vec<_> = cases
         .into_iter()
         .map(|(text, expected)| {
-            let encoding = checked.tokenizer.encode_padded(text).unwrap();
+            let encoding = checked.tokenizer.encode_padded_fixture(text).unwrap();
             assert_eq!(encoding.get_ids().len(), 8);
             assert_eq!(
                 encoding.get_attention_mask().iter().filter(|&&value| value == 1).count(),
@@ -495,7 +495,7 @@ fn excessive_fixed_length_and_padding_multiple_are_refused_before_padding() {
     changed["padding"]["pad_to_multiple_of"] = json!(4);
     fixture.set_tokenizer(&changed);
     let repaired = fixture.check().unwrap();
-    let padded = repaired.tokenizer.encode_padded("aba").unwrap();
+    let padded = repaired.tokenizer.encode_padded_fixture("aba").unwrap();
     assert_eq!(padded.get_ids(), [80, 81, 80, 0]);
     assert_eq!(padded.get_attention_mask(), [1, 1, 1, 0]);
     assert_eq!(repaired.causal_tokens("aba").unwrap(), [80, 81, 80]);
@@ -581,4 +581,74 @@ fn synthetic_32k_comparison_uses_identical_bytes_and_checks_rows_work_and_exposu
     assert_eq!(proof.target_readout_macs, 2 * 32_000 * 4);
     assert_eq!(proof.copied_scalars, 285 * 4);
     assert_eq!(proof.copied_scalars + proof.new_scalars, proof.target_row_parameters);
+}
+
+#[test]
+fn literal_replacement_character_requires_all_native_bytes() {
+    let mut fixture = Fixture::new();
+    let reference = synthetic_32k_tokenizer_bytes();
+    let target = hex::encode(digest(&reference));
+    let text = "\u{fffd}";
+
+    let mut changed = native_tokenizer();
+    let vocab = changed["model"]["vocab"].as_object_mut().unwrap();
+    let lost_byte = vocab.remove("\u{bd}").unwrap();
+    assert_eq!(lost_byte, json!(137));
+    vocab.insert("fixture_missing_byte".into(), lost_byte);
+    fixture.set_tokenizer(&changed);
+    let incomplete = fixture.check().unwrap();
+    assert!(matches!(
+        incomplete.causal_tokens(text),
+        Err(SourceError::Tokenizer(message)) if message.contains("literal bytes")
+    ));
+    assert!(matches!(
+        conversion::compare(&incomplete, &reference, text.as_bytes(), &target),
+        Err(SourceError::Tokenizer(message)) if message.contains("literal bytes")
+    ));
+
+    fixture.set_tokenizer(&native_tokenizer());
+    let repaired = fixture.check().unwrap();
+    assert_eq!(repaired.causal_tokens(text).unwrap(), [187, 139, 137]);
+    let proof = conversion::compare(&repaired, &reference, text.as_bytes(), &target).unwrap();
+    assert_eq!(proof.native_ids, [187, 139, 137]);
+    assert_eq!(proof.target_ids, [187, 139, 137]);
+}
+
+#[test]
+fn unsupported_native_decoder_is_refused_before_either_literal_api() {
+    let mut fixture = Fixture::new();
+    let mut changed = native_tokenizer();
+    changed["decoder"] = json!({"type": "ByteFallback"});
+    fixture.set_tokenizer(&changed);
+    assert!(matches!(
+        fixture.check(),
+        Err(SourceError::Tokenizer(message)) if message.contains("ByteLevel decoder")
+    ));
+    fixture.set_tokenizer(&native_tokenizer());
+    assert!(fixture.check().is_ok());
+}
+
+#[test]
+fn large_pad_spelling_at_the_position_ceiling_is_checked_without_padding() {
+    let mut fixture = Fixture::new();
+    let mut changed = native_tokenizer();
+    let spelling = "p".repeat(4096);
+    let vocab = changed["model"]["vocab"].as_object_mut().unwrap();
+    let pad = vocab.remove("<|pad|>").unwrap();
+    vocab.insert(spelling.clone(), pad);
+    changed["added_tokens"][1]["content"] = json!(&spelling);
+    changed["padding"]["pad_token"] = json!(&spelling);
+    fixture.manifest.tokenizer.special_ids.remove("<|pad|>");
+    fixture.manifest.tokenizer.special_ids.insert(spelling.clone(), 0);
+
+    // A regular input proves that the active-only contract also works with an unusual pad
+    // spelling. Exercise the maximum declaration separately without making a padded encoding.
+    fixture.set_tokenizer(&changed);
+    let source = fixture.check().unwrap();
+    assert_eq!(source.causal_tokens("a").unwrap(), [80]);
+
+    changed["padding"]["strategy"] = json!({"Fixed": 1_048_576});
+    fixture.set_tokenizer(&changed);
+    let source = fixture.check().unwrap();
+    assert!(source.control_token(&spelling).is_err());
 }

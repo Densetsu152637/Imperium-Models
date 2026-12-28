@@ -118,8 +118,8 @@ impl CheckedSource {
         &self.tokenizer_bytes
     }
 
-    /// Encodes literal text with the native tokenizer and applies bounded right padding, then
-    /// extracts the active prefix that the single-sequence Cursus loader consumes.
+    /// Encodes literal text and checks the right-padding extent. Returns the active prefix for
+    /// the single-sequence Cursus loader without allocating inactive positions.
     pub fn causal_tokens(&self, text: &str) -> Result<Vec<usize>, SourceError> {
         self.tokenizer.causal_tokens(text)
     }

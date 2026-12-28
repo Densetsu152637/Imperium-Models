@@ -39,10 +39,12 @@ The checked artifact retains the original tokenizer and checkpoint bytes. Use
 `LoopLm::restore_weights` for native restoration and record its observed result separately.
 The native file must declare the same added token IDs, spellings and roles that resolve after
 loading. Replay and 32k comparison share literal encoding. It requires deterministic BPE
-without normalization or truncation, a byte-exact decode, and text IDs outside the added-token
-set. A marker written as text stays literal. Call `control_token` to place an explicit
-structural marker in an active sequence. Right padding is checked and trimmed before execution.
-The encoder limits both declared and rounded padding to 1,048,576 positions.
+without normalization or truncation and a ByteLevel decoder configuration. To prove exact
+encoding, it reconstructs each ordinary ID's bytes from the byte-level alphabet and compares
+them directly with the input. Added-token IDs are excluded. A marker written as text stays
+literal. Call `control_token` to place an explicit structural marker in an active sequence.
+The encoder limits declared and rounded right padding to 1,048,576 positions and supplies only
+the active prefix to Cursus. It allocates no storage for padding.
 Keep the unmodified artifact and tokenizer as the control. The tiny fixture checks exact restored
 F32 logits against the original initialized model. It then compares the final cached step with
 full-prefix logits and all projected keys and values at that position for both padded and

@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use tokenizers::decoders::DecoderWrapper;
 use tokenizers::models::ModelWrapper;
 use tokenizers::{Encoding, PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer};
+
+use crate::tokenizer::byte_alphabet;
 
 use super::{SourceError, tokenizer_error};
 
@@ -33,7 +36,6 @@ pub(super) struct NativeTokenizer {
     literal: Tokenizer,
     added_ids: BTreeSet<u32>,
     padding: Option<PaddingParams>,
-    pad_id: u32,
 }
 
 impl NativeTokenizer {
@@ -58,6 +60,9 @@ impl NativeTokenizer {
                 "native literal encoding requires deterministic BPE without normalization or truncation",
             ));
         }
+        if !matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_))) {
+            return Err(tokenizer_error("native literal encoding requires a ByteLevel decoder"));
+        }
         let added_ids = check_additions(bytes, &tokenizer, expected)?;
         let padding = tokenizer.get_padding().cloned();
         if let Some(padding) = &padding {
@@ -65,16 +70,12 @@ impl NativeTokenizer {
         }
         tokenizer.with_padding(None);
         tokenizer.set_encode_special_tokens(true);
-        Ok(Self { literal: tokenizer, added_ids, padding, pad_id: expected.pad_id })
+        Ok(Self { literal: tokenizer, added_ids, padding })
     }
 
     fn encode_literal(&self, text: &str) -> Result<Encoding, SourceError> {
         let encoded = self.literal.encode(text, false).map_err(tokenizer_error)?;
-        let ids = encoded.get_ids();
-        if ids.iter().any(|id| self.added_ids.contains(id))
-            || self.literal.decode(ids, false).map_err(tokenizer_error)?.as_bytes()
-                != text.as_bytes()
-        {
+        if !self.matches_literal_bytes(encoded.get_ids(), text.as_bytes()) {
             return Err(tokenizer_error(
                 "native encoding did not preserve literal bytes outside added-token IDs",
             ));
@@ -82,19 +83,52 @@ impl NativeTokenizer {
         Ok(encoded)
     }
 
+    fn matches_literal_bytes(&self, ids: &[u32], text: &[u8]) -> bool {
+        let alphabet = byte_alphabet();
+        let mut source = text.iter().copied();
+        for &id in ids {
+            if self.added_ids.contains(&id) {
+                return false;
+            }
+            let Some(spelling) = self.literal.id_to_token(id) else { return false };
+            if spelling.is_empty() {
+                return false;
+            }
+            for symbol in spelling.chars() {
+                let Some(&byte) = alphabet.get(&symbol) else { return false };
+                if source.next() != Some(byte) {
+                    return false;
+                }
+            }
+        }
+        source.next().is_none()
+    }
+
     pub(super) fn literal_ids(&self, text: &str) -> Result<Vec<u32>, SourceError> {
         Ok(self.encode_literal(text)?.get_ids().to_vec())
     }
 
     pub(super) fn causal_tokens(&self, text: &str) -> Result<Vec<usize>, SourceError> {
-        let encoded = self.encode_padded(text)?;
-        active_ids(&encoded, self.pad_id)
+        let encoded = self.encode_literal(text)?;
+        let ids = encoded.get_ids();
+        let mask = encoded.get_attention_mask();
+        if ids.is_empty() || ids.len() != mask.len() || mask.iter().any(|&value| value != 1) {
+            return Err(tokenizer_error("expected a nonempty active prefix before right padding"));
+        }
+        if let Some(padding) = &self.padding {
+            padded_length(padding, ids.len())?;
+        }
+        // Right padding adds only inactive trailing positions. The model receives the active
+        // prefix directly, so no memory is allocated for repeated pad strings or zero mask entries.
+        Ok(ids.iter().map(|&id| id as usize).collect())
     }
 
-    pub(super) fn encode_padded(&self, text: &str) -> Result<Encoding, SourceError> {
+    #[cfg(test)]
+    pub(super) fn encode_padded_fixture(&self, text: &str) -> Result<Encoding, SourceError> {
         let mut encoded = self.encode_literal(text)?;
         if let Some(padding) = &self.padding {
             let padded = padded_length(padding, encoded.len())?;
+            assert!(padded <= 8 && padding.pad_token.len() <= 64, "expected a tiny fixture");
             encoded.pad(
                 padded,
                 padding.pad_id,
@@ -182,23 +216,6 @@ fn padded_length(padding: &PaddingParams, unpadded: usize) -> Result<usize, Sour
         .map(|length| length.max(unpadded))
         .filter(|&length| length <= MAX_PADDED_POSITIONS)
         .ok_or_else(|| tokenizer_error("native padding exceeds its encoding ceiling"))
-}
-
-fn active_ids(encoding: &Encoding, pad_id: u32) -> Result<Vec<usize>, SourceError> {
-    let ids = encoding.get_ids();
-    let mask = encoding.get_attention_mask();
-    let active = mask.iter().take_while(|&&value| value == 1).count();
-    if active == 0
-        || ids.len() != mask.len()
-        || ids[..active].contains(&pad_id)
-        || mask[active..].iter().any(|&value| value != 0)
-        || ids[active..].iter().any(|&id| id != pad_id)
-    {
-        return Err(tokenizer_error(
-            "expected a nonempty active prefix and contiguous right padding",
-        ));
-    }
-    Ok(ids[..active].iter().map(|&id| id as usize).collect())
 }
 
 #[cfg(test)]
