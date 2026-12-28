@@ -80,11 +80,13 @@ the checkpoint's cost anchor. The monotonic deadline is checked after the last e
 authority callback and before replacing the frame or publishing a new export destination.
 A deadline crossed before publication preserves the old frame. Settlement records wall
 time through the operation's output publication and staging and syncing its receipt body.
-The final 41-byte authenticated footer, sync and journal replacement are administrative
+The final 41-byte checksummed footer, sync and journal replacement are administrative
 settlement. This bounded tail has a write debit and no further device work or callbacks.
 Wall time is sampled before that footer. Failed footer or journal replacement leaves no
 usable settlement. Recovery requires a verified frame and a matching settled journal;
 a prepared but unsettled frame requires external reconciliation, even if it was published.
+The checksum detects damage. Recovery assumes the approved directory supplies the current
+sidecar. An older internally consistent copy requires external freshness evidence.
 A directory sync failure after frame replacement stops the live trainer. Export publishes
 trained cursus-loop-v1 bytes to a new destination under the same run's write budget.
 
