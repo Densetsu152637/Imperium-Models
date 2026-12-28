@@ -137,6 +137,15 @@ impl Objective {
 }
 
 impl DraftWork {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.target_replay_macs = self.target_replay_macs.saturating_add(other.target_replay_macs);
+        self.head_starts = self.head_starts.saturating_add(other.head_starts);
+        self.head_transitions = self.head_transitions.saturating_add(other.head_transitions);
+        self.head_scores = self.head_scores.saturating_add(other.head_scores);
+        self.head_forward_macs = self.head_forward_macs.saturating_add(other.head_forward_macs);
+        self.head_backward_macs = self.head_backward_macs.saturating_add(other.head_backward_macs);
+    }
+
     pub(crate) fn macs(self) -> u128 {
         self.target_replay_macs
             .saturating_add(self.head_forward_macs)
@@ -145,6 +154,21 @@ impl DraftWork {
 }
 
 impl Objective {
+    pub(crate) fn forecast_mask(
+        target: &LoopConfig,
+        config: TrainConfig,
+        observed: &[bool],
+    ) -> Result<DraftWork> {
+        let mut work = DraftWork::default();
+        let counts = rollout_counts(observed, config.horizon);
+        if counts.scores != 0 {
+            work.target_replay_macs = replay_cost(target, observed.len() + 1)?;
+            counts.charge(config.head, &mut work);
+            work.head_backward_macs = counts.backward(config.head);
+        }
+        Ok(work)
+    }
+
     pub(crate) fn forecast(
         target: &LoopConfig,
         config: TrainConfig,

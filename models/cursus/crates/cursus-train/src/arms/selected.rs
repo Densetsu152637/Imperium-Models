@@ -6,7 +6,7 @@ use crate::{
     Error, Result,
     admission::Plan,
     manifest::{ArmId, ByteRange, TokenShard, is_digest, sha256},
-    optional::draft::DraftSelection,
+    optional::draft::{DraftAccumulator, DraftSelection, DraftWork, TrainConfig},
 };
 
 pub(crate) const WORK_REVISION: &str = "cursus-selected-arm-macs-v1";
@@ -171,18 +171,45 @@ impl SelectedRun {
     }
 
     pub fn lane<'a>(&'a self, index: usize, tokens: &'a [usize]) -> Result<TrainingLane<'a>> {
-        let entry = self
-            .positions
-            .binary_search_by_key(&index, |position| position.shard_index)
-            .ok()
-            .map(|index| &self.positions[index])
-            .filter(|position| position.tokens == tokens.len())
-            .ok_or(Error::Admission("sample diverges from selected layout"))?;
+        let entry = self.position(index, tokens.len())?;
         Ok(TrainingLane {
             tokens,
             observed: &entry.observed,
             segment_starts: &entry.segment_starts,
         })
+    }
+
+    pub fn draft_forecast(
+        &self,
+        config: TrainConfig,
+        samples: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(DraftWork, u128)> {
+        let target = &self.manifest.baseline().arm(self.binding.dense_arm).model;
+        let mut work = DraftWork::default();
+        let mut ordinary = 0;
+        for (index, len) in samples {
+            let lane = self.position(index, len)?;
+            ordinary += lane.observed.iter().filter(|&&observed| observed).count() as u128;
+            let mut start = 0;
+            for end in lane.segment_starts.iter().copied().chain(std::iter::once(lane.tokens)) {
+                work.add(DraftAccumulator::forecast_mask(
+                    target,
+                    config,
+                    &lane.observed[start..end - 1],
+                )?);
+                start = end;
+            }
+        }
+        Ok((work, ordinary))
+    }
+
+    fn position(&self, index: usize, tokens: usize) -> Result<&Position> {
+        self.positions
+            .binary_search_by_key(&index, |position| position.shard_index)
+            .ok()
+            .map(|index| &self.positions[index])
+            .filter(|position| position.tokens == tokens)
+            .ok_or(Error::Admission("sample diverges from selected layout"))
     }
 }
 

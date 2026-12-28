@@ -33,7 +33,10 @@ The live sampler associates the masks with the delivered shard identity.
 
 Selected draft runs publish checkpoint version 4. The enabled treatment adds
 a bounded draft payload to the single target checkpoint, with its own optimizer
-and counters. The frame and journal commit them together. Resume verifies the
+and counters. The frame and journal commit them together. `DraftCheckpoint` exposes the
+version 4 attachment, and `Trainer::draft_training` and
+`SelectedAttemptLog::draft_training` expose the correlated work by attempt.
+The ordinary checkpoint and selected work types keep their existing fields. Resume verifies the
 original recipe, outer frame, draft payload and committed work before allocating
 the trainer. The loss-off frame keeps the selected identity without head state.
 Export from this route emits the ordinary target weights. Its output is independent

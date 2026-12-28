@@ -16,6 +16,7 @@ use crate::{
 pub(crate) struct Pending {
     journal: LockedJournal,
     pub record: AttemptRecord,
+    pub draft_work: Option<crate::arms::DraftTrainingWork>,
     prior: Cost,
     budget: Budget,
     started: Instant,
@@ -80,6 +81,7 @@ impl Pending {
         Ok(Self {
             journal,
             record,
+            draft_work: None,
             prior,
             budget,
             started,
@@ -164,6 +166,7 @@ impl Pending {
 
     pub(crate) fn prepare(&mut self, path: &Path, candidate: &str) -> Result<()> {
         self.before_write(2 * JOURNAL_LIMIT)?;
+        self.journal.journal.record_draft(self.record.sequence, self.draft_work)?;
         self.journal.journal.prepare(path, self.record.clone(), candidate)
     }
 
@@ -211,6 +214,7 @@ impl Pending {
         }
         if self.terminal == Terminal::Unknown {
             if self.debit_tail(JOURNAL_LIMIT).is_ok() {
+                self.journal.journal.record_draft(self.record.sequence, self.draft_work)?;
                 self.journal.journal.mark_unresolved(path, &self.record)?;
             }
             return result.and(Err(Error::Journal("terminal observation is unavailable")));
@@ -226,6 +230,7 @@ impl Pending {
         let test_clock = self.test_clock.clone();
         #[cfg(test)]
         let test_settlement_wall_ms = self.test_settlement_wall_ms;
+        self.journal.journal.record_draft(self.record.sequence, self.draft_work)?;
         let settle = self.journal.journal.finish_settled(
             path,
             self.record.clone(),

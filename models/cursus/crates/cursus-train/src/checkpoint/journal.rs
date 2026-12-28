@@ -11,7 +11,7 @@ use crate::{
     accounting::{Cost, JOURNAL_LIMIT, JOURNAL_TRAILER_BYTES, Work},
     admission::Plan,
     manifest::{ArmId, is_digest},
-    state::{AttemptRecord, Operation, StopReason},
+    state::{AttemptRecord, Operation, State, StopReason},
 };
 
 use super::{VerifiedFrame, atomic, verify_frame};
@@ -90,6 +90,8 @@ pub(crate) struct Journal {
     shape: [usize; 2],
     frame: Option<String>,
     history: Vec<AttemptRecord>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    draft_training: std::collections::BTreeMap<u64, crate::arms::DraftTrainingWork>,
     intent: Option<Intent>,
     prepared: Option<Prepared>,
 }
@@ -220,8 +222,7 @@ impl Journal {
             return Err(Error::Journal("checkpoint is substituted or its journal is missing"));
         }
         let selected = plan.selected.as_ref().map(|selected| selected.digest.as_str());
-        let draft = plan.selected.as_ref().and_then(|selected| selected.draft);
-        journal.check_history(actual, plan.run().budget(arm).wall_ms, selected, draft)?;
+        journal.check_history(actual, plan.run().budget(arm).wall_ms, selected, plan)?;
         Ok(journal)
     }
 
@@ -230,8 +231,16 @@ impl Journal {
         actual: Option<&VerifiedFrame>,
         wall_limit_ms: u64,
         selected: Option<&str>,
-        draft: Option<crate::optional::draft::DraftSelection>,
+        plan: &Plan,
     ) -> Result<()> {
+        if self
+            .draft_training
+            .keys()
+            .any(|&sequence| sequence == 0 || sequence > self.history.len() as u64)
+        {
+            return Err(Error::Journal("draft training record has no settled attempt"));
+        }
+        let mut sampler = State::new(plan.run().seeds.data);
         let mut step = 0;
         let mut work = Work::default();
         let mut cost = Cost::default();
@@ -250,7 +259,14 @@ impl Journal {
                 || attempt.selection_sha256.as_deref() != selected
                 || (selected.is_none() && attempt.selected_work.is_some())
                 || (selected.is_some() && committed && attempt.selected_work.is_none())
-                || !draft_work_matches(attempt, draft)
+                || !draft_work_matches(
+                    attempt,
+                    plan,
+                    self.draft_training.get(&attempt.sequence).copied(),
+                )
+                || (committed
+                    && plan.selected.as_ref().is_some_and(|selected| selected.draft.is_some())
+                    && !draft_sample_order(attempt, plan, self.shape[0], &mut sampler))
                 || attempt.cost.work_macs < attempt.work.macs()
                 || attempt.cost.write_debit_bytes
                     < attempt.cost.ssd_write_bytes.max(attempt.cost.reserved_write_bytes)
@@ -319,6 +335,7 @@ impl Journal {
                     shape,
                     frame: None,
                     history: Vec::new(),
+                    draft_training: std::collections::BTreeMap::new(),
                     intent: None,
                     prepared: None,
                 });
@@ -382,6 +399,27 @@ impl Journal {
 
     pub fn cost(&self) -> Cost {
         self.history.iter().fold(Cost::default(), |sum, attempt| sum.total(attempt.cost))
+    }
+
+    pub fn draft_training(
+        &self,
+    ) -> &std::collections::BTreeMap<u64, crate::arms::DraftTrainingWork> {
+        &self.draft_training
+    }
+
+    pub fn record_draft(
+        &mut self,
+        sequence: u64,
+        work: Option<crate::arms::DraftTrainingWork>,
+    ) -> Result<()> {
+        if let Some(prior) = self.draft_training.get(&sequence) {
+            if Some(prior) != work.as_ref() {
+                return Err(Error::Journal("draft training work changed after preparation"));
+            }
+        } else if let Some(work) = work {
+            self.draft_training.insert(sequence, work);
+        }
+        Ok(())
     }
 
     pub fn finish_settled(
@@ -486,11 +524,55 @@ fn encode(journal: &Journal) -> Result<Vec<u8>> {
     Ok(writer.into_vec())
 }
 
+#[cfg(test)]
+impl Journal {
+    pub(crate) fn edit_draft_for_test(
+        &mut self,
+        sequence: u64,
+        edit: impl FnOnce(&mut crate::arms::DraftTrainingWork),
+    ) {
+        edit(self.draft_training.get_mut(&sequence).unwrap());
+    }
+
+    pub(crate) fn save_for_test(&self, path: &Path, frame: Option<String>) -> Result<()> {
+        let mut copy = self.clone();
+        if let Some(frame) = frame {
+            copy.frame = Some(frame);
+        }
+        copy.save(path)
+    }
+}
+
+fn draft_sample_order(
+    attempt: &AttemptRecord,
+    plan: &Plan,
+    capacity: usize,
+    sampler: &mut State,
+) -> bool {
+    let indices: Vec<_> = plan.training_shards().collect();
+    let lanes = capacity.min(indices.len());
+    if lanes == 0 || lanes.checked_mul(plan.run().accumulation) != Some(attempt.samples.len()) {
+        return false;
+    }
+    for rows in attempt.samples.chunks_exact(lanes) {
+        let draw = sampler.rng.draw();
+        let start = (draw.wrapping_add(sampler.cursor) % indices.len() as u64) as usize;
+        for (offset, sample) in rows.iter().enumerate() {
+            if sample.draw != draw || sample.index != indices[(start + offset) % indices.len()] {
+                return false;
+            }
+        }
+        sampler.cursor += lanes as u64;
+    }
+    true
+}
+
 fn draft_work_matches(
     attempt: &AttemptRecord,
-    recipe: Option<crate::optional::draft::DraftSelection>,
+    plan: &Plan,
+    recorded: Option<crate::arms::DraftTrainingWork>,
 ) -> bool {
-    let recorded = attempt.selected_work.as_ref().and_then(|work| work.draft_training);
+    let recipe = plan.selected.as_ref().and_then(|selected| selected.draft);
     let no_loss = attempt.work.auxiliary_targets == 0 && attempt.work.auxiliary_loss_bits == 0;
     if attempt.operation != Operation::Step || recipe.is_none() {
         return recorded.is_none() && no_loss;
@@ -498,6 +580,27 @@ fn draft_work_matches(
     let Some(work) = recorded else {
         return !attempt.commits_step() && no_loss;
     };
+    if attempt.commits_step()
+        && let Some(config) = recipe.and_then(|recipe| recipe.training)
+    {
+        let Some(selected) = &plan.selected else { return false };
+        let Ok((expected, ordinary)) = selected
+            .draft_forecast(config, attempt.samples.iter().map(|row| (row.index, row.tokens)))
+        else {
+            return false;
+        };
+        if ordinary != attempt.work.target_tokens
+            || expected.head_starts != work.head_starts
+            || expected.head_scores != work.head_scores
+            || expected.head_transitions != work.head_transitions
+            || expected.target_replay_macs != work.target_replay_macs
+            || expected.head_forward_macs != work.head_forward_macs
+            || expected.head_backward_macs != work.head_backward_bound
+            || work.prepared_update != (work.head_scores != 0)
+        {
+            return false;
+        }
+    }
     match recipe.and_then(|recipe| recipe.training) {
         None => work == crate::arms::DraftTrainingWork::default() && no_loss,
         Some(config) => {

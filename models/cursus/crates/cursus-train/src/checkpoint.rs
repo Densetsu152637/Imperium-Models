@@ -57,9 +57,6 @@ pub struct SelectedFrame {
     pub selection_sha256: String,
     /// Number of committed updates in which the conditional parameters received gradients.
     pub active_steps: u64,
-    /// Identity and extent of the optional head state inside this same frame.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub draft: Option<DraftPayload>,
 }
 
 /// Bound auxiliary payload directory entry, present only for the v4 enabled draft treatment.
@@ -88,7 +85,22 @@ pub struct TensorState {
 pub struct Checkpoint {
     pub header: Header,
     pub tensors: Vec<TensorState>,
+}
+
+/// A version 4 frame with its independently bound optional draft state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DraftCheckpoint {
+    pub(crate) target: Checkpoint,
+    descriptor: Option<DraftPayload>,
     draft: Option<Vec<u8>>,
+}
+
+impl std::ops::Deref for DraftCheckpoint {
+    type Target = Checkpoint;
+
+    fn deref(&self) -> &Self::Target {
+        &self.target
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -104,6 +116,8 @@ struct DirectoryEntry {
 struct FileHeader {
     header: Header,
     tensors: Vec<DirectoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<DraftPayload>,
 }
 
 type DenseState = (LoopLm, Optimizer, Option<ArmRuntime>, State);
@@ -119,26 +133,23 @@ impl Checkpoint {
                 (name, (shape, moment_step))
             })
             .collect();
-        let selection = plan
+        let selection = plan.selected.as_ref().map(|run| {
+            expected.extend(
+                run.inventory(&selected.model)
+                    .into_iter()
+                    .map(|(name, shape)| (name, (shape, u64::MAX))),
+            );
+            SelectedFrame { selection_sha256: run.digest.clone(), active_steps: u64::MAX }
+        });
+        let draft = plan
             .selected
             .as_ref()
-            .map(|run| -> Result<_> {
-                expected.extend(
-                    run.inventory(&selected.model)
-                        .into_iter()
-                        .map(|(name, shape)| (name, (shape, u64::MAX))),
-                );
-                let draft = run
-                    .draft
-                    .and_then(|recipe| recipe.training)
-                    .map(|train| -> Result<_> {
-                        Ok(DraftPayload { bytes: frame_limit(train)?, sha256: run.digest.clone() })
+            .and_then(|selected| {
+                selected.draft.and_then(|recipe| recipe.training).map(|train| {
+                    Ok::<DraftPayload, Error>(DraftPayload {
+                        bytes: frame_limit(train)?,
+                        sha256: selected.digest.clone(),
                     })
-                    .transpose()?;
-                Ok(SelectedFrame {
-                    selection_sha256: run.digest.clone(),
-                    active_steps: u64::MAX,
-                    draft,
                 })
             })
             .transpose()?;
@@ -156,7 +167,7 @@ impl Checkpoint {
             state: widest_state(),
             selected: selection,
         };
-        encode_header(&FileHeader { header, tensors }).map(drop)
+        encode_header(&FileHeader { header, tensors, draft }).map(drop)
     }
 
     pub(crate) fn capture(
@@ -165,7 +176,7 @@ impl Checkpoint {
         capacity: [usize; 2],
         runtime: (&LoopLm, &Optimizer, Option<&ArmRuntime>),
         state: &State,
-    ) -> Result<Self> {
+    ) -> Result<DraftCheckpoint> {
         let (model, optimizer, side) = runtime;
         let run = plan.run();
         let mut tensors = capture_tensors(weights(model)?, shapes(model.config())?, optimizer)?;
@@ -186,9 +197,6 @@ impl Checkpoint {
                 Some(SelectedFrame {
                     selection_sha256: selected.digest.clone(),
                     active_steps: side.active_steps,
-                    draft: draft
-                        .as_ref()
-                        .map(|bytes| DraftPayload { bytes: bytes.len(), sha256: sha256(bytes) }),
                 })
             }
             _ => return Err(Error::Invalid("selected checkpoint runtime is absent or unexpected")),
@@ -203,25 +211,33 @@ impl Checkpoint {
             state: state.clone(),
             selected: selection,
         };
-        Ok(Self { header, tensors, draft })
+        let descriptor =
+            draft.as_ref().map(|bytes| DraftPayload { bytes: bytes.len(), sha256: sha256(bytes) });
+        Ok(DraftCheckpoint { target: Self { header, tensors }, descriptor, draft })
     }
 
     /// Reads and checks a locally committed frame. This inspection opens no device.
     pub fn read(path: &Path) -> Result<Self> {
-        Self::read_bound(path, None).map(|(checkpoint, _)| checkpoint)
+        Self::read_bound(path, None).map(|(checkpoint, _)| checkpoint.target)
     }
 
     pub(crate) fn read_bound(
         path: &Path,
         expected: Option<(&Plan, ArmId, [usize; 2])>,
-    ) -> Result<(Self, String)> {
+    ) -> Result<(DraftCheckpoint, String)> {
         let mut file = BufReader::new(File::open(path)?);
         let trailer = read_trailer(&mut file)?;
         let mut bytes = vec![0; trailer.size as usize];
         file.seek(SeekFrom::Start(trailer.payload_end))?;
         file.read_exact(&mut bytes)?;
-        let FileHeader { header, tensors } = serde_json::from_slice(&bytes)?;
-        check_directory(&header, &tensors, expected, trailer.payload_end - MAGIC.len() as u64)?;
+        let FileHeader { header, tensors, draft: descriptor } = serde_json::from_slice(&bytes)?;
+        check_directory(
+            &header,
+            &tensors,
+            descriptor.as_ref(),
+            expected,
+            trailer.payload_end - MAGIC.len() as u64,
+        )?;
         let mut integrity = Sha256::new();
         integrity.update(MAGIC);
         file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
@@ -229,7 +245,7 @@ impl Checkpoint {
             .into_iter()
             .map(|entry| read_tensor(&mut file, entry, &mut integrity))
             .collect::<Result<_>>()?;
-        let draft = match header.selected.as_ref().and_then(|selected| selected.draft.as_ref()) {
+        let draft = match descriptor.as_ref() {
             Some(descriptor) => {
                 let mut body = vec![0; descriptor.bytes];
                 file.read_exact(&mut body)?;
@@ -250,7 +266,26 @@ impl Checkpoint {
         if computed != trailer.fingerprint {
             return Err(Error::Invalid("checkpoint checksum differs"));
         }
-        Ok((Self { header, tensors, draft }, hex::encode(computed)))
+        Ok((
+            DraftCheckpoint { target: Self { header, tensors }, descriptor, draft },
+            hex::encode(computed),
+        ))
+    }
+}
+
+impl DraftCheckpoint {
+    /// Checks a committed version 4 frame and returns the target and attached draft state.
+    pub fn read(path: &Path) -> Result<Self> {
+        let (frame, _) = Checkpoint::read_bound(path, None)?;
+        if frame.header.version != DRAFT_VERSION {
+            return Err(Error::Invalid("expected a selected draft checkpoint"));
+        }
+        Ok(frame)
+    }
+
+    /// Digest and extent of the exact optional payload.
+    pub fn draft_payload(&self) -> Option<&DraftPayload> {
+        self.descriptor.as_ref()
     }
 
     pub(crate) fn stage(&self, path: &Path) -> Result<StagedFrame> {
@@ -281,7 +316,7 @@ impl Checkpoint {
                 moment_step: tensor.moment_step,
             })
             .collect();
-        Ok(StagedFrame { temporary, integrity, directory })
+        Ok(StagedFrame { temporary, integrity, directory, draft: self.descriptor.clone() })
     }
 
     /// Exact optional head/optimizer payload read from the same verified checkpoint file.
@@ -296,18 +331,19 @@ impl Checkpoint {
         selected: Option<&SelectedRun>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<DenseState> {
-        let (dense, side) = match (selected, &self.header.selected) {
-            (None, None) => (self.tensors, None),
+        let (dense, side) = match (selected, &self.target.header.selected) {
+            (None, None) => (self.target.tensors, None),
             (Some(selected), Some(frame)) if selected.digest == frame.selection_sha256 => {
                 let inventory = selected.inventory(model.config());
                 let (side, dense): (Vec<_>, _) = self
+                    .target
                     .tensors
                     .into_iter()
                     .partition(|tensor| inventory.contains_key(&tensor.name));
                 let (values, optimizer) = restore_tensors(side, device);
                 let draft = match (
                     self.draft,
-                    &frame.draft,
+                    &self.descriptor,
                     selected.draft.and_then(|recipe| recipe.training),
                 ) {
                     (Some(bytes), Some(pin), Some(train)) => Some(DraftRuntime::restore(
@@ -326,7 +362,7 @@ impl Checkpoint {
             _ => return Err(Error::Admission("selected frame and restore route differ")),
         };
         let (weights, optimizer) = restore_tensors(dense, device);
-        Ok((replace(model, weights)?, optimizer, side, self.header.state))
+        Ok((replace(model, weights)?, optimizer, side, self.target.header.state))
     }
 }
 
@@ -424,12 +460,14 @@ pub(crate) struct StagedFrame {
     temporary: tempfile::NamedTempFile,
     integrity: Sha256,
     directory: Vec<DirectoryEntry>,
+    draft: Option<DraftPayload>,
 }
 
 impl StagedFrame {
     /// Final cost and stop checks occur after staging the tensor payload.
     pub fn seal(mut self, header: Header) -> Result<SealedFrame> {
-        let json = encode_header(&FileHeader { header, tensors: self.directory })?;
+        let json =
+            encode_header(&FileHeader { header, tensors: self.directory, draft: self.draft })?;
         let size = (json.len() as u64).to_le_bytes();
         self.integrity.update(&json);
         self.integrity.update(size);
@@ -474,13 +512,21 @@ pub(crate) fn verify_frame(
     let mut bytes = vec![0; trailer.size as usize];
     file.seek(SeekFrom::Start(trailer.payload_end))?;
     file.read_exact(&mut bytes)?;
-    let FileHeader { header, tensors } = serde_json::from_slice(&bytes)?;
+    let FileHeader { header, tensors, draft } = serde_json::from_slice(&bytes)?;
     check_directory(
         &header,
         &tensors,
+        draft.as_ref(),
         Some((plan, arm, shape)),
         trailer.payload_end - MAGIC.len() as u64,
     )?;
+    if let Some(pin) = draft {
+        let size = pin.bytes as u64;
+        file.seek(SeekFrom::Start(trailer.payload_end - size))?;
+        let mut payload = vec![0; pin.bytes];
+        file.read_exact(&mut payload)?;
+        check_draft_payload(plan, &header, &pin, &payload)?;
+    }
     let mut integrity = Sha256::new();
     file.seek(SeekFrom::Start(0))?;
     let mut remaining = trailer.payload_end;
@@ -597,20 +643,21 @@ fn check_draft_payload(
 fn check_directory(
     header: &Header,
     tensors: &[DirectoryEntry],
+    draft: Option<&DraftPayload>,
     expected: Option<(&Plan, ArmId, [usize; 2])>,
     payload: u64,
 ) -> Result<()> {
     let valid_version = match (header.version, &header.selected) {
-        (DENSE_VERSION, None) => true,
+        (DENSE_VERSION, None) => draft.is_none(),
         (SELECTED_VERSION, Some(frame)) => {
             is_digest(&frame.selection_sha256)
                 && frame.active_steps <= header.state.step
-                && frame.draft.is_none()
+                && draft.is_none()
         }
         (DRAFT_VERSION, Some(frame)) => {
             is_digest(&frame.selection_sha256)
                 && frame.active_steps <= header.state.step
-                && frame.draft.as_ref().is_none_or(|pin| {
+                && draft.is_none_or(|pin| {
                     pin.bytes > 0
                         && pin.bytes <= crate::optional::draft::MAX_FRAME
                         && is_digest(&pin.sha256)
@@ -649,7 +696,7 @@ fn check_directory(
                 if selected.digest == frame.selection_sha256
                     && selected.valid_activity(header.state.step, frame.active_steps) =>
             {
-                match (selected.draft.and_then(|recipe| recipe.training), &frame.draft) {
+                match (selected.draft.and_then(|recipe| recipe.training), draft) {
                     (Some(train), Some(pin)) if pin.bytes <= frame_limit(train)? => {}
                     (None, None) => {}
                     _ => return Err(Error::Admission("draft checkpoint extent or recipe differs")),
@@ -665,11 +712,7 @@ fn check_directory(
         }
         expected_names = Some(expected);
     }
-    let mut bytes = header
-        .selected
-        .as_ref()
-        .and_then(|extension| extension.draft.as_ref())
-        .map_or(0, |pin| pin.bytes as u64);
+    let mut bytes = draft.map_or(0, |pin| pin.bytes as u64);
     let mut previous = "";
     for entry in tensors {
         if entry.name.as_str() <= previous {

@@ -49,7 +49,19 @@ impl Trainer {
             let mut target_bound = Work::default();
             target_bound.add_batch(&batch)?;
             let extra = match recipe.training {
-                Some(config) => DraftAccumulator::forecast(model.config(), config, &lanes)?.macs(),
+                Some(config) => {
+                    let actual = DraftAccumulator::forecast(model.config(), config, &lanes)?;
+                    let (signed, targets) = selected.draft_forecast(
+                        config,
+                        samples.iter().map(|(index, ids)| (*index, ids.len())),
+                    )?;
+                    if actual != signed || targets != target_bound.target_tokens {
+                        return Err(Error::Admission(
+                            "sampled draft masks differ from the approved layout",
+                        ));
+                    }
+                    actual.macs()
+                }
                 None => 0,
             };
             let forecast = pending
@@ -100,11 +112,11 @@ impl Trainer {
         work.auxiliary_loss_bits = draft.loss_sum.to_bits();
         pending.record.work = work;
         pending.record.cost.work_macs = pending.record.cost.work_macs.max(work.macs());
-        let selected = pending
+        pending
             .record
             .selected_work
             .get_or_insert_with(|| SelectedWork::new(self.plan.run().trial.task.clone()));
-        selected.draft_training = Some(DraftTrainingWork {
+        pending.draft_work = Some(DraftTrainingWork {
             state_width: recipe.training.map_or(0, |config| config.head.state_width),
             horizon: recipe.training.map_or(0, |config| config.horizon),
             target_replay_macs: draft.target_replay_macs,

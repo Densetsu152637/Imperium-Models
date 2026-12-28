@@ -15,7 +15,7 @@ use super::{Case, Fault, connect, no_cost};
 use crate::{
     Error,
     admission::Purpose,
-    checkpoint::Checkpoint,
+    checkpoint::{DraftCheckpoint, ExpectedFrame, LockedJournal},
     ledger::evidence::SelectedAttemptLog,
     manifest::sha256,
     optional::draft::{DraftTrial, TrainConfig, decode as draft_decode},
@@ -78,7 +78,7 @@ fn frozen_producer_draft_transaction() {
     );
 }
 
-fn train_to_end(case: &Case, path: &Path, enabled: bool) -> Checkpoint {
+fn train_to_end(case: &Case, path: &Path, enabled: bool) -> DraftCheckpoint {
     let grants = [case.grant()];
     let auth = case.authority(&grants);
     let fit = connect(&case.issuer()).unwrap();
@@ -89,10 +89,10 @@ fn train_to_end(case: &Case, path: &Path, enabled: bool) -> Checkpoint {
         trainer.step(&auth, &train, &mut no_cost).unwrap();
         assert_step(&trainer, step, enabled);
         if enabled && step == 0 {
-            initial = Some(frame_head(&Checkpoint::read(path).unwrap()).weights);
+            initial = Some(frame_head(&DraftCheckpoint::read(path).unwrap()).weights);
         }
     }
-    let frame = Checkpoint::read(path).unwrap();
+    let frame = DraftCheckpoint::read(path).unwrap();
     if let Some(initial) = initial {
         assert_ne!(frame_head(&frame).weights, initial);
     }
@@ -110,7 +110,7 @@ fn assert_step(trainer: &Trainer, step: usize, enabled: bool) {
     assert_eq!(attempt.work.target_tokens, 105);
     assert_eq!(attempt.work.auxiliary_targets, if enabled { 399 } else { 0 });
     assert_eq!(attempt.work.macs(), attempt.cost.work_macs);
-    let observed = attempt.selected_work.as_ref().unwrap().draft_training.unwrap();
+    let observed = trainer.draft_training(attempt.sequence).unwrap();
     if enabled {
         assert_eq!((observed.state_width, observed.horizon), (2, 4));
         assert_eq!(
@@ -121,12 +121,12 @@ fn assert_step(trainer: &Trainer, step: usize, enabled: bool) {
         assert_eq!(observed.head_forward_macs, 231_124);
         assert_eq!(observed.head_backward_bound, 460_568);
     } else {
-        assert_eq!(observed, crate::arms::DraftTrainingWork::default());
+        assert_eq!(*observed, crate::arms::DraftTrainingWork::default());
         assert_eq!(attempt.work.auxiliary_loss_bits, 0);
     }
 }
 
-fn restart(on: &Case, off: &Case, path: &Path) -> Checkpoint {
+fn restart(on: &Case, off: &Case, path: &Path) -> DraftCheckpoint {
     let grants = [on.grant()];
     let auth = on.authority(&grants);
     let fit = connect(&on.issuer()).unwrap();
@@ -138,7 +138,7 @@ fn restart(on: &Case, off: &Case, path: &Path) -> Checkpoint {
     }
     let bytes = fs::read(path).unwrap();
     let state = trainer.state().clone();
-    let frame = Checkpoint::read(path).unwrap();
+    let frame = DraftCheckpoint::read(path).unwrap();
     assert_eq!(frame_head(&frame).progress, (2, 798));
     trainer.fault = Some(TestFault::StageIo);
     assert!(matches!(
@@ -171,7 +171,7 @@ fn resume_after_failure(
     path: &Path,
     before: &crate::state::State,
     bytes: &[u8],
-) -> Checkpoint {
+) -> DraftCheckpoint {
     let grants = [on.grant()];
     let auth = on.authority(&grants);
     let issuer = on.issuer();
@@ -196,7 +196,8 @@ fn resume_after_failure(
     assert!(late.cost.wall_ms > on.plan.run().budget(on.arm).wall_ms);
     let durable = SelectedAttemptLog::read(&on.plan, on.inputs(), &auth, &fit, path).unwrap();
     assert_eq!(durable.records().last().unwrap(), late);
-    Checkpoint::read(path).unwrap()
+    assert_eq!(durable.draft_training(late.sequence), trainer.draft_training(late.sequence));
+    DraftCheckpoint::read(path).unwrap()
 }
 
 fn reject_swaps(on: &Case, off: &Case, directory: &Path) {
@@ -256,7 +257,7 @@ struct HeadState {
     velocity: BTreeMap<String, Vec<u8>>,
 }
 
-fn frame_head(frame: &Checkpoint) -> HeadState {
+fn frame_head(frame: &DraftCheckpoint) -> HeadState {
     let bytes = frame.draft_bytes().unwrap();
     let split = bytes.iter().position(|&byte| byte == b'\n').unwrap();
     let head: Value = serde_json::from_slice(&bytes[..split]).unwrap();
@@ -302,7 +303,7 @@ fn selected_draft_export_keeps_the_committed_target() {
     let mut trainer = case.launch(&auth, &fit, &checkpoint, false).unwrap();
     let train = case.stage(&mut trainer, &auth, Purpose::Train).unwrap();
     trainer.step(&auth, &train, &mut no_cost).unwrap();
-    let frame = Checkpoint::read(&checkpoint).unwrap();
+    let frame = DraftCheckpoint::read(&checkpoint).unwrap();
     assert!(frame.header.state.work.auxiliary_targets > 0);
     let staged = case.stage(&mut trainer, &auth, Purpose::Evaluate).unwrap();
     let (index, prompt) = development_prompt(&case);
@@ -313,6 +314,7 @@ fn selected_draft_export_keeps_the_committed_target() {
     let device = Device::flex();
     let removed = LoopLm::load_checkpoint(&export, FloatDType::F32, &device).unwrap();
     assert_eq!(approved, crate::evaluation::decode(&removed, &prompt, 1, None).unwrap());
+    reject_forged_evidence(&case, &checkpoint);
     replay_exported_head(
         &frame,
         &removed,
@@ -345,7 +347,7 @@ fn development_prompt(case: &Case) -> (usize, Vec<usize>) {
 }
 
 fn replay_exported_head(
-    frame: &Checkpoint,
+    frame: &DraftCheckpoint,
     target: &LoopLm,
     prompt: &[usize],
     config: TrainConfig,
@@ -354,7 +356,7 @@ fn replay_exported_head(
     dense_digest: &str,
 ) {
     let selected = frame.header.selected.as_ref().unwrap();
-    let pin = selected.draft.as_ref().unwrap();
+    let pin = frame.draft_payload().unwrap();
     let head = DraftTrial::resume(
         frame.draft_bytes().unwrap(),
         &pin.sha256,
@@ -434,11 +436,69 @@ fn withdraw_between_draft_phases(case: &Case, directory: &Path) {
         assert!(matches!(refused, Err(Error::Admission(_)) | Err(Error::Stop(_))));
         let attempt = trainer.attempts().last().unwrap();
         assert!(!attempt.commits_step());
-        let draft = attempt.selected_work.as_ref().unwrap().draft_training.unwrap();
+        let draft = trainer.draft_training(attempt.sequence).unwrap();
         assert_eq!((draft.target_replay_macs, draft.head_scores), (replay_macs, scores));
         assert!(!draft.prepared_update);
         assert!(attempt.cost.work_macs >= attempt.work.macs());
         assert_eq!(trainer.state(), &prior);
         assert_eq!(fs::read(&path).unwrap(), committed);
     }
+}
+
+fn reject_forged_evidence(case: &Case, path: &Path) {
+    use crate::arms::DraftTrainingWork;
+
+    let grants = [case.grant()];
+    let auth = case.authority(&grants);
+    let approved = connect(&case.issuer()).unwrap();
+    let log = SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &approved, path).unwrap();
+    let row = log.records().iter().find(|row| row.commits_step()).unwrap();
+    assert!(log.draft_training(row.sequence).unwrap().head_starts > 0);
+    let selected = case.selected_plan();
+    let snapshot = LockedJournal::open(path, &selected, case.arm, case.shape, ExpectedFrame::Any)
+        .unwrap()
+        .journal
+        .clone();
+
+    for edit in [
+        (|work: &mut DraftTrainingWork| work.head_starts = 0) as fn(&mut DraftTrainingWork),
+        |work| work.head_forward_macs = 0,
+        |work| work.head_backward_bound = 0,
+    ] {
+        let mut changed = snapshot.clone();
+        changed.edit_draft_for_test(row.sequence, edit);
+        changed.save_for_test(path, None).unwrap();
+        assert!(matches!(
+            SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &approved, path),
+            Err(Error::Journal("attempt sequence, counters or outcome differ"))
+        ));
+        let denied = case.issuer();
+        let fresh = connect(&denied).unwrap();
+        assert!(matches!(
+            case.launch(&auth, &fresh, path, true),
+            Err(Error::Journal("attempt sequence, counters or outcome differ"))
+        ));
+        assert!(!denied.surveys().contains(&json!("allocation")));
+    }
+
+    let mut bytes = fs::read(path).unwrap();
+    let footer = bytes.len() - 40;
+    let header_len = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
+    bytes[footer - header_len - 1] ^= 1;
+    let digest = sha256(&bytes[..bytes.len() - 32]);
+    bytes.truncate(bytes.len() - 32);
+    bytes.extend(hex::decode(&digest).unwrap());
+    fs::write(path, bytes).unwrap();
+    snapshot.save_for_test(path, Some(digest)).unwrap();
+    assert!(matches!(
+        SelectedAttemptLog::read(&case.plan, case.inputs(), &auth, &approved, path),
+        Err(Error::Invalid("draft sidecar differs from its publication digest"))
+    ));
+    let denied = case.issuer();
+    let fresh = connect(&denied).unwrap();
+    assert!(matches!(
+        case.launch(&auth, &fresh, path, true),
+        Err(Error::Invalid("draft sidecar differs from its publication digest"))
+    ));
+    assert!(!denied.surveys().contains(&json!("allocation")));
 }
