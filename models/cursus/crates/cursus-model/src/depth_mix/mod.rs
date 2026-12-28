@@ -9,6 +9,7 @@ pub mod comparison;
 mod mixer;
 mod sequence;
 mod stream;
+mod training;
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -35,6 +36,14 @@ pub enum MixMode {
     Gated,
 }
 
+/// Matched-work selections for the second K/V projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MixControl {
+    Identity,
+    EarlierInputWeights,
+    ComputeAndDiscard,
+}
+
 /// Actual block-input selection for a logical application, shared by every position.
 #[derive(Clone, Debug)]
 pub struct InputUse {
@@ -51,13 +60,45 @@ pub struct InputUse {
 pub struct DepthMix<'a> {
     model: &'a LoopLm,
     mode: MixMode,
+    gain: Option<Tensor<1>>,
+    control: Option<MixControl>,
     owner: Arc<()>,
 }
 
 impl<'a> DepthMix<'a> {
     /// Binds an arm to frozen model weights. Use the same model for paired comparisons.
     pub fn new(model: &'a LoopLm, mode: MixMode) -> Self {
-        Self { model, mode, owner: Arc::new(()) }
+        Self { model, mode, gain: None, control: None, owner: Arc::new(()) }
+    }
+
+    /// Supplies a differentiable scale for the adjacent-input sigmoid.
+    pub fn with_gain(mut self, gain: Tensor<1>) -> Result<Self, LoopError> {
+        let reference = self.model.embedding_weight();
+        if self.mode != MixMode::Gated
+            || gain.dims() != [1]
+            || gain.device() != reference.device()
+            || gain.dtype() != reference.dtype()
+            || !gain.clone().is_finite().all().into_data().iter::<bool>().all(|finite| finite)
+        {
+            return Err(LoopError::Config);
+        }
+        self.gain = Some(gain);
+        self.owner = Arc::new(());
+        Ok(self)
+    }
+
+    /// Runs the same gate and projection budget while substituting the chosen K/V inputs.
+    pub fn with_control(mut self, control: MixControl) -> Result<Self, LoopError> {
+        if self.mode != MixMode::Gated {
+            return Err(LoopError::Config);
+        }
+        self.control = Some(control);
+        self.owner = Arc::new(());
+        Ok(self)
+    }
+
+    fn mixer(&self, capacity: usize) -> mixer::InputMixer {
+        mixer::InputMixer::new(self.mode, self.gain.clone(), self.control, capacity)
     }
 
     fn blocks(&self) -> impl Iterator<Item = (Depth, &DenseBlock)> {

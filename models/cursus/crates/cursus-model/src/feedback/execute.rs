@@ -7,7 +7,10 @@ use crate::layers::Rope;
 use super::super::{BlockTrace, CachedToken, Depth, LoopState, Schedule, TokenTrace};
 use super::state::DelayedSummary;
 use super::work::TokenWork;
-use super::{Feedback, FeedbackError, FeedbackMode, FeedbackOutput, FeedbackState, StagedToken};
+use super::{
+    Feedback, FeedbackControl, FeedbackError, FeedbackMode, FeedbackOutput, FeedbackState,
+    StagedToken,
+};
 
 mod application;
 
@@ -51,6 +54,7 @@ impl Feedback<'_> {
         state: &FeedbackState,
         token: usize,
     ) -> Result<StagedToken, FeedbackError> {
+        state.prefix.check_reads()?;
         let previous = state.previous()?;
         let prefix = &state.prefix;
         let cfg = self.model.config();
@@ -71,6 +75,11 @@ impl Feedback<'_> {
                 .transpose()?,
             FeedbackMode::SingleCorrection(weights) => {
                 let draft = self.suffix(prefix, &rope, stem.clone(), Pass::Provisional, &mut work);
+                draft.tail.validate(
+                    prefix,
+                    Depth::Tail { readout: cfg.middle_passes },
+                    Pass::Provisional,
+                )?;
                 let summary = weights.compress(&draft.tail.trace().activation)?;
                 work.observe_compression(cfg.width, weights.bottleneck());
                 work.observe_expansion(cfg.width, weights.bottleneck());
@@ -78,7 +87,7 @@ impl Feedback<'_> {
             }
         };
         let input = match injection {
-            Some(delta) => stem + delta,
+            Some(delta) => controlled_input(self.control, stem, delta),
             None => stem,
         };
         let final_pass = self.suffix(prefix, &rope, input, Pass::Final, &mut work);
@@ -88,7 +97,7 @@ impl Feedback<'_> {
                 work.sidecar_write_bytes = work.scalar_bytes * weights.bottleneck() as u128;
                 work.observe_compression(cfg.width, weights.bottleneck());
                 let value = weights.compress(&tail.activation)?;
-                Some(DelayedSummary { source: tail.row.tag, value })
+                Some(DelayedSummary { source: tail.row.tag, origin: tail.row.origin(), value })
             }
             FeedbackMode::Disabled | FeedbackMode::SingleCorrection(_) => None,
         };
@@ -114,16 +123,59 @@ impl Feedback<'_> {
         let mut middle = Vec::with_capacity(readout);
         for depth in 1..=readout {
             let block = self.model.middle(depth);
-            let trace = self.model.stream_block(block, Depth::Middle(depth), input, prefix, rope);
+            let trace = self.model.stream_block_for_pass(
+                block,
+                Depth::Middle(depth),
+                input,
+                prefix,
+                rope,
+                pass.row_pass(),
+            );
             work.observe_block(cfg, &trace, provisional);
             input = trace.activation.clone();
             middle.push(Application::record(trace, pass));
         }
-        let trace =
-            self.model.stream_block(&self.model.tail, Depth::Tail { readout }, input, prefix, rope);
+        let trace = self.model.stream_block_for_pass(
+            &self.model.tail,
+            Depth::Tail { readout },
+            input,
+            prefix,
+            rope,
+            pass.row_pass(),
+        );
         work.observe_block(cfg, &trace, provisional);
         Suffix { middle, tail: Application::record(trace, pass) }
     }
+}
+
+fn controlled_input(
+    control: Option<FeedbackControl>,
+    stem: Tensor<3>,
+    injection: Tensor<3>,
+) -> Tensor<3> {
+    let Some(control) = control else {
+        return stem + injection;
+    };
+    // Use a rank-one projection of the shallow stem. Its unit direction keeps
+    // the primary injection's Euclidean norm, including zero magnitude.
+    let [_, _, width] = stem.dims();
+    let device = stem.device();
+    let squared = injection.clone().square().sum();
+    let zero = squared.clone().equal_elem(0.0);
+    let norm = squared.mask_fill(zero.clone(), 1.0).sqrt().mask_fill(zero, 0.0).reshape([1, 1, 1]);
+    let negative = stem.clone().narrow(2, 0, 1).lower_elem(0.0);
+    let direction = Tensor::ones([1, 1, 1], &device).mask_fill(negative, -1.0);
+    let zeros = Tensor::zeros([1, 1, width], &device);
+    let shallow = Tensor::cat(vec![direction * norm, zeros.clone().narrow(2, 1, width - 1)], 2);
+    let zero_injection = injection.clone().detach() * 0.0;
+
+    let used = match control {
+        FeedbackControl::Inject => injection,
+        FeedbackControl::NormMatchedShallow => shallow,
+        FeedbackControl::ZeroInjection => zero_injection,
+        FeedbackControl::ComputeAndDiscard => zeros,
+    };
+    stem + used
 }
 
 #[cfg(test)]

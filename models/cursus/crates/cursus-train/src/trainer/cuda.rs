@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use burn::tensor::{Device, FloatDType};
 use cursus_guard::{
+    loss::DeviceLost,
     start::{GpuArgs, Load, check_start, system_reader},
     training::{Guard, GuardConfig, GuardError},
 };
@@ -10,7 +11,7 @@ use super::{Launch, RunIo, StopReason, Trainer};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
-    device::{Backend, FitCheck, FitRequest, authorize_device, recheck},
+    device::{Backend, DeviceAdmission, FitCheck, FitRequest, FitRoute, authorize_device},
     ledger::MemoryLedger,
     manifest::ArmId,
 };
@@ -36,26 +37,41 @@ impl Trainer {
             ));
         }
         let fit = authorize_device(
-            plan,
-            authority,
-            arm,
-            Backend::Cuda,
-            request,
-            Some(fit),
+            DeviceAdmission {
+                plan,
+                authority,
+                arm,
+                backend: Backend::Cuda,
+                request,
+                fit: Some(fit),
+                route: FitRoute::Train,
+                trial_step: None,
+                checkpoint: Some(io.checkpoint),
+            },
             write_ledger,
         )?;
         let capacity = [request.batch, request.tokens];
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
-        let stock =
-            GpuArgs { max_core_offset: Some(0), max_memory_offset: Some(0), ..GpuArgs::default() };
-        let start =
-            check_start(system_reader().as_ref(), &stock, Load::Full, Some(fit.device_limit))
-                .map_err(|_| Error::Admission("device start guard refused"))?;
-        let cap = start
-            .cap
-            .filter(|cap| *cap >= fit.memory.device_peak && start.warnings.is_empty())
-            .ok_or(Error::Admission("device clocks or remaining memory are not verified"))?;
-        recheck(plan, authority, Purpose::Train, fit.expires)?;
+        let cap = (|| {
+            fit.check(plan, authority, Purpose::Train)?;
+            let stock = GpuArgs {
+                max_core_offset: Some(0),
+                max_memory_offset: Some(0),
+                ..GpuArgs::default()
+            };
+            let start =
+                check_start(system_reader().as_ref(), &stock, Load::Full, Some(fit.device_limit))
+                    .map_err(|error| start_refusal(&error))?;
+            if start.warnings.iter().any(|warning| DeviceLost::from_message(warning).is_some()) {
+                return Err(Error::Stop(StopReason::DeviceLost));
+            }
+            let cap = start
+                .cap
+                .filter(|cap| *cap >= fit.memory.device_peak && start.warnings.is_empty())
+                .ok_or(Error::Admission("device clocks or remaining memory are not verified"))?;
+            fit.check(plan, authority, Purpose::Train)?;
+            Ok(cap)
+        })()
+        .inspect_err(|error| fit.failed(error))?;
         let launch = Launch { plan, authority, arm, capacity, resume: request.resume, fit };
         let mut trainer = Self::open(launch, io, || {
             let mut device = Device::cuda(0).autodiff();
@@ -74,6 +90,14 @@ impl Trainer {
             timing: true,
         }));
         Ok(trainer)
+    }
+}
+
+fn start_refusal(message: &str) -> Error {
+    if DeviceLost::from_message(message).is_some() {
+        Error::Stop(StopReason::DeviceLost)
+    } else {
+        Error::Admission("device start guard refused")
     }
 }
 

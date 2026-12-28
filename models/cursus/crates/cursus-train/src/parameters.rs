@@ -8,6 +8,32 @@ use crate::{Error, Result, reason::StopReason};
 
 pub(crate) type Values = BTreeMap<String, Tensor<1>>;
 
+/// Serializes device seeding and the eager materialization of lazy native model parameters.
+pub(crate) static MODEL_INITIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn seeded_model(
+    config: &LoopConfig,
+    device: &burn::tensor::Device,
+    seed: u64,
+) -> Result<LoopLm> {
+    seeded_model_on_device(config, seed, || Ok(device.clone())).map(|(model, _)| model)
+}
+
+pub(crate) fn seeded_model_on_device(
+    config: &LoopConfig,
+    seed: u64,
+    make_device: impl FnOnce() -> Result<burn::tensor::Device>,
+) -> Result<(LoopLm, burn::tensor::Device)> {
+    let _lock =
+        MODEL_INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
+    let device = make_device()?;
+    device.seed(seed);
+    let model = LoopLm::new(config.clone(), &device)?;
+    let _ = weights(&model)?;
+    device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))?;
+    Ok((model, device))
+}
+
 /// Stable names of the native layout, also used by the mask and checkpoint readers before allocation.
 pub(crate) fn shapes(config: &LoopConfig) -> Result<BTreeMap<String, Vec<usize>>> {
     let counts = config.weights()?;

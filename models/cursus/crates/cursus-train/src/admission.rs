@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
+    arms::{ArmOptions, SelectedInputs, selected::SelectedRun},
     manifest::{ArmId, InputManifest, Origin, Partition, RunManifest, Source, Stage, sha256},
 };
 
@@ -123,11 +124,12 @@ pub struct GrantRecord {
 /// A matched run, input and receipt; selection and sampling also require current authority.
 #[derive(Clone)]
 pub struct Plan {
-    run: RunManifest,
-    input: InputManifest,
+    run: Arc<RunManifest>,
+    input: Arc<InputManifest>,
     digest: String,
     checked_input_sha256: String,
     open_text: Option<OpenTextPins>,
+    pub(crate) selected: Option<Arc<SelectedRun>>,
 }
 
 /// In-memory immutable staging. Trainer reads serve only the verified bytes of selected ranges.
@@ -141,6 +143,10 @@ pub struct StagedShards {
 impl StagedShards {
     pub(crate) fn retain_for_session(&mut self, lease: Arc<()>) {
         self._lease = Some(lease);
+    }
+
+    pub(crate) fn session_lease(&self) -> Option<&Arc<()>> {
+        self._lease.as_ref()
     }
 }
 
@@ -164,7 +170,46 @@ impl Plan {
         }
         let open_text = receipt.check(&run, &input)?;
         let checked_input_sha256 = receipt::checked_input(&run.evidence_sha256, &input)?;
-        Ok(Self { run, input, digest: sha256(run_bytes), checked_input_sha256, open_text })
+        Ok(Self {
+            run: Arc::new(run),
+            input: Arc::new(input),
+            digest: sha256(run_bytes),
+            checked_input_sha256,
+            open_text,
+            selected: None,
+        })
+    }
+
+    pub(crate) fn with_selection(&self, inputs: SelectedInputs<'_>) -> Result<Self> {
+        let selected = SelectedRun::parse(self, inputs)?;
+        Ok(Self { selected: Some(Arc::new(selected)), ..self.clone() })
+    }
+
+    pub(crate) fn shared_run(&self) -> Arc<RunManifest> {
+        Arc::clone(&self.run)
+    }
+
+    pub(crate) fn checked_input_sha256(&self) -> &str {
+        &self.checked_input_sha256
+    }
+
+    pub(crate) fn step_receipt_units(&self, [batch, tokens]: [usize; 2]) -> Result<usize> {
+        let lanes = batch.min(self.training_shards().count());
+        let adaptive = self.selected.as_ref().is_some_and(|select| {
+            matches!(select.spec.options, ArmOptions::AdaptiveHalting { .. })
+        });
+        // Each adaptive exit has at most a 256-byte compact JSON representation.
+        let units_per_lane =
+            if adaptive { tokens.checked_mul(2).and_then(|n| n.checked_add(1)) } else { Some(1) };
+        units_per_lane
+            .and_then(|units| units.checked_mul(lanes))
+            .and_then(|units| units.checked_mul(self.run.accumulation))
+            .and_then(|units| units.checked_add(if self.selected.is_some() { 12 } else { 0 }))
+            .ok_or(Error::Stop(crate::state::StopReason::Resource))
+    }
+
+    pub(crate) fn journal_digest(&self) -> &str {
+        self.selected.as_ref().map_or(self.digest(), |selected| &selected.digest)
     }
 
     /// Returns the exact approved run configuration for this plan.
@@ -303,24 +348,31 @@ impl Plan {
                 shards.push(None);
                 continue;
             }
-            meter(StageEvent::Boundary)?;
             self.authorize(authority, purpose)?;
+            meter(StageEvent::Boundary)?;
             let reader = open(&shard.sha256, shard.bytes)?;
+            self.authorize(authority, purpose)?;
+            meter(StageEvent::Boundary)?;
             let bytes = staging::retain(shard, reader, |event| {
-                meter(event)?;
                 if matches!(event, StageEvent::Boundary) {
                     self.authorize(authority, purpose)?;
                 }
-                Ok(())
+                meter(event)
             })?;
             shards.push(Some(bytes));
         }
         self.authorize(authority, purpose)?;
-        Ok(StagedShards { plan_sha256: self.digest.clone(), purpose, shards, _lease: None })
+        Ok(StagedShards {
+            plan_sha256: self.journal_digest().into(),
+            purpose,
+            shards,
+            _lease: None,
+        })
     }
 
     /// Rechecks independent identity and use before releasing one exact range.
-    pub fn sample<T>(
+    #[cfg(test)]
+    pub(crate) fn sample<T>(
         &self,
         authority: &dyn AuthorityProvider,
         purpose: Purpose,
@@ -328,8 +380,21 @@ impl Plan {
         index: usize,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
+        self.sample_metered(authority, purpose, staged, index, || Ok(()), read)
+    }
+
+    /// Releases a retained range only after the live fit boundary.
+    pub(crate) fn sample_metered<T>(
+        &self,
+        authority: &dyn AuthorityProvider,
+        purpose: Purpose,
+        staged: &StagedShards,
+        index: usize,
+        before_release: impl FnOnce() -> Result<()>,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
         self.authorize(authority, purpose)?;
-        if staged.plan_sha256 != self.digest || staged.purpose != purpose {
+        if staged.plan_sha256 != self.journal_digest() || staged.purpose != purpose {
             return Err(Error::Admission("staged plan or purpose differs"));
         }
         let bytes = staged
@@ -337,6 +402,7 @@ impl Plan {
             .get(index)
             .and_then(Option::as_deref)
             .ok_or(Error::Admission("the selected shard does not belong to this partition"))?;
+        before_release()?;
         Ok(read(bytes))
     }
 

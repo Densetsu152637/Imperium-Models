@@ -1,4 +1,4 @@
-# Cursus baseline trainer
+# Cursus trainer
 
 The trainer supports fixed shared middle and the two ordinary untied controls. The workspace
 Cursus check uses Flex CPU and fictional fixtures. The analytical controls use the released
@@ -32,31 +32,47 @@ receipts. The Python and Rust wire cases include array order and escaped Unicode
 
 Each token object is a sequence of little-endian u32 IDs. `Trainer::stage` opens a bounded,
 content-addressed reader after fit and authority approval, streams the whole object to
-verify its digest, and retains the exact approved range. Drop a staged handle to release its
+verify its digest, and retains the exact approved range. Retained bytes can only be released
+inside a live trainer operation. The public `Plan::sample` shortcut has been withdrawn.
+Drop a staged handle to release its
 partition's slot before staging a replacement. The operation charges bytes read and retained
 even when a later error prevents delivery. Training, tuning, tokenizer and development
 evaluation each need explicit grants. Confirmation and final partitions remain sealed.
 
 ## Fit, lifecycle and optimizer
 
-Start or resume supplies the checkpoint path in `RunIo` and a fresh independent fit check.
-The hook receives the run, backend, use, shape, budget and analytical peak ledger. CPU counts
-tensor memory as host residency. CUDA also uses the Cursus start and training guards. The
-trainer checks fresh authority after the initialization lock, before restoration, before
-sample release and a model update, and after external callbacks before publication.
-Device loss stops the session and retains exit code 88.
+Start or resume supplies the checkpoint path in `RunIo` and a fresh `VerifiedFit`
+created through the independently signed receiver. The fit invocation binds the run, canonical
+checkpoint path, backend, use, shape, budget and analytical peak ledger. CPU counts tensor
+memory as host residency. CUDA also uses the Cursus start and training guards. Live authority,
+resource limits and the exclusive window are checked before restoration and input use, before
+approving the optimizer update and at publication. Device loss drops the live runtime, retains
+exit code 88 and prevents further CUDA use in the process. Restart requires externally
+verified recovery and a fresh grant.
+
+See [Princeps fit admission](../../../../../experiments/princeps-fit/README.md) for the
+receiver, scope of synthetic replay and independent operational evidence.
 
 Each optimizer step sums observed next-token gradients across padded lanes and normalizes
 once by the observed count. Stable named parameter masks control the Adam updates. The
 hosted oracle compares weights and moments for both decoder layouts. The next step call uses
 the same checkpoint path already bound to the session.
 
+Explicit selected CPU sessions use `VerifiedFit::connect_selected` and
+`Trainer::start_selected_cpu` or `Trainer::resume_selected_cpu`. Follow the
+[arm contract](../src/arms/README.md) for the versioned input, policy and frame
+bindings. A signed selected configuration identifies the original run and
+checked positions, the arm and control, the work accounting revision, the
+exact allowed grant digests and the separately pinned FIT reference bytes.
+
 ## Checkpoint storage and recovery
 
 The checkpoint path, lock marker and checksummed attempt history form one run. Give each
 independently assigned trial its own path in an approved directory. The journal holds up to
 1 MiB and reserves the maximum sample inventory before starting an optimizer attempt.
-A successful step replaces the full checkpoint, including a header of up to 256 KiB.
+Admission verifies the full tensor directory with the largest possible checkpoint counters.
+Opening a bound history checks all settled write debits plus every remaining reservation
+before a device is constructed. A successful step replaces the full checkpoint, including a header of up to 256 KiB.
 A fully trainable 250-million-parameter f32 model writes roughly 3 GB per update for weights
 and Adam moments, before header and journal bytes.
 
@@ -92,7 +108,7 @@ a prepared but unsettled frame requires external reconciliation, even if it was 
 The checksum detects damage. Recovery assumes the approved directory supplies the current
 sidecar. An older internally consistent copy requires external freshness evidence.
 A directory sync failure after frame replacement stops the live trainer. Export publishes
-trained cursus-loop-v1 bytes to a new destination under the same run's write budget.
+trained cursus-loop-v1 bytes, or a selected arm extension of those bytes, to a new destination under the same run's write budget.
 
 ## Evaluation and evidence
 

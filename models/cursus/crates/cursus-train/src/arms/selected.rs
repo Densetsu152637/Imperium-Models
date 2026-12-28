@@ -1,0 +1,199 @@
+use cursus_model::looped::TrainingLane;
+use serde::{Deserialize, Serialize};
+
+use super::{ArmManifest, ArmSpec};
+use crate::{
+    Error, Result,
+    admission::Plan,
+    manifest::{ArmId, ByteRange, TokenShard, is_digest, sha256},
+};
+
+pub(crate) const WORK_REVISION: &str = "cursus-selected-arm-macs-v1";
+const METADATA_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Exact candidate metadata for an independently approved selected run.
+pub struct SelectedInputs<'a> {
+    /// Issuer-assigned SHA-256 selector used by the selected FIT connection.
+    pub selector: &'a str,
+    /// Arm manifest v1 with the selected switches, controls and any frozen policy pin.
+    pub arm_manifest: &'a [u8],
+    /// Strict ArmSpec with the exact control and mechanism parameters.
+    pub arm_spec: &'a [u8],
+    /// Original input preregistration bytes pinned by the dense run.
+    pub preregistration: &'a [u8],
+    /// Original checked training positions and shifted-target exclusions.
+    pub positions: &'a [u8],
+}
+
+impl SelectedInputs<'_> {
+    pub(crate) fn metadata_bytes(&self) -> Result<u64> {
+        let bytes = [self.arm_manifest, self.arm_spec, self.preregistration, self.positions]
+            .iter()
+            .try_fold(0usize, |sum, doc| sum.checked_add(doc.len()))
+            .filter(|&bytes| bytes <= METADATA_LIMIT)
+            .ok_or(Error::Admission("selected metadata exceeds its byte bound"))?;
+        // JSON offsets can be shorter than decoded usize offsets. Include parser growth
+        // alongside the retained selected metadata.
+        Ok(16 * bytes as u64 + 4_096)
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectionBinding {
+    pub version: u32,
+    pub selector: String,
+    pub run_sha256: String,
+    pub input_sha256: String,
+    pub evidence_sha256: String,
+    pub receipt_sha256: String,
+    pub checked_input_sha256: String,
+    pub preregistration_sha256: String,
+    pub positions_sha256: String,
+    pub arm_manifest_sha256: String,
+    pub arm_spec_sha256: String,
+    pub dense_arm: ArmId,
+    pub work_revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preregistration {
+    version: String,
+    checked_input_sha256: String,
+    positions_sha256: String,
+    grant_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Positions {
+    version: String,
+    input_sha256: String,
+    checked_input_sha256: String,
+    evidence_sha256: String,
+    train: Vec<Position>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    shard_index: usize,
+    object_sha256: String,
+    range: ByteRange,
+    tokens: usize,
+    segment_starts: Vec<usize>,
+    observed: Vec<bool>,
+}
+
+pub(crate) struct SelectedRun {
+    pub manifest: ArmManifest,
+    pub spec: ArmSpec,
+    pub binding: SelectionBinding,
+    pub digest: String,
+    pub metadata_bytes: u64,
+    positions: Vec<Position>,
+}
+
+impl SelectedRun {
+    pub fn parse(plan: &Plan, inputs: SelectedInputs<'_>) -> Result<Self> {
+        let metadata_bytes = inputs.metadata_bytes()?;
+        let SelectedInputs { selector, arm_manifest, arm_spec, preregistration, positions } =
+            inputs;
+        if !is_digest(selector) || sha256(preregistration) != plan.run().preregistration_sha256 {
+            return Err(Error::Admission("selected identity or input preregistration differs"));
+        }
+        let pin: Preregistration = serde_json::from_slice(preregistration)?;
+        let positions_sha256 = sha256(positions);
+        if pin.version != "princeps-pilot-input-preregistration/1"
+            || pin.checked_input_sha256 != plan.checked_input_sha256()
+            || pin.positions_sha256 != positions_sha256
+            || pin.grant_ids != plan.run().grant_ids
+        {
+            return Err(Error::Admission("selected input preregistration fields differ"));
+        }
+        let positions: Positions = serde_json::from_slice(positions)?;
+        positions.verify(plan)?;
+        let manifest =
+            ArmManifest::bind(plan.shared_run(), plan.digest().to_owned(), Some(arm_manifest))?;
+        let spec: ArmSpec = serde_json::from_slice(arm_spec)?;
+        let binding = SelectionBinding {
+            version: 1,
+            selector: selector.into(),
+            run_sha256: plan.digest().into(),
+            input_sha256: positions.input_sha256,
+            evidence_sha256: positions.evidence_sha256,
+            receipt_sha256: plan.run().receipt_sha256.clone(),
+            checked_input_sha256: pin.checked_input_sha256,
+            preregistration_sha256: plan.run().preregistration_sha256.clone(),
+            positions_sha256,
+            arm_manifest_sha256: sha256(arm_manifest),
+            arm_spec_sha256: sha256(arm_spec),
+            dense_arm: spec.validate(&manifest)?,
+            work_revision: WORK_REVISION.into(),
+        };
+        let digest = sha256(&serde_json::to_vec(&binding)?);
+        Ok(Self { manifest, spec, binding, digest, metadata_bytes, positions: positions.train })
+    }
+
+    pub fn lane<'a>(&'a self, index: usize, tokens: &'a [usize]) -> Result<TrainingLane<'a>> {
+        let entry = self
+            .positions
+            .binary_search_by_key(&index, |position| position.shard_index)
+            .ok()
+            .map(|index| &self.positions[index])
+            .filter(|position| position.tokens == tokens.len())
+            .ok_or(Error::Admission("sample diverges from selected layout"))?;
+        Ok(TrainingLane {
+            tokens,
+            observed: &entry.observed,
+            segment_starts: &entry.segment_starts,
+        })
+    }
+}
+
+impl Positions {
+    fn verify(&self, plan: &Plan) -> Result<()> {
+        let run = plan.run();
+        let input = plan.input();
+        if self.version != "princeps-pilot-positions/1"
+            || self.input_sha256 != run.input_sha256
+            || self.checked_input_sha256 != plan.checked_input_sha256()
+            || self.evidence_sha256 != run.evidence_sha256
+            || self.train.len() != plan.training_shards().count()
+        {
+            return Err(Error::Admission("selected positions inventory differs"));
+        }
+        // RecordShard inventories can span several token objects in the same partition.
+        // The independently pinned layout identifies each object's own document boundaries.
+        for ((index, shard), position) in input
+            .token_shards
+            .iter()
+            .enumerate()
+            .filter(|(_, shard)| shard.partition == crate::manifest::Partition::Train)
+            .zip(&self.train)
+        {
+            position.verify(index, shard)?;
+        }
+        Ok(())
+    }
+}
+
+impl Position {
+    fn verify(&self, index: usize, shard: &TokenShard) -> Result<()> {
+        if self.shard_index != index
+            || self.object_sha256 != shard.sha256
+            || self.range != shard.range
+            || self.tokens != (shard.range.end - shard.range.start) / 4
+            || self.observed.len() != self.tokens.saturating_sub(1)
+            || self.segment_starts.windows(2).any(|pair| pair[0] >= pair[1])
+            || self
+                .segment_starts
+                .iter()
+                .any(|&start| start == 0 || start >= self.tokens || self.observed[start - 1])
+        {
+            return Err(Error::Admission("selected source positions, segments or mask differ"));
+        }
+        Ok(())
+    }
+}

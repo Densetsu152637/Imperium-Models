@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use burn::tensor::Tensor;
+use burn::tensor::{Gradients, Tensor};
 use cursus_model::looped::{LoopLm, TrainingBatch};
 
 use crate::{
@@ -37,8 +37,11 @@ impl Accumulated {
             return Err(Error::Stop(StopReason::NonFiniteLoss));
         }
         self.work.backward_macs = self.work.backward_macs.saturating_add(backward_macs);
-        let result = grads(model, &forward.loss_sum.backward())?;
-        for (name, value) in result {
+        self.add_gradients(model, &forward.loss_sum.backward())
+    }
+
+    pub(crate) fn add_gradients(&mut self, model: &LoopLm, gradients: &Gradients) -> Result<()> {
+        for (name, value) in grads(model, gradients)? {
             let total = match self.values.remove(&name) {
                 Some(previous) => previous + value,
                 None => value,
@@ -81,7 +84,7 @@ pub(crate) fn apply(
     Ok((replace(model.clone(), updated)?, moments, accumulated.work))
 }
 
-fn update(
+pub(crate) fn update(
     value: Tensor<1>,
     gradient: Tensor<1>,
     previous: Option<&Moments>,

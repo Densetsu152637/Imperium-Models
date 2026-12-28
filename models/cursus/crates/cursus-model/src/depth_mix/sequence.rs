@@ -1,7 +1,6 @@
 use crate::cache::build_mask;
 
 use super::super::{LoopError, SequenceOutput};
-use super::mixer::InputMixer;
 use super::{DepthMix, InputUse, MixWork, TrainingSourceRetention};
 
 /// One parallel forward pass with per-layer input provenance.
@@ -37,7 +36,7 @@ impl DepthMix<'_> {
         let mut residual = self.model.embed(tokens, &device);
         let item_bytes = residual.dtype().size();
         let blocks = config.middle_passes + 2;
-        let mut mixer = InputMixer::new(self.mode, blocks);
+        let mut mixer = self.mixer(blocks);
         let mut activations = Vec::with_capacity(blocks);
         let mut rows = Vec::with_capacity(blocks);
         for (_, block) in self.blocks() {

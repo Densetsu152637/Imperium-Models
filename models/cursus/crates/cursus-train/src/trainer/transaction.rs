@@ -6,7 +6,9 @@ use crate::{
     accounting::JOURNAL_LIMIT,
     admission::{AuthorityProvider, Purpose, StagedShards},
     checkpoint::{Checkpoint, Durability},
+    device::FitBoundary,
     operation::{Pending, guarded},
+    parameters::Values,
     state::{Observe, Operation, State, StopReason},
     step::{Accumulated, apply},
 };
@@ -35,16 +37,16 @@ impl Trainer {
         observe: &mut Observe<'_>,
     ) -> Result<()> {
         if self.state.step >= self.plan.run().schedule.steps {
-            self.live(authority, Purpose::Train).inspect_err(|_| self.stop())?;
+            self.live(authority, Purpose::Train).inspect_err(|error| self.stop(error))?;
             return Err(Error::Stop(StopReason::ScheduleComplete));
         }
-        let max_samples = self.capacity[0]
-            .min(self.plan.training_shards().count())
-            .checked_mul(self.plan.run().accumulation)
-            .ok_or(Error::Stop(StopReason::Resource))?;
+        let max_samples = self.plan.step_receipt_units(self.capacity)?;
         let mut pending =
             self.begin(authority, Purpose::Train, Operation::Step, self.ledger.save, max_samples)?;
         let result = guarded(|| self.step_inner(authority, staged, observe, &mut pending));
+        if let Err(error) = &result {
+            self.stop(error);
+        }
         let published = if result.is_ok() { self.frame.as_deref() } else { None };
         #[cfg(test)]
         if published.is_some()
@@ -53,8 +55,10 @@ impl Trainer {
             pending.test_settlement_wall_ms = Some(wall_ms);
         }
         let result = pending.complete(&self.path, observe, result, published);
-        if result.is_err() || self.durability == Durability::DirectoryUnconfirmed {
-            self.stop();
+        if let Err(error) = &result {
+            self.stop(error);
+        } else if self.durability == Durability::DirectoryUnconfirmed {
+            self.stop(&Error::Stop(StopReason::Checkpoint));
         }
         self.attempts.push(pending.record);
         result
@@ -69,26 +73,37 @@ impl Trainer {
     ) -> Result<()> {
         pending.poll(observe)?;
         self.live(authority, Purpose::Train)?;
+        if let Some(session) = &self.fit_session {
+            session.check_update(&self.plan, authority, pending.record.next_step)?;
+        }
         #[cfg(feature = "cuda")]
         if let Some(guard) = &mut self.guard {
             cuda::check_guard(guard.begin_step(pending.record.next_step))?;
         }
         let mut next = self.state.clone();
-        let accumulated = self.accumulate(authority, staged, observe, pending, &mut next)?;
+        let (accumulated, gradients) = if self.plan.selected.is_some() {
+            self.accumulate_selected(authority, staged, observe, pending, &mut next)?
+        } else {
+            (self.accumulate(authority, staged, observe, pending, &mut next)?, Values::new())
+        };
         self.live(authority, Purpose::Train)?;
+        if let Some(session) = &self.fit_session {
+            session.check_update(&self.plan, authority, pending.record.next_step)?;
+        }
         let run = self.plan.run();
         let (model, optimizer, mut work) = apply(
-            &self.model,
-            &self.optimizer,
+            self.model()?,
+            &self.runtime()?.optimizer,
             accumulated,
             run.optimizer,
             run.schedule.learning_rate,
             &run.arm(self.arm).mask.selection,
         )?;
+        let side = self.update_selected(gradients, &mut work)?;
         self.sync_update()?;
         #[cfg(feature = "cuda")]
-        if let Some(guard) = &mut self.guard {
-            cuda::check_guard(guard.end_step(pending.record.next_step, true, &self.device))?;
+        if let (Some(guard), Some(runtime)) = (&mut self.guard, &self.runtime) {
+            cuda::check_guard(guard.end_step(pending.record.next_step, true, &runtime.device))?;
         }
         pending.poll(observe)?;
         work.optimizer_steps = 1;
@@ -96,9 +111,14 @@ impl Trainer {
         next.work.add(work);
         pending.record.work = work;
         self.live(authority, Purpose::Train)?;
-        let mut checkpoint =
-            Checkpoint::capture(&self.plan, self.arm, self.capacity, &model, &optimizer, &next)
-                .map_err(|_| Error::Stop(StopReason::Checkpoint))?;
+        let mut checkpoint = Checkpoint::capture(
+            &self.plan,
+            self.arm,
+            self.capacity,
+            (&model, &optimizer, side.as_ref()),
+            &next,
+        )
+        .map_err(|_| Error::Stop(StopReason::Checkpoint))?;
         pending.poll(observe)?;
         self.live(authority, Purpose::Train)?;
         pending.before_write(self.ledger.save.saturating_add(2 * JOURNAL_LIMIT))?;
@@ -124,11 +144,15 @@ impl Trainer {
         pending.prepare(&self.path, &frame.digest)?;
         let digest = frame.digest.clone();
         let durability = pending.publish(
-            || self.live(authority, Purpose::Train),
+            || self.live_at(authority, Purpose::Train, FitBoundary::Publication),
             || frame.publish(&self.path).map_err(|_| Error::Stop(StopReason::Checkpoint)),
         )?;
-        self.model = model;
-        self.optimizer = optimizer;
+        // The live guards above verified the runtime and nothing can stop it through the
+        // exclusive &mut borrow between publishing the frame and installing the committed tuple.
+        let runtime = self.runtime.as_mut().expect("live optimizer publication");
+        runtime.model = model;
+        runtime.optimizer = optimizer;
+        runtime.selected = side;
         self.state = next;
         self.frame = Some(digest);
         self.durability = durability;
@@ -144,7 +168,7 @@ impl Trainer {
         if self.fault == Some(TestFault::Sync) {
             return Err(Error::Stop(StopReason::DeviceLost));
         }
-        self.device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))
+        self.runtime()?.device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))
     }
 
     fn accumulate(
@@ -159,13 +183,13 @@ impl Trainer {
         for _microbatch in 0..self.plan.run().accumulation {
             let tokens = self.sample(authority, staged, next, &mut pending.record)?;
             let observed: Vec<_> =
-                tokens.iter().map(|ids| vec![true; ids.len().saturating_sub(1)]).collect();
+                tokens.iter().map(|(_, ids)| vec![true; ids.len().saturating_sub(1)]).collect();
             let lanes: Vec<_> = tokens
                 .iter()
                 .zip(&observed)
-                .map(|(ids, mask)| TrainingLane::single(ids, mask))
+                .map(|((_, ids), mask)| TrainingLane::single(ids, mask))
                 .collect();
-            let batch = TrainingBatch::new(self.model.config(), &lanes)?;
+            let batch = TrainingBatch::new(self.model()?.config(), &lanes)?;
             let mut forecast = pending.record.work;
             forecast.add_batch(&batch)?;
             pending.forecast(forecast.macs())?;
@@ -173,14 +197,14 @@ impl Trainer {
             let outcome = guarded(|| {
                 #[cfg(test)]
                 if _microbatch == 1 && self.fault == Some(TestFault::NonfiniteSecond) {
-                    let mut held = crate::parameters::weights(&self.model)?;
+                    let mut held = crate::parameters::weights(self.model()?)?;
                     let value =
                         held.get_mut("emb.weight").ok_or(Error::Invalid("fixture embedding"))?;
                     *value = value.clone() * f32::NAN;
-                    let poisoned = crate::parameters::replace(self.model.clone(), held)?;
+                    let poisoned = crate::parameters::replace(self.model()?.clone(), held)?;
                     return result.add(&poisoned, &batch);
                 }
-                result.add(&self.model, &batch)
+                result.add(self.model()?, &batch)
             });
             pending.record.work = result.work;
             pending.record.cost.work_macs = pending.record.cost.work_macs.max(result.work.macs());

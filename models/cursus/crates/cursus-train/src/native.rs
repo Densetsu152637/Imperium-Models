@@ -8,7 +8,10 @@ use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
     checkpoint::{ExpectedFrame, LockedJournal},
-    device::{Backend, FitCheck, FitRequest, authorize_device, recheck},
+    device::{
+        AdmittedFit, Backend, DeviceAdmission, FitBoundary, FitCheck, FitRequest, FitRoute,
+        authorize_device,
+    },
     evaluation::Decoded,
     ledger::MemoryLedger,
     manifest::{ArmId, Partition, Stage, sha256},
@@ -151,25 +154,45 @@ pub fn compare(
         extra_host_bytes: source.resident_bytes,
     };
     let fit = authorize_device(
-        plan,
-        authority,
-        arm,
-        Backend::Cpu,
-        &fit_request,
-        Some(fit),
+        DeviceAdmission {
+            plan,
+            authority,
+            arm,
+            backend: Backend::Cpu,
+            request: &fit_request,
+            fit: Some(fit),
+            route: FitRoute::NativeEvaluate,
+            trial_step: None,
+            checkpoint: Some(io.checkpoint),
+        },
         write_ledger,
     )?;
-    let path = storage_path(io.checkpoint)?;
-    recheck(plan, authority, Purpose::Evaluate, fit.expires)?;
-    let mut pending = begin_replay(plan, authority, arm, &path)?;
+    let context = ReplayContext { plan, authority, arm, fit: &fit, status };
+    replay_admitted(context, source, request, sample_digest, io)
+        .inspect_err(|error| fit.failed(error))
+}
+
+fn replay_admitted(
+    context: ReplayContext<'_>,
+    source: NativeSource,
+    request: NativeRequest<'_>,
+    sample_digest: String,
+    io: RunIo<'_>,
+) -> Result<NativeOutcome> {
+    let fit = context.fit;
+    let path = fit.storage.as_ref().ok_or(Error::Admission("approved replay path is absent"))?;
+    context.authorize()?;
+    let mut pending = begin_replay(context.plan, context.authority, context.arm, path)?;
     pending.record.cost.input_read_bytes = source.resident_bytes;
-    let context = ReplayContext { plan, authority, arm, expires: fit.expires, status };
     let result = guarded(|| {
         let outcome = replay(&context, source, request, sample_digest, &mut pending, io.observe)?;
         pending.measure_terminal(io.observe)?;
-        pending.publish(|| context.authorize(), || Ok(outcome))
+        pending.publish(|| context.authorize_at(FitBoundary::Publication), || Ok(outcome))
     });
-    pending.complete(&path, io.observe, result, None)
+    if let Err(error) = &result {
+        fit.failed(error);
+    }
+    pending.complete(path, io.observe, result, None)
 }
 
 fn begin_replay(
@@ -188,13 +211,17 @@ struct ReplayContext<'a> {
     plan: &'a Plan,
     authority: &'a dyn AuthorityProvider,
     arm: ArmId,
-    expires: u64,
+    fit: &'a AdmittedFit,
     status: NativeStatus,
 }
 
 impl ReplayContext<'_> {
     fn authorize(&self) -> Result<()> {
-        recheck(self.plan, self.authority, Purpose::Evaluate, self.expires)
+        self.authorize_at(FitBoundary::Use)
+    }
+
+    fn authorize_at(&self, boundary: FitBoundary) -> Result<()> {
+        self.fit.check_at(self.plan, self.authority, Purpose::Evaluate, boundary)
     }
 }
 
@@ -237,8 +264,13 @@ fn replay(
     pending.forecast(forecast)?;
     let mut attempted = 0;
     let unchanged = guarded(|| {
-        context.authorize()?;
-        let imported = NativeControl::restore(config.clone(), weights, &Device::flex())?;
+        let imported = {
+            let _lock = crate::parameters::MODEL_INITIALIZE
+                .lock()
+                .map_err(|_| Error::Invalid("model initialization is poisoned"))?;
+            context.authorize_at(FitBoundary::Allocation)?;
+            NativeControl::restore(config.clone(), weights, &Device::flex())?
+        };
         pending.record.prefill_tokens = Some(tokens.len());
         crate::evaluation::decode_checked(
             imported.model(),

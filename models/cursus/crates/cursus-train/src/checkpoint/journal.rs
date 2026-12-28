@@ -102,12 +102,41 @@ pub(crate) enum ExpectedFrame<'a> {
 
 pub(crate) struct LockedJournal {
     lock: File,
+    selection_sha256: Option<String>,
     pub journal: Journal,
     pub frame: Option<VerifiedFrame>,
     pub opened: Instant,
 }
 
 impl LockedJournal {
+    /// Worst-case compact JSON history plus one prepared attempt and its intent. The cap covers
+    /// the footer too. Keep the framing allowances next to the actual journal representation.
+    pub(crate) fn planned_bytes(rows: u64, samples: u64, transient_samples: u64) -> Result<u64> {
+        // The current version stores only bounded numeric fields and fixed strings. A base row
+        // allows wider counters, both costs, the native receipt, and its history separator.
+        // The header and transient intent include digests, shape, operation and charge floor.
+        const HEADER_AND_INTENT: u64 = 1_024;
+        let required = rows
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(ROW_ALLOWANCE as u64))
+            .and_then(|rows| {
+                samples
+                    .checked_add(transient_samples)
+                    .and_then(|samples| samples.checked_mul(SAMPLE_ALLOWANCE as u64))
+                    .and_then(|samples| rows.checked_add(samples))
+            })
+            .and_then(|bytes| bytes.checked_add(HEADER_AND_INTENT + JOURNAL_TRAILER_BYTES as u64))
+            .ok_or(Error::Admission("unbounded journal schedule"))?;
+        Self::check_planned_size(required)
+    }
+
+    pub(crate) fn check_planned_size(required: u64) -> Result<u64> {
+        if required > JOURNAL_LIMIT {
+            return Err(Error::Admission("schedule cannot fit in the bounded journal"));
+        }
+        Ok(required)
+    }
+
     pub fn open(
         path: &Path,
         plan: &Plan,
@@ -126,7 +155,8 @@ impl LockedJournal {
         }
         let journal =
             Journal::recover(path, plan, arm, shape, frame.as_ref(), lock.metadata()?.len() != 0)?;
-        Ok(Self { lock, journal, frame, opened })
+        let selection_sha256 = plan.selected.as_ref().map(|selection| selection.digest.clone());
+        Ok(Self { lock, selection_sha256, journal, frame, opened })
     }
 
     #[cfg(test)]
@@ -153,6 +183,7 @@ impl LockedJournal {
         }
         self.journal.save(path)?;
         let mut attempt = AttemptRecord::new(sequence, next_step, operation);
+        attempt.selection_sha256 = self.selection_sha256.clone();
         attempt.cost.reserved_write_bytes = reserved_write_bytes;
         attempt.cost.write_debit_bytes = reserved_write_bytes;
         Ok(attempt)
@@ -188,11 +219,17 @@ impl Journal {
         if journal.frame.as_deref() != actual_digest {
             return Err(Error::Journal("checkpoint is substituted or its journal is missing"));
         }
-        journal.check_history(actual, plan.run().budget(arm).wall_ms)?;
+        let selected = plan.selected.as_ref().map(|selected| selected.digest.as_str());
+        journal.check_history(actual, plan.run().budget(arm).wall_ms, selected)?;
         Ok(journal)
     }
 
-    fn check_history(&self, actual: Option<&VerifiedFrame>, wall_limit_ms: u64) -> Result<()> {
+    fn check_history(
+        &self,
+        actual: Option<&VerifiedFrame>,
+        wall_limit_ms: u64,
+        selected: Option<&str>,
+    ) -> Result<()> {
         let mut step = 0;
         let mut work = Work::default();
         let mut cost = Cost::default();
@@ -208,6 +245,9 @@ impl Journal {
             };
             if attempt.sequence != index as u64 + 1
                 || attempt.next_step != step + 1
+                || attempt.selection_sha256.as_deref() != selected
+                || (selected.is_none() && attempt.selected_work.is_some())
+                || (selected.is_some() && committed && attempt.selected_work.is_none())
                 || attempt.cost.work_macs < attempt.work.macs()
                 || attempt.cost.write_debit_bytes
                     < attempt.cost.ssd_write_bytes.max(attempt.cost.reserved_write_bytes)
@@ -271,7 +311,7 @@ impl Journal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !initialized => {
                 return Ok(Self {
                     version: 3,
-                    run: plan.digest().into(),
+                    run: plan.journal_digest().into(),
                     arm,
                     shape,
                     frame: None,
@@ -311,7 +351,7 @@ impl Journal {
             );
         }
         if journal.version != 3
-            || journal.run != plan.digest()
+            || journal.run != plan.journal_digest()
             || journal.arm != arm
             || journal.shape != shape
             || journal.frame.as_ref().is_some_and(|sha| !is_digest(sha))
@@ -445,11 +485,64 @@ fn encode(journal: &Journal) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOURNAL_LIMIT, SAMPLE_ALLOWANCE};
+    use super::{JOURNAL_LIMIT, ROW_ALLOWANCE, SAMPLE_ALLOWANCE};
+    use crate::accounting::{Cost, Work};
     use crate::checkpoint::{ExpectedFrame, LockedJournal};
     use crate::manifest::ArmId;
-    use crate::state::{Operation, SampleUse, StopReason};
+    use crate::state::{
+        AttemptRecord, NativeOrigin, NativeReceipt, Operation, SampleUse, StopReason,
+    };
     use crate::tests::fixtures::fixture;
+
+    #[test]
+    fn scheduled_row_allowance_covers_widest_journal_fields() {
+        let mut row = AttemptRecord::new(u64::MAX, u64::MAX, Operation::Evaluate);
+        row.reason = Some(StopReason::NonFiniteGradient);
+        row.cost = Cost {
+            wall_ms: u64::MAX,
+            allocation_ms: u64::MAX,
+            work_macs: u128::MAX,
+            spend_microusd: u64::MAX,
+            ssd_write_bytes: u64::MAX,
+            reserved_write_bytes: u64::MAX,
+            write_debit_bytes: u64::MAX,
+            input_read_bytes: u64::MAX,
+            staged_bytes: u64::MAX,
+        };
+        row.frame_cost = Some(row.cost);
+        row.work = Work {
+            target_tokens: u128::MAX,
+            padded_positions: u128::MAX,
+            applied_blocks: u128::MAX,
+            legal_attention_pairs: u128::MAX,
+            executed_attention_slots: u128::MAX,
+            projection_macs: u128::MAX,
+            forward_macs: u128::MAX,
+            backward_macs: u128::MAX,
+            replay_macs: u128::MAX,
+            changed_values: u128::MAX,
+            optimizer_states: u128::MAX,
+            optimizer_steps: u128::MAX,
+            skipped_steps: u128::MAX,
+            auxiliary_targets: u128::MAX,
+            auxiliary_loss_bits: u64::MAX,
+        };
+        row.prefill_tokens = Some(usize::MAX);
+        row.evaluation_tokens = Some(usize::MAX);
+        row.native = Some(NativeReceipt::Replayed {
+            origin: NativeOrigin::Initialized,
+            input_bytes: usize::MAX,
+            input_tokens: usize::MAX,
+            prefill_tokens: usize::MAX,
+            answer_tokens: usize::MAX,
+        });
+        let widest = serde_json::to_vec(&row).unwrap().len();
+        let sample = SampleUse { index: usize::MAX, draw: u64::MAX, tokens: usize::MAX };
+        // Simultaneously setting all optional outcomes is not a valid row. It overbounds the
+        // recognized v3 encodings and includes one separator for the row and each sample.
+        assert!(widest < ROW_ALLOWANCE, "widest row uses {widest} bytes");
+        assert!(serde_json::to_vec(&sample).unwrap().len() < SAMPLE_ALLOWANCE);
+    }
 
     #[test]
     fn journal_bounds_the_next_sample_inventory_before_creating_an_intent() {

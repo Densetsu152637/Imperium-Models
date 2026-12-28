@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "scope": "synthetic_cpu_only",
+  "cases": [
+    {"id": "complete_resource_admission", "allow": "complete envelope and reserves", "stop": "any resource short by one byte"},
+    {"id": "warmup_failure_stays_poisoned", "allow": "a distinct invocation after recovery and fresh checks", "stop": "a device fault, unrecovered generation or identical failed shape"},
+    {"id": "ordered_fit_trials", "allow": "the next approved probe after observed success", "stop": "skipped, repeated or out-of-order configuration"},
+    {"id": "one_use_fit_binding", "allow": "the original authorized invocation", "stop": "a different nonce, grant, device or window"},
+    {"id": "expert_union_pressure", "allow": "the full union and simultaneous storage fit", "stop": "only the largest token's routing fits or a concurrent bound is unknown"},
+    {"id": "savings_need_evidence", "allow": "a comparison with matching controls and measured bounds", "stop": "unpaired or unbounded results cannot reduce the envelope"},
+    {"id": "deployment_residency_limit", "allow": "all required state and reserve at the card limit", "stop": "one extra byte, active expert host execution or required spill"},
+    {"id": "trainer_fit_boundaries", "allow": "independently admitted start, resume and next probe", "stop": "missing monitoring, clock or reserve facts, withdrawal or cancellation"},
+    {"id": "dense_reference_substitution", "allow": "exact versioned reference for one invocation", "stop": "missing or substituted field under a current grant"},
+    {"id": "journal_capacity_bound", "allow": "the last safe noncompacting schedule", "stop": "one excess byte or a schedule beyond that edge"}
+  ]
+}

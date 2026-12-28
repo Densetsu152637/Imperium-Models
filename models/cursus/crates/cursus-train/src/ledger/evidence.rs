@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
+    arms::SelectedInputs,
     checkpoint::{ExpectedFrame, LockedJournal},
+    device::VerifiedFit,
     manifest::{ArmId, is_digest, sha256},
     state::{AttemptRecord, NativeReceipt, Operation, StopReason},
 };
@@ -85,6 +87,53 @@ impl AttemptLog {
     /// Physical operations in durable order, including evaluation and failed attempts.
     pub fn records(&self) -> &[AttemptRecord] {
         &self.records
+    }
+}
+
+/// Durable evidence for one independently selected CPU arm and its resolved frame.
+pub struct SelectedAttemptLog {
+    selection_sha256: String,
+    log: AttemptLog,
+}
+
+impl SelectedAttemptLog {
+    /// Validates selected identities and current input grants before and after reading
+    /// the bound journal. Opens no token object and allocates no model.
+    pub fn read(
+        plan: &Plan,
+        selection: SelectedInputs<'_>,
+        authority: &dyn AuthorityProvider,
+        fit: &VerifiedFit,
+        path: &Path,
+    ) -> Result<Self> {
+        fit.check_selected_inputs(plan, &selection)?;
+        let plan = plan.with_selection(selection)?;
+        let selected = plan.selected.as_ref().ok_or(Error::Invalid("no arm selected"))?;
+        fit.check_selected_evidence(&plan, authority)?;
+        let log = AttemptLog::read(
+            &plan,
+            authority,
+            selected.binding.dense_arm,
+            crate::trainer::cpu_capacity(&plan),
+            path,
+        )?;
+        fit.check_selected_evidence(&plan, authority)?;
+        Ok(Self { selection_sha256: selected.digest.clone(), log })
+    }
+
+    /// The selected manifest, source layout and work recipe bound to all rows.
+    pub fn selection_sha256(&self) -> &str {
+        &self.selection_sha256
+    }
+
+    /// Fingerprint of the complete settled evidence.
+    pub fn fingerprint(&self) -> &str {
+        self.log.fingerprint()
+    }
+
+    /// Physical operations in durable order, including publication and settlement failures.
+    pub fn records(&self) -> &[AttemptRecord] {
+        self.log.records()
     }
 }
 

@@ -6,16 +6,20 @@
 //! Work and memory figures describe the reference operations and tensor payloads.
 
 mod arm;
+mod evidence;
 mod policy;
 mod state;
+mod training;
 mod work;
 
 pub use arm::{HaltTrace, HaltingArm, HaltingMode, Route};
+pub use evidence::{HaltingPair, collect_pairs};
 pub use policy::{
     AdaptivePolicy, AffineScore, Decision, DecisionRule, DepthBounds, FrozenScorer, GainEstimator,
     PredictedGains,
 };
 pub use state::{HaltingSnapshot, HaltingState};
+pub use training::ExitWork;
 pub use work::TokenWork;
 
 use crate::looped::LoopError;

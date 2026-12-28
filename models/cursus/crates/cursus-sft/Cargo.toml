@@ -1,6 +1,6 @@
 [package]
 name = "cursus-sft"
-description = "Stage 3: token-era teacher data to NCM-format fine-tuning datasets"
+description = "Verified Princeps pilot inputs and archived NCM fine-tuning data conversion"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,7 +20,9 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = "0.10"
 thiserror = { workspace = true }
+cursus-data = { path = "../cursus-data" }
 cursus-model = { path = "../cursus-model" }
+cursus-train = { path = "../cursus-train" }
 
 [dev-dependencies]
 tempfile = "3"
