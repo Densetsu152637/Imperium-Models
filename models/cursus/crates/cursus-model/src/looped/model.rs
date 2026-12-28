@@ -28,11 +28,11 @@ pub struct SequenceOutput {
 /// Dense decoder with a tied embedding and independently tracked logical depth.
 #[derive(Module, Debug)]
 pub struct LoopLm {
-    emb: Embedding,
+    pub(super) emb: Embedding,
     pub(super) lead: DenseBlock,
-    middle: Vec<DenseBlock>,
+    pub(super) middle: Vec<DenseBlock>,
     pub(super) tail: DenseBlock,
-    norm: RmsNorm,
+    pub(super) norm: RmsNorm,
     #[module(skip)]
     pub(super) config: LoopConfig,
     #[module(skip)]
@@ -64,21 +64,11 @@ impl LoopLm {
     }
 
     pub(super) fn middle(&self, pass: usize) -> &DenseBlock {
-        match self.config.middle_weights {
-            MiddleWeights::Shared => &self.middle[0],
-            MiddleWeights::Untied => &self.middle[pass - 1],
-        }
+        middle_block(&self.config, &self.middle, pass)
     }
 
     pub(super) fn rope(&self, start: usize, len: usize, device: &Device) -> Rope {
-        Rope::new(
-            start,
-            len,
-            self.config.head_dim,
-            self.config.rope_base,
-            self.config.rope_scale,
-            device,
-        )
+        stream_rope(&self.config, start, len, device)
     }
 
     pub(super) fn embed(&self, tokens: &[usize], device: &Device) -> Tensor<3> {
@@ -165,6 +155,21 @@ impl LoopLm {
         let (hidden, logits) = self.readout(residual);
         SequenceOutput { activations, rows, hidden, logits }
     }
+}
+
+pub(super) fn middle_block<'a>(
+    config: &LoopConfig,
+    middle: &'a [DenseBlock],
+    pass: usize,
+) -> &'a DenseBlock {
+    match config.middle_weights {
+        MiddleWeights::Shared => &middle[0],
+        MiddleWeights::Untied => &middle[pass - 1],
+    }
+}
+
+pub(super) fn stream_rope(config: &LoopConfig, start: usize, len: usize, device: &Device) -> Rope {
+    Rope::new(start, len, config.head_dim, config.rope_base, config.rope_scale, device)
 }
 
 type KvTensors = (Tensor<4>, Tensor<4>);

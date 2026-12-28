@@ -26,6 +26,7 @@ pub mod layers;
 pub mod legacy;
 pub mod long_context;
 pub mod looped;
+pub mod loss;
 #[cfg(feature = "cuda")]
 pub mod mlp_fused;
 pub mod nan_picks;

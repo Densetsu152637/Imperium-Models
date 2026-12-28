@@ -9,35 +9,13 @@ use std::any::Any;
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+use cursus_model::loss::reports_device_loss;
+
 /// Exit code of a program that lost its device. Emperor's pipeline uses the same one.
 pub const DEVICE_LOST_EXIT: u8 = 88;
 
 /// The machine-readable name of the condition, as in an HTTP error's `reason`.
 pub const DEVICE_LOST: &str = "device_lost";
-
-/// The CUDA statuses after which the device is gone, as number and as name: those that CubeCL
-/// calls poisoned (`cubecl-cuda`, `compute/events.rs`) and three more, the unavailable device,
-/// the invalid context and the unknown internal error, which some driver resets return.
-///
-/// The poison mark alone is not enough. CubeCL sets it only where it decodes a status itself; a
-/// graph launch (`compute/capture.rs`) and the unwrapped driver calls print the status name, and
-/// the plain status check (`cubecl-server`, `driver.rs`) prints its number, without the mark.
-const LOST_STATUSES: [(u32, &str); 14] = [
-    (46, "DEVICE_UNAVAILABLE"),
-    (201, "INVALID_CONTEXT"),
-    (214, "ECC_UNCORRECTABLE"),
-    (700, "ILLEGAL_ADDRESS"),
-    (702, "LAUNCH_TIMEOUT"),
-    (709, "CONTEXT_IS_DESTROYED"),
-    (710, "ASSERT"),
-    (714, "HARDWARE_STACK_ERROR"),
-    (715, "ILLEGAL_INSTRUCTION"),
-    (716, "MISALIGNED_ADDRESS"),
-    (717, "INVALID_ADDRESS_SPACE"),
-    (718, "INVALID_PC"),
-    (719, "LAUNCH_FAILED"),
-    (999, "UNKNOWN"),
-];
 
 /// The device can no longer be used by this process.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -58,25 +36,8 @@ impl DeviceLost {
 
     /// From the message of a panic or of a failed read, if it says that the device is gone.
     pub fn from_message(message: &str) -> Option<Self> {
-        let poisoned = ["device is poisoned", "device was poisoned", "DevicePoisoned"]
-            .iter()
-            .any(|text| message.contains(text));
-        (poisoned || names_lost_status(message)).then(|| Self { reason: headline(message) })
+        reports_device_loss(message).then(|| Self { reason: headline(message) })
     }
-}
-
-/// Whether `message` holds a status of [`LOST_STATUSES`], as "failed with status 702" or as
-/// "CUDA_ERROR_LAUNCH_TIMEOUT".
-fn names_lost_status(message: &str) -> bool {
-    let word = |rest: &str| {
-        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        rest[..end.unwrap_or(rest.len())].to_owned()
-    };
-    let numbers = message.split("failed with status ").skip(1).map(word);
-    let names = message.split("CUDA_ERROR_").skip(1).map(word);
-    numbers.chain(names).any(|found| {
-        LOST_STATUSES.iter().any(|(number, name)| found == *name || found == number.to_string())
-    })
 }
 
 /// The message on one line without its backtrace.
@@ -108,6 +69,24 @@ pub fn catch_device_loss<T>(work: impl FnOnce() -> T) -> Result<T, DeviceLost> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Expected statuses for the public guard API.
+    const LOST_STATUSES: [(u32, &str); 14] = [
+        (46, "DEVICE_UNAVAILABLE"),
+        (201, "INVALID_CONTEXT"),
+        (214, "ECC_UNCORRECTABLE"),
+        (700, "ILLEGAL_ADDRESS"),
+        (702, "LAUNCH_TIMEOUT"),
+        (709, "CONTEXT_IS_DESTROYED"),
+        (710, "ASSERT"),
+        (714, "HARDWARE_STACK_ERROR"),
+        (715, "ILLEGAL_INSTRUCTION"),
+        (716, "MISALIGNED_ADDRESS"),
+        (717, "INVALID_ADDRESS_SPACE"),
+        (718, "INVALID_PC"),
+        (719, "LAUNCH_FAILED"),
+        (999, "UNKNOWN"),
+    ];
 
     /// The texts CubeCL 0.11.4 and cudarc 0.19 make of a driver status, one row per form.
     #[test]

@@ -192,22 +192,9 @@ pub struct LoopState {
 impl LoopLm {
     /// Starts an empty request with a bound on absolute positions.
     pub fn new_state(&self, request: u64, max_positions: usize) -> Result<LoopState, LoopError> {
-        if max_positions == 0 || max_positions > i32::MAX as usize {
-            return Err(LoopError::Bounds);
-        }
-        let weight = self.embedding_weight();
-        Ok(LoopState {
-            config: self.config.clone(),
-            device: weight.device(),
-            dtype: weight.dtype(),
-            model: Arc::clone(&self.identity),
-            lineage: Arc::new(()),
-            request,
-            segment: None,
-            limit: max_positions,
-            position: 0,
-            tokens: VecDeque::new(),
-            receipts: None,
+        LoopState::new(&self.config, &self.identity, request, max_positions, || {
+            let weight = self.embedding_weight();
+            (weight.device(), weight.dtype())
         })
     }
 
@@ -226,6 +213,32 @@ impl LoopLm {
 }
 
 impl LoopState {
+    pub(super) fn new(
+        config: &LoopConfig,
+        model: &Arc<()>,
+        request: u64,
+        max_positions: usize,
+        placement: impl FnOnce() -> (Device, DType),
+    ) -> Result<Self, LoopError> {
+        if max_positions == 0 || max_positions > i32::MAX as usize {
+            return Err(LoopError::Bounds);
+        }
+        let (device, dtype) = placement();
+        Ok(Self {
+            config: config.clone(),
+            device,
+            dtype,
+            model: Arc::clone(model),
+            lineage: Arc::new(()),
+            request,
+            segment: None,
+            limit: max_positions,
+            position: 0,
+            tokens: VecDeque::new(),
+            receipts: None,
+        })
+    }
+
     /// The next absolute position.
     pub fn position(&self) -> usize {
         self.position
@@ -243,6 +256,8 @@ impl LoopState {
 
     /// Duplicates the branch. Row tensors are immutable and may share storage until replaced.
     pub fn fork(&self) -> Self {
+        #[cfg(test)]
+        super::stream::observations::fork();
         self.clone()
     }
 
@@ -328,6 +343,10 @@ impl LoopState {
         )
     }
 
+    pub(super) fn check_pending(&self, token: &CachedToken) -> Result<(), LoopError> {
+        self.validate_token(self.position, token)
+    }
+
     pub(super) fn check_application(
         &self,
         row: &KvRow,
@@ -363,10 +382,16 @@ impl LoopState {
 
     pub(super) fn check_model(&self, model: &LoopLm) -> Result<(), LoopError> {
         let weight = model.embedding_weight();
-        if !Arc::ptr_eq(&self.model, &model.identity)
-            || self.device != weight.device()
-            || self.dtype != weight.dtype()
-        {
+        self.check_placement(&model.identity, &weight.device(), weight.dtype())
+    }
+
+    pub(super) fn check_placement(
+        &self,
+        model: &Arc<()>,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<(), LoopError> {
+        if !Arc::ptr_eq(&self.model, model) || &self.device != device || self.dtype != dtype {
             return Err(LoopError::ForeignState);
         }
         Ok(())

@@ -3,8 +3,11 @@ use burn::tensor::Tensor;
 use crate::cache::build_mask;
 use crate::layers::Rope;
 
-use super::block::DenseBlock;
-use super::{CachedToken, Depth, KvRow, LoopError, LoopLm, LoopState, RowPass, Schedule};
+use super::block::{DenseBlock, Projection};
+use super::model::{middle_block, stream_rope};
+use super::{
+    CachedToken, Depth, KvRow, LoopConfig, LoopError, LoopLm, LoopState, RowPass, Schedule,
+};
 
 /// One logical block application and the K/V rows consumed by its attention.
 #[derive(Clone, Debug)]
@@ -72,12 +75,7 @@ impl LoopLm {
         self.config.check_token(token)?;
         self.check_depth(depth, 1)?;
         state.check_reads()?;
-        let rope = self.rope(state.position(), 1, state.device());
-        let input = self.embed(&[token], state.device());
-        let lead = self.stream_block(&self.lead, Depth::Lead, input, state, &rope);
-        let mut fork = DepthFork { prefix: state.fork(), lead, middle: Vec::new() };
-        self.extend(&mut fork, depth, &rope);
-        Ok(fork)
+        Ok(self.stream_layers().stage(state, self.embed(&[token], state.device()), depth))
     }
 
     /// Extends a fork from its current depth. The original staged token remains reusable.
@@ -86,7 +84,7 @@ impl LoopLm {
         self.check_depth(depth, fork.depth())?;
         let mut branch = fork.clone();
         let rope = self.rope(branch.position(), 1, branch.prefix.device());
-        self.extend(&mut branch, depth, &rope);
+        self.stream_layers().extend(&mut branch, depth, &rope);
         Ok(branch)
     }
 
@@ -99,18 +97,9 @@ impl LoopLm {
         fork.prefix.check_model(self)?;
         let schedule = Schedule { readout, executed: fork.depth() };
         schedule.validate(&self.config)?;
-        let DepthFork { mut prefix, lead, middle } = fork;
-        let rope = self.rope(prefix.position(), 1, prefix.device());
-        let input = middle[readout - 1].activation.clone();
-        let tail = self.stream_block(&self.tail, Depth::Tail { readout }, input, &prefix, &rope);
+        let tail = self.stream_layers().tail(&fork, schedule.readout);
         let (hidden, logits) = self.readout(tail.activation.clone());
-        prefix.commit(CachedToken {
-            schedule,
-            lead: lead.row.clone(),
-            middle: middle.iter().map(|block| block.row.clone()).collect(),
-            tail: tail.row.clone(),
-        });
-        let blocks = std::iter::once(lead).chain(middle).chain(std::iter::once(tail)).collect();
+        let (prefix, blocks) = fork.commit(tail, schedule);
         Ok((prefix, TokenTrace { logits, hidden, blocks, schedule }))
     }
 
@@ -151,12 +140,12 @@ impl LoopLm {
         Ok(())
     }
 
-    fn extend(&self, fork: &mut DepthFork, depth: usize, rope: &Rope) {
-        for pass in fork.depth() + 1..=depth {
-            let input = fork.middle.last().unwrap_or(&fork.lead).activation.clone();
-            let block = self.middle(pass);
-            let trace = self.stream_block(block, Depth::Middle(pass), input, &fork.prefix, rope);
-            fork.middle.push(trace);
+    fn stream_layers(&self) -> StreamLayers<'_> {
+        StreamLayers {
+            config: &self.config,
+            lead: &self.lead,
+            middle: &self.middle,
+            tail: &self.tail,
         }
     }
 
@@ -180,27 +169,199 @@ impl LoopLm {
         rope: &Rope,
         pass: RowPass,
     ) -> BlockTrace {
+        stream_block(&self.config, block, depth, input, prefix, (rope, pass))
+    }
+}
+
+pub(super) struct StreamLayers<'a> {
+    pub config: &'a LoopConfig,
+    pub lead: &'a DenseBlock,
+    pub middle: &'a [DenseBlock],
+    pub tail: &'a DenseBlock,
+}
+
+impl StreamLayers<'_> {
+    pub(super) fn borrow_token(
+        &self,
+        prefix: &LoopState,
+        input: Tensor<3>,
+        schedule: Schedule,
+    ) -> (CachedToken, Tensor<3>) {
+        let rope = stream_rope(self.config, prefix.position(), 1, prefix.device());
+        let (mut activation, lead) =
+            self.borrow_layer(self.lead, Depth::Lead, input, prefix, &rope);
+        let mut middle = Vec::with_capacity(schedule.executed);
+        let mut selected = None;
+        for pass in 1..=schedule.executed {
+            let block = middle_block(self.config, self.middle, pass);
+            let (next, row) =
+                self.borrow_layer(block, Depth::Middle(pass), activation, prefix, &rope);
+            middle.push(row);
+            if pass == schedule.readout {
+                selected = Some(next.clone());
+            }
+            activation = next;
+        }
+        let input = selected.expect("validated schedule selects an executed middle pass");
+        let (output, tail) = self.borrow_layer(
+            self.tail,
+            Depth::Tail { readout: schedule.readout },
+            input,
+            prefix,
+            &rope,
+        );
+        (CachedToken { schedule, lead, middle, tail }, output)
+    }
+
+    fn borrow_layer(
+        &self,
+        block: &DenseBlock,
+        depth: Depth,
+        input: Tensor<3>,
+        prefix: &LoopState,
+        rope: &Rope,
+    ) -> (Tensor<3>, KvRow) {
         let projection = block.project(&input, rope);
-        let row =
-            prefix.row_for_pass(depth, projection.key.clone(), projection.value.clone(), pass);
-        let sources: Vec<_> = prefix
-            .tokens()
-            .iter()
-            .map(|token| token.source(depth).clone())
-            .chain(std::iter::once(row.clone()))
-            .collect();
-        let key = Tensor::cat(sources.iter().map(|source| source.key.clone()).collect(), 2);
-        let value = Tensor::cat(sources.iter().map(|source| source.value.clone()).collect(), 2);
-        let positions: Vec<_> = sources.iter().map(|source| source.tag.position as i32).collect();
-        let position = prefix.position();
-        let mask = build_mask(prefix.device(), &[position as i32], &positions, self.config.window);
-        let visible = sources
-            .iter()
-            .map(|source| position - source.tag.position < self.config.window.unwrap_or(usize::MAX))
-            .collect();
-        let [batch, heads, slots, _] = key.dims();
-        let score_shape = [batch, heads, self.config.heads / heads, slots];
-        let activation = block.apply(input, projection, key, value, Some(mask));
-        BlockTrace { activation, row, sources, visible, score_shape }
+        let row = prefix.row(depth, projection.key.clone(), projection.value.clone());
+        let sources = layer_sources(prefix, depth).chain(std::iter::once(&row));
+        let (activation, _) =
+            apply_stream(self.config, block, (input, projection), prefix, sources);
+        (activation, row)
+    }
+
+    pub(super) fn stage(&self, state: &LoopState, input: Tensor<3>, depth: usize) -> DepthFork {
+        let rope = stream_rope(self.config, state.position(), 1, state.device());
+        let lead = stream_block(
+            self.config,
+            self.lead,
+            Depth::Lead,
+            input,
+            state,
+            (&rope, RowPass::Final),
+        );
+        let mut fork = DepthFork { prefix: state.fork(), lead, middle: Vec::new() };
+        self.extend(&mut fork, depth, &rope);
+        fork
+    }
+
+    fn extend(&self, fork: &mut DepthFork, depth: usize, rope: &Rope) {
+        for pass in fork.depth() + 1..=depth {
+            let input = fork.middle.last().unwrap_or(&fork.lead).activation.clone();
+            let block = middle_block(self.config, self.middle, pass);
+            let trace = stream_block(
+                self.config,
+                block,
+                Depth::Middle(pass),
+                input,
+                &fork.prefix,
+                (rope, RowPass::Final),
+            );
+            fork.middle.push(trace);
+        }
+    }
+
+    pub(super) fn tail(&self, fork: &DepthFork, readout: usize) -> BlockTrace {
+        let prefix = &fork.prefix;
+        let rope = stream_rope(self.config, prefix.position(), 1, prefix.device());
+        let input = fork.middle[readout - 1].activation.clone();
+        stream_block(
+            self.config,
+            self.tail,
+            Depth::Tail { readout },
+            input,
+            prefix,
+            (&rope, RowPass::Final),
+        )
+    }
+}
+
+impl DepthFork {
+    pub(super) fn commit(
+        self,
+        tail: BlockTrace,
+        schedule: Schedule,
+    ) -> (LoopState, Vec<BlockTrace>) {
+        let Self { mut prefix, lead, middle } = self;
+        prefix.commit(CachedToken {
+            schedule,
+            lead: lead.row.clone(),
+            middle: middle.iter().map(|block| block.row.clone()).collect(),
+            tail: tail.row.clone(),
+        });
+        let blocks = std::iter::once(lead).chain(middle).chain(std::iter::once(tail)).collect();
+        (prefix, blocks)
+    }
+}
+
+fn stream_block(
+    config: &LoopConfig,
+    block: &DenseBlock,
+    depth: Depth,
+    input: Tensor<3>,
+    prefix: &LoopState,
+    (rope, pass): (&Rope, RowPass),
+) -> BlockTrace {
+    #[cfg(test)]
+    observations::trace();
+    let projection = block.project(&input, rope);
+    let row = prefix.row_for_pass(depth, projection.key.clone(), projection.value.clone(), pass);
+    let sources: Vec<_> =
+        layer_sources(prefix, depth).cloned().chain(std::iter::once(row.clone())).collect();
+    let visible = sources
+        .iter()
+        .map(|source| prefix.position() - source.tag.position < config.window.unwrap_or(usize::MAX))
+        .collect();
+    let (activation, score_shape) =
+        apply_stream(config, block, (input, projection), prefix, sources.iter());
+    BlockTrace { activation, row, sources, visible, score_shape }
+}
+
+fn layer_sources(prefix: &LoopState, depth: Depth) -> impl Iterator<Item = &KvRow> {
+    prefix.tokens().iter().map(move |token| token.source(depth))
+}
+
+fn apply_stream<'a>(
+    config: &LoopConfig,
+    block: &DenseBlock,
+    (input, projection): (Tensor<3>, Projection),
+    prefix: &LoopState,
+    sources: impl Iterator<Item = &'a KvRow>,
+) -> (Tensor<3>, [usize; 4]) {
+    let capacity = prefix.tokens().len() + 1;
+    let mut keys = Vec::with_capacity(capacity);
+    let mut values = Vec::with_capacity(capacity);
+    let mut positions = Vec::with_capacity(capacity);
+    for source in sources {
+        keys.push(source.key.clone());
+        values.push(source.value.clone());
+        positions.push(source.tag.position as i32);
+    }
+    let key = Tensor::cat(keys, 2);
+    let value = Tensor::cat(values, 2);
+    let mask = build_mask(prefix.device(), &[prefix.position() as i32], &positions, config.window);
+    let [batch, heads, slots, _] = key.dims();
+    let score_shape = [batch, heads, config.heads / heads, slots];
+    (block.apply(input, projection, key, value, Some(mask)), score_shape)
+}
+
+#[cfg(test)]
+pub(super) mod observations {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FORKS: Cell<usize> = const { Cell::new(0) };
+        static TRACES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn fork() {
+        FORKS.set(FORKS.get() + 1);
+    }
+
+    pub fn trace() {
+        TRACES.set(TRACES.get() + 1);
+    }
+
+    pub fn counts() -> (usize, usize) {
+        (FORKS.get(), TRACES.get())
     }
 }
