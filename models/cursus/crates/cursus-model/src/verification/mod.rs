@@ -29,7 +29,9 @@ mod walk;
 pub use decoder::{DecoderState, Target};
 pub use scores::{LOG_MASS_TOLERANCE, ScoreKind, Scores};
 pub use slot::{Branch, Prefix, Revision, Slot};
-pub use walk::{Batch, Control, End, MAX_DRAFT, RandomStream, Request, Sampling, Verify};
+pub use walk::{
+    Batch, Control, End, MAX_DRAFT, RandomStream, Request, Sampling, StepWork, Verify, VerifyWork,
+};
 
 /// A refused target operation. No error publishes state or tokens.
 #[derive(Debug, thiserror::Error)]

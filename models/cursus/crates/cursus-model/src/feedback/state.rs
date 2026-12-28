@@ -97,7 +97,7 @@ impl FeedbackState {
         self.revision = Arc::new(());
     }
 
-    #[cfg(test)]
+    /// Internal read-only access for exact serial control comparisons.
     pub(crate) fn summary_payload(&self) -> Option<(RowTag, &Tensor<3>)> {
         self.summary.as_ref().map(|summary| (summary.source, &summary.value))
     }
