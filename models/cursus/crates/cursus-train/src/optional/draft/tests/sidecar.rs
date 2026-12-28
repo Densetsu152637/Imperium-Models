@@ -86,11 +86,11 @@ fn reload(device: &Device, bytes: &[u8]) -> Result<DraftTrial> {
 }
 
 fn reverse_metadata(header: String, data: Vec<u8>) -> (String, Vec<u8>) {
-    let tag = "\"__metadata\":{";
+    let tag = "\"__metadata__\":{";
     let first = header.find(tag).unwrap() + tag.len();
     let end = first + header[first..].find('}').unwrap();
     let whole: Value = serde_json::from_str(&header).unwrap();
-    let metadata = whole["__metadata"].as_object().unwrap();
+    let metadata = whole["__metadata__"].as_object().unwrap();
     let mut items: Vec<_> =
         metadata.iter().map(|(key, val)| (json!(key).to_string(), val)).collect();
     items.sort_by_key(|(key, _)| header[first..end].find(key).unwrap());
@@ -102,7 +102,7 @@ fn reverse_metadata(header: String, data: Vec<u8>) -> (String, Vec<u8>) {
 fn half_precision(header: String, data: Vec<u8>) -> (String, Vec<u8>) {
     let mut metadata: Value = serde_json::from_str(&header).unwrap();
     for (name, entry) in metadata.as_object_mut().unwrap() {
-        if name == "__metadata" {
+        if name == "__metadata__" {
             continue;
         }
         let start = entry["data_offsets"][0].as_u64().unwrap() / 2;

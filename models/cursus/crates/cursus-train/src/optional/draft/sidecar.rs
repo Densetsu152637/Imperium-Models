@@ -218,7 +218,7 @@ fn check_weights(weights: &[u8], inventory: &Inventory) -> Result<()> {
         .ok_or(Error::Invalid("invalid draft weight header length"))?;
     let mut tensors: std::collections::BTreeMap<String, serde_json::Value> =
         serde_json::from_slice(header)?;
-    tensors.remove("__metadata");
+    tensors.remove("__metadata__");
     if tensors.len() != 4 {
         return Err(Error::Invalid("incomplete draft weight inventory"));
     }
