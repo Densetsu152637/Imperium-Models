@@ -15,7 +15,7 @@ use crate::{
 };
 
 const VERSION: u32 = 1;
-const MAGIC: &[u8] = b"cursus-arm-checkpoint-v1";
+const MAGIC: &[u8] = b"cursus-arm-checkpoint-v2";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -53,6 +53,7 @@ struct Payload {
     binding: Binding,
     capacity: [usize; 2],
     step: u64,
+    side_active_steps: u64,
     rng: Rng,
     backbone: Vec<TensorRecord>,
     side: Vec<TensorRecord>,
@@ -68,6 +69,7 @@ impl SyntheticArm {
             binding,
             capacity: self.capacity,
             step: self.step,
+            side_active_steps: self.side_active_steps,
             rng: self.rng,
             backbone: capture(weights(&self.model)?, &shapes(cfg)?, &self.dense_adam)?,
             side: capture(self.side.values.clone(), &inventory(&self.spec, cfg), &self.side_adam)?,
@@ -89,6 +91,7 @@ impl SyntheticArm {
         if payload.binding != binding
             || payload.capacity != capacity
             || payload.step > run.schedule.steps
+            || !valid_activity(&spec, payload.step, payload.side_active_steps)
             || !valid_rng(payload.rng, run.seeds.data, payload.step, run.accumulation)
         {
             return Err(Error::Invalid("arm checkpoint identity or sampling counters"));
@@ -108,7 +111,7 @@ impl SyntheticArm {
         let (side, side_adam) = restore(
             payload.side,
             &inventory(&spec, &arm.model),
-            |_| side_time(&spec, payload.step),
+            |_| (payload.side_active_steps, payload.side_active_steps),
             &device,
         )?;
         let mut restored = Self::start(manifest, spec, capacity)?;
@@ -117,6 +120,7 @@ impl SyntheticArm {
             values: side.into_iter().map(|(name, tensor)| (name, tensor.require_grad())).collect(),
         };
         restored.step = payload.step;
+        restored.side_active_steps = payload.side_active_steps;
         restored.rng = payload.rng;
         restored.dense_adam = dense_adam;
         restored.side_adam = side_adam;
@@ -124,14 +128,15 @@ impl SyntheticArm {
     }
 }
 
-fn side_time(spec: &ArmSpec, step: u64) -> (u64, u64) {
-    let active = spec.side_gradients(true);
-    let max = if active { step } else { 0 };
-    let min = match spec.options {
-        ArmOptions::DelayedFeedback { .. } => 0,
-        _ => max,
-    };
-    (min, max)
+fn valid_activity(spec: &ArmSpec, step: u64, active_steps: u64) -> bool {
+    if !spec.side_gradients(true) {
+        return active_steps == 0;
+    }
+    if matches!(spec.options, ArmOptions::DelayedFeedback { .. }) {
+        active_steps <= step
+    } else {
+        active_steps == step
+    }
 }
 
 fn valid_rng(rng: Rng, seed: u64, step: u64, accumulation: usize) -> bool {

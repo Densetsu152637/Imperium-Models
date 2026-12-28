@@ -165,3 +165,33 @@ fn failed_arm_keeps_baseline() {
     failed["switches"]["delayed_feedback"] = json!(true);
     assert!(ArmManifest::parse(&bytes, Some(&serde_json::to_vec(&failed).unwrap())).is_err());
 }
+
+#[test]
+fn arm_limits_refuse_raw_mask_and_one_byte_under_complete_host_peak() {
+    let mut arm = start(Mechanism::OneCorrection, None);
+    let capacities = arm.capacity;
+    let id = vec![1; 32_768];
+    let mask = vec![true; id.len() - 1];
+    let example = [TrainingLane::single(&id, &mask)];
+    assert!(matches!(
+        arm.step(&[&example]),
+        Err(crate::Error::Model(cursus_model::looped::LoopError::Bounds))
+    ));
+    assert_eq!(arm.checkpoint_step(), 0);
+    assert_eq!(arm.rng.draws, 0);
+    let exact = arm.peaks().host_peak_bytes;
+    let with_limit = |bound| {
+        let mut source = fixture();
+        source.run["ceilings"]["untied_equal_work"]["host_bytes"] = json!(bound);
+        let baseline = source.run_bytes();
+        let extension = serde_json::to_vec(&sidecar(&baseline)).unwrap();
+        let m = ArmManifest::parse(&baseline, Some(&extension)).unwrap();
+        let selector = spec(&m, Mechanism::OneCorrection, None);
+        SyntheticArm::start(m, selector, capacities)
+    };
+    assert!(with_limit(exact).is_ok());
+    assert!(matches!(
+        with_limit(exact - 1),
+        Err(crate::Error::Admission("synthetic arm payload exceeds the host ceiling"))
+    ));
+}

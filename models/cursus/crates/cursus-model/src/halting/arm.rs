@@ -89,7 +89,7 @@ impl<'a> HaltingArm<'a> {
     ) -> Result<HaltingState, HaltingError> {
         Ok(HaltingState {
             owner: Arc::clone(&self.owner),
-            cache: self.model.new_state(request, max_positions)?,
+            cache: self.model.new_segment_state(request, 0, max_positions)?,
             limit: max_positions,
         })
     }

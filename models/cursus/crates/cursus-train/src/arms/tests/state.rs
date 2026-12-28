@@ -145,3 +145,104 @@ fn arm_export_round_trip() {
         assert!(LoadedArm::load_cpu(&m, spec(&m, wrong, None), &bytes).is_err());
     }
 }
+
+#[test]
+fn conditional_arm_adam_time_binds_every_name() {
+    let mut arm = start(Mechanism::DelayedFeedback, None);
+    let inactive = [TrainingLane::single(&[1, 2, 3], &[true, false])];
+    let active = [TrainingLane::single(&[1, 2, 3], &[true, true])];
+    arm.step(&[&inactive]).unwrap();
+    assert_eq!(arm.side_active_steps, 0);
+    assert!(arm.side_adam.is_empty());
+    arm.step(&[&active]).unwrap();
+    assert_eq!(arm.side_active_steps, 1);
+    let moments = arm.side_adam.clone();
+    arm.step(&[&inactive]).unwrap();
+    assert_eq!(arm.step, 3);
+    assert_eq!(arm.side_active_steps, 1);
+    for (name, entry) in &arm.side_adam {
+        assert_eq!(entry.time, 1);
+        assert_eq!(values(&entry.first), values(&moments[name].first));
+        assert_eq!(values(&entry.second), values(&moments[name].second));
+    }
+    let bytes = arm.checkpoint_bytes().unwrap();
+    let m = manifest();
+    let spec = spec(&m, Mechanism::DelayedFeedback, None);
+    let restored = SyntheticArm::resume(m, spec.clone(), CAPACITY, &bytes).unwrap();
+    assert_eq!(restored.checkpoint_bytes().unwrap(), bytes);
+
+    let (magic, body) = bytes.split_at(bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1);
+    let mut altered: Value = serde_json::from_slice(body).unwrap();
+    altered["side"][0]["time"] = json!(0);
+    altered["side"][0]["first"] = json!([]);
+    altered["side"][0]["second"] = json!([]);
+    let mut corrupt = magic.to_vec();
+    corrupt.extend(serde_json::to_vec(&altered).unwrap());
+    assert!(SyntheticArm::resume(manifest(), spec, CAPACITY, &corrupt).is_err());
+}
+
+#[test]
+fn interleaved_model_starts_preserve_seeded_weights() {
+    let a = start(Mechanism::DelayedFeedback, None);
+    let b = start(Mechanism::DepthMixing, None);
+    let c = start(Mechanism::DelayedFeedback, None);
+    assert_eq!(a.checkpoint_bytes().unwrap(), c.checkpoint_bytes().unwrap());
+    let m = manifest();
+    let spec = spec(&m, Mechanism::DepthMixing, None);
+    let bytes = b.checkpoint_bytes().unwrap();
+    let cold = SyntheticArm::resume(m, spec, CAPACITY, &bytes).unwrap();
+    assert_eq!(bytes, cold.checkpoint_bytes().unwrap());
+    let dense = |arm: &SyntheticArm, model: &LoopLm| {
+        let options = lanes();
+        let batch = batch(model.config(), &options);
+        assert_eq!(model.config(), arm.model.config());
+        values(&model.forward_training(batch.dense()).unwrap().logits)
+    };
+    assert_eq!(dense(&b, &b.model), dense(&b, &cold.model));
+}
+
+#[test]
+fn enabled_arm_reconfiguration_invalidates_old_state_snapshot_and_stage() {
+    use cursus_model::looped::{
+        depth_mix::{DepthMix, MixControl, MixMode},
+        feedback::{Feedback, FeedbackControl, FeedbackError, FeedbackMode},
+    };
+
+    for mechanism in [Mechanism::DelayedFeedback, Mechanism::OneCorrection] {
+        let run = start(mechanism, None);
+        let weights = run.side.feedback(run.model.config().width, 2);
+        let mode = if mechanism == Mechanism::DelayedFeedback {
+            FeedbackMode::Delayed(weights)
+        } else {
+            FeedbackMode::SingleCorrection(weights)
+        };
+        let arm = Feedback::new(&run.model, mode).unwrap();
+        let mut old = arm.new_state(4, 5).unwrap();
+        arm.step(&mut old, 1).unwrap();
+        let candidate = arm.stage(&old, 3).unwrap();
+        let snapshot = old.snapshot();
+        let arm = arm.with_control(FeedbackControl::ZeroInjection).unwrap();
+        assert!(matches!(arm.commit(&mut old, candidate), Err(FeedbackError::ForeignState)));
+        assert!(matches!(arm.stage(&old, 3), Err(FeedbackError::ForeignState)));
+        let mut fresh = arm.new_state(4, 5).unwrap();
+        assert!(matches!(fresh.restore(&snapshot), Err(FeedbackError::ForeignState)));
+        assert!(arm.step(&mut fresh, 1).is_ok());
+    }
+
+    let run = start(Mechanism::DepthMixing, None);
+    let mixer = DepthMix::new(&run.model, MixMode::Gated);
+    let mut first = mixer.new_state(4, 5).unwrap();
+    mixer.step(&mut first, 2).unwrap();
+    let snapshot = first.snapshot();
+    let mixer = mixer.with_gain(run.side.gain()).unwrap();
+    assert!(mixer.step(&mut first, 3).is_err());
+    let mut second = mixer.new_state(4, 5).unwrap();
+    assert!(second.restore(&snapshot).is_err());
+    mixer.step(&mut second, 2).unwrap();
+    let snapshot = second.snapshot();
+    let control = mixer.with_control(MixControl::ComputeAndDiscard).unwrap();
+    assert!(control.step(&mut second, 3).is_err());
+    let mut third = control.new_state(4, 5).unwrap();
+    assert!(third.restore(&snapshot).is_err());
+    assert!(control.step(&mut third, 2).is_ok());
+}

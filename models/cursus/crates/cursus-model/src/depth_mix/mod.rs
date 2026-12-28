@@ -83,6 +83,7 @@ impl<'a> DepthMix<'a> {
             return Err(LoopError::Config);
         }
         self.gain = Some(gain);
+        self.owner = Arc::new(());
         Ok(self)
     }
 
@@ -92,6 +93,7 @@ impl<'a> DepthMix<'a> {
             return Err(LoopError::Config);
         }
         self.control = Some(control);
+        self.owner = Arc::new(());
         Ok(self)
     }
 

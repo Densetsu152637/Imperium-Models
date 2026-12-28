@@ -229,6 +229,19 @@ impl<'a> ArmTrainingBatch<'a> {
         Ok(Self { batch: TrainingBatch::new(config, lanes)?, lanes })
     }
 
+    /// Refuses raw lane dimensions before allocating the rectangular attention mask.
+    pub fn new_bounded(
+        config: &LoopConfig,
+        lanes: &'a [TrainingLane<'a>],
+        capacity: [usize; 2],
+    ) -> Result<Self, LoopError> {
+        let [batch, positions] = capacity;
+        if lanes.len() > batch || lanes.iter().any(|lane| lane.tokens.len() > positions) {
+            return Err(LoopError::Bounds);
+        }
+        Self::new(config, lanes)
+    }
+
     /// The unchanged dense loss and execution input.
     pub fn dense(&self) -> &TrainingBatch {
         &self.batch

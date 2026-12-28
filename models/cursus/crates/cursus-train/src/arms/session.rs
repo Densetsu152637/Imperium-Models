@@ -4,7 +4,7 @@ use cursus_model::looped::{ArmTrainingBatch, LoopLm, TrainingLane};
 use crate::{
     Error, Result,
     manifest::{ArmId, Stage},
-    parameters::{Values, finite, shapes},
+    parameters::{Values, finite, seeded_model, shapes},
     state::{Rng, StopReason},
     step::{Accumulated, Optimizer, apply},
 };
@@ -26,6 +26,7 @@ pub struct SyntheticArm {
     pub(super) dense_adam: Optimizer,
     pub(super) side_adam: Optimizer,
     pub(super) step: u64,
+    pub(super) side_active_steps: u64,
     pub(super) rng: Rng,
     pub(super) peaks: ArmPeaks,
 }
@@ -38,8 +39,7 @@ impl SyntheticArm {
         let run = manifest.baseline();
         let cfg = &run.arm(arm).model;
         let device = Device::flex().autodiff();
-        device.seed(run.seeds.weights);
-        let model = LoopLm::new(cfg.clone(), &device)?;
+        let model = seeded_model(cfg, &device, run.seeds.weights)?;
         let side = ArmWeights::initialized(&inventory(&spec, cfg), run.seeds.weights, &device);
         let rng = Rng { state: run.seeds.data, draws: 0 };
         Ok(Self {
@@ -52,6 +52,7 @@ impl SyntheticArm {
             rng,
             peaks,
             step: 0,
+            side_active_steps: 0,
             dense_adam: Optimizer::new(),
             side_adam: Optimizer::new(),
         })
@@ -98,7 +99,8 @@ impl SyntheticArm {
         let mut forecast = 0u128;
         for _ in 0..run.accumulation {
             let index = (rng.draw() % batches.len() as u64) as usize;
-            let batch = ArmTrainingBatch::new(self.model.config(), batches[index])?;
+            let batch =
+                ArmTrainingBatch::new_bounded(self.model.config(), batches[index], self.capacity)?;
             forecast =
                 forecast.saturating_add(self.spec.forecast_macs(self.model.config(), &batch)?);
             if forecast > run.budget(self.arm).work_macs {
@@ -119,6 +121,7 @@ impl SyntheticArm {
         let selection = &run.arm(self.arm).mask.selection;
         dense.work = work.dense;
         let side_updates = side.len() as u128;
+        let side_active_steps = self.side_active_steps + u64::from(side_updates != 0);
         let (after, dense_adam, committed) = apply(
             &self.model,
             &self.dense_adam,
@@ -139,6 +142,7 @@ impl SyntheticArm {
         self.dense_adam = dense_adam;
         self.side_adam = side_adam;
         self.step += 1;
+        self.side_active_steps = side_active_steps;
         self.rng = rng;
         work.dense = committed;
         work.dense.optimizer_steps = 1;
@@ -175,11 +179,7 @@ pub(super) fn synthetic_limits(
     }
     let _ = shapes(config)?;
     let peaks = ArmPeaks::calculate(manifest, spec, capacity)?;
-    let total = u128::from(peaks.weight_bytes)
-        + 2 * u128::from(peaks.optimizer_bytes)
-        + u128::from(peaks.accumulation_bytes)
-        + u128::from(peaks.workspace_bytes.max(peaks.evaluation_bytes));
-    if total > u128::from(run.budget(dense).host_bytes) {
+    if peaks.host_peak_bytes > run.budget(dense).host_bytes {
         return Err(Error::Admission("synthetic arm payload exceeds the host ceiling"));
     }
     Ok(peaks)

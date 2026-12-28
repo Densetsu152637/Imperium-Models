@@ -100,12 +100,30 @@ pub struct CachedToken {
     pub tail: KvRow,
 }
 
+/// Independent record of every row actually issued into a committed token slot.
+#[derive(Clone, Debug)]
+struct SlotReceipts(Vec<Arc<()>>);
+
+impl SlotReceipts {
+    fn issued(token: &CachedToken) -> Self {
+        Self(token.ordered_rows().filter_map(|row| row.issuance.clone()).collect())
+    }
+
+    fn validates(&self, token: &CachedToken) -> bool {
+        self.0.len() == token.middle.len() + 2
+            && self.0.iter().zip(token.ordered_rows()).all(|(expected, row)| {
+                row.issuance.as_ref().is_some_and(|actual| Arc::ptr_eq(actual, expected))
+            })
+    }
+}
+
 /// Complete cache contents for a request and an absolute position.
 #[derive(Clone, Debug)]
 pub struct StateSnapshot {
     lineage: Arc<()>,
     position: usize,
     tokens: Option<VecDeque<CachedToken>>,
+    receipts: Option<VecDeque<SlotReceipts>>,
 }
 
 impl StateSnapshot {
@@ -150,6 +168,7 @@ impl StateSnapshot {
     /// Preserves the position for reporting while discarding the rows needed for restore.
     pub fn position_only(mut self) -> Self {
         self.tokens = None;
+        self.receipts = None;
         self
     }
 }
@@ -167,6 +186,7 @@ pub struct LoopState {
     limit: usize,
     position: usize,
     tokens: VecDeque<CachedToken>,
+    receipts: Option<VecDeque<SlotReceipts>>,
 }
 
 impl LoopLm {
@@ -187,6 +207,7 @@ impl LoopLm {
             limit: max_positions,
             position: 0,
             tokens: VecDeque::new(),
+            receipts: None,
         })
     }
 
@@ -199,6 +220,7 @@ impl LoopLm {
     ) -> Result<LoopState, LoopError> {
         let mut state = self.new_state(request, max_positions)?;
         state.segment = Some(segment);
+        state.receipts = Some(VecDeque::new());
         Ok(state)
     }
 }
@@ -230,6 +252,7 @@ impl LoopState {
             lineage: Arc::clone(&self.lineage),
             position: self.position,
             tokens: Some(self.tokens.clone()),
+            receipts: self.receipts.clone(),
         }
     }
 
@@ -239,15 +262,9 @@ impl LoopState {
             return Err(LoopError::ForeignState);
         }
         let tokens = snapshot.tokens.as_ref().ok_or(LoopError::PositionOnly)?;
-        let retained = snapshot.position.min(self.config.window.unwrap_or(self.limit));
-        if snapshot.position > self.limit || tokens.len() != retained {
-            return Err(LoopError::CacheRows(snapshot.position));
-        }
-        let start = snapshot.position - retained;
-        for (position, token) in (start..snapshot.position).zip(tokens) {
-            self.validate_token(position, token)?;
-        }
+        self.validate_prefix(snapshot.position, tokens, snapshot.receipts.as_ref())?;
         self.tokens = tokens.clone();
+        self.receipts = snapshot.receipts.clone();
         self.position = snapshot.position;
         Ok(())
     }
@@ -258,6 +275,9 @@ impl LoopState {
         self.request = request;
         self.position = 0;
         self.tokens.clear();
+        if let Some(receipts) = &mut self.receipts {
+            receipts.clear();
+        }
     }
 
     /// Verifies that every retained position and layer belongs to this live arm segment.
@@ -265,12 +285,28 @@ impl LoopState {
         if self.segment.is_none() {
             return Ok(());
         }
-        let retained = self.position.min(self.config.window.unwrap_or(self.limit));
-        if self.tokens.len() != retained {
-            return Err(LoopError::CacheRows(self.position));
+        self.validate_prefix(self.position, &self.tokens, self.receipts.as_ref())
+    }
+
+    fn validate_prefix(
+        &self,
+        position: usize,
+        tokens: &VecDeque<CachedToken>,
+        receipts: Option<&VecDeque<SlotReceipts>>,
+    ) -> Result<(), LoopError> {
+        let retained = position.min(self.config.window.unwrap_or(self.limit));
+        if position > self.limit
+            || tokens.len() != retained
+            || receipts.map(VecDeque::len) != self.segment.map(|_| retained)
+        {
+            return Err(LoopError::CacheRows(position));
         }
-        for (position, token) in (self.position - retained..self.position).zip(&self.tokens) {
-            self.validate_token(position, token)?;
+        for (index, token) in tokens.iter().enumerate() {
+            let slot = position - retained + index;
+            self.validate_token(slot, token)?;
+            if receipts.is_some_and(|rows| !rows[index].validates(token)) {
+                return Err(LoopError::CacheRows(slot));
+            }
         }
         Ok(())
     }
@@ -370,8 +406,15 @@ impl LoopState {
     }
 
     pub(super) fn commit(&mut self, token: CachedToken) {
-        if self.config.window == Some(self.tokens.len()) {
+        let evict = self.config.window == Some(self.tokens.len());
+        if evict {
             self.tokens.pop_front();
+        }
+        if let Some(receipts) = &mut self.receipts {
+            if evict {
+                receipts.pop_front();
+            }
+            receipts.push_back(SlotReceipts::issued(&token));
         }
         self.tokens.push_back(token);
         self.position += 1;
@@ -383,6 +426,10 @@ impl LoopState {
 mod tests;
 
 impl CachedToken {
+    fn ordered_rows(&self) -> impl Iterator<Item = &KvRow> {
+        std::iter::once(&self.lead).chain(&self.middle).chain([&self.tail])
+    }
+
     pub(super) fn source(&self, depth: Depth) -> &KvRow {
         match depth {
             Depth::Lead => &self.lead,
@@ -445,5 +492,11 @@ mod scoped_read_tests {
         let right = sibling.tokens().back().unwrap().tail.origin();
         assert_eq!(left.tag, right.tag);
         assert!(!left.matches(&right), "equal addresses from separate branch writes");
+        let sibling_row = sibling.tokens().back().unwrap().tail.clone();
+        let mut bad_snapshot = original.snapshot();
+        bad_snapshot.tokens.as_mut().unwrap().back_mut().unwrap().tail = sibling_row.clone();
+        assert!(matches!(original.restore(&bad_snapshot), Err(LoopError::CacheRows(1))));
+        original.tokens.back_mut().unwrap().tail = sibling_row;
+        assert!(matches!(model.stage(&original, 3, 2), Err(LoopError::CacheRows(1))));
     }
 }

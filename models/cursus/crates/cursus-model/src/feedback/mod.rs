@@ -179,6 +179,7 @@ impl<'model> Feedback<'model> {
             return Err(FeedbackError::Weights);
         }
         self.control = Some(control);
+        self.owner = Arc::new(());
         Ok(self)
     }
 
@@ -204,7 +205,7 @@ impl<'model> Feedback<'model> {
     ) -> Result<FeedbackState, FeedbackError> {
         Ok(FeedbackState::new(
             Arc::clone(&self.owner),
-            self.model.new_state(request, max_positions)?,
+            self.model.new_segment_state(request, 0, max_positions)?,
             self.mode.delayed_bottleneck(),
         ))
     }

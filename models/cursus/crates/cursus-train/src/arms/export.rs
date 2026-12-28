@@ -104,7 +104,14 @@ impl LoadedArm {
             config: header.config,
             tensors: tensors.to_vec(),
         };
-        let model = LoopLm::restore_weights(config.clone(), baseline, &device)?;
+        let model = {
+            let _lock = crate::parameters::MODEL_INITIALIZE
+                .lock()
+                .map_err(|_| Error::Invalid("model initialization is poisoned"))?;
+            let model = LoopLm::restore_weights(config.clone(), baseline, &device)?;
+            let _ = crate::parameters::weights(&model)?;
+            model
+        };
         let result = Self { model, side: ArmWeights { values }, spec };
         let _ = result.evaluator()?;
         Ok(result)

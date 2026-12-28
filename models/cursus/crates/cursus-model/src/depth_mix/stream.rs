@@ -89,7 +89,7 @@ impl MixState {
 impl DepthMix<'_> {
     /// Creates an empty request bounded by the supplied absolute position limit.
     pub fn new_state(&self, request: u64, max_positions: usize) -> Result<MixState, LoopError> {
-        let inner = self.model.new_state(request, max_positions)?;
+        let inner = self.model.new_segment_state(request, 0, max_positions)?;
         Ok(MixState { owner: Arc::clone(&self.owner), inner })
     }
 

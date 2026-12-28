@@ -43,7 +43,7 @@ impl ArmWeights {
         let values = inventory
             .iter()
             .map(|(name, shape)| {
-                let size = shape.iter().product();
+                let size: usize = shape.iter().product();
                 let value = if name == GAIN {
                     Tensor::ones([1], device)
                 } else {

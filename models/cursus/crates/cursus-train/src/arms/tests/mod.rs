@@ -109,5 +109,6 @@ fn batch<'a>(cfg: &LoopConfig, lanes: &'a [TrainingLane<'a>]) -> ArmTrainingBatc
 
 fn baseline(m: &ArmManifest) -> LoopLm {
     let cfg = &m.baseline().arm(ArmId::FixedSharedMiddle).model;
-    LoopLm::new(cfg.clone(), &Device::flex().autodiff()).unwrap()
+    crate::parameters::seeded_model(cfg, &Device::flex().autodiff(), m.baseline().seeds.weights)
+        .unwrap()
 }

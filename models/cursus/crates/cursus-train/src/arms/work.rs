@@ -18,6 +18,10 @@ pub struct ArmPeaks {
     pub accumulation_bytes: u64,
     pub workspace_bytes: u64,
     pub evaluation_bytes: u64,
+    /// Additional payload for the frozen affine heads, including the execution copy.
+    pub scorer_bytes: u64,
+    /// Host and CPU device payload at the largest declared execution phase.
+    pub host_peak_bytes: u64,
 }
 
 impl ArmPeaks {
@@ -36,6 +40,11 @@ impl ArmPeaks {
             .map(|dims| dims.iter().map(|n| *n as u128).product::<u128>())
             .sum();
         let extra_bytes = extra * 4;
+        let scorer = match spec.options {
+            ArmOptions::AdaptiveHalting { .. } => 2 * 4 * (cfg.width as u128 + 1) * 8,
+            _ => 0,
+        };
+        let receipts = positions * (cfg.middle_passes as u128 + 2) * 192;
         let workspace = match spec.options {
             ArmOptions::AdaptiveHalting { .. } => positions * cfg.width as u128 * 4,
             ArmOptions::DelayedFeedback { bottleneck } => {
@@ -48,13 +57,23 @@ impl ArmPeaks {
                 u128::from(base.projection) * (cfg.middle_passes + 1) as u128
             }
         };
+        // Retain base gradients, both Adam copies, update scratch, evaluation and
+        // reload allowances, and host staging. Side weights, gradients, accumulation,
+        // moments, replacement, snapshots and optimizer scratch add to that bound.
+        let side_scratch = 24 * extra_bytes;
+        let host_peak =
+            u128::from(base.on_host()?.host_peak) + workspace + side_scratch + receipts + scorer;
         let bytes = |n| u64::try_from(n).map_err(|_| Error::Invalid("arm peak overflow"));
         Ok(Self {
             weight_bytes: bytes(u128::from(base.weights) + extra_bytes)?,
             optimizer_bytes: bytes(u128::from(base.optimizer) + 2 * extra_bytes)?,
             accumulation_bytes: bytes(u128::from(base.accumulation) + extra_bytes)?,
-            workspace_bytes: bytes(u128::from(base.activations) + workspace + extra_bytes * 12)?,
-            evaluation_bytes: bytes(u128::from(base.evaluation) + workspace)?,
+            workspace_bytes: bytes(
+                u128::from(base.activations) + workspace + side_scratch + receipts,
+            )?,
+            evaluation_bytes: bytes(u128::from(base.evaluation) + workspace + receipts + scorer)?,
+            scorer_bytes: bytes(scorer)?,
+            host_peak_bytes: bytes(host_peak)?,
         })
     }
 }
