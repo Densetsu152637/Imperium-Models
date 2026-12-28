@@ -30,6 +30,10 @@ fn halting_fit_and_accounting() {
     )
     .unwrap();
     assert_eq!(result.sha256, result.digest().unwrap());
+    let encoded = serde_json::to_vec(&result).unwrap();
+    let decoded: FrozenPolicy = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.digest().unwrap(), result.sha256);
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), encoded);
     assert_eq!(m.halting_policy_sha256(), Some(preselected.sha256.as_str()));
     let selected = ArmSpec {
         options: ArmOptions::AdaptiveHalting {
@@ -44,15 +48,25 @@ fn halting_fit_and_accounting() {
     let fixture_lanes = lanes();
     fitted.step(&[&fixture_lanes]).unwrap();
     let bytes = fitted.export_bytes().unwrap();
+    let checkpoint = fitted.checkpoint_bytes().unwrap();
+    let resumed = SyntheticArm::resume(
+        manifest_with_policy(&result),
+        selected.clone(),
+        CAPACITY,
+        &checkpoint,
+    )
+    .unwrap();
+    assert_eq!(resumed.checkpoint_bytes().unwrap(), checkpoint);
     let admitted = manifest_with_policy(&result);
     let cold = LoadedArm::load_cpu(&admitted, selected, &bytes).unwrap();
+    assert_exported_parameters(&fitted, &cold);
     let decode = |view: ModelArm<'_>| {
         let ModelArm::Halting(arm) = view else { unreachable!() };
         let mut state = arm.new_state(3, 1).unwrap();
         let out = arm.step(&mut state, 4).unwrap();
         (values(&out.token.logits).into_iter().map(f32::to_bits).collect::<Vec<_>>(), out.route)
     };
-    assert_eq!(decode(fitted.evaluator().unwrap()), decode(cold.evaluator().unwrap()));
+    assert_eq!(fitted.with_inference(decode).unwrap(), decode(cold.evaluator().unwrap()));
 
     // The same source segments in a different lane order or with a different mask
     // are still training examples and cannot freeze a development result.

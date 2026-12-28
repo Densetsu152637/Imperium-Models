@@ -80,6 +80,17 @@ impl ArmWeights {
         }
     }
 
+    /// Borrows the current values through the inner inference backend.
+    pub fn inference(&self) -> Self {
+        Self {
+            values: self
+                .values
+                .iter()
+                .map(|(name, tensor)| (name.clone(), tensor.clone().without_autodiff()))
+                .collect(),
+        }
+    }
+
     pub fn gain(&self) -> Tensor<1> {
         self.values[GAIN].clone()
     }

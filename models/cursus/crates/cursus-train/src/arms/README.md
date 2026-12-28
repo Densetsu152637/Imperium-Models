@@ -42,7 +42,12 @@ resume and arm export through bounded in-memory fixtures. Its checkpoint contain
 the global update counter, a shared conditional side Adam update count,
 exact f32 bits, per-name moments, seeds, switches and selector identity. The
 versioned arm export extends the dense loop descriptor and restores the
-corresponding reference model for decode.
+corresponding reference model for decode. Evaluate the live trained tensors
+with `SyntheticArm::with_inference` when comparing them with a CPU export.
+It uses the same inference backend as `LoadedArm`. On Flex, plain and
+autodiff softmax can round differently. Gradient and training checks keep
+the autodiff context. The JSON readers preserve the exact f64
+coefficients in fitted policies across checkpoint and export round trips.
 
 To run a selected CPU session, supply the original checked plan, exact input
 preregistration and positions, exact version 1 arm manifest and serialized

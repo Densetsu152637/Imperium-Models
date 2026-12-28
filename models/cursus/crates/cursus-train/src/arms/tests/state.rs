@@ -98,10 +98,17 @@ fn arm_resume_and_restore() {
         let mut initial = start(mechanism, None);
         initial.step(&[&examples]).unwrap();
         let bytes = initial.checkpoint_bytes().unwrap();
+        let live_forward = initial.forward(&batch(initial.model.config(), &examples)).unwrap();
         let m = manifest();
         let options = spec(&m, mechanism, None);
         let mut resumed = SyntheticArm::resume(m, options, CAPACITY, &bytes).unwrap();
         assert_eq!(bytes, resumed.checkpoint_bytes().unwrap());
+        let resumed_forward = resumed.forward(&batch(resumed.model.config(), &examples)).unwrap();
+        assert_eq!(
+            bits(&live_forward.output.logits),
+            bits(&resumed_forward.output.logits),
+            "{mechanism:?} autodiff logits differ after optimizer resume",
+        );
         let variants = [TrainingLane::single(&SHORT, &[true, true])];
         let batches = [examples.as_slice(), variants.as_slice()];
         initial.step(&batches).unwrap();
@@ -130,17 +137,22 @@ fn arm_export_round_trip() {
         let mut arm = start(mechanism, None);
         assert!(arm.export_bytes().is_err());
         arm.step(&[&examples]).unwrap();
-        let expected = decode(arm.evaluator().unwrap(), &IDS, 2);
+        let expected = arm.with_inference(|view| decode(view, &IDS, 2)).unwrap();
         let bytes = arm.export_bytes().unwrap();
         let m = manifest();
         let loaded = LoadedArm::load_cpu(&m, spec(&m, mechanism, None), &bytes).unwrap();
+        assert_exported_parameters(&arm, &loaded);
         let actual = decode(loaded.evaluator().unwrap(), &IDS, 2);
-        let bits = |rows: Vec<Vec<f32>>| {
+        let trace_bits = |rows: Vec<Vec<f32>>| {
             rows.into_iter()
                 .map(|row| row.into_iter().map(f32::to_bits).collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(bits(expected), bits(actual), "{mechanism:?} exported logits differ");
+        assert_eq!(
+            trace_bits(expected),
+            trace_bits(actual),
+            "{mechanism:?} exported logits differ"
+        );
         let mut corrupt = bytes.clone();
         corrupt[0] = b'X';
         assert!(LoadedArm::load_cpu(&m, spec(&m, mechanism, None), &corrupt).is_err());

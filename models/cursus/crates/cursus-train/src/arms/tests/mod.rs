@@ -33,6 +33,21 @@ fn values<const D: usize>(tensor: &Tensor<D>) -> Vec<f32> {
     tensor.to_data().try_into_vec().unwrap()
 }
 
+fn bits<const D: usize>(tensor: &Tensor<D>) -> Vec<u32> {
+    values(tensor).into_iter().map(f32::to_bits).collect()
+}
+
+fn assert_exported_parameters(live: &SyntheticArm, loaded: &LoadedArm) {
+    let expected = crate::parameters::weights(&live.model).unwrap();
+    let (dense, side) = loaded.weights_for_test().unwrap();
+    for (trained, exported) in [(&expected, &dense), (&live.side.values, &side)] {
+        assert_eq!(trained.keys().collect::<Vec<_>>(), exported.keys().collect::<Vec<_>>());
+        for (name, tensor) in trained {
+            assert_eq!(bits(tensor), bits(&exported[name]), "{name} differs in the export");
+        }
+    }
+}
+
 fn close(got: &[f32], want: &[f32]) -> bool {
     got.len() == want.len() && got.iter().zip(want).all(|(&a, &b)| (a - b).abs() <= 1e-4)
 }

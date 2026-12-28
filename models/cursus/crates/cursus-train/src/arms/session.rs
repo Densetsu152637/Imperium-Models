@@ -1,4 +1,4 @@
-use burn::tensor::Device;
+use burn::{module::Module, tensor::Device};
 use cursus_model::looped::{ArmTrainingBatch, LoopLm, TrainingLane};
 
 use crate::{
@@ -68,9 +68,17 @@ impl SyntheticArm {
         self.peaks
     }
 
-    /// Borrows the current trained arm for token-ordered decode and its native snapshots.
+    /// Borrows the current arm with its autodiff context, for gradient and training-path checks.
     pub fn evaluator(&self) -> Result<ModelArm<'_>> {
         ModelArm::bind(&self.model, &self.spec, &self.side)
+    }
+
+    /// Runs plain CPU inference on a validation view of the current trained tensors.
+    /// This matches the export consumer's backend without serializing or restoring the model.
+    pub fn with_inference<T>(&self, run: impl FnOnce(ModelArm<'_>) -> T) -> Result<T> {
+        let model = self.model.valid();
+        let arm = ModelArm::bind(&model, &self.spec, &self.side.inference())?;
+        Ok(run(arm))
     }
 
     /// Executes the selected forward with the same shifted mask as the baseline.
