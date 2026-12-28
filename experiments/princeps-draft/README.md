@@ -47,9 +47,11 @@ preserve the serial draws and publish at least one sampled batch to earn paired 
 A zero-room request still returns its diagnostic records. The reference gate requires exact
 IDs, bytes and state,
 including a separate serial check at every publication boundary and one cancelled
-continuation. `validate_against` additionally checks the intended binding. Withhold credit
-when a required treatment is missing, the head fails, target work is unknown, or a
-comparison does not complete. The returned receipts still carry observed work and actual
+continuation. `validate_against` additionally checks the intended target and workload
+binding. Before crediting the result, compare `policy().horizon` and `policy().reject_after`
+separately with the manifest's intended horizon and consecutive zero-acceptance limit.
+Withhold credit when a required treatment is missing, the head fails, target work is unknown,
+or a comparison does not complete. The returned receipts still carry observed work and actual
 outcomes. Use `measure_cancelled_branch` to record standalone staged verification with
 rollback evidence or an error. Use its `binding()` and `receipt()` accessors to inspect
 the bound diagnostic.
