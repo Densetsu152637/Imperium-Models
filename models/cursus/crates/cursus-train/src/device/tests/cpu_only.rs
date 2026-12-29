@@ -20,10 +20,17 @@ use crate::{
 
 use super::support::{ARM, D5, data, no_cost, with_plan};
 
+mod bridge;
 mod issuer;
 mod r2;
 
 use issuer::{Case, Fault, LiveSource, now};
+
+#[test]
+#[ignore = "requires the exact synthetic producer bundles from the hosted Cursus script"]
+fn frozen_producer_cpu_fit_transaction() {
+    bridge::run();
+}
 
 #[test]
 fn cpu_fit_starts_updates_and_resumes_only_the_latest_settled_run() {

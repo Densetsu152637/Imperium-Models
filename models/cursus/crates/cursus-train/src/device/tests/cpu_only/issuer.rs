@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    admission::{Authority, AuthorityProvider, Plan, Purpose},
+    admission::{Authority, AuthorityProvider, ManifestPins, Plan, Purpose},
     manifest::sha256,
     tests::fixtures::Fixture,
     trainer::{RunIo, Trainer},
@@ -83,6 +84,35 @@ impl Issuer {
             key: Ed25519KeyPair::from_seed_unchecked(&[31; 32]).unwrap(),
             state: Mutex::new(IssuerState { configuration, ..IssuerState::default() }),
         })
+    }
+
+    pub(super) fn for_run(
+        pins: &ManifestPins,
+        grant_sha256: &str,
+        checkpoint: &Path,
+        shape: [usize; 2],
+        timestamp: u64,
+        session_ms: u64,
+    ) -> Arc<Self> {
+        Self::new(json!({
+            "scope": {
+                "manifest_sha256": pins.run_sha256, "executable_sha256": executable(),
+                "storage_sha256": sha256(checkpoint.as_os_str().as_encoded_bytes()),
+                "grants_sha256": sha256(&serde_json::to_vec(&[grant_sha256]).unwrap()),
+                "checked_input_sha256": pins.checked_input_sha256,
+                "route": "train", "backend": "cpu", "purpose": "train",
+                "arm": "fixed_shared_middle", "shape": shape,
+            },
+            "window": {"lease_sha256": "b".repeat(64), "host_sha256": "c".repeat(64), "generation": 1,
+                "starts_unix": timestamp.saturating_sub(3), "ends_unix": timestamp + 120},
+            "limits": {
+                "threads": 2, "session_ms": session_ms,
+                "reserve": {"host": 30000, "storage": 40000},
+                "ceiling": {"host": 12000000, "storage": 12000000},
+                "schedule": {"resumes": 3, "stages": 4, "evaluations": 0, "captures": 3,
+                    "exports": 0, "failed_steps": 1},
+            },
+        }))
     }
 
     pub(super) fn edit<T>(&self, update: impl FnOnce(&mut IssuerState) -> T) -> T {
@@ -380,24 +410,14 @@ impl Case {
         let (preregistration, positions) = pin_positions(&mut data, |_| {});
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("cpu-fit.ckp");
-        let issuer = Issuer::new(json!({
-            "scope": {
-                "manifest_sha256": sha256(&data.run_bytes()), "executable_sha256": executable(),
-                "storage_sha256": sha256(path.as_os_str().as_encoded_bytes()),
-                "grants_sha256": sha256(&serde_json::to_vec(&[sha256(&data.grant_bytes())]).unwrap()),
-                "checked_input_sha256": data.checked_input_sha256,
-                "route": "train", "backend": "cpu", "purpose": "train",
-                "arm": "fixed_shared_middle", "shape": [2, 8],
-            },
-            "window": {"lease_sha256": "b".repeat(64), "host_sha256": "c".repeat(64), "generation": 1,
-                "starts_unix": timestamp.saturating_sub(3), "ends_unix": timestamp + 120},
-            "limits": {
-                "threads": 2, "session_ms": 60_000, "reserve": {"host": 30000, "storage": 40000},
-                "ceiling": {"host": 12000000, "storage": 12000000},
-                "schedule": {"resumes": 3, "stages": 4, "evaluations": 0, "captures": 3,
-                    "exports": 0, "failed_steps": 1},
-            },
-        }));
+        let issuer = Issuer::for_run(
+            &data.pins(),
+            &sha256(&data.grant_bytes()),
+            &path,
+            [2, 8],
+            timestamp,
+            60_000,
+        );
         Self { data, issuer, path, preregistration, positions, _dir: dir }
     }
 

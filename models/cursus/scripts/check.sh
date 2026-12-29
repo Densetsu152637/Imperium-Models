@@ -58,9 +58,11 @@ printf '%s\n' "$draft_consumer"
 grep -Fq 'test result: ok. 1 passed;' <<<"$draft_consumer"
 grep -Fq 'test device::tests::selected::draft::frozen_producer_draft_transaction ... ok' <<<"$draft_consumer"
 grep -Fq '"record":"princeps_selected_draft_transaction_complete"' <<<"$draft_consumer"
-cleanup_pilot
-trap - EXIT
 # Show the cache hit table on success without printing other tests' output.
 cargo test --locked -p cursus-server --test prefix_comparison -- --show-output
 cargo run --locked --quiet -p cursus-bench -- --tiny --device cpu --context 64 --new-tokens 8 \
     --repeats 1 > /dev/null
+# Verify the ordinary synthetic producer and CPU FIT receiver together.
+bash scripts/check-cpu-fit-bridge.sh "$pilot_temp" "$pilot_name"
+cleanup_pilot
+trap - EXIT
