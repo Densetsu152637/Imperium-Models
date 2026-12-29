@@ -156,7 +156,7 @@ impl HostMeter {
         self.0.lock().map_err(|_| Error::Admission("CPU FIT resource accounting is unavailable"))
     }
 
-    pub(in crate::device) fn reset(&self) -> Result<()> {
+    pub(super) fn clear_peak(&self) -> Result<()> {
         self.lock()?.peak = HostBytes::default();
         Ok(())
     }

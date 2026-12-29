@@ -128,7 +128,6 @@ impl CpuSession {
             action,
             Transition { binding: &self.binding, operation, sequence: history.rows + 1, history },
         )?;
-        self.host_meter.reset()?;
         self.check_boundary(plan, authority, Purpose::Train, Boundary::Use)
     }
 
@@ -144,7 +143,8 @@ impl CpuSession {
         self.policy.receiver.acknowledge(
             Action::Settle,
             Transition { binding: &self.binding, operation, sequence, history },
-        )
+        )?;
+        self.host_meter.clear_peak()
     }
 
     pub(in crate::device) fn host_meter(&self) -> Arc<HostMeter> {

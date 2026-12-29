@@ -57,7 +57,7 @@ pub(super) struct IssuerState {
     pub(super) defer_reconciliation: bool,
     pub(super) independently_resolved: bool,
     pub(super) withdraw: bool,
-    pub(super) available_ram: Option<u64>,
+    pub(super) available_bytes: Option<[u64; 2]>,
     pub(super) denied: usize,
     pub(super) surveys: usize,
     pub(super) consumes: usize,
@@ -243,10 +243,11 @@ impl IssuerState {
         let withdrawn = withdrawn || self.withdraw;
         self.denied += usize::from(withdrawn);
         let zero = json!({"host": 0, "storage": 0});
+        let [available_ram, available_storage] = self.available_bytes.unwrap_or([12_000_000; 2]);
         let mut observation = json!({
             "window": self.configuration["window"], "observed_unix": now(),
             "enforced_threads": 2, "active_threads": 1,
-            "available": {"host": self.available_ram.unwrap_or(12_000_000), "storage": 12000000},
+            "available": {"host": available_ram, "storage": available_storage},
             "observed": {"host": 1024, "storage": 2048},
             "pressure": {
                 "fragmentation": zero, "cache_churn": zero, "interrupted_writes": zero,

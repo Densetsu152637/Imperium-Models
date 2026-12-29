@@ -20,12 +20,18 @@ use crate::{
 use super::super::{signed, support::D4};
 use super::{ARM, Case, Fault, no_cost, with_plan};
 
+// The 12 MB capacities include 30 kB RAM and 40 kB storage reserve
+// plus independent simultaneous worker pressure of 4096 bytes of RAM.
+const RAM: u64 = 12_000_000 - 30_000 - 4096;
+const STORAGE: u64 = 12_000_000 - 40_000;
+const LOWER_CAPACITIES: [[u64; 2]; 2] = [[11_999_999, 12_000_000], [12_000_000, 11_999_999]];
+
+fn exact_peak(_: ObservationPhase) -> Result<Observation> {
+    Ok(Observation { host_bytes: RAM, ssd_bytes: STORAGE, ..Observation::default() })
+}
+
 #[test]
 fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
-    // The fixture's 12 MB capacities include 30 kB RAM and 40 kB disk reserve
-    // plus independent simultaneous worker pressure of 4096 bytes of RAM.
-    const RAM: u64 = 12_000_000 - 30_000 - 4096;
-    const STORAGE: u64 = 12_000_000 - 40_000;
     for phase in [ObservationPhase::Live, ObservationPhase::Terminal] {
         for (ram, storage) in [(RAM, STORAGE), (RAM + 1, STORAGE), (RAM, STORAGE + 1)] {
             let case = Case::new();
@@ -74,34 +80,100 @@ fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
             });
         }
     }
-    let case = Case::new();
-    case.run(|plan, authority| {
-        let fit = case.issuer.connect().unwrap();
-        let mut trainer = case.open(plan, authority, &fit, false).unwrap();
-        let stage = trainer
-            .stage(
-                authority,
-                Purpose::Train,
-                |digest, size| case.data.read(digest, size),
-                &mut no_cost,
-            )
-            .unwrap();
-        let before = effects();
-        assert!(
-            trainer
-                .step(authority, &stage, &mut |at| {
-                    if at == ObservationPhase::Terminal {
-                        case.issuer.edit(|state| state.available_ram = Some(11_999_999));
-                        Ok(Observation { host_bytes: RAM, ..Observation::default() })
-                    } else {
-                        no_cost(at)
-                    }
-                })
-                .is_err()
-        );
-        assert_eq!(effects().publish, before.publish);
-        assert_eq!(trainer.state().step, 0);
-    });
+}
+
+#[test]
+fn cpu_fit_checkpoints_after_settled_step_peaks() {
+    for available in LOWER_CAPACITIES {
+        let case = Case::new();
+        case.run(|plan, authority| {
+            let fit = case.issuer.connect().unwrap();
+            let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+            let ledger = trainer.memory_ledger();
+            assert!(ledger.host_peak < RAM && ledger.ssd_peak < STORAGE);
+            let stage = trainer
+                .stage(
+                    authority,
+                    Purpose::Train,
+                    |digest, size| case.data.read(digest, size),
+                    &mut no_cost,
+                )
+                .unwrap();
+            trainer.step(authority, &stage, &mut exact_peak).unwrap();
+            let committed = fs::read(&case.path).unwrap();
+            let published = effects().publish;
+
+            case.issuer.edit(|state| state.available_bytes = Some(available));
+            let checkpoint = trainer.checkpoint(authority, &mut no_cost).unwrap();
+            assert_eq!(&checkpoint.header.state, trainer.state());
+            assert_eq!(checkpoint.header.state.step, 1);
+            assert_eq!(effects().publish, published);
+            assert_eq!(fs::read(&case.path).unwrap(), committed);
+        });
+    }
+}
+
+#[test]
+fn cpu_fit_steps_after_settled_staging_peaks() {
+    for available in LOWER_CAPACITIES {
+        let case = Case::new();
+        case.run(|plan, authority| {
+            let fit = case.issuer.connect().unwrap();
+            let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+            let stage = trainer
+                .stage(
+                    authority,
+                    Purpose::Train,
+                    |digest, size| case.data.read(digest, size),
+                    &mut exact_peak,
+                )
+                .unwrap();
+            let published = effects().publish;
+
+            case.issuer.edit(|state| state.available_bytes = Some(available));
+            trainer.step(authority, &stage, &mut no_cost).unwrap();
+            let checkpoint = Checkpoint::read(&case.path).unwrap();
+            assert_eq!(&checkpoint.header.state, trainer.state());
+            assert_eq!(checkpoint.header.state.step, 1);
+            assert_eq!(effects().publish, published + 1);
+        });
+    }
+}
+
+#[test]
+fn cpu_fit_refuses_lower_capacity_before_step_publication() {
+    for available in LOWER_CAPACITIES {
+        let case = Case::new();
+        case.run(|plan, authority| {
+            let fit = case.issuer.connect().unwrap();
+            let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+            let stage = trainer
+                .stage(
+                    authority,
+                    Purpose::Train,
+                    |digest, size| case.data.read(digest, size),
+                    &mut no_cost,
+                )
+                .unwrap();
+            trainer.step(authority, &stage, &mut no_cost).unwrap();
+            let before = trainer.state().clone();
+            let committed = fs::read(&case.path).unwrap();
+            let published = effects().publish;
+
+            let step = trainer.step(authority, &stage, &mut |at| {
+                if at == ObservationPhase::Terminal {
+                    case.issuer.edit(|state| state.available_bytes = Some(available));
+                    no_cost(at)
+                } else {
+                    exact_peak(at)
+                }
+            });
+            assert!(matches!(step, Err(Error::Stop(StopReason::Resource))));
+            assert_eq!(trainer.state(), &before);
+            assert_eq!(effects().publish, published);
+            assert_eq!(fs::read(&case.path).unwrap(), committed);
+        });
+    }
 }
 
 #[test]

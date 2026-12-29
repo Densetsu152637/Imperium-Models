@@ -96,8 +96,11 @@ own wire contracts, including the device clocks and reserve checks.
   counts, exclusivity and monitoring, observed and available RAM and storage,
   simultaneous pressure and applicable stop or update decisions. The operation's
   live and terminal peaks must fit the lesser of the observed capacity and signed
-  limits after simultaneous pressure and reserves. Each dense batch charges its
-  incremental work above the larger of measured and accounted work before starting.
+  limits after simultaneous pressure and reserves. After the issuer acknowledges
+  the exact settlement, the trainer clears that operation's peaks. Later surveys
+  still check fresh observations and the bound residency forecast. Each dense
+  batch charges its incremental work above the larger of measured and accounted
+  work before starting.
   The final issuer check follows local input and telemetry callbacks. External lease
   enforcement must remain active through each effect after that sampled decision.
   A `consume` reply returns one permit for the complete binding, including the
