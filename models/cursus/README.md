@@ -19,7 +19,7 @@ Design notes are maintained privately. This folder holds code and data only.
 | `configs/` | `legacy/`: the retired designs' model configs (TOML), embedded into `cursus-model`: `*-250m-v2.toml` (the adopted attention design) and `*-250m.toml` (the fallback); and `data-mix.toml`, the pinned pretraining source manifest |
 | `docs/` | `attention.md` (the two attention designs as implemented), `quantisation.md` (8- and 4-bit weights), `gpu-safety.md` (clock and memory limits, lost devices), `chat-format.md`, `vision.md` (opt-in image observation and limits), `long-context.md` (native million-token accounting and CPU reference) |
 | `server/` | `cursus-server`, an OpenAI-compatible inference server launched by Imperium like `llama-server` (see `server/README.md`). A training crate (Burn autodiff) will also build on `cursus-model` |
-| `scripts/check.sh` | CI checks: `cargo fmt --check`, `clippy`, `test` on the CPU backend, and a tiny benchmark run |
+| `scripts/check.sh` | CI checks: the full CPU workspace checks and replays, two CUDA-feature type checks, and a tiny CPU benchmark run |
 | `data/`, `runs/`, `outputs/`, `weights/` | Local only, ignored by Git |
 
 ## Build and run
@@ -51,7 +51,7 @@ target/release/cursus-bench --model ncm --design v2 --device cuda --context 2048
     --speculate on --assume-accept 1.0 0.75 0.5
 ```
 
-`cuda` builds need a local CUDA toolkit. `.cargo/config.toml` sets `CUDARC_CUDA_VERSION=13040` because cudarc (under burn-cuda) only lists CUDA up to 13.4 and rejects 13.5; the 13.x runtime is ABI compatible. CI never builds the `cuda` feature.
+`cuda` builds need a local CUDA toolkit. `.cargo/config.toml` sets `CUDARC_CUDA_VERSION=13040` because cudarc (under burn-cuda) only lists CUDA up to 13.4 and rejects 13.5; the 13.x runtime is ABI compatible. Hosted CI keeps the CPU tests and replays, then separately runs `cargo check --locked --all-targets --features cuda` for `cursus-train` and `cursus-server`. These checks validate CUDA-gated Rust code at compile time; they do not link or execute GPU binaries, use a device, or establish runtime behavior or performance.
 
 The benchmark uses random weights, batch 1 and greedy decode with caches. Prefill is timed separately, decode tok/s counts output tokens (median of `--repeats`), and the NCM/token ratio is graded PASS (1.5x or more), WEAK (1.2x to 1.5x) or FAIL. Decode graphs are captured before the decode clock starts, and the NCM's first concept (written from the prompt's condition before the concept step can serve) is not timed; the rate counts the timed tokens. The `host` column estimates the host's own share of decode time (the median host time of one step call, times the steps): near 100% means the run is bound by host op dispatch, not the GPU. `enqueue` is the decode time before the final device sync, which also counts the host blocking on a full launch queue when the GPU is the bottleneck.
 

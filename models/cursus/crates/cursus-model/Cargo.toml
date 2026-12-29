@@ -8,8 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Fused CubeCL kernels for v2 decode on CUDA devices (src/kernels). Local GPU builds only: CI has
-# no CUDA toolkit and never enables it; without it every device runs the reference path.
+# Fused CubeCL kernels for v2 decode on CUDA devices (src/kernels). Hosted CI type-checks this
+# feature through cursus-train and cursus-server without linking or executing GPU binaries;
+# without it every device runs the reference path.
 cuda = ["burn/cuda", "burn/extension", "dep:burn-cubecl", "dep:cubecl-cuda", "dep:cubecl-runtime"]
 # Training helpers that need autodiff devices (`hybrid::train`).
 train = ["burn/autodiff"]

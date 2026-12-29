@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# What CI runs: the Rust workspace on the CPU backend only. CI has no GPU or CUDA toolkit, so
-# the `cuda` feature is never built here.
+# What CI runs: the full CPU workspace suite plus CUDA-feature type checks. The checks do not
+# link or execute GPU binaries and do not require a device run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -64,3 +64,5 @@ trap - EXIT
 cargo test --locked -p cursus-server --test prefix_comparison -- --show-output
 cargo run --locked --quiet -p cursus-bench -- --tiny --device cpu --context 64 --new-tokens 8 \
     --repeats 1 > /dev/null
+# Type-check both user-facing CUDA paths on the hosted CPU runner. This does not run a GPU.
+bash scripts/check-cuda.sh
