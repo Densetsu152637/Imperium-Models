@@ -59,10 +59,21 @@ fn invalid_flex_capacity_refuses_before_tokenizer_or_worker() {
         )
         .err()
         .expect("invalid capacity must fail");
-        assert!(error.to_string().contains(message), "{error}");
+        assert!(
+            error.to_string().contains(message),
+            "admission must first report {message}: {error}"
+        );
         assert!(trace.notes().is_empty(), "invalid admission started the model or probe");
     };
+    let mut malformed = fixture.plan();
+    malformed.tokenizer = plan.tokenizer.clone();
     denied(plan, placement, Limits { host_load: need.host_load - 1, ..exact }, "host load limit");
+    denied(
+        malformed,
+        placement,
+        Limits { host_load: LIMITS.host_load, host_live: need.host_live - 1, ..exact },
+        "host runtime limit",
+    );
     denied(
         fixture.plan(),
         placement,
@@ -533,7 +544,10 @@ fn wide_feed_forward_runtime_payload_fits_exactly_and_rejects_one_byte_less() {
     // Independently count the F32 output of the gate/up projection, both materialized
     // chunks, the SiLU result, and the product. All use FF elements except gate/up.
     let swiglu = (2 * FF + FF + FF + FF + FF) * std::mem::size_of::<f32>();
-    assert!(need.scratch >= swiglu && need.primary >= need.primary_weights + swiglu);
+    assert!(
+        need.scratch >= swiglu && need.primary >= need.primary_weights + swiglu,
+        "reservation omitted the independent wide feed-forward floor"
+    );
     let trace = Arc::new(Trace::default());
     let probe = Probe::new(&trace);
     let short = Limits { primary: need.primary - 1, ..LIMITS };
@@ -584,7 +598,7 @@ fn bounded_queue_retains_only_the_admitted_short_prompt() {
             _ => None,
         })
         .collect();
-    assert_eq!(accepted, [(3, 3), (2, 2)]);
+    assert_eq!(accepted, [(3, 3), (2, 2)], "admitted queue retained excess prompt capacity");
 }
 
 #[test]
@@ -677,7 +691,7 @@ fn dropping_receiver_leaves_running_sender_charged_until_cancellation_retires() 
     let events = engine.submit(request_to_cancel).unwrap();
     assert_eq!(hold.pending().0.attempt, 1);
     drop(events);
-    assert_eq!(engine.channel_stats().live, 1);
+    assert_eq!(engine.channel_stats().live, 1, "running raw sender lost its channel charge");
     assert_eq!(engine.channel_stats().departed_senders, 0);
     cancel.store(true, Ordering::Release);
     hold.release(Outcome::Success);
@@ -742,8 +756,14 @@ fn deque_growth_snapshot_and_gather_overlap_fit_the_exact_host_limit() {
             * size_of::<CachedToken>()
             + middle * (snapshot_count + 1);
         let gather_floor = CONTEXT * (2 * size_of::<Tensor<4>>() + size_of::<i32>());
-        assert!(needed.cache_descriptors >= cache_floor);
-        assert!(needed.gather_descriptors >= gather_floor);
+        assert!(
+            needed.cache_descriptors >= cache_floor,
+            "cache descriptors omitted backing overlap"
+        );
+        assert!(
+            needed.gather_descriptors >= gather_floor,
+            "gather descriptors omitted live arrays"
+        );
         assert!(needed.host_live >= cache_floor + gather_floor);
 
         let trace = Arc::new(Trace::default());

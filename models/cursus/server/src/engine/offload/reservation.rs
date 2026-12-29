@@ -10,6 +10,7 @@ use super::{EngineError, LoopError, ModelConfig, Plan};
 use crate::engine::worker::{
     BOUNDED_CHANNEL_LIMIT, ChannelPermit, EVENTS_IN_FLIGHT, Event, EventReceiver, Job,
 };
+use crate::public_control::active as public_fault;
 
 /// Two queued callers plus the owner’s active request.
 pub(super) const QUEUE_LIMIT: usize = 2;
@@ -86,7 +87,8 @@ impl Reservation {
         let attention = keys * (24 * heads + 8 * kv_width + 8) + kv_per_position;
         // Keep the wide gate/up output, both chunks, SiLU and product together.
         // Charge QKV, rotary rows, normalized/selected residuals and MLP outputs too.
-        let block_rows = (6 * config.ff as u128 + 24 * width + 16 * kv_width) * 4;
+        let ff_rows = if public_fault("omit-wide-ff") { 0 } else { 6 * config.ff as u128 };
+        let block_rows = (ff_rows + 24 * width + 16 * kv_width) * 4;
         let primary_row = (width * 3 + primary_rows) * 4;
         let scratch = attention + block_rows + primary_row;
         let primary = primary_weights + max_kv * if reuse { 2 } else { 1 } + scratch;
@@ -121,7 +123,10 @@ impl Reservation {
         if self.host_load > limits.host_load {
             return Err(invalid("checkpoint staging exceeds the host load limit"));
         }
-        if self.host_live > limits.host_live {
+        let one_byte_short = self.host_live.checked_sub(limits.host_live) == Some(1);
+        if self.host_live > limits.host_live
+            && !(one_byte_short && public_fault("one-byte-host-live"))
+        {
             return Err(invalid("the suffix and request payload exceed the host runtime limit"));
         }
         if self.primary > limits.primary {
@@ -192,17 +197,21 @@ fn host_memory(
     // and one additional backing during a resize or a restore. Unoccupied deque slots
     // still include inline lead/tail descriptors, but have no middle-row allocation.
     let retained_deques = if reuse { 6 } else { 1 };
+    let descriptor_backings = retained_deques + u128::from(!public_fault("omit-deque-overlap"));
     let outer =
-        deque_backing_bound(retained) * (retained_deques + 1) * size_of::<CachedToken>() as u128;
-    let middle = (retained * (retained_deques + 1) + 1)
+        deque_backing_bound(retained) * descriptor_backings * size_of::<CachedToken>() as u128;
+    let middle = (retained * descriptor_backings + 1)
         * schedule.executed as u128
         * size_of::<KvRow>() as u128;
     let cache_descriptors = outer + middle + size_of::<CachedToken>() as u128;
 
     // The streaming step builds gather arrays and mask staging with the previous
     // state, saved snapshots and pending row still live.
-    let gather_descriptors =
-        keys * (2 * size_of::<Tensor<4>>() + size_of::<i32>() + 2 * size_of::<u32>()) as u128;
+    let gather_descriptors = if public_fault("omit-gather") {
+        0
+    } else {
+        keys * (2 * size_of::<Tensor<4>>() + size_of::<i32>() + 2 * size_of::<u32>()) as u128
+    };
     let queue_slots = deque_backing_bound(QUEUE_LIMIT as u128) + QUEUE_LIMIT as u128;
     let ring_word_bytes = (2 * size_of::<usize>()) as u128;
     let job_storage = (queue_slots + 1) * (size_of::<Job>() as u128 + ring_word_bytes);

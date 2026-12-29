@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+use crate::public_control::active as public_fault;
+
 /// Rejects a prompt of `tokens` that a model of `info` cannot serve.
 fn check_prompt(info: &ModelInfo, tokens: usize) -> Result<(), EngineError> {
     if tokens == 0 {
@@ -107,9 +110,10 @@ pub(super) struct ChannelStats {
 #[cfg(test)]
 impl ChannelBudget {
     fn charge(self: &Arc<Self>) -> Result<Arc<ChannelPermit>, EngineError> {
+        let limit = BOUNDED_CHANNEL_LIMIT + usize::from(public_fault("four-channel-quota"));
         self.live
             .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-                (live < BOUNDED_CHANNEL_LIMIT).then(|| live + 1)
+                (live < limit).then(|| live + 1)
             })
             .map_err(|_| EngineError::Device("the engine event-channel quota is full".into()))?;
         Ok(Arc::new(ChannelPermit { budget: self.clone() }))
@@ -454,11 +458,15 @@ impl Engine {
                 let permit = channels.charge()?;
                 // An externally supplied Vec can have capacity far above its admitted length.
                 let mut request = request;
-                request.prompt = request.prompt.into_boxed_slice().into_vec();
+                if !public_fault("omit-prompt-compaction") {
+                    request.prompt = request.prompt.into_boxed_slice().into_vec();
+                }
                 channels.allocated.fetch_add(1, Ordering::Release);
                 let (mut job, mut received) = self.job_channel(request);
                 job.pending = Some(charge);
-                job.sender_permit = Some(SenderPermit(permit.clone()));
+                if !public_fault("omit-sender-charge") {
+                    job.sender_permit = Some(SenderPermit(permit.clone()));
+                }
                 received._permit = Some(permit);
                 // Park the submitter after both charges and allocation, just before the send.
                 // The observer mutex is released before calling the one-shot observer.

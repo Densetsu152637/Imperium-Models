@@ -229,12 +229,25 @@ fn binary_refuses_valid_split_before_listener_and_distinguishes_malformed_rows()
     for inherited in [false, true] {
         let mut args = fixture.arguments(inherited, "cpu");
         let flag = args.iter().position(|arg| arg == "--port").unwrap();
-        args[flag + 1] = port.clone();
+        if inherited
+            && std::env::var("CURSUS_PUBLIC_CONTROL").as_deref() == Ok("inherited-port-input")
+        {
+            *args.last_mut().unwrap() = port.clone();
+        } else {
+            args[flag + 1] = port.clone();
+        }
 
         let output = cli_output(&args, &["--cpu-vocab-suffix", "32"]);
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains(REFUSAL), "{stderr}");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "valid split exit (inherited={inherited}): {stderr}"
+        );
+        assert!(
+            stderr.contains(REFUSAL),
+            "valid split refusal text (inherited={inherited}): {stderr}"
+        );
         assert!(!stderr.contains("listening on") && !stderr.contains("cannot listen"), "{stderr}");
 
         let output = cli_output(&args, &["--cpu-vocab-suffix", "0"]);

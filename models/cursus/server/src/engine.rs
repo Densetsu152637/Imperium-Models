@@ -775,6 +775,8 @@ enum Emit {
     Limit,
 }
 
+#[cfg(test)]
+mod control_ordinary;
 mod guard;
 mod hook;
 mod inference;

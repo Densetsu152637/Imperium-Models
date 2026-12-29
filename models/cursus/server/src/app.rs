@@ -248,6 +248,13 @@ pub fn load_engine_with_placement(
     guard: DeviceGuard,
     placement: ServingPlacement,
 ) -> Result<Engine, LoadError> {
+    #[cfg(test)]
+    if admission_tests::allows_effect(admission_tests::Effect::Tokenizer)
+        && plan.device == DeviceChoice::Cpu
+        && matches!(placement, ServingPlacement::SplitVocabulary { .. })
+    {
+        load_vocab(plan).expect("the owned tokenizer fixture must be valid");
+    }
     check_serving_route(placement)?;
     let quant = cli.quant_spec().map_err(LoadError::Setup)?;
     let vocab = load_vocab(plan)?;
@@ -381,6 +388,13 @@ pub async fn device_loss(state: Arc<AppState>, grace: Duration) -> DeviceLost {
 
 /// The plan of an added model: the command line with the spec's source, alias, slots and context.
 fn plan_added(cli: &Cli, spec: &ModelSpec, placement: ServingPlacement) -> Result<Plan, String> {
+    #[cfg(test)]
+    if admission_tests::allows_effect(admission_tests::Effect::Config)
+        && matches!(placement, ServingPlacement::SplitVocabulary { .. })
+    {
+        let fixture = Cli { config: spec.config.clone(), arch: None, ..cli.clone() };
+        resolve_config(&fixture).expect("the owned added-model config must be valid");
+    }
     check_serving_route(placement).map_err(|e| e.to_string())?;
     let mut sub = cli.clone();
     sub.config = spec.config.clone();

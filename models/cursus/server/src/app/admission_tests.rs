@@ -8,7 +8,7 @@ use crate::cli::ServingArgs;
 use crate::testing::byte_tokenizer_json;
 use cursus_guard::start::{Card, PciAddress};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
     Config,
     Checkpoint,
@@ -25,6 +25,30 @@ const EFFECT_COUNT: usize = Effect::Worker as usize + 1;
 thread_local! {
     // Record each attempt on the calling thread before handing work to another owner.
     static EFFECTS: Cell<[usize; EFFECT_COUNT]> = const { Cell::new([0; EFFECT_COUNT]) };
+    static FAULT: Cell<Option<Effect>> = const { Cell::new(None) };
+}
+
+pub(super) fn allows_effect(effect: Effect) -> bool {
+    FAULT.with(|fault| fault.get() == Some(effect))
+}
+
+fn with_effect<T>(effect: Effect, apply: impl FnOnce() -> T) -> T {
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            FAULT.with(|fault| fault.set(None));
+        }
+    }
+    let selected = match effect {
+        Effect::Config => crate::public_control::active("added-config-before-refusal"),
+        Effect::Tokenizer => crate::public_control::active("tokenizer-before-refusal"),
+        _ => false,
+    };
+    if selected {
+        FAULT.with(|fault| assert!(fault.replace(Some(effect)).is_none()));
+    }
+    let _disarm = Disarm;
+    apply()
 }
 
 pub(super) fn entered(effect: Effect) {
@@ -96,13 +120,19 @@ async fn otherwise_valid_refusals_make_no_protected_attempt_at_real_effect_sites
         if let Some(spec) = cli.add_models.first() {
             plan_added(cli, spec, ServingPlacement::Ordinary).unwrap();
             assert!(take()[Effect::Config as usize] > 0);
-            assert!(plan_added(cli, spec, split).unwrap_err().starts_with("unsupported route"));
-            assert_eq!(take(), [0; EFFECT_COUNT]);
+            let denied = with_effect(Effect::Config, || plan_added(cli, spec, split));
+            assert!(denied.unwrap_err().starts_with("unsupported route"));
+            assert_eq!(take(), [0; EFFECT_COUNT], "added split attempted a protected effect");
         }
         assert!(plan_with_placement(cli, split).unwrap_err().starts_with("unsupported route"));
-        assert!(load_engine_with_placement(&ordinary, cli, DeviceGuard::default(), split).is_err());
+        assert!(
+            with_effect(Effect::Tokenizer, || {
+                load_engine_with_placement(&ordinary, cli, DeviceGuard::default(), split)
+            })
+            .is_err()
+        );
         assert!(start_on_with_placement(cli.clone(), &machine, split).await.is_err());
-        assert_eq!(take(), [0; EFFECT_COUNT]);
+        assert_eq!(take(), [0; EFFECT_COUNT], "split load or start attempted a protected effect");
 
         let _engine = load_engine(&ordinary, cli, DeviceGuard::default()).unwrap();
         let load = take();

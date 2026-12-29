@@ -9,6 +9,10 @@ fn main() -> ExitCode {
 }
 
 fn launch(args: ServingArgs) -> ExitCode {
+    #[cfg(test)]
+    if tests::DEFER_REFUSAL.with(std::cell::Cell::get) {
+        return serve(args);
+    }
     if let Err(error) = check_serving_route(args.placement()) {
         eprintln!("cursus-server: {error}");
         return ExitCode::FAILURE;
@@ -34,6 +38,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(super) static RUNTIMES: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        pub(super) static DEFER_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn launch_rejected(args: ServingArgs) -> ExitCode {
+        let defer = std::env::var("CURSUS_PUBLIC_CONTROL").as_deref() == Ok("enter-runtime");
+        DEFER_REFUSAL.with(|flag| flag.set(defer));
+        let result = launch(args);
+        DEFER_REFUSAL.with(|flag| flag.set(false));
+        result
+    }
 
     #[test]
     fn process_admission_refuses_before_the_tokio_runtime() {
@@ -46,9 +61,9 @@ mod tests {
                 argv.into_iter().chain(extra.iter().copied()).chain(valid),
             )
             .unwrap();
-            assert_eq!(launch(denied), ExitCode::FAILURE);
+            assert_eq!(launch_rejected(denied), ExitCode::FAILURE);
         }
-        assert_eq!(RUNTIMES.load(Ordering::Relaxed), 0);
+        assert_eq!(RUNTIMES.load(Ordering::Relaxed), 0, "split entered the Tokio runtime");
         let ordinary = ServingArgs::try_parse_from(argv).unwrap();
         assert_eq!(launch(ordinary), ExitCode::FAILURE);
         assert_eq!(RUNTIMES.load(Ordering::Relaxed), 1);

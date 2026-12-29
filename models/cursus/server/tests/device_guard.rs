@@ -2,9 +2,11 @@
 //! raised or the model computes NaN: all on the CPU, with a scripted device and a scripted card.
 
 mod common;
+#[path = "common/owned_probe.rs"]
+mod owned_probe;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
 use burn::module::{Module, ModuleMapper, Param};
@@ -21,6 +23,7 @@ use cursus_server::cli::Cli;
 use cursus_server::engine::{Backend, DeviceGuard, Engine, EngineError};
 use cursus_server::sampling::SamplingParams;
 use cursus_server::server::AppState;
+use owned_probe::ProbeLifetime;
 use serde_json::{Value, json};
 
 /// A device that is lost on command and holds as much memory as it is told.
@@ -101,53 +104,6 @@ fn a_device_lost_while_loading_fails_the_load_as_such() {
     device.lost.store(true, Ordering::SeqCst);
     let error = engine_on(&device, 1).err().expect("the load fails");
     assert!(matches!(error, EngineError::DeviceLost(_)), "{error}");
-}
-
-struct OwnedProbe {
-    lost: Arc<AtomicBool>,
-    released: mpsc::SyncSender<()>,
-}
-
-impl Drop for OwnedProbe {
-    fn drop(&mut self) {
-        self.released.try_send(()).ok();
-    }
-}
-
-impl DeviceProbe for OwnedProbe {
-    fn sync(&self, _: &Device) -> Result<(), DeviceLost> {
-        if self.lost.load(Ordering::Acquire) {
-            return Err(DeviceLost::from_sync("scripted owner loss"));
-        }
-        Ok(())
-    }
-
-    fn reserved(&self, _: &Device) -> Option<u64> {
-        Some(0)
-    }
-
-    fn release_unused(&self, _: &Device) {}
-}
-
-struct ProbeLifetime {
-    lost: Arc<AtomicBool>,
-    probe: Weak<OwnedProbe>,
-    released: mpsc::Receiver<()>,
-}
-
-impl ProbeLifetime {
-    fn guard(lost: bool) -> (DeviceGuard, Self) {
-        let (release, released) = mpsc::sync_channel(1);
-        let lost = Arc::new(AtomicBool::new(lost));
-        let probe = Arc::new(OwnedProbe { lost: lost.clone(), released: release });
-        let witness = Self { lost, probe: Arc::downgrade(&probe), released };
-        (DeviceGuard { probe, cap: Some(100) }, witness)
-    }
-
-    fn assert_retained(&self) {
-        assert_eq!(self.probe.strong_count(), 1, "Core must still own the lost probe");
-        assert_eq!(self.released.try_recv(), Err(mpsc::TryRecvError::Empty));
-    }
 }
 
 #[test]
