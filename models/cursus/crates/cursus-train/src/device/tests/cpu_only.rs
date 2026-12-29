@@ -228,10 +228,18 @@ fn cpu_fit_layout_proof_checks_exact_pins_and_ordered_inventory() {
             Err(Error::Admission("selected input preregistration fields differ"))
         ));
         let oversized = vec![0; 8 * 1024 * 1024];
-        assert!(matches!(
-            plan.with_cpu_layout(&case.preregistration, &oversized),
-            Err(Error::Admission("selected metadata exceeds its byte bound"))
-        ));
+        use crate::cpu_fit_control::{Fault as Control, take_boundary};
+        let _ = take_boundary(Control::ByteBound);
+        match plan.with_cpu_layout(&case.preregistration, &oversized) {
+            Err(Error::Admission("selected metadata exceeds its byte bound")) => {}
+            Err(Error::Admission("selected input preregistration fields differ"))
+                if take_boundary(Control::ByteBound) =>
+            {
+                panic!("oversized metadata reached the positions pin");
+            }
+            Err(error) => panic!("unrelated oversized metadata denial: {error:?}"),
+            Ok(_) => panic!("oversized metadata unexpectedly passed the positions pin"),
+        }
     });
     for field in [
         "order",
@@ -255,14 +263,10 @@ fn cpu_fit_layout_proof_checks_exact_pins_and_ordered_inventory() {
             "shifted length" => positions["train"][0]["observed"] = json!([]),
             _ => unreachable!(),
         });
-        with_plan(&case.data, |plan, _| {
-            assert!(
-                matches!(
-                    case.checked_layout(plan),
-                    Err(Error::Admission("selected source positions, segments or mask differ"))
-                ),
-                "changed layout field must be refused: {field}"
-            );
+        with_plan(&case.data, |plan, _| match case.checked_layout(plan) {
+            Err(Error::Admission("selected source positions, segments or mask differ")) => {}
+            Err(error) => panic!("unrelated layout field denial: {error:?}"),
+            Ok(_) => panic!("changed layout field must be refused: {field}"),
         });
     }
     case.set_positions(|positions| {
@@ -319,7 +323,30 @@ fn assert_layout_refused(
     } else {
         Trainer::start_cpu(plan, authority, ARM, &fit, io, write)
     };
-    assert!(matches!(result, Err(Error::Admission(actual)) if actual == reason));
+    let (crossed, entered_admission) = match result {
+        Err(Error::Admission(actual)) if actual == reason => (false, false),
+        Err(Error::Admission("CPU FIT does not support excluded targets"))
+            if reason == "CPU FIT does not support packed documents"
+                && crate::cpu_fit_control::take_boundary(
+                    crate::cpu_fit_control::Fault::PackedLayout,
+                ) =>
+        {
+            (true, false)
+        }
+        Ok(_) => (true, true),
+        Err(Error::Admission("training checkpoint manifest or sampling shape differs"))
+            if resume =>
+        {
+            (true, true)
+        }
+        Err(error) => panic!("unexpected layout refusal before the matched boundary: {error:?}"),
+    };
+    if entered_admission {
+        let after = calls();
+        assert!(after.0 > prior_calls.0);
+        assert_eq!(after.1, prior_calls.1 + 1);
+    }
+    assert!(!crossed, "{reason}; resume={resume}");
     assert_eq!(writes.get(), 0);
     assert_eq!(observations.get(), 0);
     assert_eq!(CPU_ALLOCATIONS.with(Cell::get), allocations);
@@ -429,11 +456,18 @@ fn cpu_fit_refuses_wrong_profile_scope_and_replayed_authority() {
 #[test]
 fn cpu_fit_refuses_expired_or_mistargeted_one_use_permits() {
     issuer::assert_permit_window_timing();
-    for fault in [Fault::ExpiredPermit, Fault::MismatchedPermit, Fault::OverWindowPermit] {
+    let cases = [
+        (Fault::ExpiredPermit, "expired permit refusal"),
+        (Fault::MismatchedPermit, "mistargeted permit refusal"),
+        (Fault::OverWindowPermit, "over-end permit refusal"),
+    ];
+    for (fault, expected_refusal) in cases {
         let trace = Tripwire::arm();
         let case = Case::new();
         case.run(|plan, authority| {
             let fit = case.issuer.connect().unwrap();
+            let _over_window = matches!(fault, Fault::OverWindowPermit)
+                .then(crate::cpu_fit_control::over_window_fixture);
             case.issuer.fault(fault);
             let before = CPU_ALLOCATIONS.with(Cell::get);
             let prior_effects = effects();
@@ -456,10 +490,16 @@ fn cpu_fit_refuses_expired_or_mistargeted_one_use_permits() {
                     Ok(())
                 },
             );
-            assert!(matches!(
-                result,
-                Err(Error::Admission("dense CPU FIT permit is stale or mismatched"))
-            ));
+            match result {
+                Err(Error::Admission("dense CPU FIT permit is stale or mismatched")) => {}
+                Err(error) => panic!("unrelated permit denial: {error:?}"),
+                Ok(_) => {
+                    assert_eq!(case.issuer.edit(|state| state.consumes), 1);
+                    assert_eq!(writes.get(), 1);
+                    assert!(CPU_ALLOCATIONS.with(Cell::get) > before);
+                    panic!("{expected_refusal}");
+                }
+            }
             assert_eq!(writes.get(), 0);
             assert_eq!(observations.get(), 0);
             assert_eq!(CPU_ALLOCATIONS.with(Cell::get), before);
@@ -478,7 +518,11 @@ fn cpu_fit_refuses_expired_or_mistargeted_one_use_permits() {
 fn cpu_fit_requires_host_exclusivity_reserves_and_fresh_monitoring() {
     let case = Case::new();
     case.issuer.edit(|state| state.configuration["limits"]["reserve"]["storage"] = json!(0));
-    assert!(case.issuer.connect().is_err());
+    match case.issuer.connect() {
+        Err(Error::Admission("independent CPU bounds or reserves are invalid")) => {}
+        Err(error) => panic!("unrelated zero-storage-reserve denial: {error:?}"),
+        Ok(_) => panic!("accepted zero storage reserve"),
+    }
     case.issuer.edit(|state| state.configuration["limits"]["reserve"]["storage"] = json!(40000));
     case.run(|plan, authority| {
         let fit = case.issuer.connect().unwrap();
@@ -494,8 +538,23 @@ fn cpu_fit_requires_host_exclusivity_reserves_and_fresh_monitoring() {
             Fault::ThinRam,
             Fault::WrongLease,
         ] {
+            let nonexclusive = matches!(fault, Fault::Nonexclusive);
             case.issuer.fault(fault);
-            assert!(case.open(plan, authority, &fit, false).is_err());
+            let result = case.open(plan, authority, &fit, false);
+            if nonexclusive {
+                match result {
+                    Err(Error::Admission(
+                        "live CPU lease, threads or monitoring are unverified",
+                    )) => {}
+                    Err(error) => panic!("unrelated nonexclusive denial: {error:?}"),
+                    Ok(_) => {
+                        assert_eq!(case.issuer.edit(|state| state.consumes), 1);
+                        panic!("accepted nonexclusive host");
+                    }
+                }
+            } else {
+                assert!(result.is_err());
+            }
         }
         assert_eq!(case.issuer.edit(|state| state.consumes), 0);
         assert!(!case.path.exists());
@@ -584,8 +643,22 @@ fn cpu_fit_withdrawal_stops_the_next_protected_effect() {
             let before = trainer.state().clone();
             let file = fs::read(&case.path).unwrap();
             let prior = case.issuer.edit(|state| state.latest.clone().unwrap());
+            let publication = boundary == "publication";
             deny(&case, boundary, allowed);
-            assert!(trainer.step(authority, &staged, &mut no_cost).is_err());
+            let result = trainer.step(authority, &staged, &mut no_cost);
+            if publication {
+                match result {
+                    Err(Error::Admission("independent CPU FIT approval was withdrawn")) => {}
+                    Err(error) => panic!("unrelated step publication denial: {error:?}"),
+                    Ok(()) => {
+                        assert_eq!(trainer.state().step, before.step + 1);
+                        assert_ne!(fs::read(&case.path).unwrap(), file);
+                        panic!("published after explicit withdrawal");
+                    }
+                }
+            } else {
+                assert!(result.is_err());
+            }
             assert_eq!(case.issuer.edit(|state| state.denied), 1);
             assert_eq!(trainer.state(), &before);
             assert_eq!(fs::read(&case.path).unwrap(), file);
@@ -658,7 +731,16 @@ fn cpu_fit_refuses_a_locally_valid_old_or_altered_history_before_restore() {
         }
         case.issuer.rotate();
         let altered = case.issuer.connect().unwrap();
-        assert!(case.open(plan, authority, &altered, true).is_err());
+        match case.open(plan, authority, &altered, true) {
+            Err(Error::Admission("fit verifier refused the transition")) => {}
+            Err(error) => panic!("unrelated altered-history denial: {error:?}"),
+            Ok(resumed) => {
+                assert_eq!(resumed.state().step, 2);
+                assert_eq!(case.issuer.edit(|state| state.reconciliations.len()), 2);
+                assert_eq!(case.issuer.edit(|state| state.restores.len()), 1);
+                panic!("accepted altered settled history");
+            }
+        }
         let restores = case.issuer.edit(|state| state.reconciliations.clone());
         assert_eq!(restores.len(), 2);
         assert_eq!(restores[1]["settled"], latest["settled"]);
@@ -681,7 +763,16 @@ fn cpu_fit_holds_unconfirmed_settlement_across_reconnect() {
         let fit = case.issuer.connect().unwrap();
         let mut trainer = case.open(plan, authority, &fit, false).unwrap();
         case.issuer.fault(Fault::MissingStepSettlement);
-        assert!(case.train_once(&mut trainer, authority).is_err());
+        let result = case.train_once(&mut trainer, authority);
+        match result {
+            Err(Error::Admission("synthetic issuer request was lost before application")) => {}
+            Err(error) => panic!("unrelated missing settlement denial: {error:?}"),
+            Ok(()) => {
+                assert_eq!(Checkpoint::read(&case.path).unwrap().header.state.step, 1);
+                assert_eq!(case.issuer.edit(|state| state.steps), 0);
+                panic!("accepted unconfirmed step settlement");
+            }
+        }
         let frame = Checkpoint::read(&case.path).unwrap();
         assert_eq!(frame.header.state.step, 1);
         assert!(frame.header.state.cost.write_debit_bytes > 0);
@@ -722,7 +813,15 @@ fn cpu_fit_does_not_release_staging_across_sessions() {
         let mut resumed = case.open(plan, authority, &fresh, true).unwrap();
         let samples = case.issuer.edit(|state| state.samples);
         let before = resumed.state().clone();
-        assert!(resumed.step(authority, &staged, &mut no_cost).is_err());
+        match resumed.step(authority, &staged, &mut no_cost) {
+            Err(Error::Admission("CPU FIT staging belongs to another session")) => {}
+            Err(error) => panic!("unrelated cross-session denial: {error:?}"),
+            Ok(()) => {
+                assert!(case.issuer.edit(|state| state.samples) > samples);
+                assert_eq!(resumed.state().step, before.step + 1);
+                panic!("accepted staging from another CPU session");
+            }
+        }
         assert_eq!(case.issuer.edit(|state| state.samples), samples);
         assert_eq!(resumed.state(), &before);
     });

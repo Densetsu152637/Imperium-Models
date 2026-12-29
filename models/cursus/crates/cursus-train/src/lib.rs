@@ -5,6 +5,8 @@ pub mod admission;
 pub mod arms;
 pub mod checkpoint;
 pub mod contract;
+#[cfg(test)]
+mod cpu_fit_control;
 pub mod device;
 pub mod evaluation;
 pub mod ledger;
