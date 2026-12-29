@@ -67,7 +67,10 @@ fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
                     step.unwrap();
                     assert_eq!(effects().publish, counts.publish + 1);
                 } else {
-                    assert!(matches!(step, Err(Error::Stop(StopReason::Resource))));
+                    assert!(
+                        matches!(step, Err(Error::Stop(StopReason::Resource))),
+                        "{phase:?} peak at [{ram}, {storage}]"
+                    );
                     assert_eq!(trainer.state(), &before);
                     assert_eq!(effects().publish, counts.publish);
                     if phase == ObservationPhase::Live {
@@ -101,7 +104,9 @@ fn cpu_fit_checkpoints_after_settled_step_peaks() {
             let published = effects().publish;
 
             case.issuer.edit(|state| state.available_bytes = Some(available));
-            let checkpoint = trainer.checkpoint(authority, &mut no_cost).unwrap();
+            let checkpoint = trainer
+                .checkpoint(authority, &mut no_cost)
+                .unwrap_or_else(|error| panic!("checkpoint at {available:?}: {error:?}"));
             assert_eq!(&checkpoint.header.state, trainer.state());
             assert_eq!(checkpoint.header.state.step, 1);
             assert_eq!(effects().publish, published);
@@ -128,7 +133,9 @@ fn cpu_fit_steps_after_settled_staging_peaks() {
             let published = effects().publish;
 
             case.issuer.edit(|state| state.available_bytes = Some(available));
-            trainer.step(authority, &stage, &mut no_cost).unwrap();
+            trainer
+                .step(authority, &stage, &mut no_cost)
+                .unwrap_or_else(|error| panic!("step at {available:?}: {error:?}"));
             let checkpoint = Checkpoint::read(&case.path).unwrap();
             assert_eq!(&checkpoint.header.state, trainer.state());
             assert_eq!(checkpoint.header.state.step, 1);
@@ -177,7 +184,10 @@ fn cpu_fit_refuses_lower_capacity_before_step_publication() {
             });
             let refreshed_surveys = case.issuer.edit(|state| state.surveys);
             assert!(refreshed_surveys > surveys_at_terminal.unwrap());
-            assert!(matches!(step, Err(Error::Stop(StopReason::Resource))));
+            assert!(
+                matches!(step, Err(Error::Stop(StopReason::Resource))),
+                "{peak_phase:?} at {available:?}"
+            );
             assert_eq!(trainer.state(), &before);
             assert_eq!(effects().publish, published);
             assert_eq!(fs::read(&case.path).unwrap(), committed);

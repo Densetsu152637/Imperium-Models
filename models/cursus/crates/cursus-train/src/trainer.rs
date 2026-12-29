@@ -203,7 +203,13 @@ impl Trainer {
                 }
                 let (checkpoint, actual) =
                     Checkpoint::read_bound(&path, Some((plan, arm, capacity)))?;
-                if Some(&actual) != frame.as_ref() {
+                let changed_frame = Some(&actual) != frame.as_ref();
+                #[cfg(test)]
+                let changed_frame = crate::cpu_fit_control::reject(
+                    changed_frame,
+                    crate::cpu_fit_control::Fault::Reread,
+                );
+                if changed_frame {
                     return Err(Error::Admission("resume frame changed during its locked read"));
                 }
                 Some(checkpoint)
@@ -373,11 +379,15 @@ impl Trainer {
             Partition::Train => 0,
             Partition::Development => 1,
         };
-        if (self.plan.selected.is_some() || self.cpu_only_fit())
+        let wrong_session = (self.plan.selected.is_some() || self.cpu_only_fit())
             && staged
                 .session_lease()
-                .is_none_or(|lease| !self.stage_leases[partition].ptr_eq(&Arc::downgrade(lease)))
-        {
+                .is_none_or(|lease| !self.stage_leases[partition].ptr_eq(&Arc::downgrade(lease)));
+        #[cfg(test)]
+        let wrong_session = wrong_session
+            && !(self.cpu_only_fit()
+                && crate::cpu_fit_control::active(crate::cpu_fit_control::Fault::CrossSession));
+        if wrong_session {
             return Err(Error::Admission(if self.cpu_only_fit() {
                 "CPU FIT staging belongs to another session"
             } else {
