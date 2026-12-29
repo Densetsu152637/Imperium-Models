@@ -6,7 +6,6 @@ use cursus_model::looped::offload::SplitExecution;
 use serde_json::Value;
 
 use super::*;
-use crate::engine::worker::BOUNDED_CHANNEL_LIMIT;
 use crate::engine::{Backend, Finish};
 use crate::testing::BYTE_TOKENIZER_SIZE;
 use fixture::*;
@@ -590,6 +589,8 @@ fn bounded_queue_retains_only_the_admitted_short_prompt() {
 fn completed_parked_relays_keep_channel_quota_until_their_receiver_retires() {
     use std::sync::mpsc;
 
+    const DOCUMENTED_CHANNEL_LIMIT: usize = 3;
+
     let fixture = Fixture::new();
     let trace = Arc::new(Trace::default());
     let (engine, _) = fixture.engine(
@@ -600,7 +601,7 @@ fn completed_parked_relays_keep_channel_quota_until_their_receiver_retires() {
     );
     std::thread::scope(|threads| {
         let mut parked = Vec::new();
-        for ordinal in 1..=BOUNDED_CHANNEL_LIMIT {
+        for ordinal in 1..=DOCUMENTED_CHANNEL_LIMIT {
             let (first, observed) = mpsc::sync_channel(1);
             let (release, held) = mpsc::sync_channel(1);
             let (done, finished) = mpsc::sync_channel(1);
@@ -624,24 +625,26 @@ fn completed_parked_relays_keep_channel_quota_until_their_receiver_retires() {
         }
 
         let before = engine.channel_stats();
-        let denied =
-            engine.submit(request(&engine, "DCAA")).err().expect("three channels are live");
+        let denied = engine
+            .submit(request(&engine, "DCAA"))
+            .err()
+            .expect("a fourth channel must be refused while three completed relays are parked");
         assert!(denied.to_string().contains("event-channel quota"));
         assert_eq!(engine.channel_stats().allocated, before.allocated);
-        assert_eq!(engine.channel_stats().live, BOUNDED_CHANNEL_LIMIT);
+        assert_eq!(engine.channel_stats().live, DOCUMENTED_CHANNEL_LIMIT);
         assert_eq!(engine.waiting_charges(), 0);
 
         let (release, finished, thread) = parked.remove(0);
         release.try_send(()).unwrap();
         length(finished.recv_timeout(TIMEOUT).unwrap().unwrap());
         thread.join().unwrap();
-        await_channels(&engine, |stats| stats.live == BOUNDED_CHANNEL_LIMIT - 1);
+        await_channels(&engine, |stats| stats.live == DOCUMENTED_CHANNEL_LIMIT - 1);
 
         let dropped = engine.submit(request(&engine, "DCAA")).unwrap();
-        await_channels(&engine, |stats| stats.departed_senders == BOUNDED_CHANNEL_LIMIT + 1);
-        assert_eq!(engine.channel_stats().live, BOUNDED_CHANNEL_LIMIT);
+        await_channels(&engine, |stats| stats.departed_senders == DOCUMENTED_CHANNEL_LIMIT + 1);
+        assert_eq!(engine.channel_stats().live, DOCUMENTED_CHANNEL_LIMIT);
         drop(dropped);
-        await_channels(&engine, |stats| stats.live == BOUNDED_CHANNEL_LIMIT - 1);
+        await_channels(&engine, |stats| stats.live == DOCUMENTED_CHANNEL_LIMIT - 1);
 
         let replacement = engine.submit(request(&engine, "DCAA")).unwrap();
         length(finish(&replacement).1.unwrap());
@@ -652,7 +655,7 @@ fn completed_parked_relays_keep_channel_quota_until_their_receiver_retires() {
             thread.join().unwrap();
         }
         await_channels(&engine, |stats| stats.live == 0);
-        assert_eq!(engine.channel_stats().allocated, BOUNDED_CHANNEL_LIMIT + 2);
+        assert_eq!(engine.channel_stats().allocated, DOCUMENTED_CHANNEL_LIMIT + 2);
     });
 }
 
