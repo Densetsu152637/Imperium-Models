@@ -20,6 +20,47 @@ pub struct SelectedWork {
     pub exits: Vec<SelectedExit>,
 }
 
+/// Work observed under a selected draft recipe. Zero-sized settings identify loss-off.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftTrainingWork {
+    pub state_width: usize,
+    pub horizon: usize,
+    pub target_replay_macs: u128,
+    pub head_starts: usize,
+    pub head_scores: usize,
+    pub head_transitions: usize,
+    pub head_forward_macs: u128,
+    pub head_backward_bound: u128,
+    /// The head optimizer produced a candidate, including attempts that later rolled back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prepared_update: bool,
+}
+
+impl DraftTrainingWork {
+    pub(crate) fn observed(
+        config: Option<crate::optional::draft::TrainConfig>,
+        work: crate::optional::draft::DraftWork,
+        prepared_update: bool,
+    ) -> Self {
+        Self {
+            state_width: config.map_or(0, |config| config.head.state_width),
+            horizon: config.map_or(0, |config| config.horizon),
+            target_replay_macs: work.target_replay_macs,
+            head_starts: work.head_starts,
+            head_scores: work.head_scores,
+            head_transitions: work.head_transitions,
+            head_forward_macs: work.head_forward_macs,
+            head_backward_bound: work.head_backward_macs,
+            prepared_update,
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 /// An actual selected exit, indexed by sampled shard and position before padding.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

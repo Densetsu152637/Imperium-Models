@@ -6,6 +6,7 @@ use crate::{
     Error, Result,
     admission::Plan,
     manifest::{ArmId, ByteRange, TokenShard, is_digest, sha256},
+    optional::draft::{DraftAccumulator, DraftSelection, DraftWork, TrainConfig},
 };
 
 pub(crate) const WORK_REVISION: &str = "cursus-selected-arm-macs-v1";
@@ -77,7 +78,7 @@ struct Positions {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Position {
+pub(crate) struct Position {
     shard_index: usize,
     object_sha256: String,
     range: ByteRange,
@@ -88,7 +89,8 @@ struct Position {
 
 pub(crate) struct SelectedRun {
     pub manifest: ArmManifest,
-    pub spec: ArmSpec,
+    spec: Option<ArmSpec>,
+    pub draft: Option<DraftSelection>,
     pub binding: SelectionBinding,
     pub digest: String,
     pub metadata_bytes: u64,
@@ -116,7 +118,21 @@ impl SelectedRun {
         positions.verify(plan)?;
         let manifest =
             ArmManifest::bind(plan.shared_run(), plan.digest().to_owned(), Some(arm_manifest))?;
-        let spec: ArmSpec = serde_json::from_slice(arm_spec)?;
+        let marker: serde_json::Value = serde_json::from_slice(arm_spec)?;
+        let (spec, draft, dense_arm) = if marker.get("draft_version").is_some() {
+            let draft: DraftSelection = serde_json::from_slice(arm_spec)?;
+            super::work::check_stratum(&plan.run().trial.task)?;
+            if manifest.switches() != super::Switches::default() {
+                return Err(Error::Admission("draft selection requires the dense controls"));
+            }
+            let dense = ArmId::FixedSharedMiddle;
+            draft.validate(&manifest.baseline().arm(dense).model)?;
+            (None, Some(draft), dense)
+        } else {
+            let spec: ArmSpec = serde_json::from_slice(arm_spec)?;
+            let dense = spec.validate(&manifest)?;
+            (Some(spec), None, dense)
+        };
         let binding = SelectionBinding {
             version: 1,
             selector: selector.into(),
@@ -129,26 +145,66 @@ impl SelectedRun {
             positions_sha256,
             arm_manifest_sha256: sha256(arm_manifest),
             arm_spec_sha256: sha256(arm_spec),
-            dense_arm: spec.validate(&manifest)?,
+            dense_arm,
             work_revision: WORK_REVISION.into(),
         };
         let digest = sha256(&serde_json::to_vec(&binding)?);
-        Ok(Self { manifest, spec, binding, digest, metadata_bytes, positions: positions.train })
+        Ok(Self {
+            manifest,
+            spec,
+            draft,
+            binding,
+            digest,
+            metadata_bytes,
+            positions: positions.train,
+        })
+    }
+
+    pub fn has_adaptive_receipts(&self) -> Result<bool> {
+        if self.draft.is_some() {
+            return Ok(false);
+        }
+        Ok(matches!(self.arm_spec()?.options, super::ArmOptions::AdaptiveHalting { .. }))
+    }
+
+    pub fn arm_spec(&self) -> Result<&ArmSpec> {
+        self.spec.as_ref().ok_or(Error::Invalid("selected recipe is not an architecture arm"))
     }
 
     pub fn lane<'a>(&'a self, index: usize, tokens: &'a [usize]) -> Result<TrainingLane<'a>> {
-        let entry = self
-            .positions
-            .binary_search_by_key(&index, |position| position.shard_index)
-            .ok()
-            .map(|index| &self.positions[index])
-            .filter(|position| position.tokens == tokens.len())
-            .ok_or(Error::Admission("sample diverges from selected layout"))?;
+        let entry = self.position(index, tokens.len())?;
         Ok(TrainingLane {
             tokens,
             observed: &entry.observed,
             segment_starts: &entry.segment_starts,
         })
+    }
+
+    pub fn draft_forecast(
+        &self,
+        config: TrainConfig,
+        samples: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(DraftWork, u128)> {
+        let target = &self.manifest.baseline().arm(self.binding.dense_arm).model;
+        let mut work = DraftWork::default();
+        let mut ordinary = 0;
+        for (index, len) in samples {
+            let lane = self.position(index, len)?;
+            ordinary += lane.observed.iter().filter(|&&observed| observed).count() as u128;
+            for observed in lane.document_masks() {
+                work.add(DraftAccumulator::forecast_mask(target, config, observed)?);
+            }
+        }
+        Ok((work, ordinary))
+    }
+
+    pub(crate) fn position(&self, index: usize, tokens: usize) -> Result<&Position> {
+        self.positions
+            .binary_search_by_key(&index, |position| position.shard_index)
+            .ok()
+            .map(|index| &self.positions[index])
+            .filter(|position| position.tokens == tokens)
+            .ok_or(Error::Admission("sample diverges from selected layout"))
     }
 }
 
@@ -180,6 +236,17 @@ impl Positions {
 }
 
 impl Position {
+    pub(crate) fn document_masks(&self) -> impl Iterator<Item = &[bool]> {
+        self.segment_starts.iter().copied().chain(std::iter::once(self.tokens)).scan(
+            0,
+            |start, end| {
+                let observed = &self.observed[*start..end - 1];
+                *start = end;
+                Some(observed)
+            },
+        )
+    }
+
     fn verify(&self, index: usize, shard: &TokenShard) -> Result<()> {
         if self.shard_index != index
             || self.object_sha256 != shard.sha256

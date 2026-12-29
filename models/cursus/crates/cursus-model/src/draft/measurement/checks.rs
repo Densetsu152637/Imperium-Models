@@ -157,6 +157,7 @@ impl PairMeasurement {
         validate_identity(self, [reference, off, enabled])?;
         for receipt in [reference, off, enabled] {
             validate_receipt(receipt, self.binding.prompt.len(), self.binding.output)?;
+            validate_replay(receipt, &self.binding)?;
             if receipt.batches.iter().any(|batch| {
                 batch.proposals.len() > self.policy.horizon.min(self.binding.request.draft_limit)
             }) {
@@ -237,6 +238,31 @@ fn validate_receipt(
         return Err(PairError::Cost);
     }
     transcript(&receipt.batches, work)
+}
+
+fn validate_replay(receipt: &Receipt, binding: &Binding) -> Result<(), PairError> {
+    let work = receipt.replay;
+    let stop = binding.control.boundary.unwrap_or(binding.request.max_positions);
+    let consumed = binding.prompt.len() + receipt.ids.len();
+    let last = receipt.ids.last().copied();
+    let eos = last.is_some() && last == binding.control.eos;
+    let continuation_rows = usize::from(consumed < stop && !eos);
+    let reference = work.reference_continuation.target;
+    let candidate = work.candidate_continuation.target;
+    if !same_counts(work.prefill, receipt.prefill)
+        || !same_counts(work.committed.target, receipt.decode.verification.target)
+        || !same_counts(reference, candidate)
+        || reference.attempted != continuation_rows
+        || reference.completed != continuation_rows
+        || reference.readouts != continuation_rows
+        || reference.unknown_calls != 0
+        || work.committed.examined != 0
+        || work.reference_continuation.examined != 0
+        || work.candidate_continuation.examined != 0
+    {
+        return Err(PairError::Cost);
+    }
+    Ok(())
 }
 
 fn transcript(batches: &[Published], work: DecodeWork) -> Result<(), PairError> {

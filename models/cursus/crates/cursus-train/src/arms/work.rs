@@ -11,8 +11,15 @@ use serde::{Deserialize, Serialize};
 use super::{ArmManifest, ArmOptions, ArmSpec, weights::inventory};
 use crate::{Error, Result, accounting::Work, ledger::MemoryLedger};
 
-const MAX_STRATUM_BYTES: usize = 128;
+pub(crate) const MAX_STRATUM_BYTES: usize = 128;
 const SOURCE_HANDLE_BYTES: u128 = 512;
+
+pub(super) fn check_stratum(stratum: &str) -> Result<()> {
+    if stratum.len() > MAX_STRATUM_BYTES {
+        return Err(Error::Admission("arm stratum exceeds the label bound"));
+    }
+    Ok(())
+}
 
 /// Shape-derived arm allowances in addition to the baseline's ordinary memory ledger.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -45,9 +52,7 @@ impl ArmPeaks {
         [lanes, tokens]: [usize; 2],
     ) -> Result<Self> {
         let run = manifest.baseline();
-        if run.trial.task.len() > MAX_STRATUM_BYTES {
-            return Err(Error::Admission("arm stratum exceeds the label bound"));
-        }
+        check_stratum(&run.trial.task)?;
         let arm = run.arm(spec.validate(manifest)?);
         // The arm uses TrainingBatch's same rectangular mask ABI.
         if lanes == 0
@@ -245,9 +250,7 @@ impl ArmWork {
         reports: Vec<Vec<ExitWork>>,
         stratum: &str,
     ) -> Result<()> {
-        if stratum.len() > MAX_STRATUM_BYTES {
-            return Err(Error::Admission("arm stratum exceeds the label bound"));
-        }
+        check_stratum(stratum)?;
         let stratum: Arc<str> = Arc::from(stratum);
         for (segment, work) in batch.zip(reports) {
             let schedules: Vec<_> = work
