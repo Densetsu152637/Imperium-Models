@@ -24,7 +24,7 @@ ncm-model = { path = "../ncm-model" }
 flate2 = "1"
 globset = "0.4"
 hex = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # onig regexes only; no progress bars or HTTP client.
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
