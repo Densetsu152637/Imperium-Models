@@ -12,7 +12,7 @@ use cursus_model::looped::{LoopConfig, LoopLm, MiddleWeights, Schedule};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::engine::worker::Event;
+use crate::engine::worker::{ChannelStats, Event, EventReceiver};
 use crate::engine::{Backend, Finish};
 use crate::registry::ModelEntry;
 use crate::sampling::SamplingParams;
@@ -43,13 +43,25 @@ impl Fixture {
     }
 
     pub fn with_ff(ff: usize) -> Self {
+        Self::owned(ff, Some(3))
+    }
+
+    pub fn full_window() -> Self {
+        Self::owned(5, None)
+    }
+
+    fn owned(ff: usize, window: Option<usize>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut fixture = Self::at(dir.path(), ff);
+        let mut fixture = Self::at_with_window(dir.path(), ff, window);
         fixture._owned = Some(dir);
         fixture
     }
 
     pub fn at(dir: &Path, ff: usize) -> Self {
+        Self::at_with_window(dir, ff, Some(3))
+    }
+
+    fn at_with_window(dir: &Path, ff: usize, window: Option<usize>) -> Self {
         let config = LoopConfig {
             vocab: BYTE_TOKENIZER_SIZE,
             width: 4,
@@ -59,7 +71,7 @@ impl Fixture {
             ff,
             middle_passes: 3,
             middle_weights: MiddleWeights::Shared,
-            window: Some(3),
+            window,
             rope_base: 10_000.0,
             rope_scale: 1.0,
             norm_eps: 1e-6,
@@ -435,7 +447,7 @@ pub(super) fn request(engine: &Engine, text: &str) -> GenRequest {
     }
 }
 
-pub(super) fn finish(events: &mpsc::Receiver<Event>) -> (Vec<u32>, Result<GenStats, EngineError>) {
+pub(super) fn finish(events: &EventReceiver) -> (Vec<u32>, Result<GenStats, EngineError>) {
     let mut tokens = Vec::new();
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -446,6 +458,18 @@ pub(super) fn finish(events: &mpsc::Receiver<Event>) -> (Vec<u32>, Result<GenSta
             Event::Token(token) => tokens.push(token),
             Event::Done(result) => return (tokens, result),
         }
+    }
+}
+
+pub(super) fn await_channels(engine: &Engine, predicate: impl Fn(&ChannelStats) -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let stats = engine.channel_stats();
+        if predicate(&stats) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "channel retirement acknowledgement missing: {stats:?}");
+        std::thread::park_timeout(Duration::from_millis(1));
     }
 }
 

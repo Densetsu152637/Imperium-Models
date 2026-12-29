@@ -67,9 +67,11 @@ ordered rows from a history-sensitive checkpoint and witness cancellation,
 queue retirement, and server-observed loss.
 
 The test route charges checkpoint mapping and staging, both vocabulary
-placements, retained cache rows, per-position attention and feed-forward
-intermediates, and admitted request buffers. It retains at most two compacted
-queued prompts and one active request. Reservation estimates describe explicit
+placements, cache descriptor growth, snapshot and gather overlap, attention and
+feed-forward intermediates, and admitted request buffers. It accepts at most two
+compacted waiting prompts and three live engine event channels. A channel's
+quota remains charged while either half exists, including completed generation
+whose receiver is still relaying tokens. Reservation estimates describe explicit
 payloads. Backend allocator overhead and HTTP transport buffers are outside
 these estimates. Cache hits require a private trusted scope. Native transfer
 completion, driver-level loss containment and performance require separate

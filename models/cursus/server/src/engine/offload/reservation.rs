@@ -4,11 +4,12 @@ use std::mem::size_of;
 
 use burn::tensor::{FloatDType, Tensor};
 use cursus_model::looped::offload::{OffloadFootprint, OffloadOptions, VocabularyPlacement};
-use cursus_model::looped::{CachedToken, KvRow};
+use cursus_model::looped::{CachedToken, KvRow, LoopConfig, Schedule};
 
 use super::{EngineError, LoopError, ModelConfig, Plan};
-use crate::engine::GenRequest;
-use crate::engine::worker::{EVENTS_IN_FLIGHT, Event};
+use crate::engine::worker::{
+    BOUNDED_CHANNEL_LIMIT, ChannelPermit, EVENTS_IN_FLIGHT, Event, EventReceiver, Job,
+};
 
 /// Two queued callers plus the owner’s active request.
 pub(super) const QUEUE_LIMIT: usize = 2;
@@ -26,6 +27,8 @@ pub(super) struct Reservation {
     pub host_load: usize,
     pub host_live: usize,
     pub primary: usize,
+    pub cache_descriptors: usize,
+    pub gather_descriptors: usize,
     pub checkpoint_file: usize,
     pub primary_weights: usize,
     pub scratch: usize,
@@ -87,33 +90,15 @@ impl Reservation {
         let primary_row = (width * 3 + primary_rows) * 4;
         let scratch = attention + block_rows + primary_row;
         let primary = primary_weights + max_kv * if reuse { 2 } else { 1 } + scratch;
-        // Host-side explicit row/readback, sampling arrays, prompt/queued IDs, and retained logits.
-        let row_host = (width * 4 + vocab * 3) * 4;
-        let row_buffers = vocab * if reuse { 5 } else { 1 } * 4;
-        let sampler_scratch = vocab * 32;
-        let token_buffers = (QUEUE_LIMIT as u128 + if reuse { 6 } else { 2 }) * ctx * 4;
-        let cached_row_descriptors = size_of::<CachedToken>() as u128
-            + schedule.executed as u128 * size_of::<KvRow>() as u128
-            // Include the receipt vector and each depth's shared receipt.
-            + (schedule.executed as u128 + 5) * size_of::<usize>() as u128;
-        let cache_descriptors = ctx * cached_row_descriptors * if reuse { 6 } else { 1 };
-        let gather_descriptors = keys * (2 * size_of::<Tensor<4>>() + size_of::<i32>()) as u128;
-        let jobs = (QUEUE_LIMIT + 1) as u128
-            * (size_of::<GenRequest>() + EVENTS_IN_FLIGHT * size_of::<Event>()) as u128;
-        let host_live = cpu_tied
-            + row_host
-            + row_buffers
-            + sampler_scratch
-            + token_buffers
-            + cache_descriptors
-            + gather_descriptors
-            + jobs;
+        let host = host_memory(config, *schedule, ctx, keys, cpu_tied, reuse);
         let host_load =
             weights.unique as u128 * 4 + weights.embedding.max(weights.block) as u128 * 24;
 
         let reservation = Self {
             host_load: to_bytes(host_load)?,
-            host_live: to_bytes(host_live)?,
+            host_live: to_bytes(host.total)?,
+            cache_descriptors: to_bytes(host.cache_descriptors)?,
+            gather_descriptors: to_bytes(host.gather_descriptors)?,
             primary: to_bytes(primary)?,
             checkpoint_file: 0,
             primary_weights: to_bytes(primary_weights)?,
@@ -178,6 +163,74 @@ impl Reservation {
         }
         Ok(())
     }
+}
+
+struct HostMemory {
+    total: u128,
+    cache_descriptors: u128,
+    gather_descriptors: u128,
+}
+
+fn host_memory(
+    config: &LoopConfig,
+    schedule: Schedule,
+    ctx: u128,
+    keys: u128,
+    cpu_tied: u128,
+    reuse: bool,
+) -> HostMemory {
+    let width = config.width as u128;
+    let vocab = config.vocab as u128;
+    let retained = config.window.map_or(ctx, |window| (window as u128).min(ctx));
+    let row_host = (width * 4 + vocab * 3) * 4;
+    let row_buffers = vocab * if reuse { 5 } else { 1 } * 4;
+    let sampler_scratch = vocab * 32;
+    let token_buffers = (QUEUE_LIMIT as u128 + if reuse { 6 } else { 2 }) * ctx * 4;
+
+    // Plain states evict before pushing and have no segment receipts. Each lineage
+    // can hold its state and two snapshots. Charge a second lineage when reusing
+    // and one additional backing during a resize or a restore. Unoccupied deque slots
+    // still include inline lead/tail descriptors, but have no middle-row allocation.
+    let retained_deques = if reuse { 6 } else { 1 };
+    let outer =
+        deque_backing_bound(retained) * (retained_deques + 1) * size_of::<CachedToken>() as u128;
+    let middle = (retained * (retained_deques + 1) + 1)
+        * schedule.executed as u128
+        * size_of::<KvRow>() as u128;
+    let cache_descriptors = outer + middle + size_of::<CachedToken>() as u128;
+
+    // The streaming step builds gather arrays and mask staging with the previous
+    // state, saved snapshots and pending row still live.
+    let gather_descriptors =
+        keys * (2 * size_of::<Tensor<4>>() + size_of::<i32>() + 2 * size_of::<u32>()) as u128;
+    let queue_slots = deque_backing_bound(QUEUE_LIMIT as u128) + QUEUE_LIMIT as u128;
+    let ring_word_bytes = (2 * size_of::<usize>()) as u128;
+    let job_storage = (queue_slots + 1) * (size_of::<Job>() as u128 + ring_word_bytes);
+    let channel_storage = BOUNDED_CHANNEL_LIMIT as u128
+        * (EVENTS_IN_FLIGHT as u128 * (size_of::<Event>() as u128 + ring_word_bytes)
+            + (size_of::<ChannelPermit>() + size_of::<EventReceiver>()) as u128
+            + ring_word_bytes);
+
+    HostMemory {
+        total: cpu_tied
+            + row_host
+            + row_buffers
+            + sampler_scratch
+            + token_buffers
+            + cache_descriptors
+            + gather_descriptors
+            + job_storage
+            + channel_storage,
+        cache_descriptors,
+        gather_descriptors,
+    }
+}
+
+fn deque_backing_bound(entries: u128) -> u128 {
+    // RawVec doubles on growth, starting with at most eight entries. A cloned
+    // snapshot can start at a non-power-of-two capacity. The next growth can
+    // then exceed the usual next-power-of-two rule for a newly empty deque.
+    (2 * entries).max(8)
 }
 
 fn to_bytes(value: u128) -> Result<usize, EngineError> {

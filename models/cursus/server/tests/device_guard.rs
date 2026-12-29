@@ -3,8 +3,8 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
 use burn::module::{Module, ModuleMapper, Param};
@@ -101,6 +101,87 @@ fn a_device_lost_while_loading_fails_the_load_as_such() {
     device.lost.store(true, Ordering::SeqCst);
     let error = engine_on(&device, 1).err().expect("the load fails");
     assert!(matches!(error, EngineError::DeviceLost(_)), "{error}");
+}
+
+struct OwnedProbe {
+    lost: Arc<AtomicBool>,
+    released: mpsc::SyncSender<()>,
+}
+
+impl Drop for OwnedProbe {
+    fn drop(&mut self) {
+        self.released.try_send(()).ok();
+    }
+}
+
+impl DeviceProbe for OwnedProbe {
+    fn sync(&self, _: &Device) -> Result<(), DeviceLost> {
+        if self.lost.load(Ordering::Acquire) {
+            return Err(DeviceLost::from_sync("scripted owner loss"));
+        }
+        Ok(())
+    }
+
+    fn reserved(&self, _: &Device) -> Option<u64> {
+        Some(0)
+    }
+
+    fn release_unused(&self, _: &Device) {}
+}
+
+struct ProbeLifetime {
+    lost: Arc<AtomicBool>,
+    probe: Weak<OwnedProbe>,
+    released: mpsc::Receiver<()>,
+}
+
+impl ProbeLifetime {
+    fn guard(lost: bool) -> (DeviceGuard, Self) {
+        let (release, released) = mpsc::sync_channel(1);
+        let lost = Arc::new(AtomicBool::new(lost));
+        let probe = Arc::new(OwnedProbe { lost: lost.clone(), released: release });
+        let witness = Self { lost, probe: Arc::downgrade(&probe), released };
+        (DeviceGuard { probe, cap: Some(100) }, witness)
+    }
+
+    fn assert_retained(&self) {
+        assert_eq!(self.probe.strong_count(), 1, "Core must still own the lost probe");
+        assert_eq!(self.released.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+}
+
+#[test]
+fn ordinary_startup_loss_retains_the_actual_core() {
+    let (guard, witness) = ProbeLifetime::guard(true);
+    let error = guarded_engine(tiny_tok_config(), 256, 1, None, guard)
+        .err()
+        .expect("startup must report the guard's device loss");
+    assert!(matches!(error, EngineError::DeviceLost(lost) if lost.reason == "scripted owner loss"));
+    witness.assert_retained();
+}
+
+#[test]
+fn ordinary_sequential_loss_retains_the_actual_core() {
+    let (guard, witness) = ProbeLifetime::guard(false);
+    let engine = guarded_engine(tiny_tok_config(), 256, 1, None, guard).unwrap();
+    assert!(ask(&engine).is_ok());
+    witness.lost.store(true, Ordering::Release);
+    assert!(
+        matches!(ask(&engine), Err(EngineError::DeviceLost(lost)) if lost.reason == "scripted owner loss")
+    );
+    drop(engine);
+    witness.assert_retained();
+}
+
+#[test]
+fn healthy_ordinary_teardown_drops_the_actual_core() {
+    let (guard, witness) = ProbeLifetime::guard(false);
+    let engine = guarded_engine(tiny_tok_config(), 256, 1, None, guard).unwrap();
+    assert!(ask(&engine).is_ok());
+    assert_eq!(witness.probe.strong_count(), 1);
+    drop(engine);
+    witness.released.recv_timeout(Duration::from_secs(30)).expect("healthy owner destructor");
+    assert_eq!(witness.probe.strong_count(), 0);
 }
 
 #[test]

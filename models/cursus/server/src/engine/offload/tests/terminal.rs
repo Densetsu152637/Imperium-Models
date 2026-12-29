@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::super::*;
 use super::fixture::*;
 use crate::app::{device_loss, exit_after_device_loss, record_load_failure};
-use crate::engine::{Backend, worker::Event};
+use crate::engine::{Backend, worker::EventReceiver};
 use crate::server::AppState;
 
 const LOSS_MESSAGE: &str = "scripted guard loss";
@@ -42,6 +42,7 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
         let active = engine.submit(request(&engine, "CABC")).unwrap();
         hold_first.release(Outcome::Success);
         assert!(finish(&first).1.is_ok());
+        drop(first);
         let (step, _) = hold_second.pending();
         assert_eq!(step.attempt, 2);
         assert_eq!(engine.queued(), 1, "background job waits in the priority deque");
@@ -53,6 +54,7 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
         assert_waiting(&channel);
         hold_second.release(outcome);
         assert!(finish(&active).1.unwrap_err().to_string().contains(reason));
+        drop(active);
         for queued in [priority, channel] {
             assert_disconnected(&queued);
             assert!(
@@ -64,6 +66,8 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
             );
         }
         assert_eq!(engine.queued(), 0);
+        await_channels(&engine, |stats| stats.live == 0);
+        let before = engine.channel_stats();
         release.try_send(()).unwrap();
         assert!(
             acknowledged
@@ -74,6 +78,7 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
                 .contains(reason)
         );
         parked.join().unwrap();
+        assert_refused_under_lock(&engine, before);
         assert_eq!(engine.device_lost(), None);
         assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Dropped))));
         let notes = trace.notes();
@@ -227,6 +232,7 @@ async fn child_stream_guard_loss() {
     let hold = probe.arm(2);
     lead.release(Outcome::Success);
     assert!(finish(&lead_request).1.is_ok());
+    drop(lead_request);
     let guard_ticket = hold.pending();
     assert_eq!(engine.queued(), 1);
     let second = engine.submit(request(&engine, "queued in channel")).unwrap();
@@ -245,6 +251,7 @@ async fn child_stream_guard_loss() {
     assert!(!trace.await_note(Duration::ZERO, |n| matches!(n, Note::Retired(_))));
     hold.release(Outcome::Lost);
     assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Quarantined))));
+    let before = engine.channel_stats();
     release.try_send(()).unwrap();
 
     let text = response.text().await.unwrap();
@@ -259,6 +266,8 @@ async fn child_stream_guard_loss() {
     assert_eq!(engine.queued(), 0);
     assert_lost(acknowledged.recv_timeout(TIMEOUT).expect("late caller must acknowledge refusal"));
     parked.join().unwrap();
+    assert_refused_under_lock(&engine, before);
+    await_channels(&engine, |stats| stats.live == 0);
     assert_503(http.health().await).await;
     assert_503(http.chat(false).await).await;
     http.idle(3).await;
@@ -318,11 +327,18 @@ fn park_caller(engine: &Arc<Engine>) -> Parked {
     (caller, release, acknowledged)
 }
 
-fn assert_waiting(events: &mpsc::Receiver<Event>) {
+fn assert_refused_under_lock(engine: &Engine, before: crate::engine::worker::ChannelStats) {
+    let after = engine.channel_stats();
+    assert_eq!(after.locked_refusals, before.locked_refusals + 1);
+    assert_eq!(after.quota_attempts, before.quota_attempts);
+    assert_eq!(after.allocated, before.allocated);
+}
+
+fn assert_waiting(events: &EventReceiver) {
     assert_eq!(events.try_recv().err(), Some(mpsc::TryRecvError::Empty));
 }
 
-fn assert_disconnected(events: &mpsc::Receiver<Event>) {
+fn assert_disconnected(events: &EventReceiver) {
     assert!(matches!(events.recv_timeout(TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected)));
 }
 
@@ -353,7 +369,7 @@ fn check_guard_loss(notes: &[Note]) -> Result<usize, &'static str> {
     if after.iter().any(|note| matches!(note, Note::ProbeEntered(..) | Note::Submitted(_))) {
         return Err("late probe entry");
     }
-    if after.iter().any(|note| matches!(note, Note::RuntimeDropped)) {
+    if notes.iter().any(|note| matches!(note, Note::RuntimeDropped)) {
         return Err("primary runtime was actually dropped after loss");
     }
     if !after.iter().any(|note| matches!(note, Note::Retired(Disposition::Quarantined)))
@@ -387,6 +403,7 @@ async fn child_typed_model_loss() {
     assert_503(http.health().await).await;
     assert_503(http.chat(false).await).await;
     http.idle(1).await;
+    await_channels(&engine, |stats| stats.live == 0);
     assert!(matches!(
         engine.generate(request(&engine, "late"), &mut |_| true),
         Err(EngineError::DeviceLost(_))

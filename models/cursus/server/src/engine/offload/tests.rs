@@ -6,7 +6,8 @@ use cursus_model::looped::offload::SplitExecution;
 use serde_json::Value;
 
 use super::*;
-use crate::engine::Finish;
+use crate::engine::worker::BOUNDED_CHANNEL_LIMIT;
+use crate::engine::{Backend, Finish};
 use crate::testing::BYTE_TOKENIZER_SIZE;
 use fixture::*;
 
@@ -320,6 +321,9 @@ fn cancelled_queued_request_never_enters_guard_or_model() {
     let (tokens, result) = finish(&queued);
     assert!(tokens.is_empty());
     assert_eq!(result.unwrap().completion_tokens, 0);
+    drop(active);
+    drop(queued);
+    await_channels(&engine, |stats| stats.live == 0);
     let notes = trace.notes();
     assert_eq!(
         notes.iter().filter(|n| matches!(n, Note::ProbeEntered(_, ProbeOp::Sync))).count(),
@@ -383,6 +387,8 @@ fn cancelled_or_failed_steps_cannot_publish_a_candidate_prefix() {
             assert_eq!(status.unwrap().finish, Finish::Stop);
             assert_eq!(tokens.len(), usize::from(phase == Phase::Decode));
         }
+        drop(candidate);
+        await_channels(&engine, |stats| stats.live == 0);
         let after = trace.notes();
         assert_eq!(calls(&after).1, before);
         assert!(
@@ -578,4 +584,175 @@ fn bounded_queue_retains_only_the_admitted_short_prompt() {
         })
         .collect();
     assert_eq!(accepted, [(3, 3), (2, 2)]);
+}
+
+#[test]
+fn completed_parked_relays_keep_channel_quota_until_their_receiver_retires() {
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let trace = Arc::new(Trace::default());
+    let (engine, _) = fixture.engine(
+        split(SplitExecution::Concurrent),
+        CacheScope::Untrusted,
+        &trace,
+        &Probe::new(&trace),
+    );
+    std::thread::scope(|threads| {
+        let mut parked = Vec::new();
+        for ordinal in 1..=BOUNDED_CHANNEL_LIMIT {
+            let (first, observed) = mpsc::sync_channel(1);
+            let (release, held) = mpsc::sync_channel(1);
+            let (done, finished) = mpsc::sync_channel(1);
+            let engine = &engine;
+            let thread = threads.spawn(move || {
+                let mut initially = true;
+                let result = engine.generate(request(engine, "BCAA"), &mut |token| {
+                    if std::mem::take(&mut initially) {
+                        first.try_send(token).unwrap();
+                        return held.recv_timeout(TIMEOUT).is_ok();
+                    }
+                    true
+                });
+                done.try_send(result).unwrap();
+            });
+            observed.recv_timeout(TIMEOUT).expect("relay must receive its first token");
+            await_channels(engine, |stats| stats.departed_senders == ordinal);
+            assert_eq!(engine.channel_stats().live, ordinal);
+            assert_eq!(engine.queued(), 0);
+            parked.push((release, finished, thread));
+        }
+
+        let before = engine.channel_stats();
+        let denied =
+            engine.submit(request(&engine, "DCAA")).err().expect("three channels are live");
+        assert!(denied.to_string().contains("event-channel quota"));
+        assert_eq!(engine.channel_stats().allocated, before.allocated);
+        assert_eq!(engine.channel_stats().live, BOUNDED_CHANNEL_LIMIT);
+        assert_eq!(engine.queued(), 0);
+
+        let (release, finished, thread) = parked.remove(0);
+        release.try_send(()).unwrap();
+        length(finished.recv_timeout(TIMEOUT).unwrap().unwrap());
+        thread.join().unwrap();
+        await_channels(&engine, |stats| stats.live == BOUNDED_CHANNEL_LIMIT - 1);
+
+        let dropped = engine.submit(request(&engine, "DCAA")).unwrap();
+        await_channels(&engine, |stats| stats.departed_senders == BOUNDED_CHANNEL_LIMIT + 1);
+        assert_eq!(engine.channel_stats().live, BOUNDED_CHANNEL_LIMIT);
+        drop(dropped);
+        await_channels(&engine, |stats| stats.live == BOUNDED_CHANNEL_LIMIT - 1);
+
+        let replacement = engine.submit(request(&engine, "DCAA")).unwrap();
+        length(finish(&replacement).1.unwrap());
+        drop(replacement);
+        for (release, finished, thread) in parked {
+            release.try_send(()).unwrap();
+            length(finished.recv_timeout(TIMEOUT).unwrap().unwrap());
+            thread.join().unwrap();
+        }
+        await_channels(&engine, |stats| stats.live == 0);
+        assert_eq!(engine.channel_stats().allocated, BOUNDED_CHANNEL_LIMIT + 2);
+    });
+}
+
+#[test]
+fn dropping_receiver_leaves_running_sender_charged_until_cancellation_retires() {
+    let fixture = Fixture::new();
+    let trace = Arc::new(Trace::default());
+    let (engine, _) = fixture.engine(
+        split(SplitExecution::Serial),
+        CacheScope::Trusted { reuse: true },
+        &trace,
+        &Probe::new(&trace),
+    );
+    let hold = trace.arm(Phase::Prefill);
+    let request_to_cancel = request(&engine, "BCAA");
+    let cancel = request_to_cancel.cancel.clone();
+    let events = engine.submit(request_to_cancel).unwrap();
+    assert_eq!(hold.pending().0.attempt, 1);
+    drop(events);
+    assert_eq!(engine.channel_stats().live, 1);
+    assert_eq!(engine.channel_stats().departed_senders, 0);
+    cancel.store(true, Ordering::Release);
+    hold.release(Outcome::Success);
+    await_channels(&engine, |s| s.live == 0 && s.departed_senders == 1);
+    assert!(!trace.notes().iter().any(|n| matches!(n, Note::Published(1))));
+    let replacement = engine.submit(request(&engine, "BCAA")).unwrap();
+    length(finish(&replacement).1.unwrap());
+    drop(replacement);
+    await_channels(&engine, |s| s.live == 0);
+}
+
+#[test]
+fn deque_growth_snapshot_and_gather_overlap_fit_the_exact_host_limit() {
+    use std::collections::VecDeque;
+    use std::mem::{MaybeUninit, size_of};
+
+    use burn::tensor::Tensor;
+    use cursus_model::looped::{CachedToken, KvRow};
+
+    const BEFORE_GROWTH: usize = 1024;
+    const CONTEXT: usize = BEFORE_GROWTH + 2;
+    const EXECUTED_DEPTHS: usize = 2;
+    const GEOMETRY_LIMITS: Limits = Limits { host_live: 64 << 20, ..LIMITS };
+
+    // Observe the standard collection's actual capacity using the actual row layout.
+    // The deque contains uninitialized placeholders, so this measurement never
+    // fabricates a tensor or a CachedToken.
+    let mut growing = VecDeque::<MaybeUninit<CachedToken>>::new();
+    for _ in 0..BEFORE_GROWTH {
+        growing.push_back(MaybeUninit::uninit());
+    }
+    let before = growing.capacity();
+    growing.push_back(MaybeUninit::uninit());
+    let after = growing.capacity();
+    assert!(after > before && after > growing.len());
+    let grown_backings = before + after;
+    let middle = growing.len() * EXECUTED_DEPTHS * size_of::<KvRow>();
+
+    // A restored snapshot can have an exact non-power-of-two backing, unlike the
+    // geometric sequence of a cold deque. Filling it and growing once witnesses both.
+    let mut restored = VecDeque::<MaybeUninit<CachedToken>>::with_capacity(BEFORE_GROWTH + 1);
+    restored.extend(std::iter::repeat_with(MaybeUninit::uninit).take(BEFORE_GROWTH + 1));
+    let snapshot_slots = restored.capacity();
+    restored.push_back(MaybeUninit::uninit());
+    assert!(restored.capacity() > BEFORE_GROWTH * 2);
+    let restored_backings = restored.capacity() + snapshot_slots;
+
+    let fixture = Fixture::full_window();
+    let placement = split(SplitExecution::Concurrent);
+    let plan = || {
+        let mut plan = fixture.plan();
+        plan.ctx = CONTEXT;
+        plan
+    };
+    for (scope, backing_slots, snapshot_count) in [
+        (CacheScope::Untrusted, grown_backings, 0),
+        (CacheScope::Trusted { reuse: true }, restored_backings, 4),
+    ] {
+        let (needed, _) =
+            Reservation::admit(&plan(), placement, GEOMETRY_LIMITS, scope.can_reuse()).unwrap();
+        let cache_floor = (backing_slots + snapshot_slots * snapshot_count)
+            * size_of::<CachedToken>()
+            + middle * (snapshot_count + 1);
+        let gather_floor = CONTEXT * (2 * size_of::<Tensor<4>>() + size_of::<i32>());
+        assert!(needed.cache_descriptors >= cache_floor);
+        assert!(needed.gather_descriptors >= gather_floor);
+        assert!(needed.host_live >= cache_floor + gather_floor);
+
+        let trace = Arc::new(Trace::default());
+        let probe = Probe::new(&trace);
+        let denied = Limits { host_live: needed.host_live - 1, ..GEOMETRY_LIMITS };
+        let error = load_flex(plan(), placement, denied, scope, probe.guard(), trace.clone())
+            .err()
+            .expect("one byte less must be refused before checkpoint placement");
+        assert!(error.to_string().contains("host runtime limit"));
+        assert!(trace.notes().is_empty());
+        let exact = Limits { host_live: needed.host_live, ..GEOMETRY_LIMITS };
+        let (engine, used) =
+            load_flex(plan(), placement, exact, scope, probe.guard(), trace.clone()).unwrap();
+        assert_eq!(used.host_live, exact.host_live);
+        length(finish(&engine.submit(request(&engine, "BCAA")).unwrap()).1.unwrap());
+    }
 }

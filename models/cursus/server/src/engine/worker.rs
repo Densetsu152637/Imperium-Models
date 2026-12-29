@@ -49,6 +49,8 @@ pub(crate) struct Job {
     pub(crate) cancel: Arc<AtomicBool>,
     #[cfg(test)]
     pending: Option<QueueCharge>,
+    #[cfg(test)]
+    sender_permit: Option<SenderPermit>,
 }
 
 impl Job {
@@ -60,6 +62,8 @@ impl Job {
             cancel,
             #[cfg(test)]
             pending: None,
+            #[cfg(test)]
+            sender_permit: None,
         }
     }
 }
@@ -71,6 +75,95 @@ struct QueueCharge(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for QueueCharge {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+pub(super) const BOUNDED_CHANNEL_LIMIT: usize = 3;
+
+#[cfg(test)]
+#[derive(Default)]
+struct ChannelBudget {
+    live: std::sync::atomic::AtomicUsize,
+    allocated: std::sync::atomic::AtomicUsize,
+    departed_senders: std::sync::atomic::AtomicUsize,
+    quota_attempts: std::sync::atomic::AtomicUsize,
+    locked_refusals: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ChannelStats {
+    pub live: usize,
+    pub allocated: usize,
+    pub departed_senders: usize,
+    pub quota_attempts: usize,
+    pub locked_refusals: usize,
+}
+
+#[cfg(test)]
+impl ChannelBudget {
+    fn charge(self: &Arc<Self>) -> Result<Arc<ChannelPermit>, EngineError> {
+        self.live
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < BOUNDED_CHANNEL_LIMIT).then(|| live + 1)
+            })
+            .map_err(|_| EngineError::Device("the engine event-channel quota is full".into()))?;
+        Ok(Arc::new(ChannelPermit { budget: self.clone() }))
+    }
+
+    fn stats(&self) -> ChannelStats {
+        ChannelStats {
+            live: self.live.load(Ordering::Acquire),
+            allocated: self.allocated.load(Ordering::Acquire),
+            departed_senders: self.departed_senders.load(Ordering::Acquire),
+            quota_attempts: self.quota_attempts.load(Ordering::Acquire),
+            locked_refusals: self.locked_refusals.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct ChannelPermit {
+    budget: Arc<ChannelBudget>,
+}
+
+#[cfg(test)]
+impl Drop for ChannelPermit {
+    fn drop(&mut self) {
+        self.budget.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+struct SenderPermit(Arc<ChannelPermit>);
+
+#[cfg(test)]
+impl Drop for SenderPermit {
+    fn drop(&mut self) {
+        self.0.budget.departed_senders.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(super) struct EventReceiver {
+    // Drop the receive half before releasing its share of the quota.
+    inner: mpsc::Receiver<Event>,
+    #[cfg(test)]
+    _permit: Option<Arc<ChannelPermit>>,
+}
+
+impl EventReceiver {
+    #[cfg(test)]
+    pub(super) fn try_recv(&self) -> Result<Event, mpsc::TryRecvError> {
+        self.inner.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(super) fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Event, mpsc::RecvTimeoutError> {
+        self.inner.recv_timeout(timeout)
     }
 }
 
@@ -88,6 +181,7 @@ enum JobSender {
         sender: mpsc::SyncSender<Job>,
         pending: Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
+        channels: Arc<ChannelBudget>,
     },
 }
 
@@ -201,6 +295,12 @@ impl Engine {
         #[cfg(test)] queue_limit: Option<usize>,
         build: impl FnOnce(Arc<Vocab>) -> Result<W, EngineError> + Send + 'static,
     ) -> Result<Self, EngineError> {
+        #[cfg(test)]
+        if queue_limit.is_some() && slots != 1 {
+            return Err(EngineError::Unsupported(
+                "bounded validation requires a single owner".into(),
+            ));
+        }
         let report =
             (slots > 1).then(|| Arc::new(Mutex::new(crate::batch::SlotsReport::default())));
         let worker_report = report.clone();
@@ -208,7 +308,15 @@ impl Engine {
         #[cfg(test)]
         let (jobs, queue) = if let Some(limit) = queue_limit {
             let (jobs, queue) = mpsc::sync_channel(limit);
-            (JobSender::Bounded { sender: jobs, pending: Default::default(), limit }, queue)
+            (
+                JobSender::Bounded {
+                    sender: jobs,
+                    pending: Default::default(),
+                    limit,
+                    channels: Default::default(),
+                },
+                queue,
+            )
         } else {
             let (jobs, queue) = mpsc::channel();
             (JobSender::Ordinary(jobs), queue)
@@ -281,7 +389,7 @@ impl Engine {
         })
     }
 
-    pub(super) fn submit(&self, request: GenRequest) -> Result<mpsc::Receiver<Event>, EngineError> {
+    pub(super) fn submit(&self, request: GenRequest) -> Result<EventReceiver, EngineError> {
         self.enqueue(self.prepare(request)?)
     }
 
@@ -293,19 +401,25 @@ impl Engine {
         Ok(Submission(request))
     }
 
-    fn job_channel(&self, request: GenRequest) -> (Job, mpsc::Receiver<Event>) {
+    fn job_channel(&self, request: GenRequest) -> (Job, EventReceiver) {
         // With batching, room for the whole reply: the worker never waits on one listener.
         let room = self.in_flight.min(request.max_tokens.saturating_add(self.info.unit + 2));
         let (events, received) = mpsc::sync_channel(room);
+        let received = EventReceiver {
+            inner: received,
+            #[cfg(test)]
+            _permit: None,
+        };
         (Job::new(request, events), received)
     }
 
-    pub(super) fn enqueue(
-        &self,
-        submission: Submission,
-    ) -> Result<mpsc::Receiver<Event>, EngineError> {
+    pub(super) fn enqueue(&self, submission: Submission) -> Result<EventReceiver, EngineError> {
         let _admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(stopped) = self.dead.get() {
+            #[cfg(test)]
+            if let JobSender::Bounded { channels, .. } = &self.jobs {
+                channels.locked_refusals.fetch_add(1, Ordering::Release);
+            }
             return Err(stopped.later_error());
         }
         let Submission(request) = submission;
@@ -316,23 +430,28 @@ impl Engine {
                 Ok(received)
             }
             #[cfg(test)]
-            JobSender::Bounded { sender, pending, limit } => {
+            JobSender::Bounded { sender, pending, limit, channels } => {
                 if request.constraint.is_some() {
                     return Err(EngineError::Unsupported(
                         "split validation accepts plain chat only".into(),
                     ));
                 }
+                channels.quota_attempts.fetch_add(1, Ordering::Release);
                 pending
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         (count < *limit).then(|| count + 1)
                     })
                     .map_err(|_| queue_full())?;
                 let charge = QueueCharge(pending.clone());
+                let permit = channels.charge()?;
                 // An externally supplied Vec can have capacity far above its admitted length.
                 let mut request = request;
                 request.prompt = request.prompt.into_boxed_slice().into_vec();
-                let (mut job, received) = self.job_channel(request);
+                channels.allocated.fetch_add(1, Ordering::Release);
+                let (mut job, mut received) = self.job_channel(request);
                 job.pending = Some(charge);
+                job.sender_permit = Some(SenderPermit(permit.clone()));
+                received._permit = Some(permit);
                 sender.try_send(job).map_err(|error| match error {
                     mpsc::TrySendError::Full(_) => queue_full(),
                     mpsc::TrySendError::Disconnected(_) => self.stopped_error(),
@@ -350,16 +469,24 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn channel_stats(&self) -> ChannelStats {
+        match &self.jobs {
+            JobSender::Bounded { channels, .. } => channels.stats(),
+            JobSender::Ordinary(_) => unreachable!("only bounded channels have these counters"),
+        }
+    }
+
     pub(super) fn relay(
         &self,
-        received: mpsc::Receiver<Event>,
+        received: EventReceiver,
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenStats, EngineError> {
         let gone = || self.stopped_error();
         let mut listening = true;
         loop {
-            match received.recv().map_err(|_| gone())? {
+            match received.inner.recv().map_err(|_| gone())? {
                 // Tokens the worker sent before it saw the cancel are dropped.
                 Event::Token(token) if listening && !cancel.load(Ordering::Acquire) => {
                     if !on_token(token) {
@@ -465,6 +592,9 @@ fn serve_sequential(
     while let Some(job) = next_job(&queue, &mut waiting) {
         #[cfg(test)]
         drop(job.pending);
+        // Bound the channel until after the raw Sender has gone out of scope.
+        #[cfg(test)]
+        let _sender_permit = job.sender_permit;
         let Job { request, events, cancel, .. } = job;
         if cancel.load(Ordering::Acquire) {
             events.send(Event::Done(Ok(aborted(request.prompt.len())))).ok();
