@@ -66,7 +66,7 @@ pub(crate) enum Stopped {
     /// Nothing may touch the device again.
     Lost(DeviceLost),
     #[cfg(test)]
-    WorkerStopped,
+    ProjectionWorkerUnavailable,
 }
 
 impl Stopped {
@@ -86,7 +86,7 @@ impl Stopped {
             }
             Self::Lost(lost) => lost.clone().into(),
             #[cfg(test)]
-            Self::WorkerStopped => EngineError::Device(self.message()),
+            Self::ProjectionWorkerUnavailable => EngineError::Device(self.message()),
         }
     }
 
@@ -98,7 +98,7 @@ impl Stopped {
             }
             Self::Lost(lost) => lost.clone().into(),
             #[cfg(test)]
-            Self::WorkerStopped => EngineError::Device(self.message()),
+            Self::ProjectionWorkerUnavailable => EngineError::Device(self.message()),
         }
     }
 
@@ -107,7 +107,7 @@ impl Stopped {
             Self::Panicked(message) => message.clone(),
             Self::Lost(lost) => lost.to_string(),
             #[cfg(test)]
-            Self::WorkerStopped => "CPU projection worker stopped".into(),
+            Self::ProjectionWorkerUnavailable => "CPU projection worker stopped".into(),
         }
     }
 

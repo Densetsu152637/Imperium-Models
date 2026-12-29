@@ -10,7 +10,9 @@ use crate::engine::{Backend, Finish};
 use crate::testing::BYTE_TOKENIZER_SIZE;
 use fixture::*;
 
-fn calls(notes: &[Note]) -> (Vec<(Step, Vec<f32>)>, OffloadStats) {
+type ProjectedRows = Vec<(Step, Vec<f32>)>;
+
+fn calls(notes: &[Note]) -> (ProjectedRows, OffloadStats) {
     let mut rows = Vec::new();
     let mut stats = None;
     let mut pending = None;
@@ -101,7 +103,7 @@ fn invalid_flex_capacity_refuses_before_tokenizer_or_worker() {
 #[tokio::test]
 async fn seeded_chat_and_stream_match_across_projection_modes() {
     let fixture = Fixture::new();
-    let mut baseline: Option<(String, Vec<(Step, Vec<f32>)>)> = None;
+    let mut baseline: Option<(String, ProjectedRows)> = None;
     for placement in [
         VocabularyPlacement::Primary,
         split(SplitExecution::Serial),

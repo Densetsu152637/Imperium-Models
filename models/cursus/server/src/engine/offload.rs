@@ -256,7 +256,7 @@ fn runtime_error(error: OffloadError) -> WorkError {
             WorkError::Stop(Stopped::Lost(cursus_guard::loss::DeviceLost::from_sync(reason)))
         }
         OffloadError::PrimaryPanicked(message) => WorkError::Stop(Stopped::Panicked(message)),
-        OffloadError::WorkerStopped => WorkError::Stop(Stopped::WorkerStopped),
+        OffloadError::WorkerStopped => WorkError::Stop(Stopped::ProjectionWorkerUnavailable),
         OffloadError::Model(error) => EngineError::from(error).into(),
         other => EngineError::Device(other.to_string()).into(),
     }

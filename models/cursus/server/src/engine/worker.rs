@@ -108,7 +108,7 @@ pub(super) struct ChannelStats {
 impl ChannelBudget {
     fn charge(self: &Arc<Self>) -> Result<Arc<ChannelPermit>, EngineError> {
         self.live
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < BOUNDED_CHANNEL_LIMIT).then(|| live + 1)
             })
             .map_err(|_| EngineError::Device("the engine event-channel quota is full".into()))?;
@@ -442,7 +442,7 @@ impl Engine {
                 }
                 channels.quota_attempts.fetch_add(1, Ordering::Release);
                 pending
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         (count < *limit).then(|| count + 1)
                     })
                     .map_err(|_| queue_full())?;
