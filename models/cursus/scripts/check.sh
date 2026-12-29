@@ -66,3 +66,6 @@ cargo run --locked --quiet -p cursus-bench -- --tiny --device cpu --context 64 -
     --repeats 1 > /dev/null
 # Type-check both user-facing CUDA paths on the hosted CPU runner. This does not run a GPU.
 bash scripts/check-cuda.sh
+printf '%s\n' 'Cursus standalone server package tests started'
+cargo test --locked -p cursus-server
+printf '%s\n' 'Cursus standalone server package tests completed'
