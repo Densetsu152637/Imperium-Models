@@ -14,6 +14,9 @@ use crate::{
     manifest::{ArmId, InputManifest, Origin, Partition, RunManifest, Source, Stage, sha256},
 };
 
+#[cfg(test)]
+use crate::cpu_fit_control::{Fault, active};
+
 mod receipt;
 mod staging;
 
@@ -210,6 +213,10 @@ impl Plan {
     }
 
     pub(crate) fn require_cpu_layout(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.cpu_layout.is_none() && active(Fault::MissingLayout) {
+            return Ok(());
+        }
         match self.cpu_layout {
             Some(CpuLayout::Compatible) => Ok(()),
             Some(CpuLayout::Unsupported(reason)) => Err(Error::Admission(reason)),
@@ -437,12 +444,20 @@ impl Plan {
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
         let SampleSource { staged, cpu_lease } = source;
-        if staged.cpu_restricted
+        let restricted = staged.cpu_restricted
             && !staged
                 .session_lease()
                 .zip(cpu_lease)
-                .is_some_and(|(origin, consumer)| consumer.ptr_eq(&Arc::downgrade(origin)))
-        {
+                .is_some_and(|(origin, consumer)| consumer.ptr_eq(&Arc::downgrade(origin)));
+        #[cfg(test)]
+        let relaxed = if cpu_lease.is_some() {
+            active(Fault::CrossSession)
+        } else {
+            active(Fault::LegacyStaging)
+        };
+        #[cfg(test)]
+        let restricted = restricted && !relaxed;
+        if restricted {
             return Err(Error::Admission("CPU FIT staging belongs to another session"));
         }
         self.authorize(authority, purpose)?;
