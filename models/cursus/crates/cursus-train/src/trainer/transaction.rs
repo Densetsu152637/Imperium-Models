@@ -128,11 +128,20 @@ impl Trainer {
         next.work.add(work);
         pending.record.work = work;
         self.live(authority, Purpose::Train)?;
+        let saved_model = &model;
+        #[cfg(test)]
+        let saved_model = if self.cpu_only_fit()
+            && crate::cpu_fit_control::active(crate::cpu_fit_control::Fault::OldWeights)
+        {
+            self.model()?
+        } else {
+            saved_model
+        };
         let mut checkpoint = Checkpoint::capture(
             &self.plan,
             self.arm,
             self.capacity,
-            (&model, &optimizer, side.as_ref()),
+            (saved_model, &optimizer, side.as_ref()),
             &next,
         )
         .map_err(|_| Error::Stop(StopReason::Checkpoint))?;
@@ -162,7 +171,17 @@ impl Trainer {
         pending.prepare(&self.path, &frame.digest)?;
         let digest = frame.digest.clone();
         let durability = pending.publish(
-            || self.live_at(authority, Purpose::Train, FitBoundary::Publication),
+            || {
+                #[cfg(test)]
+                if self.cpu_only_fit()
+                    && crate::cpu_fit_control::active(
+                        crate::cpu_fit_control::Fault::StepPublication,
+                    )
+                {
+                    return Ok(());
+                }
+                self.live_at(authority, Purpose::Train, FitBoundary::Publication)
+            },
             || {
                 #[cfg(test)]
                 super::effects::record(|effects| effects.publish += 1);
@@ -262,6 +281,16 @@ impl Trainer {
             let tokens = self.sample(authority, staged, next, &mut pending.record)?;
             let observed: Vec<_> =
                 tokens.iter().map(|(_, ids)| vec![true; ids.len().saturating_sub(1)]).collect();
+            #[cfg(test)]
+            let observed = if self.cpu_only_fit()
+                && crate::cpu_fit_control::active(crate::cpu_fit_control::Fault::DropTarget)
+            {
+                let mut observed = observed;
+                observed[0][0] = false;
+                observed
+            } else {
+                observed
+            };
             let lanes: Vec<_> = tokens
                 .iter()
                 .zip(&observed)

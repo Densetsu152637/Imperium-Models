@@ -319,7 +319,10 @@ fn assert_layout_refused(
     } else {
         Trainer::start_cpu(plan, authority, ARM, &fit, io, write)
     };
-    assert!(matches!(result, Err(Error::Admission(actual)) if actual == reason));
+    assert!(
+        matches!(result, Err(Error::Admission(actual)) if actual == reason),
+        "{reason}; resume={resume}"
+    );
     assert_eq!(writes.get(), 0);
     assert_eq!(observations.get(), 0);
     assert_eq!(CPU_ALLOCATIONS.with(Cell::get), allocations);
