@@ -21,6 +21,8 @@ use crate::{
 
 use super::{
     Backend, ProbePhase, VerifiedFit,
+    cpu::{CpuConfiguration, CpuPolicy},
+    legacy_session::RestoreRequest,
     policy::{Audit, Binding, Boundary, Live, Monitor, Permit, Policy, SelectedApproval, Window},
     reference::Driver,
     resources::{Bytes, Workload},
@@ -29,10 +31,29 @@ use super::{
     trials::PhaseReceipt,
 };
 
-const VERSION: u32 = 1;
+#[derive(Clone, Copy)]
+enum Protocol {
+    Legacy,
+    CpuOnly,
+}
+
+impl Protocol {
+    fn version(self) -> u32 {
+        match self {
+            Self::Legacy => 1,
+            Self::CpuOnly => 2,
+        }
+    }
+
+    fn domain(self) -> &'static [u8] {
+        match self {
+            Self::Legacy => b"CURSUS-FIT-REPLY-V1\0",
+            Self::CpuOnly => b"CURSUS-FIT-REPLY-V2\0",
+        }
+    }
+}
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
-const MAX_AGE_SECONDS: u64 = 2;
-const REPLY_DOMAIN: &[u8] = b"CURSUS-FIT-REPLY-V1\0";
+pub(super) const MAX_AGE_SECONDS: u64 = 2;
 static CUDA_POISONED: AtomicBool = AtomicBool::new(false);
 
 /// Exact reply bytes and detached Ed25519 signature returned by the independent verifier.
@@ -50,9 +71,12 @@ pub trait FitTransport: Send + Sync {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action {
+pub(super) enum Action {
     Configure,
     ConfigureSelected,
+    ConfigureCpuOnly,
+    Begin,
+    Settle,
     Survey,
     Consume,
     Restore,
@@ -154,6 +178,14 @@ impl VerifiedFit {
     }
 }
 
+impl VerifiedFit {
+    /// Receives the separate host-only FIT profile for fixed dense correctness training.
+    /// The same separately provisioned verification anchor is required.
+    pub fn connect_cpu_only(selector: &str, transport: Arc<dyn FitTransport>) -> Result<Self> {
+        connect_cpu_only_pinned(selector, transport, deployment_anchor()?)
+    }
+}
+
 fn deployment_anchor() -> Result<[u8; 32]> {
     let encoded = option_env!("CURSUS_FIT_VERIFIER_ED25519")
         .ok_or(Error::Admission("independent fit verification key is unconfigured"))?;
@@ -168,7 +200,7 @@ pub(super) fn connect_pinned(
     transport: Arc<dyn FitTransport>,
     anchor: [u8; 32],
 ) -> Result<VerifiedFit> {
-    let receiver = receiver(selector, transport, anchor)?;
+    let receiver = receiver(selector, transport, anchor, Protocol::Legacy)?;
     let configuration: Configuration = receiver.call(Action::Configure, ())?;
     Ok(VerifiedFit::from_policy(configuration.into_policy(receiver, None)))
 }
@@ -178,30 +210,52 @@ pub(super) fn connect_selected_pinned(
     transport: Arc<dyn FitTransport>,
     anchor: [u8; 32],
 ) -> Result<VerifiedFit> {
-    let receiver = receiver(selector, transport, anchor)?;
+    let receiver = receiver(selector, transport, anchor, Protocol::Legacy)?;
     let SelectedConfiguration { fit, approval } = receiver.call(Action::ConfigureSelected, ())?;
     approval.check_configuration(selector, &fit.references)?;
     Ok(VerifiedFit::from_policy(fit.into_policy(receiver, Some(approval))))
+}
+
+#[cfg(test)]
+pub(super) fn connect_cpu_only_fixture(
+    selector: &str,
+    transport: Arc<dyn FitTransport>,
+    anchor: [u8; 32],
+) -> Result<VerifiedFit> {
+    connect_cpu_only_pinned(selector, transport, anchor)
+}
+
+fn connect_cpu_only_pinned(
+    selector: &str,
+    transport: Arc<dyn FitTransport>,
+    anchor: [u8; 32],
+) -> Result<VerifiedFit> {
+    let receiver = receiver(selector, transport, anchor, Protocol::CpuOnly)?;
+    let configuration: CpuConfiguration = receiver.call(Action::ConfigureCpuOnly, ())?;
+    CpuPolicy::new(configuration, receiver).map(VerifiedFit::cpu_only)
 }
 
 fn receiver(
     selector: &str,
     transport: Arc<dyn FitTransport>,
     anchor: [u8; 32],
+    protocol: Protocol,
 ) -> Result<Arc<Receiver>> {
     if !is_digest(selector) {
         return Err(Error::Admission("invalid independent fit selector"));
     }
     Ok(Arc::new(Receiver {
         selector: selector.to_owned(),
+        protocol,
         transport,
         anchor,
         unresolved: Mutex::new(Faults::default()),
     }))
 }
 
-struct Receiver {
-    selector: String,
+pub(super) struct Receiver {
+    pub(super) selector: String,
+    protocol: Protocol,
     transport: Arc<dyn FitTransport>,
     anchor: [u8; 32],
     unresolved: Mutex<Faults>,
@@ -216,7 +270,11 @@ struct Faults {
 }
 
 impl Receiver {
-    fn call<T: Serialize, R: DeserializeOwned>(&self, operation: Action, payload: T) -> Result<R> {
+    pub(super) fn call<T: Serialize, R: DeserializeOwned>(
+        &self,
+        operation: Action,
+        payload: T,
+    ) -> Result<R> {
         let started = Instant::now();
         let reply = self.exchange(operation, payload)?;
         if started.elapsed() > Duration::from_secs(MAX_AGE_SECONDS) {
@@ -232,7 +290,7 @@ impl Receiver {
     ) -> Result<R> {
         let challenge = fresh_challenge()?;
         let sent = serde_json::to_vec(&Request {
-            version: VERSION,
+            version: self.protocol.version(),
             selector: &self.selector,
             process: std::process::id(),
             operation,
@@ -243,10 +301,23 @@ impl Receiver {
             return Err(Error::Admission("fit challenge exceeds its wire bound"));
         }
         let reply = self.transport.exchange(&sent)?;
-        verify_reply(&self.anchor, &challenge, &sent, reply)
+        verify_reply(self.protocol, &self.anchor, &challenge, &sent, reply)
     }
 
-    fn acknowledge<T: Serialize>(&self, operation: Action, payload: T) -> Result<()> {
+    fn claim(&self, invocation: &str) -> Result<()> {
+        let first = self
+            .unresolved
+            .lock()
+            .map_err(|_| Error::Admission("fit recovery state unavailable"))?
+            .consumed
+            .insert(invocation.to_owned());
+        if !first {
+            return Err(Error::Admission("fit invocation was already consumed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn acknowledge<T: Serialize>(&self, operation: Action, payload: T) -> Result<()> {
         let ack: Ack = self.call(operation, payload)?;
         if !ack.accepted {
             return Err(Error::Admission("fit verifier refused the transition"));
@@ -285,19 +356,11 @@ impl Monitor for Receiver {
     }
 
     fn consume(&self, binding: &Binding) -> Result<Permit> {
-        let first = self
-            .unresolved
-            .lock()
-            .map_err(|_| Error::Admission("fit recovery state unavailable"))?
-            .consumed
-            .insert(binding.invocation.clone());
-        if !first {
-            return Err(Error::Admission("fit invocation was already consumed"));
-        }
+        self.claim(&binding.invocation)?;
         self.call(Action::Consume, binding)
     }
 
-    fn restore(&self, state: &super::policy::RestoreRequest<'_>) -> Result<()> {
+    fn restore(&self, state: &RestoreRequest<'_>) -> Result<()> {
         self.acknowledge(Action::Restore, state)
     }
 
@@ -367,7 +430,7 @@ pub(super) fn fresh_challenge() -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
-fn wall_time() -> Result<u64> {
+pub(super) fn wall_time() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -375,6 +438,7 @@ fn wall_time() -> Result<u64> {
 }
 
 fn verify_reply<T: DeserializeOwned>(
+    protocol: Protocol,
     anchor: &[u8; 32],
     challenge: &str,
     request: &[u8],
@@ -383,14 +447,14 @@ fn verify_reply<T: DeserializeOwned>(
     if reply.body.is_empty() || reply.body.len() > MAX_MESSAGE_BYTES {
         return Err(Error::Admission("fit response exceeds its wire bound"));
     }
-    let signed = [REPLY_DOMAIN, reply.body.as_slice()].concat();
+    let signed = [protocol.domain(), reply.body.as_slice()].concat();
     signature::UnparsedPublicKey::new(&signature::ED25519, anchor)
         .verify(&signed, &reply.signature)
         .map_err(|_| Error::Admission("independent fit signature is invalid"))?;
     let parsed: Reply<T> = serde_json::from_slice(&reply.body)
         .map_err(|_| Error::Admission("fit response is malformed"))?;
     let now = wall_time()?;
-    if parsed.version != VERSION
+    if parsed.version != protocol.version()
         || parsed.challenge != challenge
         || parsed.request_sha256 != sha256(request)
         || parsed.issued_unix > now

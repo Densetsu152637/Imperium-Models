@@ -8,6 +8,7 @@ use crate::{
     Error, Result,
     accounting::{Cost, JOURNAL_LIMIT},
     checkpoint::{LockedJournal, Settlement},
+    device::FitSession,
     manifest::{Budget, Stage},
     state::{AttemptRecord, Observation, ObservationPhase, Observe, Operation, StopReason},
 };
@@ -20,7 +21,8 @@ pub(crate) struct Pending {
     prior: Cost,
     budget: Budget,
     started: Instant,
-    stage: Stage,
+    measure_wall: bool,
+    durable_settlement: bool,
     terminal: Terminal,
     #[cfg(test)]
     pub test_clock: Option<std::rc::Rc<std::cell::Cell<u64>>>,
@@ -37,6 +39,34 @@ enum Terminal {
 
 pub(crate) fn write_reservation(payload: u64) -> Result<u64> {
     payload.checked_add(3 * JOURNAL_LIMIT + 32).ok_or(Error::Stop(StopReason::Resource))
+}
+
+pub(crate) fn check_intent(
+    journal: &LockedJournal,
+    budget: Budget,
+    stage: Stage,
+    payload_write_bound: u64,
+) -> Result<(Cost, u64)> {
+    let prior = journal.journal.cost();
+    // Intent, prepared publication, possible late failure. The extra bytes cover the first
+    // lock marker. Logical payload charges and reported physical writes are kept separately.
+    let reservation = write_reservation(payload_write_bound)?;
+    permit_write(prior, reservation, budget)?;
+    let started = journal.opened;
+    let measure_wall = stage != Stage::Synthetic || journal.journal.cpu_only();
+    let preflight_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if prior.wall_ms >= budget.wall_ms
+        || (measure_wall && prior.wall_ms.saturating_add(preflight_ms) >= budget.wall_ms)
+    {
+        return Err(Error::Stop(StopReason::Wall));
+    }
+    if prior.work_macs >= budget.work_macs {
+        return Err(Error::Stop(StopReason::Work));
+    }
+    if prior.spend_microusd >= budget.spend_microusd {
+        return Err(Error::Stop(StopReason::Resource));
+    }
+    Ok((prior, reservation))
 }
 
 impl Pending {
@@ -58,25 +88,9 @@ impl Pending {
         {
             return Err(Error::Admission("native replay requires its own run journal"));
         }
-        let prior = journal.journal.cost();
-        // Intent, prepared publication, possible late failure. The extra bytes cover the first
-        // lock marker. Logical payload charges and reported physical writes are kept separately.
-        let reservation = write_reservation(payload_write_bound)?;
-        permit_write(prior, reservation, budget)?;
+        let (prior, reservation) = check_intent(&journal, budget, stage, payload_write_bound)?;
         let started = journal.opened;
-        let preflight_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if prior.wall_ms >= budget.wall_ms
-            || (stage != Stage::Synthetic
-                && prior.wall_ms.saturating_add(preflight_ms) >= budget.wall_ms)
-        {
-            return Err(Error::Stop(StopReason::Wall));
-        }
-        if prior.work_macs >= budget.work_macs {
-            return Err(Error::Stop(StopReason::Work));
-        }
-        if prior.spend_microusd >= budget.spend_microusd {
-            return Err(Error::Stop(StopReason::Resource));
-        }
+        let measure_wall = stage != Stage::Synthetic || journal.journal.cpu_only();
         let record = journal.begin(path, operation, reservation, max_samples)?;
         Ok(Self {
             journal,
@@ -85,7 +99,8 @@ impl Pending {
             prior,
             budget,
             started,
-            stage,
+            measure_wall,
+            durable_settlement: false,
             terminal: Terminal::Awaiting,
             #[cfg(test)]
             test_clock: None,
@@ -153,7 +168,7 @@ impl Pending {
         if let Some(clock) = &self.test_clock {
             return clock.get();
         }
-        elapsed_ms(self.started, self.stage)
+        elapsed_ms(self.started, self.measure_wall)
     }
 
     fn wall_boundary(&mut self) -> Result<()> {
@@ -193,6 +208,27 @@ impl Pending {
         settled
     }
 
+    pub(crate) fn complete_fit<T>(
+        &mut self,
+        path: &Path,
+        observe: &mut Observe<'_>,
+        result: Result<T>,
+        published_frame: Option<&str>,
+        session: Option<&FitSession>,
+    ) -> Result<T> {
+        let completed = self.complete(path, observe, result, published_frame);
+        if self.durable_settlement
+            && let Some(session) = session
+        {
+            session.settle(&self.journal, self.record.operation, self.record.sequence)?;
+        }
+        completed
+    }
+
+    pub(crate) fn withhold_settlement(&mut self) {
+        self.terminal = Terminal::Unknown;
+    }
+
     fn settle<T>(
         &mut self,
         path: &Path,
@@ -222,7 +258,7 @@ impl Pending {
         // On insufficient write headroom the original durable intent must remain unresolved.
         self.debit_tail(JOURNAL_LIMIT)?;
         let started = self.started;
-        let stage = self.stage;
+        let measure_wall = self.measure_wall;
         let prior_wall = self.prior.wall_ms;
         let observed_wall = self.record.cost.wall_ms;
         let limit = self.budget.wall_ms;
@@ -236,7 +272,7 @@ impl Pending {
             self.record.clone(),
             published_frame,
             || {
-                let elapsed = elapsed_ms(started, stage);
+                let elapsed = elapsed_ms(started, measure_wall);
                 #[cfg(test)]
                 let elapsed = test_settlement_wall_ms
                     .unwrap_or_else(|| test_clock.as_ref().map_or(elapsed, |clock| clock.get()));
@@ -244,6 +280,7 @@ impl Pending {
                 Settlement { wall_ms, late: prior_wall.saturating_add(wall_ms) > limit }
             },
         )?;
+        self.durable_settlement = true;
         settle.apply(&mut self.record);
         result.and_then(|value| {
             self.record.reason.map_or(Ok(value), |reason| Err(Error::Stop(reason)))
@@ -265,8 +302,7 @@ impl Pending {
         let reason = if observation.stop == Some(StopReason::DeviceLost) {
             Some(StopReason::DeviceLost)
         } else if projected.wall_ms > budget.wall_ms
-            || (self.stage != Stage::Synthetic
-                && self.prior.wall_ms.saturating_add(elapsed) > budget.wall_ms)
+            || (self.measure_wall && self.prior.wall_ms.saturating_add(elapsed) > budget.wall_ms)
         {
             Some(StopReason::Wall)
         } else if projected.work_macs > budget.work_macs {
@@ -285,12 +321,8 @@ impl Pending {
     }
 }
 
-fn elapsed_ms(started: Instant, stage: Stage) -> u64 {
-    if stage == Stage::Synthetic {
-        0
-    } else {
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
+fn elapsed_ms(started: Instant, measure_wall: bool) -> u64 {
+    if !measure_wall { 0 } else { u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) }
 }
 
 fn permit_write(prior: Cost, next: u64, budget: Budget) -> Result<()> {

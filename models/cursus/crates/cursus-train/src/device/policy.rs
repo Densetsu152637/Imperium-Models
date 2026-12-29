@@ -1,37 +1,41 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU8, Ordering},
-};
+use std::sync::{Arc, Mutex, atomic::AtomicU8};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    accounting::Cost,
     admission::{Authority, AuthorityProvider, Plan, Purpose},
     arms::{
         SelectedInputs,
         selected::{SelectionBinding, WORK_REVISION},
     },
-    checkpoint::LockedJournal,
     ledger::MemoryLedger,
     manifest::{ArmId, Budget, Stage, is_digest, sha256},
-    state::{Operation, StopReason},
+    state::StopReason,
 };
 
 use super::{
-    Backend, FitInvocation, FitRequest, FitRoute, ProbeObservation, ProbePhase,
+    Backend, FitInvocation, FitRequest, FitRoute, ProbePhase,
+    cpu::CpuPolicy,
+    legacy_session::{LegacySession, RestoreRequest},
     reference::{Driver, Reference, ReferenceSet, canonical},
     resources::{Bytes, Pressure, Workload},
     savings::{Method, Saving, check_savings},
     schedule::ScheduleLimits,
+    session::Session,
     trials::{PhaseReceipt, TrialStep},
 };
 
 /// Opaque fit authority. Carries independent reference, issuance and monitoring together.
 /// No production issuer is installed.
 #[derive(Clone)]
-pub struct VerifiedFit(Arc<Policy>);
+pub struct VerifiedFit(Profile);
+
+#[derive(Clone)]
+enum Profile {
+    Legacy(Arc<Policy>),
+    CpuOnly(Arc<CpuPolicy>),
+}
 
 pub(super) struct Policy {
     pub references: Vec<u8>,
@@ -156,15 +160,6 @@ pub(super) trait Monitor: Send + Sync {
     fn allocate(&self) -> Result<()>;
 }
 
-#[derive(Serialize)]
-pub(super) struct RestoreRequest<'a> {
-    binding: &'a Binding,
-    frame_sha256: &'a str,
-    selection_sha256: &'a str,
-    settled: Cost,
-    step: u64,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Audit {
     pub invocation: String,
@@ -177,13 +172,26 @@ pub(super) struct Audit {
 impl VerifiedFit {
     /// Exercise the receiver's own report deduplication, independently of the session latch.
     pub(super) fn submit_fixture_failure(&self, binding: &Binding, poison: bool) {
-        self.0.monitor.failed(binding, poison);
+        if let Profile::Legacy(policy) = &self.0 {
+            policy.monitor.failed(binding, poison);
+        }
     }
 }
 
 impl VerifiedFit {
     pub(super) fn from_policy(policy: Policy) -> Self {
-        Self(Arc::new(policy))
+        Self(Profile::Legacy(Arc::new(policy)))
+    }
+
+    pub(super) fn cpu_only(policy: CpuPolicy) -> Self {
+        Self(Profile::CpuOnly(Arc::new(policy)))
+    }
+
+    fn legacy_policy(&self) -> Result<&Arc<Policy>> {
+        match &self.0 {
+            Profile::Legacy(policy) => Ok(policy),
+            Profile::CpuOnly(_) => Err(Error::Admission("legacy FIT authority is absent")),
+        }
     }
 
     pub(crate) fn check_selected_inputs(
@@ -191,7 +199,7 @@ impl VerifiedFit {
         plan: &Plan,
         inputs: &SelectedInputs<'_>,
     ) -> Result<()> {
-        let Some(approval) = &self.0.selected else {
+        let Some(approval) = &self.legacy_policy()?.selected else {
             return Err(Error::Admission("independent selected FIT authority is absent"));
         };
         let pin = &approval.selection;
@@ -221,7 +229,7 @@ impl VerifiedFit {
         plan: &Plan,
         authority: &dyn AuthorityProvider,
     ) -> Result<()> {
-        let Some(approval) = &self.0.selected else {
+        let Some(approval) = &self.legacy_policy()?.selected else {
             return Err(Error::Admission("independent selected FIT authority is absent"));
         };
         if plan.selected.as_ref().is_none_or(|selected| selected.binding != approval.selection)
@@ -239,7 +247,9 @@ impl VerifiedFit {
         request: &FitRequest<'_>,
     ) -> Result<MemoryLedger> {
         let model = &plan.run().arm(arm).model;
-        if let Workload::Deployment { geometry, experts } = &self.0.workload {
+        if let Profile::Legacy(policy) = &self.0
+            && let Workload::Deployment { geometry, experts } = &policy.workload
+        {
             if geometry.logical_depth != (model.middle_passes + 2) as u64
                 || geometry.kv_heads != model.kv_heads as u64
                 || geometry.head_width != model.head_dim as u64
@@ -265,7 +275,8 @@ impl VerifiedFit {
     }
 
     pub(super) fn refuse(&self, challenge: &str, route: FitRoute, error: &Error) {
-        let _reported = self.0.monitor.journal(Audit {
+        let Profile::Legacy(policy) = &self.0 else { return };
+        let _reported = policy.monitor.journal(Audit {
             invocation: crate::manifest::sha256(challenge.as_bytes()),
             route,
             allowed: false,
@@ -280,9 +291,13 @@ impl VerifiedFit {
         invocation: &FitInvocation<'_>,
         route: FitRoute,
     ) -> Result<Session> {
+        if let Profile::CpuOnly(policy) = &self.0 {
+            return policy.admit(plan, authority, invocation).map(Session::CpuOnly);
+        }
+        let policy = self.legacy_policy()?;
         let fingerprint = invocation.fingerprint()?;
         let result = self.check_invocation(plan, authority, invocation, route, fingerprint.clone());
-        let journal = self.0.monitor.journal(Audit {
+        let journal = policy.monitor.journal(Audit {
             invocation: fingerprint,
             route,
             allowed: result.is_ok(),
@@ -305,7 +320,7 @@ impl VerifiedFit {
         route: FitRoute,
         fingerprint: String,
     ) -> Result<Session> {
-        let policy = &self.0;
+        let policy = self.legacy_policy()?;
         policy.verify_route(route, invocation)?;
         let actual =
             Reference::actual(plan, invocation, route, policy.driver.clone(), &policy.workload)?;
@@ -363,8 +378,8 @@ impl VerifiedFit {
             policy.monitor.failed(&binding, false);
             return Err(Error::Admission("fit permit is stale or refers to another invocation"));
         }
-        let session = Session {
-            fit: self.clone(),
+        let session = LegacySession {
+            policy: Arc::clone(policy),
             binding,
             peak,
             budget: invocation.budget,
@@ -376,7 +391,7 @@ impl VerifiedFit {
         session
             .check(plan, authority, invocation.request.purpose)
             .inspect_err(|error| session.failed(error))?;
-        Ok(session)
+        Ok(Session::Legacy(session))
     }
 }
 
@@ -391,153 +406,6 @@ fn configuration(actual: &Reference, work: &Workload, window: &Window) -> Result
         actual.tokens,
         work,
     ))
-}
-
-pub(crate) struct Session {
-    fit: VerifiedFit,
-    binding: Binding,
-    peak: Bytes,
-    budget: Budget,
-    frame_write_bound: u64,
-    expires_unix: u64,
-    last_unix: Mutex<u64>,
-    failure_level: AtomicU8,
-}
-
-impl Session {
-    pub(crate) fn check(
-        &self,
-        plan: &Plan,
-        authority: &dyn AuthorityProvider,
-        purpose: Purpose,
-    ) -> Result<()> {
-        self.check_boundary(plan, authority, purpose, Boundary::Use)
-    }
-
-    pub(crate) fn check_update(
-        &self,
-        plan: &Plan,
-        authority: &dyn AuthorityProvider,
-        step: u64,
-    ) -> Result<()> {
-        self.check_boundary(plan, authority, Purpose::Train, Boundary::Update { step })
-    }
-
-    pub(crate) fn check_boundary(
-        &self,
-        plan: &Plan,
-        authority: &dyn AuthorityProvider,
-        purpose: Purpose,
-        boundary: Boundary,
-    ) -> Result<()> {
-        if self.failure_level.load(Ordering::Acquire) != 0 {
-            return Err(Error::Stop(StopReason::Cancelled));
-        }
-        let mut last =
-            self.last_unix.lock().map_err(|_| Error::Admission("fit clock unavailable"))?;
-        let policy = &self.fit.0;
-        let observation = policy.survey(&self.binding, boundary)?;
-        let now = current(plan, authority, purpose)?;
-        check_current(&self.binding, &now, *last, self.expires_unix)?;
-        policy.check_live(&observation, boundary, now.unix, self.peak, self.budget)?;
-        *last = now.unix;
-        Ok(())
-    }
-
-    pub(crate) fn authorize_restore(
-        &self,
-        locked: &LockedJournal,
-        plan: &Plan,
-        authority: &dyn AuthorityProvider,
-    ) -> Result<()> {
-        if let Some(selected) = &plan.selected {
-            let frame = locked
-                .frame
-                .as_ref()
-                .ok_or(Error::Admission("no committed selected frame is available to resume"))?;
-            self.fit.0.monitor.restore(&RestoreRequest {
-                binding: &self.binding,
-                frame_sha256: &frame.digest,
-                selection_sha256: &selected.digest,
-                settled: locked.journal.cost(),
-                step: frame.state.step,
-            })?;
-            self.check(plan, authority, Purpose::Train)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn permit(
-        &self,
-        locked: &LockedJournal,
-        plan: &Plan,
-        next: Operation,
-    ) -> Result<()> {
-        self.fit.0.schedule.permit(locked, plan, next, self.frame_write_bound, self.budget)
-    }
-
-    pub(crate) fn failed(&self, error: &Error) {
-        self.mark_failure(matches!(error, Error::Stop(StopReason::DeviceLost)));
-    }
-
-    fn mark_failure(&self, poison: bool) {
-        // Loss may arrive at terminal settlement after the first stop notification.
-        let level = if poison { 2 } else { 1 };
-        if self.failure_level.fetch_max(level, Ordering::AcqRel) < level {
-            self.fit.0.monitor.failed(&self.binding, poison);
-        }
-    }
-
-    pub(super) fn probe(&self, phase: ProbePhase, wall_remaining_ms: u64) -> Result<PhaseReceipt> {
-        let last = self.last_unix.lock().map_err(|_| Error::Admission("fit clock unavailable"))?;
-        let expires = self.expires_unix.min(self.binding.window.ends_unix);
-        let lease_remaining = expires.saturating_sub(*last).saturating_mul(1_000);
-        let remaining_ms = wall_remaining_ms.min(lease_remaining);
-        if remaining_ms == 0 {
-            return Err(Error::Stop(StopReason::Wall));
-        }
-        drop(last);
-        self.fit.0.monitor.probe(&self.binding, phase, remaining_ms, expires).inspect_err(|error| {
-            if !matches!(error, Error::Stop(StopReason::Wall)) {
-                self.mark_failure(true);
-            }
-        })
-    }
-
-    pub(super) fn wall_budget_ms(&self) -> u64 {
-        self.budget.wall_ms
-    }
-
-    #[cfg(test)]
-    pub(crate) fn allocate(&self) -> Result<()> {
-        self.fit.0.monitor.allocate()
-    }
-
-    pub(super) fn complete_probe(&self, warmup_ms: u64, measured_ms: u64) -> Result<()> {
-        if warmup_ms.checked_add(measured_ms).is_none_or(|total| total > self.budget.wall_ms) {
-            return Err(Error::Stop(StopReason::Wall));
-        }
-        self.fit.0.monitor.complete_probe(&self.binding)
-    }
-
-    pub(super) fn verify_probe(&self, measured: ProbeObservation) -> Result<()> {
-        let observed = Bytes {
-            device: measured.device_peak,
-            host: measured.host_peak,
-            storage: measured.storage_peak,
-        };
-        if measured.elapsed_ms > self.budget.wall_ms {
-            return Err(Error::Stop(StopReason::Wall));
-        }
-        if measured.spilled || measured.elapsed_ms == 0 || !observed.within(self.peak) {
-            return Err(Error::Stop(StopReason::Resource));
-        }
-        Ok(())
-    }
-
-    pub(super) fn expires_unix(&self) -> u64 {
-        self.expires_unix
-    }
 }
 
 impl Policy {
@@ -636,7 +504,7 @@ impl Policy {
         Ok(())
     }
 
-    fn survey(&self, binding: &Binding, boundary: Boundary) -> Result<Live> {
+    pub(super) fn survey(&self, binding: &Binding, boundary: Boundary) -> Result<Live> {
         let observation = self.monitor.survey(binding, boundary)?;
         if observation.device_lost {
             self.monitor.failed(binding, true);
@@ -645,7 +513,7 @@ impl Policy {
         Ok(observation)
     }
 
-    fn check_live(
+    pub(super) fn check_live(
         &self,
         observation: &Live,
         boundary: Boundary,
@@ -705,7 +573,12 @@ impl Policy {
     }
 }
 
-fn check_current(binding: &Binding, time: &Current, last: u64, expires: u64) -> Result<()> {
+pub(super) fn check_current(
+    binding: &Binding,
+    time: &Current,
+    last: u64,
+    expires: u64,
+) -> Result<()> {
     if time.unix < last
         || time.unix >= expires
         || time.grants != binding.grants
@@ -720,10 +593,10 @@ fn device_lost(error: &Error) -> bool {
     matches!(error, Error::Stop(StopReason::DeviceLost))
 }
 
-struct Current {
-    unix: u64,
-    grants: String,
-    checked_input: String,
+pub(super) struct Current {
+    pub(super) unix: u64,
+    pub(super) grants: String,
+    pub(super) checked_input: String,
 }
 
 struct Snapshot<'a>(Authority<'a>);
@@ -734,7 +607,11 @@ impl AuthorityProvider for Snapshot<'_> {
     }
 }
 
-fn current(plan: &Plan, provider: &dyn AuthorityProvider, purpose: Purpose) -> Result<Current> {
+pub(super) fn current(
+    plan: &Plan,
+    provider: &dyn AuthorityProvider,
+    purpose: Purpose,
+) -> Result<Current> {
     let snapshot = provider.current()?;
     let unix = plan.authorized_time(&Snapshot(snapshot), purpose)?;
     if plan.run().stage != Stage::Synthetic {

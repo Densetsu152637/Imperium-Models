@@ -61,7 +61,11 @@ impl Trainer {
         {
             pending.test_settlement_wall_ms = Some(wall_ms);
         }
-        let result = pending.complete(&self.path, observe, result, published);
+        if self.cpu_only_fit() && self.durability == Durability::DirectoryUnconfirmed {
+            pending.withhold_settlement();
+        }
+        let result =
+            pending.complete_fit(&self.path, observe, result, published, self.fit_session.as_ref());
         if let Err(error) = &result {
             self.stop(error);
         } else if self.durability == Durability::DirectoryUnconfirmed {
@@ -88,6 +92,8 @@ impl Trainer {
         }
         #[cfg(feature = "cuda")]
         if let Some(guard) = &mut self.guard {
+            #[cfg(test)]
+            super::accelerator::before_driver()?;
             cuda::check_guard(guard.begin_step(pending.record.next_step))?;
         }
         let mut next = self.state.clone();
@@ -110,6 +116,8 @@ impl Trainer {
         self.sync_update()?;
         #[cfg(feature = "cuda")]
         if let (Some(guard), Some(runtime)) = (&mut self.guard, &self.runtime) {
+            #[cfg(test)]
+            super::accelerator::before_driver()?;
             cuda::check_guard(guard.end_step(pending.record.next_step, true, &runtime.device))?;
         }
         pending.poll(observe)?;
@@ -229,7 +237,12 @@ impl Trainer {
         if self.fault == Some(TestFault::Sync) {
             return Err(Error::Stop(StopReason::DeviceLost));
         }
-        self.runtime()?.device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))
+        let runtime = self.runtime()?;
+        #[cfg(all(feature = "cuda", test))]
+        if runtime.accelerated {
+            super::accelerator::before_driver()?;
+        }
+        runtime.device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))
     }
 
     fn accumulate(

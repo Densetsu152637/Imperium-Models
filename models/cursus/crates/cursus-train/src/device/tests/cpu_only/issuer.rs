@@ -1,0 +1,362 @@
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{Value, json};
+
+use crate::{
+    Error, Result,
+    admission::{Authority, AuthorityProvider, Plan, Purpose},
+    manifest::sha256,
+    tests::fixtures::Fixture,
+    trainer::{RunIo, Trainer},
+};
+
+use super::super::support::{ARM, D4, D5, Source, data, no_cost, with_plan};
+use crate::device::{FitReply, FitTransport, VerifiedFit, receiver::connect_cpu_only_fixture};
+
+#[derive(Clone, Default)]
+pub(super) enum Fault {
+    #[default]
+    None,
+    BadSignature,
+    StaleEnvelope,
+    OldVersion,
+    Replay,
+    ExpiredPermit,
+    MismatchedPermit,
+    StaleSample,
+    BadThreads,
+    Nonexclusive,
+    Unmonitored,
+    UnknownPressure,
+    AbsentStorage,
+    ThinRam,
+    WrongLease,
+    Withdraw {
+        boundary: Value,
+        accept: usize,
+    },
+    MissingStepSettlement,
+}
+
+#[derive(Default)]
+pub(super) struct IssuerState {
+    pub(super) configuration: Value,
+    pub(super) latest: Option<Value>,
+    pub(super) fault: Fault,
+    pub(super) restores: Vec<Value>,
+    pub(super) denied: usize,
+    pub(super) surveys: usize,
+    pub(super) consumes: usize,
+    pub(super) samples: usize,
+    pub(super) failures: usize,
+    pub(super) steps: usize,
+    active: Option<Value>,
+    pending: Option<(Value, Value, Value)>,
+    first_consume: Option<(Vec<u8>, [u8; 64])>,
+}
+
+pub(super) struct Issuer {
+    key: Ed25519KeyPair,
+    state: Mutex<IssuerState>,
+}
+
+impl Issuer {
+    fn new(configuration: Value) -> Arc<Self> {
+        Arc::new(Self {
+            key: Ed25519KeyPair::from_seed_unchecked(&[31; 32]).unwrap(),
+            state: Mutex::new(IssuerState { configuration, ..IssuerState::default() }),
+        })
+    }
+
+    pub(super) fn edit<T>(&self, update: impl FnOnce(&mut IssuerState) -> T) -> T {
+        update(&mut self.state.lock().unwrap())
+    }
+
+    pub(super) fn fault(&self, fault: Fault) {
+        self.edit(|state| state.fault = fault);
+    }
+
+    pub(super) fn rotate(&self) {
+        self.edit(|state| {
+            let window = &mut state.configuration["window"];
+            let next = window["generation"].as_u64().unwrap() + 1;
+            window["generation"] = json!(next);
+            state.active = None;
+        });
+    }
+
+    pub(super) fn connect(self: &Arc<Self>) -> Result<VerifiedFit> {
+        connect_cpu_only_fixture(
+            D4,
+            self.clone(),
+            self.key.public_key().as_ref().try_into().unwrap(),
+        )
+    }
+}
+
+impl FitTransport for Issuer {
+    fn exchange(&self, bytes: &[u8]) -> Result<FitReply> {
+        let request: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(request["version"], 2);
+        assert_eq!(request["selector"], D4);
+        assert_eq!(request["process"], std::process::id());
+        let operation = request["operation"].as_str().unwrap();
+        let value = &request["payload"];
+        let mut state = self.state.lock().unwrap();
+        let payload = match operation {
+            "configure_cpu_only" => state.configuration.clone(),
+            "survey" => state.observe(&value[0], &value[1]),
+            "consume" => {
+                state.consumes += 1;
+                assert_eq!(value["scope"], state.configuration["scope"]);
+                assert_eq!(value["window"], state.configuration["window"]);
+                if state.active.is_some() || state.pending.is_some() {
+                    return Err(Error::Admission("synthetic issuer already owns an open grant"));
+                }
+                if matches!(state.fault, Fault::Replay)
+                    && let Some((body, signature)) = &state.first_consume
+                {
+                    return Ok(FitReply { body: body.clone(), signature: *signature });
+                }
+                state.active = Some(value.clone());
+                let expires_unix =
+                    if matches!(state.fault, Fault::ExpiredPermit) { now() } else { now() + 55 };
+                let mut binding = value.clone();
+                if matches!(state.fault, Fault::MismatchedPermit) {
+                    binding["invocation"] = json!(D5);
+                }
+                json!({"binding": binding, "expires_unix": expires_unix})
+            }
+            "begin" | "restore" => json!({"accepted": state.begin(operation, value)}),
+            "settle" => {
+                if value["operation"] == "step"
+                    && matches!(state.fault, Fault::MissingStepSettlement)
+                {
+                    return Err(Error::Admission("synthetic issuer settlement response was lost"));
+                }
+                json!({"accepted": state.settle(value)})
+            }
+            "failed" => {
+                state.failures += 1;
+                json!({"accepted": true})
+            }
+            _ => panic!("unexpected CPU FIT operation {operation}"),
+        };
+        let issued = if matches!(state.fault, Fault::StaleEnvelope) { now() - 30 } else { now() };
+        let version = if matches!(state.fault, Fault::OldVersion) { 1 } else { 2 };
+        let body = serde_json::to_vec(&json!({
+            "version": version, "challenge": request["challenge"],
+            "request_sha256": sha256(bytes), "issued_unix": issued, "payload": payload,
+        }))
+        .unwrap();
+        let signed = self.key.sign(&[b"CURSUS-FIT-REPLY-V2\0".as_slice(), &body].concat());
+        let mut signature: [u8; 64] = signed.as_ref().try_into().unwrap();
+        if matches!(state.fault, Fault::BadSignature) {
+            signature[0] ^= 1;
+        }
+        if operation == "consume" && state.first_consume.is_none() {
+            state.first_consume = Some((body.clone(), signature));
+        }
+        Ok(FitReply { body, signature })
+    }
+}
+
+impl IssuerState {
+    pub(super) fn lineage(&self) -> &str {
+        self.active.as_ref().unwrap()["lineage"].as_str().unwrap()
+    }
+    fn observe(&mut self, binding: &Value, boundary: &Value) -> Value {
+        assert_eq!(binding["scope"], self.configuration["scope"]);
+        if boundary != "preflight" {
+            assert_eq!(self.active.as_ref(), Some(binding));
+        }
+        self.surveys += 1;
+        if boundary == "sample" {
+            self.samples += 1;
+        }
+        let withdrawn = if let Fault::Withdraw { boundary: wanted, accept } = &mut self.fault {
+            if boundary == &*wanted && *accept == 0 {
+                true
+            } else {
+                if boundary == &*wanted {
+                    *accept -= 1;
+                }
+                false
+            }
+        } else {
+            false
+        };
+        self.denied += usize::from(withdrawn);
+        let zero = json!({"host": 0, "storage": 0});
+        let mut observation = json!({
+            "window": self.configuration["window"], "observed_unix": now(),
+            "enforced_threads": 2, "active_threads": 1,
+            "available": {"host": 12000000, "storage": 12000000},
+            "observed": {"host": 1024, "storage": 2048},
+            "pressure": {
+                "fragmentation": zero, "cache_churn": zero, "interrupted_writes": zero,
+                "collector": zero, "workers": [{"host": 4096, "storage": 0}],
+                "simultaneous_workers": 1,
+            },
+            "exclusive": true, "monitored": true, "cancelled": false,
+            "withdrawn": withdrawn, "required_spill": false, "update_allowed": true,
+        });
+        match self.fault {
+            Fault::StaleSample => observation["observed_unix"] = json!(now() - 30),
+            Fault::BadThreads => observation["active_threads"] = json!(3),
+            Fault::Nonexclusive => observation["exclusive"] = json!(false),
+            Fault::Unmonitored => observation["monitored"] = json!(false),
+            Fault::UnknownPressure => observation["pressure"]["simultaneous_workers"] = json!(2),
+            Fault::AbsentStorage => {
+                observation["available"].as_object_mut().unwrap().remove("storage");
+            }
+            Fault::ThinRam => observation["available"]["host"] = json!(1),
+            Fault::WrongLease => observation["window"]["lease_sha256"] = json!(D5),
+            _ => {}
+        }
+        observation
+    }
+
+    fn begin(&mut self, action: &str, value: &Value) -> bool {
+        let operation = &value["operation"];
+        let history = &value["history"];
+        let binding = &value["binding"];
+        if action == "restore" {
+            self.restores.push(history.clone());
+        }
+        let permitted = self.active.as_ref() == Some(binding)
+            && self.pending.is_none()
+            && value["sequence"].as_u64() == history["rows"].as_u64().map(|rows| rows + 1)
+            && match &self.latest {
+                None => {
+                    operation == "start"
+                        && history["rows"] == 0
+                        && history["frame_sha256"].is_null()
+                }
+                Some(latest) => history == latest && operation != "start",
+            }
+            && (action != "restore" || (operation == "resume" && binding["resume"] == true));
+        if permitted {
+            self.pending = Some((binding.clone(), operation.clone(), value["sequence"].clone()));
+        }
+        permitted
+    }
+
+    fn settle(&mut self, value: &Value) -> bool {
+        let history = &value["history"];
+        let actual = (&value["binding"], &value["operation"], &value["sequence"]);
+        let expected = self
+            .pending
+            .as_ref()
+            .map(|(binding, operation, sequence)| (binding, operation, sequence));
+        if expected != Some(actual) || actual.2 != &history["rows"] {
+            return false;
+        }
+        if actual.1 == "step" {
+            self.steps += 1;
+        }
+        self.pending = None;
+        self.latest = Some(history.clone());
+        true
+    }
+}
+
+pub(super) struct LiveSource<'a, 'b>(pub(super) &'a Source<'b>);
+
+impl AuthorityProvider for LiveSource<'_, '_> {
+    fn current(&self) -> Result<Authority<'_>> {
+        Ok(Authority { now_unix: now(), ..self.0.current()? })
+    }
+}
+
+pub(super) struct Case {
+    pub(super) data: Fixture,
+    pub(super) issuer: Arc<Issuer>,
+    pub(super) path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Case {
+    pub(super) fn new() -> Self {
+        let mut data = data();
+        let timestamp = now();
+        data.grant["expires_unix"] = json!(timestamp + 600);
+        data.run["ceilings"]["fixed_shared_middle"]["wall_ms"] = json!(120_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("cpu-fit.ckp");
+        let issuer = Issuer::new(json!({
+            "scope": {
+                "manifest_sha256": sha256(&data.run_bytes()), "executable_sha256": executable(),
+                "storage_sha256": sha256(path.as_os_str().as_encoded_bytes()),
+                "grants_sha256": sha256(&serde_json::to_vec(&[sha256(&data.grant_bytes())]).unwrap()),
+                "checked_input_sha256": data.checked_input_sha256,
+                "route": "train", "backend": "cpu", "purpose": "train",
+                "arm": "fixed_shared_middle", "shape": [2, 8],
+            },
+            "window": {"lease_sha256": "b".repeat(64), "host_sha256": "c".repeat(64), "generation": 1,
+                "starts_unix": timestamp.saturating_sub(3), "ends_unix": timestamp + 120},
+            "limits": {
+                "threads": 2, "session_ms": 60_000, "reserve": {"host": 30000, "storage": 40000},
+                "ceiling": {"host": 12000000, "storage": 12000000},
+                "schedule": {"resumes": 3, "stages": 4, "evaluations": 0, "captures": 3,
+                    "exports": 0, "failed_steps": 1},
+            },
+        }));
+        Self { data, issuer, path, _dir: dir }
+    }
+
+    pub(super) fn run<T>(&self, work: impl FnOnce(&Plan, &LiveSource<'_, '_>) -> T) -> T {
+        with_plan(&self.data, |plan, authority| work(plan, &LiveSource(authority)))
+    }
+
+    pub(super) fn open(
+        &self,
+        plan: &Plan,
+        authority: &dyn AuthorityProvider,
+        fit: &VerifiedFit,
+        resume: bool,
+    ) -> Result<Trainer> {
+        let io = RunIo { checkpoint: &self.path, observe: &mut no_cost };
+        if resume {
+            Trainer::resume_cpu(plan, authority, ARM, fit, io, |_| Ok(()))
+        } else {
+            Trainer::start_cpu(plan, authority, ARM, fit, io, |_| Ok(()))
+        }
+    }
+
+    pub(super) fn train_once(
+        &self,
+        trainer: &mut Trainer,
+        authority: &dyn AuthorityProvider,
+    ) -> Result<()> {
+        let staged = trainer.stage(
+            authority,
+            Purpose::Train,
+            |digest, bytes| self.data.read(digest, bytes),
+            &mut no_cost,
+        )?;
+        trainer.step(authority, &staged, &mut no_cost)
+    }
+
+    pub(super) fn journal_path(&self) -> std::path::PathBuf {
+        let mut journal = self.path.as_os_str().to_owned();
+        journal.push(".attempts.json");
+        journal.into()
+    }
+}
+
+pub(super) fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn executable() -> &'static str {
+    static EXECUTABLE: OnceLock<String> = OnceLock::new();
+    EXECUTABLE.get_or_init(|| {
+        let path = std::env::current_exe().unwrap();
+        sha256(&std::fs::read(path).unwrap())
+    })
+}

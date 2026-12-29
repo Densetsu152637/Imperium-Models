@@ -9,12 +9,15 @@ use crate::{
     manifest::{ArmId, Budget, sha256},
 };
 
+mod cpu;
+mod legacy_session;
 mod policy;
 mod receiver;
 mod reference;
 mod resources;
 mod savings;
 mod schedule;
+mod session;
 mod trials;
 
 #[cfg(test)]
@@ -112,7 +115,7 @@ pub(crate) struct AdmittedFit {
     pub memory: MemoryLedger,
     pub storage: Option<std::path::PathBuf>,
     expires: u64,
-    pub session: Option<policy::Session>,
+    pub session: Option<FitSession>,
     #[cfg(feature = "cuda")]
     pub device_limit: u64,
 }
@@ -157,7 +160,7 @@ pub(crate) fn check_session(
     authority: &dyn AuthorityProvider,
     purpose: Purpose,
     expires: u64,
-    session: Option<&policy::Session>,
+    session: Option<&FitSession>,
 ) -> Result<()> {
     if let Some(session) = session {
         return session.check(plan, authority, purpose);
@@ -168,7 +171,8 @@ pub(crate) fn check_session(
     Ok(())
 }
 
-pub(crate) use policy::{Boundary as FitBoundary, Session as FitSession};
+pub(crate) use policy::Boundary as FitBoundary;
+pub(crate) use session::Session as FitSession;
 
 pub(crate) struct DeviceAdmission<'a> {
     pub plan: &'a Plan,

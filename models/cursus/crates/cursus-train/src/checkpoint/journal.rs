@@ -3,14 +3,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Result,
     accounting::{Cost, JOURNAL_LIMIT, JOURNAL_TRAILER_BYTES, Work},
     admission::Plan,
-    manifest::{ArmId, is_digest},
+    manifest::{ArmId, is_digest, sha256},
     state::{AttemptRecord, Operation, StopReason},
 };
 
@@ -21,6 +21,8 @@ use super::{
 };
 
 const SETTLEMENT_BYTES: usize = 9;
+const LEGACY_VERSION: u32 = 3;
+const CPU_FIT_VERSION: u32 = 4;
 const ROW_ALLOWANCE: usize = 2_048;
 const SAMPLE_ALLOWANCE: usize = 128;
 
@@ -89,6 +91,8 @@ impl Settlement {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Journal {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "cpu_lineage")]
+    cpu_lineage: Option<String>,
     run: String,
     arm: ArmId,
     shape: [usize; 2],
@@ -112,6 +116,16 @@ pub(crate) struct LockedJournal {
     pub journal: Journal,
     pub frame: Option<VerifiedFrame>,
     pub opened: Instant,
+}
+
+/// Commitment to the complete validated journal after normalizing the settlement footer.
+#[derive(Serialize)]
+pub(crate) struct SettledHistory<'a> {
+    pub(crate) frame_sha256: Option<&'a str>,
+    pub(crate) rows: u64,
+    history_sha256: String,
+    settled: Cost,
+    step: u64,
 }
 
 impl LockedJournal {
@@ -150,6 +164,17 @@ impl LockedJournal {
         shape: [usize; 2],
         expected: ExpectedFrame<'_>,
     ) -> Result<Self> {
+        Self::open_profile(path, plan, arm, shape, expected, None)
+    }
+
+    pub(crate) fn open_profile(
+        path: &Path,
+        plan: &Plan,
+        arm: ArmId,
+        shape: [usize; 2],
+        expected: ExpectedFrame<'_>,
+        cpu_lineage: Option<&str>,
+    ) -> Result<Self> {
         let opened = Instant::now();
         let lock = atomic::lock(path)?;
         let frame = verify_frame(path, plan, arm, shape)?;
@@ -159,8 +184,15 @@ impl LockedJournal {
         {
             return Err(Error::Admission("checkpoint identity changed before publication"));
         }
-        let journal =
-            Journal::recover(path, plan, arm, shape, frame.as_ref(), lock.metadata()?.len() != 0)?;
+        let journal = Journal::recover(
+            path,
+            plan,
+            arm,
+            shape,
+            frame.as_ref(),
+            lock.metadata()?.len() != 0,
+            cpu_lineage,
+        )?;
         let selection_sha256 = plan.selected.as_ref().map(|selection| selection.digest.clone());
         Ok(Self { lock, selection_sha256, journal, frame, opened })
     }
@@ -204,8 +236,9 @@ impl Journal {
         shape: [usize; 2],
         actual: Option<&VerifiedFrame>,
         initialized: bool,
+        cpu_lineage: Option<&str>,
     ) -> Result<Self> {
-        let journal = Self::load(path, plan, arm, shape, initialized)?;
+        let journal = Self::load(path, plan, arm, shape, initialized, cpu_lineage)?;
         let actual_digest = actual.map(|frame| frame.digest.as_str());
         if let Some(prepared) = &journal.prepared {
             if actual_digest != Some(prepared.frame.as_str())
@@ -310,12 +343,14 @@ impl Journal {
         arm: ArmId,
         shape: [usize; 2],
         initialized: bool,
+        cpu_lineage: Option<&str>,
     ) -> Result<Self> {
         let file = match File::open(atomic::sidecar(path, ".attempts.json")) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !initialized => {
                 return Ok(Self {
-                    version: 3,
+                    version: version(cpu_lineage),
+                    cpu_lineage: cpu_lineage.map(str::to_owned),
                     run: plan.journal_digest().into(),
                     arm,
                     shape,
@@ -356,7 +391,8 @@ impl Journal {
                 journal.history.last_mut().ok_or(Error::Journal("settlement has no attempt"))?,
             );
         }
-        if journal.version != 3
+        if journal.version != version(cpu_lineage)
+            || journal.cpu_lineage.as_deref() != cpu_lineage
             || journal.run != plan.journal_digest()
             || journal.arm != arm
             || journal.shape != shape
@@ -377,6 +413,26 @@ impl Journal {
             return Err(Error::Journal("attempt history identity or preparation differs"));
         }
         Ok(journal)
+    }
+
+    pub(crate) fn cpu_only(&self) -> bool {
+        self.cpu_lineage.is_some()
+    }
+
+    pub(crate) fn settled_history(&self) -> Result<SettledHistory<'_>> {
+        if !self.cpu_only() || self.intent.is_some() || self.prepared.is_some() {
+            return Err(Error::Journal("CPU FIT history is absent or unresolved"));
+        }
+        let step = self.history.last().map_or(0, |last| {
+            if last.commits_step() { last.next_step } else { last.next_step - 1 }
+        });
+        Ok(SettledHistory {
+            frame_sha256: self.frame.as_deref(),
+            rows: self.history.len() as u64,
+            history_sha256: sha256(&encode(self)?),
+            settled: self.cost(),
+            step,
+        })
     }
 
     pub fn history(&self) -> &[AttemptRecord] {
@@ -537,6 +593,16 @@ fn valid_operation_evidence(attempt: &AttemptRecord) -> bool {
         None => attempt.operation != Operation::Evaluate || !successful,
     };
     valid_native && valid_evaluation
+}
+
+fn cpu_lineage<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(decoder).map(Some)
+}
+
+fn version(cpu_lineage: Option<&str>) -> u32 {
+    if cpu_lineage.is_some() { CPU_FIT_VERSION } else { LEGACY_VERSION }
 }
 
 fn encode(journal: &Journal) -> Result<Vec<u8>> {

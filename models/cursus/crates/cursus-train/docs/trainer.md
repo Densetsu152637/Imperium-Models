@@ -65,6 +65,60 @@ bindings. A signed selected configuration identifies the original run and
 checked positions, the arm and control, the work accounting revision, the
 exact allowed grant digests and the separately pinned FIT reference bytes.
 
+### Dense CPU correctness FIT
+
+Use `VerifiedFit::connect_cpu_only` with the operator's selector and transport, then
+`Trainer::start_cpu` or `Trainer::resume_cpu` with that verifier. This profile covers
+the ordinary fixed shared-middle dense arm, training input and bounded read-only
+snapshots. Use a dedicated checkpoint path. The supported scope excludes selected
+extensions, evaluation, export, probes and accelerator use. Evidence from this
+profile supports correctness only.
+
+The operator provisions the existing build-pinned verification anchor and an
+independent issuer with a host-only collector. The issuer enforces exclusive CPU
+access and the worker, RAM, storage and duration limits outside the training
+process. It verifies the running image, current grant and resolved storage scope.
+A fixture signature is evidence for the synthetic replay only.
+
+CPU FIT uses version 2 for every request and reply, with the detached signature over
+the exact reply body prefixed by `CURSUS-FIT-REPLY-V2` and a NUL byte. Requests and
+replies retain the selector, process, fresh challenge, exact request digest and
+freshness checks of FIT. The ordinary and selected version 1 exchanges retain their
+own wire contracts, including the device clocks and reserve checks.
+
+- A `configure_cpu_only` reply supplies `scope`, `window` and `limits`. Scope pins
+  the manifest, running executable, checkpoint path, checked input and exact grant
+  set by digest, along with CPU, train, the fixed arm and the batch/token shape.
+  The host window identifies the host and lease, generation and validity period.
+  Limits specify the enforced thread limit, session duration in milliseconds,
+  positive RAM and storage reserves and ceilings, and allowed operations.
+- A `survey` reply attests the lease and timestamp, enforced and active thread
+  counts, exclusivity and monitoring, observed and available RAM and storage,
+  simultaneous pressure and applicable stop or update decisions. A `consume`
+  reply returns one permit for the complete binding, including the
+  nonce-derived invocation fingerprint, lineage, policy digest, host window, restore flag,
+  and forecast peak. Obtain a fresh verifier for every start or resume. The issuer
+  keeps permit consumption across reconnects.
+- `begin` and `restore` request a transition for the same binding, operation and
+  next sequence under the checkpoint lock. An issuer must compare the exact latest
+  settled history, frame digest, step, cumulative costs and lineage against its
+  own durable state. It accepts a new start only on a fresh lineage and marks each
+  accepted transition open until settlement. Restore verifies the reread frame
+  before model allocation and requires a fresh permit and fresh staging.
+- `settle` reports the operation, sequence and complete settled history commitment
+  for the binding that opened the transition. The issuer audits cost and outcome
+  before acknowledging and persists the resulting latest commitment. The digest
+  covers the bounded compact journal JSON after applying the final settlement
+  footer to its row. Failed work still charges the same journal. An unconfirmed
+  terminal observation, write or issuer receipt stops work and requires external
+  resolution before any subsequent grant. The issuer retains open transitions
+  across transport failure, withdrawal, process shutdown and reconnect.
+
+The CPU FIT journal uses version 4 and carries a lineage commitment to the
+profile, selector, signed scope and limits. Version 3 journals retain their
+existing readers and writers. The version 4 journal uses the ordinary dense
+checkpoint payload. Review its exact history with the issuer before reuse.
+
 ## Checkpoint storage and recovery
 
 The checkpoint path, lock marker and checksummed attempt history form one run. Give each

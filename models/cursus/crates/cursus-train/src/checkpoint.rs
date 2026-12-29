@@ -29,7 +29,7 @@ pub use atomic::Durability;
 pub(crate) use atomic::publish_export;
 #[cfg(test)]
 pub(crate) use journal::Journal;
-pub(crate) use journal::{ExpectedFrame, LockedJournal, Settlement};
+pub(crate) use journal::{ExpectedFrame, LockedJournal, SettledHistory, Settlement};
 use reader::{VerifiedFrame, verify_frame};
 
 const MAGIC: &[u8; 8] = b"CURCKP02";

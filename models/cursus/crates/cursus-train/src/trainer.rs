@@ -23,6 +23,8 @@ use crate::{
 
 pub use crate::state::{Observation, ObservationPhase, Observe, State, StopReason};
 
+#[cfg(test)]
+pub(crate) mod accelerator;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod draft;
@@ -69,6 +71,8 @@ struct Runtime {
     optimizer: Optimizer,
     selected: Option<ArmRuntime>,
     device: Device,
+    #[cfg(all(test, feature = "cuda"))]
+    accelerated: bool,
 }
 
 impl Trainer {
@@ -129,7 +133,16 @@ impl Trainer {
             },
             write_ledger,
         )?;
-        let launch = Launch { plan, authority, arm, capacity: [batch, tokens], resume, fit };
+        let launch = Launch {
+            plan,
+            authority,
+            arm,
+            capacity: [batch, tokens],
+            resume,
+            fit,
+            #[cfg(all(test, feature = "cuda"))]
+            accelerated: false,
+        };
         Self::open(launch, io, || Ok(Device::flex().autodiff()))
     }
 
@@ -157,19 +170,24 @@ impl Trainer {
         io: RunIo<'_>,
         make_device: impl FnOnce() -> Result<Device>,
     ) -> Result<Self> {
-        let Launch { plan, authority, arm, capacity, resume, ref fit } = *launch;
+        let Launch { plan, authority, arm, capacity, resume, ref fit, .. } = *launch;
         let path =
             fit.storage.clone().ok_or(Error::Admission("approved checkpoint path is absent"))?;
         let expected = if resume { ExpectedFrame::Any } else { ExpectedFrame::Exact(None) };
         fit.check(plan, authority, Purpose::Train)?;
-        let locked = LockedJournal::open(&path, plan, arm, capacity, expected)?;
+        let session = fit.session.as_ref();
+        let locked = LockedJournal::open_profile(
+            &path,
+            plan,
+            arm,
+            capacity,
+            expected,
+            session.and_then(FitSession::cpu_lineage),
+        )?;
         fit.check(plan, authority, Purpose::Train)?;
         let starting = if resume { Operation::Resume } else { Operation::Start };
-        if let Some(session) = &fit.session {
-            session.permit(&locked, plan, starting)?;
-            if resume {
-                session.authorize_restore(&locked, plan, authority)?;
-            }
+        if let Some(session) = session {
+            session.approve_operation(&locked, plan, authority, starting)?;
         }
         let frame = locked.frame.as_ref().map(|frame| frame.digest.clone());
         if resume && frame.is_none() {
@@ -178,7 +196,7 @@ impl Trainer {
         let mut operation = Pending::begin(
             locked,
             &path,
-            plan.run().budget(arm),
+            operation_budget(plan, arm, session),
             plan.run().stage,
             starting,
             0,
@@ -188,6 +206,9 @@ impl Trainer {
             operation.poll(io.observe)?;
             fit.check(plan, authority, Purpose::Train)?;
             let checkpoint = if resume {
+                if session.and_then(FitSession::cpu_lineage).is_some() {
+                    fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
+                }
                 let (checkpoint, actual) =
                     Checkpoint::read_bound(&path, Some((plan, arm, capacity)))?;
                 if Some(&actual) != frame.as_ref() {
@@ -210,7 +231,7 @@ impl Trainer {
         {
             session.failed(error);
         }
-        operation.complete(&path, io.observe, result, None)
+        operation.complete_fit(&path, io.observe, result, None, session)
     }
 
     fn make(
@@ -239,7 +260,9 @@ impl Trainer {
         )?;
         let (model, optimizer, selected, state) = match checkpoint {
             Some(checkpoint) => {
-                if plan.selected.is_some() {
+                if plan.selected.is_some()
+                    || fit.session.as_ref().and_then(FitSession::cpu_lineage).is_some()
+                {
                     fit.check_at(plan, authority, Purpose::Train, FitBoundary::Allocation)?;
                 } else {
                     fit.check(plan, authority, Purpose::Train)?;
@@ -260,11 +283,22 @@ impl Trainer {
                 (model, Optimizer::new(), selected, State::new(run.seeds.data))
             }
         };
+        #[cfg(all(test, feature = "cuda"))]
+        if launch.accelerated {
+            accelerator::before_driver()?;
+        }
         device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))?;
         Ok(Self {
             plan: plan.clone(),
             arm,
-            runtime: Some(Runtime { model, device, optimizer, selected }),
+            runtime: Some(Runtime {
+                model,
+                device,
+                optimizer,
+                selected,
+                #[cfg(all(test, feature = "cuda"))]
+                accelerated: launch.accelerated,
+            }),
             state,
             capacity,
             ledger: fit.memory.clone(),
@@ -356,12 +390,16 @@ impl Trainer {
             Partition::Train => 0,
             Partition::Development => 1,
         };
-        if self.plan.selected.is_some()
+        if (self.plan.selected.is_some() || self.cpu_only_fit())
             && staged
                 .session_lease()
                 .is_none_or(|lease| !self.stage_leases[partition].ptr_eq(&Arc::downgrade(lease)))
         {
-            return Err(Error::Admission("selected staging belongs to another session"));
+            return Err(Error::Admission(if self.cpu_only_fit() {
+                "CPU FIT staging belongs to another session"
+            } else {
+                "selected staging belongs to another session"
+            }));
         }
         self.plan.sample_metered(
             authority,
@@ -373,12 +411,31 @@ impl Trainer {
         )
     }
 
+    fn cpu_only_fit(&self) -> bool {
+        self.fit_session.as_ref().and_then(FitSession::cpu_lineage).is_some()
+    }
+
     pub(crate) fn stop(&mut self, error: &Error) {
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "cuda", not(test)))]
         drop(self.guard.take());
+        #[cfg(not(all(feature = "cuda", test)))]
         drop(self.runtime.take());
+        #[cfg(all(feature = "cuda", test))]
+        self.drop_runtime();
         if let Some(session) = &self.fit_session {
             session.failed(error);
+        }
+    }
+
+    #[cfg(all(feature = "cuda", test))]
+    fn drop_runtime(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            accelerator::drop_before_driver(guard);
+        }
+        if let Some(runtime) = self.runtime.take()
+            && runtime.accelerated
+        {
+            accelerator::drop_before_driver(runtime);
         }
     }
 
@@ -546,7 +603,8 @@ impl Trainer {
         if let Err(error) = &result {
             self.stop(error);
         }
-        let result = pending.complete(&self.path, observe, result, None);
+        let result =
+            pending.complete_fit(&self.path, observe, result, None, self.fit_session.as_ref());
         if let Err(error) = &result {
             self.stop(error);
         }
@@ -563,21 +621,23 @@ impl Trainer {
     ) -> Result<Pending> {
         let result = (|| {
             self.live(authority, purpose)?;
-            let locked = LockedJournal::open(
+            let session = self.fit_session.as_ref();
+            let locked = LockedJournal::open_profile(
                 &self.path,
                 &self.plan,
                 self.arm,
                 self.capacity,
                 ExpectedFrame::Exact(self.frame.as_deref()),
+                session.and_then(FitSession::cpu_lineage),
             )?;
             self.live(authority, purpose)?;
-            if let Some(session) = &self.fit_session {
-                session.permit(&locked, &self.plan, kind)?;
+            if let Some(session) = session {
+                session.approve_operation(&locked, &self.plan, authority, kind)?;
             }
             Pending::begin(
                 locked,
                 &self.path,
-                self.plan.run().budget(self.arm),
+                operation_budget(&self.plan, self.arm, session),
                 self.plan.run().stage,
                 kind,
                 payload_bound,
@@ -634,6 +694,21 @@ impl Trainer {
     }
 }
 
+#[cfg(all(feature = "cuda", test))]
+impl Drop for Trainer {
+    fn drop(&mut self) {
+        self.drop_runtime();
+    }
+}
+
+fn operation_budget(
+    plan: &Plan,
+    arm: ArmId,
+    session: Option<&FitSession>,
+) -> crate::manifest::Budget {
+    session.and_then(FitSession::cpu_budget).unwrap_or_else(|| plan.run().budget(arm))
+}
+
 struct Launch<'a> {
     plan: &'a Plan,
     authority: &'a dyn AuthorityProvider,
@@ -641,6 +716,8 @@ struct Launch<'a> {
     capacity: [usize; 2],
     resume: bool,
     fit: AdmittedFit,
+    #[cfg(all(test, feature = "cuda"))]
+    accelerated: bool,
 }
 
 pub(crate) fn storage_path(path: &Path) -> Result<PathBuf> {

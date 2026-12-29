@@ -1,3 +1,4 @@
+mod cpu_only;
 mod lifecycle;
 mod resources;
 mod selected;
