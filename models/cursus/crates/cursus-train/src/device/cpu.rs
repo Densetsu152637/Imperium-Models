@@ -1,4 +1,12 @@
-use std::{fs::File, io::Read, sync::Arc, time::Instant};
+use std::{
+    fs::File,
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +28,7 @@ use super::{
 mod host;
 mod session;
 
+pub(crate) use host::HostMeter;
 use host::{HostBytes, Observation};
 pub(super) use session::CpuSession;
 
@@ -217,9 +226,10 @@ impl CpuPolicy {
         budget: Budget,
         plan: &Plan,
         provider: &dyn AuthorityProvider,
-    ) -> Result<()> {
-        let observation: Observation = self.receiver.call(Action::Survey, (binding, boundary))?;
+    ) -> Result<HostBytes> {
         let authority = current(plan, provider, Purpose::Train)?;
+        // The signed lease decision follows the fallible input-authority callback.
+        let observation: Observation = self.receiver.call(Action::Survey, (binding, boundary))?;
         let now = wall_time()?;
         let CpuConfiguration { scope, limits, window } = &self.configuration;
         if authority.grants != scope.grants_sha256
@@ -235,7 +245,8 @@ impl CpuPolicy {
 
     fn failed(&self, binding: &Binding) {
         // Reporting ambiguity must leave any accepted issuer transition unresolved.
-        let _reported = self.receiver.acknowledge(Action::Failed, binding);
+        let _reported =
+            crate::operation::guarded(|| self.receiver.acknowledge(Action::Failed, binding));
     }
 }
 

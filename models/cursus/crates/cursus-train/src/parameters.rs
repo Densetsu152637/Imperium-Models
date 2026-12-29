@@ -27,9 +27,13 @@ pub(crate) fn seeded_model_on_device(
     let _lock =
         MODEL_INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
     let device = make_device()?;
+    #[cfg(test)]
+    crate::trainer::accelerator::require_flex(&device, crate::trainer::accelerator::Call::Seed)?;
     device.seed(seed);
     let model = LoopLm::new(config.clone(), &device)?;
     let _ = weights(&model)?;
+    #[cfg(test)]
+    crate::trainer::accelerator::require_flex(&device, crate::trainer::accelerator::Call::Sync)?;
     device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))?;
     Ok((model, device))
 }

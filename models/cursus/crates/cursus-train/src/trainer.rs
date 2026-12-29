@@ -7,7 +7,7 @@ use cursus_model::looped::LoopLm;
 
 use crate::{
     Error, Result,
-    admission::{AuthorityProvider, Plan, Purpose, StagedShards},
+    admission::{AuthorityProvider, Plan, Purpose, SampleSource, StagedShards},
     arms::runtime::ArmRuntime,
     checkpoint::{Checkpoint, DraftCheckpoint, Durability, ExpectedFrame, LockedJournal},
     device::{
@@ -23,11 +23,13 @@ use crate::{
 
 pub use crate::state::{Observation, ObservationPhase, Observe, State, StopReason};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) mod accelerator;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod draft;
+#[cfg(test)]
+pub(crate) mod effects;
 mod selected;
 mod transaction;
 #[cfg(test)]
@@ -71,8 +73,6 @@ struct Runtime {
     optimizer: Optimizer,
     selected: Option<ArmRuntime>,
     device: Device,
-    #[cfg(all(test, feature = "cuda"))]
-    accelerated: bool,
 }
 
 impl Trainer {
@@ -133,16 +133,7 @@ impl Trainer {
             },
             write_ledger,
         )?;
-        let launch = Launch {
-            plan,
-            authority,
-            arm,
-            capacity: [batch, tokens],
-            resume,
-            fit,
-            #[cfg(all(test, feature = "cuda"))]
-            accelerated: false,
-        };
+        let launch = Launch { plan, authority, arm, capacity: [batch, tokens], resume, fit };
         Self::open(launch, io, || Ok(Device::flex().autodiff()))
     }
 
@@ -201,7 +192,8 @@ impl Trainer {
             starting,
             0,
             0,
-        )?;
+        )?
+        .with_fit(session);
         let result = guarded(|| {
             operation.poll(io.observe)?;
             fit.check(plan, authority, Purpose::Train)?;
@@ -283,22 +275,13 @@ impl Trainer {
                 (model, Optimizer::new(), selected, State::new(run.seeds.data))
             }
         };
-        #[cfg(all(test, feature = "cuda"))]
-        if launch.accelerated {
-            accelerator::before_driver()?;
-        }
+        #[cfg(test)]
+        accelerator::require_flex(&device, accelerator::Call::Sync)?;
         device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))?;
         Ok(Self {
             plan: plan.clone(),
             arm,
-            runtime: Some(Runtime {
-                model,
-                device,
-                optimizer,
-                selected,
-                #[cfg(all(test, feature = "cuda"))]
-                accelerated: launch.accelerated,
-            }),
+            runtime: Some(Runtime { model, device, optimizer, selected }),
             state,
             capacity,
             ledger: fit.memory.clone(),
@@ -404,10 +387,17 @@ impl Trainer {
         self.plan.sample_metered(
             authority,
             purpose,
-            staged,
+            SampleSource {
+                staged,
+                cpu_lease: self.cpu_only_fit().then_some(&self.stage_leases[partition]),
+            },
             index,
             || self.live_at(authority, purpose, FitBoundary::Sample),
-            read,
+            |sample| {
+                #[cfg(test)]
+                effects::record(|effects| effects.sample += 1);
+                read(sample)
+            },
         )
     }
 
@@ -418,24 +408,26 @@ impl Trainer {
     pub(crate) fn stop(&mut self, error: &Error) {
         #[cfg(all(feature = "cuda", not(test)))]
         drop(self.guard.take());
-        #[cfg(not(all(feature = "cuda", test)))]
+        #[cfg(not(test))]
         drop(self.runtime.take());
-        #[cfg(all(feature = "cuda", test))]
+        #[cfg(test)]
         self.drop_runtime();
         if let Some(session) = &self.fit_session {
             session.failed(error);
         }
     }
 
-    #[cfg(all(feature = "cuda", test))]
+    #[cfg(test)]
     fn drop_runtime(&mut self) {
+        #[cfg(feature = "cuda")]
         if let Some(guard) = self.guard.take() {
-            accelerator::drop_before_driver(guard);
+            let _refused = accelerator::before_driver(accelerator::Call::Teardown);
+            std::mem::forget(guard);
         }
         if let Some(runtime) = self.runtime.take()
-            && runtime.accelerated
+            && accelerator::require_flex(&runtime.device, accelerator::Call::Teardown).is_err()
         {
-            accelerator::drop_before_driver(runtime);
+            std::mem::forget(runtime);
         }
     }
 
@@ -484,7 +476,7 @@ impl Trainer {
         )?;
         let lease = Arc::new(());
         self.stage_leases[index] = Arc::downgrade(&lease);
-        staged.retain_for_session(lease);
+        staged.retain_for_session(lease, self.cpu_only_fit());
         Ok(staged)
     }
 
@@ -643,6 +635,7 @@ impl Trainer {
                 payload_bound,
                 max_samples,
             )
+            .map(|pending| pending.with_fit(session))
         })();
         if let Err(error) = &result {
             self.stop(error);
@@ -694,7 +687,7 @@ impl Trainer {
     }
 }
 
-#[cfg(all(feature = "cuda", test))]
+#[cfg(test)]
 impl Drop for Trainer {
     fn drop(&mut self) {
         self.drop_runtime();
@@ -716,8 +709,6 @@ struct Launch<'a> {
     capacity: [usize; 2],
     resume: bool,
     fit: AdmittedFit,
-    #[cfg(all(test, feature = "cuda"))]
-    accelerated: bool,
 }
 
 pub(crate) fn storage_path(path: &Path) -> Result<PathBuf> {

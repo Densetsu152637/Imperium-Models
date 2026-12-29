@@ -93,7 +93,7 @@ impl Trainer {
         #[cfg(feature = "cuda")]
         if let Some(guard) = &mut self.guard {
             #[cfg(test)]
-            super::accelerator::before_driver()?;
+            super::accelerator::before_driver(super::accelerator::Call::Guard)?;
             cuda::check_guard(guard.begin_step(pending.record.next_step))?;
         }
         let mut next = self.state.clone();
@@ -104,6 +104,8 @@ impl Trainer {
             session.check_update(&self.plan, authority, pending.record.next_step)?;
         }
         let run = self.plan.run();
+        #[cfg(test)]
+        super::effects::record(|effects| effects.apply += 1);
         let (model, optimizer, mut work) = apply(
             self.model()?,
             &self.runtime()?.optimizer,
@@ -117,7 +119,7 @@ impl Trainer {
         #[cfg(feature = "cuda")]
         if let (Some(guard), Some(runtime)) = (&mut self.guard, &self.runtime) {
             #[cfg(test)]
-            super::accelerator::before_driver()?;
+            super::accelerator::before_driver(super::accelerator::Call::Guard)?;
             cuda::check_guard(guard.end_step(pending.record.next_step, true, &runtime.device))?;
         }
         pending.poll(observe)?;
@@ -161,7 +163,11 @@ impl Trainer {
         let digest = frame.digest.clone();
         let durability = pending.publish(
             || self.live_at(authority, Purpose::Train, FitBoundary::Publication),
-            || frame.publish(&self.path).map_err(|_| Error::Stop(StopReason::Checkpoint)),
+            || {
+                #[cfg(test)]
+                super::effects::record(|effects| effects.publish += 1);
+                frame.publish(&self.path).map_err(|_| Error::Stop(StopReason::Checkpoint))
+            },
         )?;
         // The live guards above verified the runtime and nothing can stop it through the
         // exclusive &mut borrow between publishing the frame and installing the committed tuple.
@@ -238,10 +244,8 @@ impl Trainer {
             return Err(Error::Stop(StopReason::DeviceLost));
         }
         let runtime = self.runtime()?;
-        #[cfg(all(feature = "cuda", test))]
-        if runtime.accelerated {
-            super::accelerator::before_driver()?;
-        }
+        #[cfg(test)]
+        super::accelerator::require_flex(&runtime.device, super::accelerator::Call::Sync)?;
         runtime.device.sync().map_err(|_| Error::Stop(StopReason::DeviceLost))
     }
 
@@ -264,11 +268,22 @@ impl Trainer {
                 .map(|((_, ids), mask)| TrainingLane::single(ids, mask))
                 .collect();
             let batch = TrainingBatch::new(self.model()?.config(), &lanes)?;
-            let mut forecast = pending.record.work;
-            forecast.add_batch(&batch)?;
-            pending.forecast(forecast.macs())?;
+            let work = batch.work()?;
+            let required = [
+                work.projection_macs,
+                work.rotation_macs,
+                work.attention_macs,
+                work.readout_macs,
+                work.backward_macs.unwrap_or_default(),
+            ]
+            .into_iter()
+            .try_fold(0u128, u128::checked_add)
+            .ok_or(Error::Stop(StopReason::Work))?;
             self.live(authority, Purpose::Train)?;
+            pending.precharge_work(required)?;
             let outcome = guarded(|| {
+                #[cfg(test)]
+                super::effects::record(|effects| effects.forward += 1);
                 #[cfg(test)]
                 if _microbatch == 1 && self.fault == Some(TestFault::NonfiniteSecond) {
                     let mut held = crate::parameters::weights(self.model()?)?;

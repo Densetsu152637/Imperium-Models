@@ -1,5 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use cursus_guard::loss::{DeviceLost, catch_device_loss};
@@ -8,7 +9,7 @@ use crate::{
     Error, Result,
     accounting::{Cost, JOURNAL_LIMIT},
     checkpoint::{LockedJournal, Settlement},
-    device::FitSession,
+    device::{CpuHostMeter, FitSession},
     manifest::{Budget, Stage},
     state::{AttemptRecord, Observation, ObservationPhase, Observe, Operation, StopReason},
 };
@@ -24,6 +25,8 @@ pub(crate) struct Pending {
     measure_wall: bool,
     durable_settlement: bool,
     terminal: Terminal,
+    host_meter: Option<Arc<CpuHostMeter>>,
+    issuer_invocation: Option<String>,
     #[cfg(test)]
     pub test_clock: Option<std::rc::Rc<std::cell::Cell<u64>>>,
     #[cfg(test)]
@@ -102,6 +105,8 @@ impl Pending {
             measure_wall,
             durable_settlement: false,
             terminal: Terminal::Awaiting,
+            host_meter: None,
+            issuer_invocation: None,
             #[cfg(test)]
             test_clock: None,
             #[cfg(test)]
@@ -109,8 +114,28 @@ impl Pending {
         })
     }
 
+    pub(crate) fn with_fit(mut self, session: Option<&FitSession>) -> Self {
+        self.host_meter = session.and_then(FitSession::cpu_host_meter);
+        self.issuer_invocation = session.and_then(FitSession::cpu_invocation).map(str::to_owned);
+        self
+    }
+
+    pub(crate) fn precharge_work(&mut self, additional: u128) -> Result<()> {
+        let total = self
+            .record
+            .cost
+            .work_macs
+            .max(self.record.work.macs())
+            .checked_add(additional)
+            .ok_or(Error::Stop(StopReason::Work))?;
+        self.forecast(total)?;
+        self.record.cost.work_macs = total;
+        Ok(())
+    }
+
     pub(crate) fn forecast(&self, work: u128) -> Result<()> {
-        if self.prior.work_macs.saturating_add(work) > self.budget.work_macs {
+        if self.prior.work_macs.checked_add(work).is_none_or(|total| total > self.budget.work_macs)
+        {
             return Err(Error::Stop(StopReason::Work));
         }
         Ok(())
@@ -220,7 +245,8 @@ impl Pending {
         if self.durable_settlement
             && let Some(session) = session
         {
-            session.settle(&self.journal, self.record.operation, self.record.sequence)?;
+            guarded(|| session.settle(&self.journal, self.record.operation, self.record.sequence))
+                .inspect_err(|error| session.failed(error))?;
         }
         completed
     }
@@ -267,6 +293,9 @@ impl Pending {
         #[cfg(test)]
         let test_settlement_wall_ms = self.test_settlement_wall_ms;
         self.journal.journal.record_draft(self.record.sequence, self.draft_work)?;
+        if let Some(invocation) = &self.issuer_invocation {
+            self.journal.journal.bind_cpu_settlement(invocation, &self.record);
+        }
         let settle = self.journal.journal.finish_settled(
             path,
             self.record.clone(),
@@ -305,7 +334,7 @@ impl Pending {
             || (self.measure_wall && self.prior.wall_ms.saturating_add(elapsed) > budget.wall_ms)
         {
             Some(StopReason::Wall)
-        } else if projected.work_macs > budget.work_macs {
+        } else if self.forecast(self.record.cost.work_macs).is_err() {
             Some(StopReason::Work)
         } else if self.before_write(JOURNAL_LIMIT).is_err()
             || projected.spend_microusd > budget.spend_microusd
@@ -317,7 +346,11 @@ impl Pending {
         } else {
             observation.stop
         };
-        reason.map_or(Ok(()), |reason| Err(Error::Stop(reason)))
+        let metered = self
+            .host_meter
+            .as_ref()
+            .map_or(Ok(()), |meter| meter.observe(observation.host_bytes, observation.ssd_bytes));
+        reason.map_or(metered, |reason| Err(Error::Stop(reason)))
     }
 }
 

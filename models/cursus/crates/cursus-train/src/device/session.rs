@@ -7,7 +7,10 @@ use crate::{
 };
 
 use super::{
-    ProbeObservation, ProbePhase, cpu::CpuSession, legacy_session::LegacySession, policy::Boundary,
+    ProbeObservation, ProbePhase,
+    cpu::{CpuSession, HostMeter},
+    legacy_session::LegacySession,
+    policy::Boundary,
     trials::PhaseReceipt,
 };
 
@@ -76,6 +79,20 @@ impl Session {
         match self {
             Self::Legacy(_) => Ok(()),
             Self::CpuOnly(session) => session.settle(locked, operation, sequence),
+        }
+    }
+
+    pub(crate) fn cpu_host_meter(&self) -> Option<std::sync::Arc<HostMeter>> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::CpuOnly(session) => Some(session.host_meter()),
+        }
+    }
+
+    pub(crate) fn cpu_invocation(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::CpuOnly(session) => Some(session.invocation()),
         }
     }
 

@@ -171,6 +171,7 @@ pub(crate) fn check_session(
     Ok(())
 }
 
+pub(crate) use cpu::HostMeter as CpuHostMeter;
 pub(crate) use policy::Boundary as FitBoundary;
 pub(crate) use session::Session as FitSession;
 

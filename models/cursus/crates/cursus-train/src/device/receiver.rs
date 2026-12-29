@@ -80,6 +80,7 @@ pub(super) enum Action {
     Survey,
     Consume,
     Restore,
+    Reconcile,
     Journal,
     Failed,
     Probe,

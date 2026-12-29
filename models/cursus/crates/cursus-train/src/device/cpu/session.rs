@@ -17,7 +17,7 @@ use crate::{
     state::{Operation, StopReason},
 };
 
-use super::{Action, Binding, Boundary, CpuPolicy, wall_time};
+use super::{Action, Binding, Boundary, CpuPolicy, HostMeter, wall_time};
 
 pub(crate) struct CpuSession {
     policy: Arc<CpuPolicy>,
@@ -28,6 +28,7 @@ pub(crate) struct CpuSession {
     expires_unix: u64,
     last_unix: Mutex<u64>,
     failed: AtomicBool,
+    host_meter: Arc<HostMeter>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +57,7 @@ impl CpuSession {
             expires_unix,
             last_unix: Mutex::new(0),
             failed: AtomicBool::new(false),
+            host_meter: Arc::default(),
         }
     }
 
@@ -75,7 +77,8 @@ impl CpuSession {
         let mut last =
             self.last_unix.lock().map_err(|_| Error::Admission("CPU FIT clock unavailable"))?;
         self.check_deadline(*last)?;
-        self.policy.survey(&self.binding, boundary, self.budget, plan, authority)?;
+        let headroom = self.policy.survey(&self.binding, boundary, self.budget, plan, authority)?;
+        self.host_meter.survey(headroom)?;
         *last = self.check_deadline(*last)?;
         Ok(())
     }
@@ -114,6 +117,9 @@ impl CpuSession {
             if !self.binding.resume || history.frame_sha256.is_none() {
                 return Err(Error::Admission("no committed CPU FIT frame is available to resume"));
             }
+            // An issuer considers this a non-authorizing query until the prior binding,
+            // exact durable history, and single debit have been reconciled.
+            self.policy.receiver.acknowledge(Action::Reconcile, (&self.binding, &history))?;
             Action::Restore
         } else {
             Action::Begin
@@ -122,6 +128,7 @@ impl CpuSession {
             action,
             Transition { binding: &self.binding, operation, sequence: history.rows + 1, history },
         )?;
+        self.host_meter.reset()?;
         self.check_boundary(plan, authority, Purpose::Train, Boundary::Use)
     }
 
@@ -140,6 +147,10 @@ impl CpuSession {
         )
     }
 
+    pub(in crate::device) fn host_meter(&self) -> Arc<HostMeter> {
+        Arc::clone(&self.host_meter)
+    }
+
     pub(in crate::device) fn budget(&self) -> Budget {
         let ceiling = self.policy.configuration.limits.ceiling;
         Budget {
@@ -148,6 +159,10 @@ impl CpuSession {
             ssd_bytes: self.budget.ssd_bytes.min(ceiling.storage),
             ..self.budget
         }
+    }
+
+    pub(in crate::device) fn invocation(&self) -> &str {
+        &self.binding.invocation
     }
 
     pub(in crate::device) fn lineage(&self) -> &str {

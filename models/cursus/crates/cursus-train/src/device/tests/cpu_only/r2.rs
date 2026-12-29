@@ -1,0 +1,440 @@
+use std::{
+    cell::Cell,
+    fs,
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    time::Duration,
+};
+
+use serde_json::json;
+
+use crate::{
+    Error, Result,
+    admission::{Authority, AuthorityProvider, Purpose},
+    checkpoint::{Checkpoint, ExpectedFrame, LockedJournal},
+    device::{receiver::connect_pinned, session::CPU_ALLOCATIONS},
+    manifest::sha256,
+    state::{Observation, ObservationPhase, StopReason},
+    trainer::{RunIo, Trainer, effects::effects},
+};
+
+use super::super::{signed, support::D4};
+use super::{ARM, Case, Fault, no_cost, with_plan};
+
+#[test]
+fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
+    // The fixture's 12 MB capacities include 30 kB RAM and 40 kB disk reserve
+    // plus independent simultaneous worker pressure of 4096 bytes of RAM.
+    const RAM: u64 = 12_000_000 - 30_000 - 4096;
+    const STORAGE: u64 = 12_000_000 - 40_000;
+    for phase in [ObservationPhase::Live, ObservationPhase::Terminal] {
+        for (ram, storage) in [(RAM, STORAGE), (RAM + 1, STORAGE), (RAM, STORAGE + 1)] {
+            let case = Case::new();
+            case.run(|plan, authority| {
+                let fit = case.issuer.connect().unwrap();
+                let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+                let stage = trainer
+                    .stage(
+                        authority,
+                        Purpose::Train,
+                        |digest, size| case.data.read(digest, size),
+                        &mut no_cost,
+                    )
+                    .unwrap();
+                let before = trainer.state().clone();
+                let counts = effects();
+                let step = trainer.step(authority, &stage, &mut |at| {
+                    Ok(if at == phase {
+                        Observation {
+                            host_bytes: ram,
+                            ssd_bytes: storage,
+                            cost: crate::accounting::Cost {
+                                ssd_write_bytes: 17,
+                                ..Default::default()
+                            },
+                            ..Observation::default()
+                        }
+                    } else {
+                        Observation::default()
+                    })
+                });
+                let record = trainer.attempts().last().unwrap();
+                assert_eq!(record.cost.ssd_write_bytes, 17);
+                assert!(record.cost.write_debit_bytes >= record.cost.reserved_write_bytes);
+                if ram == RAM && storage == STORAGE {
+                    step.unwrap();
+                    assert_eq!(effects().publish, counts.publish + 1);
+                } else {
+                    assert!(matches!(step, Err(Error::Stop(StopReason::Resource))));
+                    assert_eq!(trainer.state(), &before);
+                    assert_eq!(effects().publish, counts.publish);
+                    if phase == ObservationPhase::Live {
+                        assert_eq!(effects().forward, counts.forward);
+                    }
+                }
+            });
+        }
+    }
+    let case = Case::new();
+    case.run(|plan, authority| {
+        let fit = case.issuer.connect().unwrap();
+        let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+        let stage = trainer
+            .stage(
+                authority,
+                Purpose::Train,
+                |digest, size| case.data.read(digest, size),
+                &mut no_cost,
+            )
+            .unwrap();
+        let before = effects();
+        assert!(
+            trainer
+                .step(authority, &stage, &mut |at| {
+                    if at == ObservationPhase::Terminal {
+                        case.issuer.edit(|state| state.available_ram = Some(11_999_999));
+                        Ok(Observation { host_bytes: RAM, ..Observation::default() })
+                    } else {
+                        no_cost(at)
+                    }
+                })
+                .is_err()
+        );
+        assert_eq!(effects().publish, before.publish);
+        assert_eq!(trainer.state().step, 0);
+    });
+}
+
+#[test]
+fn cpu_fit_precharges_incremental_dense_work_above_the_observed_floor() {
+    let control = Case::new();
+    let batch = control.run(|plan, authority| {
+        let fit = control.issuer.connect().unwrap();
+        let mut trainer = control.open(plan, authority, &fit, false).unwrap();
+        control.train_once(&mut trainer, authority).unwrap();
+        control.train_once(&mut trainer, authority).unwrap();
+        trainer.attempts()[1].work.macs()
+    });
+    assert!(batch > 1);
+    for short in [0, 1] {
+        let case = Case::new();
+        case.run(|plan, authority| {
+            let fit = case.issuer.connect().unwrap();
+            let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+            let stage = trainer
+                .stage(
+                    authority,
+                    Purpose::Train,
+                    |digest, size| case.data.read(digest, size),
+                    &mut no_cost,
+                )
+                .unwrap();
+            trainer.step(authority, &stage, &mut no_cost).unwrap();
+            let prior = trainer.state().clone();
+            let carried = prior.cost.work_macs;
+            assert!(carried > 0);
+            let limit = plan.run().budget(ARM).work_macs;
+            let floor = limit - carried - batch + short;
+            let counts = effects();
+            let result = trainer.step(authority, &stage, &mut |_| {
+                Ok(Observation {
+                    cost: crate::accounting::Cost { work_macs: floor, ..Default::default() },
+                    ..Observation::default()
+                })
+            });
+            let record = trainer.attempts().last().unwrap();
+            if short == 0 {
+                result.unwrap();
+                assert_eq!(effects().forward, counts.forward + 1);
+                assert_eq!(record.cost.work_macs, limit - carried);
+                assert_eq!(trainer.state().cost.work_macs, limit);
+                assert!(matches!(
+                    trainer.step(authority, &stage, &mut no_cost),
+                    Err(Error::Stop(StopReason::Work))
+                ));
+                assert_eq!(effects().forward, counts.forward + 1);
+            } else {
+                assert!(matches!(result, Err(Error::Stop(StopReason::Work))));
+                assert_eq!(effects().forward, counts.forward);
+                assert_eq!(record.cost.work_macs, floor);
+                assert!(record.cost.write_debit_bytes > 0);
+                assert_eq!(trainer.state(), &prior);
+            }
+        });
+    }
+}
+
+#[test]
+fn cpu_fit_reconciles_lost_replies_without_duplicate_debits() {
+    for (fault, applied, replay) in [
+        (Fault::MissingStepSettlement, false, false),
+        (Fault::LostAppliedSettlement, true, false),
+        (Fault::PanicAfterSettlement, true, false),
+        (Fault::WrongSettlementBinding, true, false),
+        (Fault::ReplaySettlement, false, true),
+    ] {
+        let case = Case::new();
+        case.run(|plan, authority| {
+            let fit = case.issuer.connect().unwrap();
+            let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+            if replay {
+                case.train_once(&mut trainer, authority).unwrap();
+            }
+            let previously_applied = case.issuer.edit(|state| state.steps);
+            case.issuer.fault(fault);
+            assert!(case.train_once(&mut trainer, authority).is_err());
+            let lineage = case.issuer.edit(|state| state.lineage().to_owned());
+            let counts = effects();
+            assert!(trainer.checkpoint(authority, &mut no_cost).is_err());
+            assert_eq!(effects(), counts);
+            assert_eq!(
+                case.issuer.edit(|state| state.steps),
+                previously_applied + usize::from(applied)
+            );
+            assert_eq!(case.issuer.edit(|state| state.failures), 1);
+            drop(trainer);
+
+            let durable_frame = fs::read(&case.path).unwrap();
+            let debit = LockedJournal::open_profile(
+                &case.path,
+                plan,
+                ARM,
+                [2, 8],
+                ExpectedFrame::Any,
+                Some(&lineage),
+            )
+            .unwrap()
+            .journal
+            .cost()
+            .write_debit_bytes;
+
+            case.issuer.rotate();
+            case.issuer.edit(|state| state.defer_reconciliation = true);
+            case.issuer.fault(Fault::None);
+            let verifier = case.issuer.connect().unwrap();
+            let allocations = CPU_ALLOCATIONS.with(Cell::get);
+            assert!(case.open(plan, authority, &verifier, true).is_err());
+            assert_eq!(case.issuer.edit(|state| state.restores.len()), 0);
+            assert_eq!(CPU_ALLOCATIONS.with(Cell::get), allocations);
+            case.issuer.rotate();
+            case.issuer.edit(|state| {
+                state.defer_reconciliation = false;
+                state.independently_resolved = true;
+            });
+            let new_verifier = case.issuer.connect().unwrap();
+            let resumed = case.open(plan, authority, &new_verifier, true).unwrap();
+            let history = case.issuer.edit(|state| state.reconciliations.last().unwrap().clone());
+            assert_eq!(history["settled"]["write_debit_bytes"], debit);
+            assert_eq!(resumed.state().step, (previously_applied + 1) as u64);
+            assert_eq!(case.issuer.edit(|state| state.steps), previously_applied + 1);
+            assert_eq!(fs::read(&case.path).unwrap(), durable_frame);
+        });
+    }
+}
+
+#[test]
+fn cpu_fit_restricted_staging_cannot_be_transferred_to_v1() {
+    let mut case = Case::new();
+    let legacy = signed::issuer(&mut case.data);
+    case.issuer.edit(|state| {
+        state.configuration["scope"]["manifest_sha256"] = json!(sha256(&case.data.run_bytes()));
+    });
+    let restricted = case.run(|plan, authority| {
+        let fit = case.issuer.connect().unwrap();
+        let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+        trainer
+            .stage(
+                authority,
+                Purpose::Train,
+                |digest, bytes| case.data.read(digest, bytes),
+                &mut no_cost,
+            )
+            .unwrap()
+    });
+
+    with_plan(&case.data, |plan, authority| {
+        let start = |name| {
+            let fit = connect_pinned(D4, legacy.clone(), legacy.anchor()).unwrap();
+            Trainer::start_cpu(
+                plan,
+                authority,
+                ARM,
+                &fit,
+                RunIo { checkpoint: &case.path.with_file_name(name), observe: &mut no_cost },
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        let mut refused = start("legacy-restricted.ckp");
+        let counts = effects();
+        assert!(matches!(
+            refused.step(authority, &restricted, &mut no_cost),
+            Err(Error::Admission("CPU FIT staging belongs to another session"))
+        ));
+        assert_eq!(effects().sample, counts.sample);
+        assert_eq!(effects().forward, counts.forward);
+        assert_eq!(refused.state().step, 0);
+
+        let mut source = start("legacy-stage.ckp");
+        let ordinary = source
+            .stage(
+                authority,
+                Purpose::Train,
+                |digest, bytes| case.data.read(digest, bytes),
+                &mut no_cost,
+            )
+            .unwrap();
+        drop(source);
+        let mut recipient = start("legacy-reuse.ckp");
+        recipient.step(authority, &ordinary, &mut no_cost).unwrap();
+        assert_eq!(recipient.state().step, 1);
+    });
+}
+
+#[test]
+fn cpu_fit_rereads_the_exact_frame_after_reconciliation_before_allocation() {
+    let case = Case::new();
+    case.run(|plan, authority| {
+        let fit = case.issuer.connect().unwrap();
+        let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+        case.train_once(&mut trainer, authority).unwrap();
+        let old = fs::read(&case.path).unwrap();
+        case.train_once(&mut trainer, authority).unwrap();
+        assert_eq!(Checkpoint::read(&case.path).unwrap().header.state.step, 2);
+        drop(trainer);
+        case.issuer.rotate();
+        let fresh = case.issuer.connect().unwrap();
+        let allocations = CPU_ALLOCATIONS.with(Cell::get);
+        let swapped = Cell::new(false);
+        let result = Trainer::resume_cpu(
+            plan,
+            authority,
+            ARM,
+            &fresh,
+            RunIo {
+                checkpoint: &case.path,
+                observe: &mut |phase| {
+                    if phase == ObservationPhase::Live && !swapped.replace(true) {
+                        fs::write(&case.path, &old)?;
+                    }
+                    no_cost(phase)
+                },
+            },
+            |_| Ok(()),
+        );
+        assert!(swapped.get());
+        assert!(matches!(
+            result,
+            Err(Error::Admission("resume frame changed during its locked read"))
+        ));
+        assert_eq!(CPU_ALLOCATIONS.with(Cell::get), allocations);
+        assert_eq!(case.issuer.edit(|state| state.restores.len()), 1);
+    });
+}
+
+#[derive(Clone, Copy)]
+enum Revocation {
+    Sample,
+    Apply,
+    Publish,
+}
+
+struct WhileRevoking<'a> {
+    inner: &'a dyn AuthorityProvider,
+    remaining: Cell<Option<usize>>,
+    triggered: Cell<bool>,
+    request: SyncSender<()>,
+    confirmed: Receiver<()>,
+}
+
+impl AuthorityProvider for WhileRevoking<'_> {
+    fn current(&self) -> Result<Authority<'_>> {
+        if let Some(remaining) = self.remaining.get() {
+            if remaining == 1 {
+                self.remaining.set(None);
+                self.triggered.set(true);
+                self.request.send(()).map_err(|_| Error::Admission("revocation barrier closed"))?;
+                self.confirmed
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| Error::Admission("revocation barrier timed out"))?;
+            } else {
+                self.remaining.set(Some(remaining - 1));
+            }
+        }
+        self.inner.current()
+    }
+}
+
+#[test]
+fn cpu_fit_final_issuer_decision_observes_withdrawal_during_the_input_callback() {
+    for point in [Revocation::Sample, Revocation::Apply, Revocation::Publish] {
+        let case = Case::new();
+        case.run(|plan, authority| {
+            let fit = case.issuer.connect().unwrap();
+            let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+            let stage = trainer
+                .stage(
+                    authority,
+                    Purpose::Train,
+                    |digest, size| case.data.read(digest, size),
+                    &mut no_cost,
+                )
+                .unwrap();
+            trainer.step(authority, &stage, &mut no_cost).unwrap();
+            let prior = trainer.state().clone();
+            let frame = fs::read(&case.path).unwrap();
+            let counts = effects();
+            std::thread::scope(|scope| {
+                let (request, ingress) = sync_channel(1);
+                let (egress, confirmed) = sync_channel(1);
+                let issuer = &case.issuer;
+                let worker = scope.spawn(move || {
+                    ingress.recv_timeout(Duration::from_secs(5)).unwrap();
+                    issuer.edit(|state| state.withdraw = true);
+                    egress.send(()).unwrap();
+                });
+                let authority = WhileRevoking {
+                    inner: authority,
+                    remaining: Cell::new(None),
+                    triggered: Cell::new(false),
+                    request,
+                    confirmed,
+                };
+                let armed = Cell::new(false);
+                let result = trainer.step(&authority, &stage, &mut |phase| {
+                    let countdown = match (point, phase) {
+                        // Step use, initial update, sampler use, partition check, last CPU FIT check.
+                        (Revocation::Sample, ObservationPhase::Live) => Some(5),
+                        (Revocation::Apply, ObservationPhase::Live)
+                            if effects().forward > counts.forward =>
+                        {
+                            Some(2)
+                        }
+                        (Revocation::Publish, ObservationPhase::Terminal) => Some(2),
+                        _ => None,
+                    };
+                    if let Some(countdown) = countdown
+                        && !armed.replace(true)
+                    {
+                        authority.remaining.set(Some(countdown));
+                    }
+                    no_cost(phase)
+                });
+                worker.join().unwrap();
+                assert!(authority.triggered.get());
+                assert!(matches!(
+                    result,
+                    Err(Error::Admission("independent CPU FIT approval was withdrawn"))
+                ));
+            });
+            assert_eq!(effects().publish, counts.publish);
+            if matches!(point, Revocation::Sample) {
+                assert_eq!(effects().sample, counts.sample);
+            }
+            if !matches!(point, Revocation::Publish) {
+                assert_eq!(effects().apply, counts.apply);
+            }
+            assert_eq!(trainer.state(), &prior);
+            assert_eq!(fs::read(&case.path).unwrap(), frame);
+        });
+    }
+}

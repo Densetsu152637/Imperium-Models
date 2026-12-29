@@ -32,6 +32,7 @@ pub(super) enum Fault {
     Nonexclusive,
     Unmonitored,
     UnknownPressure,
+    OverflowPressure,
     AbsentStorage,
     ThinRam,
     WrongLease,
@@ -40,6 +41,10 @@ pub(super) enum Fault {
         accept: usize,
     },
     MissingStepSettlement,
+    LostAppliedSettlement,
+    PanicAfterSettlement,
+    WrongSettlementBinding,
+    ReplaySettlement,
 }
 
 #[derive(Default)]
@@ -48,6 +53,11 @@ pub(super) struct IssuerState {
     pub(super) latest: Option<Value>,
     pub(super) fault: Fault,
     pub(super) restores: Vec<Value>,
+    pub(super) reconciliations: Vec<Value>,
+    pub(super) defer_reconciliation: bool,
+    pub(super) independently_resolved: bool,
+    pub(super) withdraw: bool,
+    pub(super) available_ram: Option<u64>,
     pub(super) denied: usize,
     pub(super) surveys: usize,
     pub(super) consumes: usize,
@@ -57,6 +67,9 @@ pub(super) struct IssuerState {
     active: Option<Value>,
     pending: Option<(Value, Value, Value)>,
     first_consume: Option<(Vec<u8>, [u8; 64])>,
+    prior_step_receipt: Option<(Vec<u8>, [u8; 64])>,
+    withheld: Option<Value>,
+    reconciled: Option<Value>,
 }
 
 pub(super) struct Issuer {
@@ -86,6 +99,7 @@ impl Issuer {
             let next = window["generation"].as_u64().unwrap() + 1;
             window["generation"] = json!(next);
             state.active = None;
+            state.reconciled = None;
         });
     }
 
@@ -114,7 +128,7 @@ impl FitTransport for Issuer {
                 state.consumes += 1;
                 assert_eq!(value["scope"], state.configuration["scope"]);
                 assert_eq!(value["window"], state.configuration["window"]);
-                if state.active.is_some() || state.pending.is_some() {
+                if state.active.is_some() || (state.pending.is_some() && value["resume"] != true) {
                     return Err(Error::Admission("synthetic issuer already owns an open grant"));
                 }
                 if matches!(state.fault, Fault::Replay)
@@ -132,13 +146,38 @@ impl FitTransport for Issuer {
                 json!({"binding": binding, "expires_unix": expires_unix})
             }
             "begin" | "restore" => json!({"accepted": state.begin(operation, value)}),
+            "reconcile" => json!({"accepted": state.reconcile(&value[0], &value[1])}),
             "settle" => {
-                if value["operation"] == "step"
-                    && matches!(state.fault, Fault::MissingStepSettlement)
-                {
-                    return Err(Error::Admission("synthetic issuer settlement response was lost"));
+                let step = value["operation"] == "step";
+                if step && matches!(state.fault, Fault::MissingStepSettlement) {
+                    state.withheld = Some(value.clone());
+                    return Err(Error::Admission(
+                        "synthetic issuer request was lost before application",
+                    ));
                 }
-                json!({"accepted": state.settle(value)})
+                if step
+                    && matches!(state.fault, Fault::ReplaySettlement)
+                    && let Some((body, signature)) = state.prior_step_receipt.clone()
+                {
+                    state.withheld = Some(value.clone());
+                    return Ok(FitReply { body, signature });
+                }
+                let applied = state.settle(value);
+                if step && applied {
+                    match state.fault {
+                        Fault::LostAppliedSettlement => {
+                            return Err(Error::Admission(
+                                "synthetic issuer reply was lost after application",
+                            ));
+                        }
+                        Fault::PanicAfterSettlement => {
+                            drop(state);
+                            panic!("synthetic settlement transport panicked after application");
+                        }
+                        _ => {}
+                    }
+                }
+                json!({"accepted": applied})
             }
             "failed" => {
                 state.failures += 1;
@@ -148,9 +187,17 @@ impl FitTransport for Issuer {
         };
         let issued = if matches!(state.fault, Fault::StaleEnvelope) { now() - 30 } else { now() };
         let version = if matches!(state.fault, Fault::OldVersion) { 1 } else { 2 };
+        let request_hash = if operation == "settle"
+            && value["operation"] == "step"
+            && matches!(state.fault, Fault::WrongSettlementBinding)
+        {
+            D5.to_owned()
+        } else {
+            sha256(bytes)
+        };
         let body = serde_json::to_vec(&json!({
             "version": version, "challenge": request["challenge"],
-            "request_sha256": sha256(bytes), "issued_unix": issued, "payload": payload,
+            "request_sha256": request_hash, "issued_unix": issued, "payload": payload,
         }))
         .unwrap();
         let signed = self.key.sign(&[b"CURSUS-FIT-REPLY-V2\0".as_slice(), &body].concat());
@@ -160,6 +207,9 @@ impl FitTransport for Issuer {
         }
         if operation == "consume" && state.first_consume.is_none() {
             state.first_consume = Some((body.clone(), signature));
+        }
+        if operation == "settle" && value["operation"] == "step" && payload["accepted"] == true {
+            state.prior_step_receipt = Some((body.clone(), signature));
         }
         Ok(FitReply { body, signature })
     }
@@ -190,12 +240,13 @@ impl IssuerState {
         } else {
             false
         };
+        let withdrawn = withdrawn || self.withdraw;
         self.denied += usize::from(withdrawn);
         let zero = json!({"host": 0, "storage": 0});
         let mut observation = json!({
             "window": self.configuration["window"], "observed_unix": now(),
             "enforced_threads": 2, "active_threads": 1,
-            "available": {"host": 12000000, "storage": 12000000},
+            "available": {"host": self.available_ram.unwrap_or(12_000_000), "storage": 12000000},
             "observed": {"host": 1024, "storage": 2048},
             "pressure": {
                 "fragmentation": zero, "cache_churn": zero, "interrupted_writes": zero,
@@ -211,6 +262,9 @@ impl IssuerState {
             Fault::Nonexclusive => observation["exclusive"] = json!(false),
             Fault::Unmonitored => observation["monitored"] = json!(false),
             Fault::UnknownPressure => observation["pressure"]["simultaneous_workers"] = json!(2),
+            Fault::OverflowPressure => {
+                observation["pressure"]["fragmentation"]["host"] = json!(u64::MAX)
+            }
             Fault::AbsentStorage => {
                 observation["available"].as_object_mut().unwrap().remove("storage");
             }
@@ -239,11 +293,39 @@ impl IssuerState {
                 }
                 Some(latest) => history == latest && operation != "start",
             }
-            && (action != "restore" || (operation == "resume" && binding["resume"] == true));
+            && (action != "restore"
+                || (operation == "resume"
+                    && binding["resume"] == true
+                    && self.reconciled.as_ref() == Some(binding)));
         if permitted {
             self.pending = Some((binding.clone(), operation.clone(), value["sequence"].clone()));
         }
         permitted
+    }
+
+    fn reconcile(&mut self, binding: &Value, history: &Value) -> bool {
+        self.reconciliations.push(history.clone());
+        if self.active.as_ref() != Some(binding)
+            || self.defer_reconciliation
+            || binding["resume"] != true
+        {
+            return false;
+        }
+        if self.pending.is_some() && self.independently_resolved {
+            let Some(approved) = self.withheld.clone() else { return false };
+            if approved["history"] != *history
+                || approved["binding"]["lineage"] != binding["lineage"]
+                || !self.settle(&approved)
+            {
+                return false;
+            }
+            self.withheld = None;
+        }
+        let exact = self.pending.is_none() && self.latest.as_ref() == Some(history);
+        if exact {
+            self.reconciled = Some(binding.clone());
+        }
+        exact
     }
 
     fn settle(&mut self, value: &Value) -> bool {
@@ -253,7 +335,13 @@ impl IssuerState {
             .pending
             .as_ref()
             .map(|(binding, operation, sequence)| (binding, operation, sequence));
-        if expected != Some(actual) || actual.2 != &history["rows"] {
+        let receipt = &history["cpu_settlement"];
+        if expected != Some(actual)
+            || actual.2 != &history["rows"]
+            || actual.2 != &receipt["sequence"]
+            || actual.1 != &receipt["operation"]
+            || actual.0["invocation"] != receipt["invocation"]
+        {
             return false;
         }
         if actual.1 == "step" {

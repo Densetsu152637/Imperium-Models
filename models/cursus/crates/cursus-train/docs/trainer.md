@@ -94,8 +94,13 @@ own wire contracts, including the device clocks and reserve checks.
   positive RAM and storage reserves and ceilings, and allowed operations.
 - A `survey` reply attests the lease and timestamp, enforced and active thread
   counts, exclusivity and monitoring, observed and available RAM and storage,
-  simultaneous pressure and applicable stop or update decisions. A `consume`
-  reply returns one permit for the complete binding, including the
+  simultaneous pressure and applicable stop or update decisions. The operation's
+  live and terminal peaks must fit the lesser of the observed capacity and signed
+  limits after simultaneous pressure and reserves. Each dense batch charges its
+  incremental work above the larger of measured and accounted work before starting.
+  The final issuer check follows local input and telemetry callbacks. External lease
+  enforcement must remain active through each effect after that sampled decision.
+  A `consume` reply returns one permit for the complete binding, including the
   nonce-derived invocation fingerprint, lineage, policy digest, host window, restore flag,
   and forecast peak. Obtain a fresh verifier for every start or resume. The issuer
   keeps permit consumption across reconnects.
@@ -106,13 +111,22 @@ own wire contracts, including the device clocks and reserve checks.
   accepted transition open until settlement. Restore verifies the reread frame
   before model allocation and requires a fresh permit and fresh staging.
 - `settle` reports the operation, sequence and complete settled history commitment
-  for the binding that opened the transition. The issuer audits cost and outcome
-  before acknowledging and persists the resulting latest commitment. The digest
-  covers the bounded compact journal JSON after applying the final settlement
-  footer to its row. Failed work still charges the same journal. An unconfirmed
-  terminal observation, write or issuer receipt stops work and requires external
-  resolution before any subsequent grant. The issuer retains open transitions
-  across transport failure, withdrawal, process shutdown and reconnect.
+  for the binding that opened the transition. The durable journal records that prior
+  invocation, operation and sequence in `cpu_settlement`. The issuer audits the exact
+  transition, persists the resulting commitment and debits the transition once
+  before acknowledging. The hash covers the bounded compact journal JSON after
+  applying the final footer to its row. An unconfirmed terminal observation, write or
+  issuer receipt stops the trainer. The issuer retains open transitions across lost
+  requests, lost replies, withdrawal, shutdown and reconnect.
+- A fresh resume permit requests `reconcile` with the new binding and the exact sealed
+  local history before requesting `restore`. A fresh permit provides only the right
+  to request this check when a prior transition is outstanding. The issuer confirms
+  the prior invocation, operation, sequence, frame and full history against its own
+  durable outcome. It reuses an existing debit when the earlier request applied, and
+  withholds affirmation for an open transition unless independently reconciled.
+  A different binding, rollback, mismatched history or failed acknowledgement
+  cannot admit restore. A CPU FIT staged handle stays confined to the session that
+  staged it, including at ordinary trainer entry points.
 
 The CPU FIT journal uses version 4 and carries a lineage commitment to the
 profile, selector, signed scope and limits. Version 3 journals retain their
@@ -155,7 +169,8 @@ anchor remain committed. The trainer returns a wall stop, disarms the session, a
 the timeout and full settlement charge in the attempt history. That charge prevents another
 operation under the exhausted wall budget.
 The final 41-byte checksummed footer, sync and journal replacement are administrative
-settlement. This bounded tail has a write debit and no further device work or callbacks.
+settlement. This bounded tail has a write debit and no further device work. CPU FIT
+requests its issuer acknowledgement after durable local settlement.
 Wall time is sampled before that footer. Failed footer or journal replacement leaves no
 usable settlement. Recovery requires a verified frame and a matching settled journal;
 a prepared but unsettled frame requires external reconciliation, even if it was published.

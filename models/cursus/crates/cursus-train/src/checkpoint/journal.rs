@@ -93,6 +93,8 @@ pub(crate) struct Journal {
     version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "cpu_lineage")]
     cpu_lineage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "cpu_transition")]
+    cpu_settlement: Option<CpuTransition>,
     run: String,
     arm: ArmId,
     shape: [usize; 2],
@@ -102,6 +104,14 @@ pub(crate) struct Journal {
     draft_training: std::collections::BTreeMap<u64, crate::arms::DraftTrainingWork>,
     intent: Option<Intent>,
     prepared: Option<Prepared>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CpuTransition {
+    invocation: String,
+    operation: Operation,
+    sequence: u64,
 }
 
 /// Frames supplied by a live model must still have the expected exact identity.
@@ -123,6 +133,7 @@ pub(crate) struct LockedJournal {
 pub(crate) struct SettledHistory<'a> {
     pub(crate) frame_sha256: Option<&'a str>,
     pub(crate) rows: u64,
+    cpu_settlement: Option<&'a CpuTransition>,
     history_sha256: String,
     settled: Cost,
     step: u64,
@@ -351,6 +362,7 @@ impl Journal {
                 return Ok(Self {
                     version: version(cpu_lineage),
                     cpu_lineage: cpu_lineage.map(str::to_owned),
+                    cpu_settlement: None,
                     run: plan.journal_digest().into(),
                     arm,
                     shape,
@@ -393,6 +405,7 @@ impl Journal {
         }
         if journal.version != version(cpu_lineage)
             || journal.cpu_lineage.as_deref() != cpu_lineage
+            || !journal.valid_cpu_settlement()
             || journal.run != plan.journal_digest()
             || journal.arm != arm
             || journal.shape != shape
@@ -415,12 +428,36 @@ impl Journal {
         Ok(journal)
     }
 
+    fn valid_cpu_settlement(&self) -> bool {
+        match (self.cpu_only(), &self.cpu_settlement, self.history.last()) {
+            (false, None, _) | (true, None, None) => true,
+            (true, Some(transition), Some(last)) => {
+                is_digest(&transition.invocation)
+                    && transition.sequence == last.sequence
+                    && transition.operation == last.operation
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn bind_cpu_settlement(&mut self, invocation: &str, attempt: &AttemptRecord) {
+        self.cpu_settlement = Some(CpuTransition {
+            invocation: invocation.into(),
+            operation: attempt.operation,
+            sequence: attempt.sequence,
+        });
+    }
+
     pub(crate) fn cpu_only(&self) -> bool {
         self.cpu_lineage.is_some()
     }
 
     pub(crate) fn settled_history(&self) -> Result<SettledHistory<'_>> {
-        if !self.cpu_only() || self.intent.is_some() || self.prepared.is_some() {
+        if !self.cpu_only()
+            || !self.valid_cpu_settlement()
+            || self.intent.is_some()
+            || self.prepared.is_some()
+        {
             return Err(Error::Journal("CPU FIT history is absent or unresolved"));
         }
         let step = self.history.last().map_or(0, |last| {
@@ -429,6 +466,7 @@ impl Journal {
         Ok(SettledHistory {
             frame_sha256: self.frame.as_deref(),
             rows: self.history.len() as u64,
+            cpu_settlement: self.cpu_settlement.as_ref(),
             history_sha256: sha256(&encode(self)?),
             settled: self.cost(),
             step,
@@ -599,6 +637,12 @@ fn cpu_lineage<'de, D: Deserializer<'de>>(
     decoder: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(decoder).map(Some)
+}
+
+fn cpu_transition<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Option<CpuTransition>, D::Error> {
+    CpuTransition::deserialize(decoder).map(Some)
 }
 
 fn version(cpu_lineage: Option<&str>) -> u32 {

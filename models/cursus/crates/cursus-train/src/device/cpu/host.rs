@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, manifest::Budget, state::StopReason};
@@ -17,6 +19,19 @@ impl HostBytes {
             left.checked_add(right).ok_or(Error::Admission("dense CPU resource bound overflow"))
         };
         Ok(Self { host: sum(self.host, other.host)?, storage: sum(self.storage, other.storage)? })
+    }
+
+    fn minimum(self, other: Self) -> Self {
+        Self { host: self.host.min(other.host), storage: self.storage.min(other.storage) }
+    }
+
+    fn headroom(self, overhead: Self) -> Result<Self> {
+        let remaining =
+            |cap: u64, used: u64| cap.checked_sub(used).ok_or(Error::Stop(StopReason::Resource));
+        Ok(Self {
+            host: remaining(self.host, overhead.host)?,
+            storage: remaining(self.storage, overhead.storage)?,
+        })
     }
 
     fn within(self, ceiling: Self) -> bool {
@@ -89,7 +104,7 @@ impl Observation {
         budget: Budget,
         limits: &HostLimits,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<HostBytes> {
         if self.cancelled {
             return Err(Error::Stop(StopReason::Cancelled));
         }
@@ -111,16 +126,61 @@ impl Observation {
         if matches!(boundary, Boundary::Update { .. }) && !self.update_allowed {
             return Err(Error::Admission("this CPU optimizer update lacks permission"));
         }
-        let peak = binding.peak.add(self.pressure.total(limits.threads)?)?;
-        let required = peak.add(limits.reserve)?;
+        let pressure = self.pressure.total(limits.threads)?;
+        let headroom = self
+            .available
+            .minimum(limits.ceiling)
+            .minimum(HostBytes { host: budget.host_bytes, storage: budget.ssd_bytes })
+            .headroom(pressure.add(limits.reserve)?)?;
         if self.required_spill
-            || !self.observed.within(peak)
-            || !required.within(self.available)
-            || !required.within(limits.ceiling)
-            || !required.within(HostBytes { host: budget.host_bytes, storage: budget.ssd_bytes })
+            || !self.observed.within(binding.peak.add(pressure)?)
+            || !binding.peak.within(headroom)
         {
             return Err(Error::Stop(StopReason::Resource));
         }
+        Ok(headroom)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HostMeter(Mutex<OperationPeak>);
+
+#[derive(Default)]
+struct OperationPeak {
+    headroom: HostBytes,
+    peak: HostBytes,
+}
+
+impl HostMeter {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, OperationPeak>> {
+        self.0.lock().map_err(|_| Error::Admission("CPU FIT resource accounting is unavailable"))
+    }
+
+    pub(in crate::device) fn reset(&self) -> Result<()> {
+        self.lock()?.peak = HostBytes::default();
         Ok(())
+    }
+
+    pub(super) fn survey(&self, headroom: HostBytes) -> Result<()> {
+        let mut operation = self.lock()?;
+        operation.headroom = headroom;
+        operation.check()
+    }
+
+    pub(crate) fn observe(&self, host: u64, storage: u64) -> Result<()> {
+        let mut operation = self.lock()?;
+        operation.peak.host = operation.peak.host.max(host);
+        operation.peak.storage = operation.peak.storage.max(storage);
+        operation.check()
+    }
+}
+
+impl OperationPeak {
+    fn check(&self) -> Result<()> {
+        if self.peak.within(self.headroom) {
+            Ok(())
+        } else {
+            Err(Error::Stop(StopReason::Resource))
+        }
     }
 }

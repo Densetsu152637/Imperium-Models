@@ -13,13 +13,14 @@ use crate::{
     state::{ObservationPhase, StopReason},
     trainer::{
         RunIo, Trainer,
-        accelerator::{Tripwire, discovery_control},
+        accelerator::{Call, Tripwire, discovery_control, loader_control, worker_unwind_control},
     },
 };
 
 use super::support::{ARM, D5, data, no_cost, with_plan};
 
 mod issuer;
+mod r2;
 
 use issuer::{Case, Fault, LiveSource, now};
 
@@ -184,6 +185,7 @@ fn cpu_fit_requires_host_exclusivity_reserves_and_fresh_monitoring() {
             Fault::Nonexclusive,
             Fault::Unmonitored,
             Fault::UnknownPressure,
+            Fault::OverflowPressure,
             Fault::AbsentStorage,
             Fault::ThinRam,
             Fault::WrongLease,
@@ -330,7 +332,7 @@ fn cpu_fit_refuses_a_locally_valid_old_or_altered_history_before_restore() {
         case.issuer.rotate();
         let stale = case.issuer.connect().unwrap();
         assert!(case.open(plan, authority, &stale, true).is_err());
-        assert_eq!(case.issuer.edit(|state| state.restores.len()), 1);
+        assert_eq!(case.issuer.edit(|state| state.reconciliations.len()), 1);
 
         fs::write(&case.path, new_frame).unwrap();
         fs::write(case.journal_path(), &new_journal).unwrap();
@@ -353,7 +355,7 @@ fn cpu_fit_refuses_a_locally_valid_old_or_altered_history_before_restore() {
         case.issuer.rotate();
         let altered = case.issuer.connect().unwrap();
         assert!(case.open(plan, authority, &altered, true).is_err());
-        let restores = case.issuer.edit(|state| state.restores.clone());
+        let restores = case.issuer.edit(|state| state.reconciliations.clone());
         assert_eq!(restores.len(), 2);
         assert_eq!(restores[1]["settled"], latest["settled"]);
         assert_eq!(restores[1]["frame_sha256"], latest["frame_sha256"]);
@@ -500,6 +502,12 @@ fn cpu_fit_has_no_accelerator_effects() {
             Err(Error::Admission("synthetic accelerator tripwire"))
         ));
         assert_eq!(trace.calls(), 1);
+        assert_eq!(trace.at(Call::Discovery), 1);
+        loader_control().unwrap();
+        assert_eq!(trace.at(Call::Loader), 1);
+        assert!(worker_unwind_control().is_err());
+        assert_eq!(trace.at(Call::Worker), 1);
+        assert_eq!(trace.at(Call::Teardown), 1);
     }
 
     let trace = Tripwire::arm();
@@ -555,6 +563,16 @@ fn cpu_fit_has_no_accelerator_effects() {
 
         let mut trainer = case.open(plan, authority, &fit, false).unwrap();
         case.train_once(&mut trainer, authority).unwrap();
+        assert!(
+            trainer
+                .stage::<std::io::Cursor<&[u8]>>(
+                    authority,
+                    Purpose::Train,
+                    |_, _| panic!("synthetic stage callback panic"),
+                    &mut no_cost,
+                )
+                .is_err()
+        );
     });
     assert_eq!(trace.calls(), 0);
 }
