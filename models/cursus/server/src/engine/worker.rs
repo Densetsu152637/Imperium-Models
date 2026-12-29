@@ -205,6 +205,10 @@ impl From<EngineError> for WorkError {
 
 // The owner never crosses threads. Only its factory and host-side request/result channels do.
 pub(super) trait WorkerOwner {
+    // Ordinary owners must reach their existing guard and cache cancellation handling.
+    #[cfg(test)]
+    const SKIP_CANCELLED_AT_DEQUEUE: bool = false;
+
     fn info(&self) -> &ModelInfo;
 
     fn generate(
@@ -602,8 +606,8 @@ pub(super) fn make_run<'a>(
 /// Tokens between two checks for NaN logits in a running reply.
 pub(crate) const NAN_CHECK_TOKENS: usize = 64;
 
-fn serve_sequential(
-    mut owner: impl WorkerOwner,
+fn serve_sequential<W: WorkerOwner>(
+    mut owner: W,
     queue: mpsc::Receiver<Job>,
     dead: Arc<OnceLock<Stopped>>,
     admission: Arc<Mutex<()>>,
@@ -618,7 +622,8 @@ fn serve_sequential(
         #[cfg(test)]
         let _sender_permit = job.sender_permit;
         let Job { request, events, cancel, .. } = job;
-        if cancel.load(Ordering::Acquire) {
+        #[cfg(test)]
+        if W::SKIP_CANCELLED_AT_DEQUEUE && cancel.load(Ordering::Acquire) {
             events.send(Event::Done(Ok(aborted(request.prompt.len())))).ok();
             continue;
         }
@@ -690,9 +695,6 @@ impl Core {
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenStats, EngineError> {
         check_prompt(&self.info, request.prompt.len())?;
-        if cancel.load(Ordering::Acquire) {
-            return Ok(aborted(request.prompt.len()));
-        }
         self.check_pool(|| self.forget_kept())?;
         self.picked_from_nan(); // a note left by an earlier, abandoned request
         // The check reads the device once: before the first token leaves, then now and then.

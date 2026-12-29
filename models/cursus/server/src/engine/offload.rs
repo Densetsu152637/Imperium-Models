@@ -186,6 +186,8 @@ impl Owner {
 }
 
 impl WorkerOwner for Owner {
+    const SKIP_CANCELLED_AT_DEQUEUE: bool = true;
+
     fn info(&self) -> &ModelInfo {
         &self.info
     }
