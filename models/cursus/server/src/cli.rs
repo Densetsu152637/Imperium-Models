@@ -8,6 +8,7 @@
 //! counts, `--jinja`) are accepted and ignored, with a note on stderr when they ask for
 //! something this runtime does not do.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
@@ -123,6 +124,9 @@ pub struct Cli {
     /// `bf16` on CUDA, `f32` on CPU.
     #[arg(long, value_enum)]
     pub dtype: Option<DtypeArg>,
+    /// Request a CPU vocabulary suffix for the looped decoder. Split serving is unavailable.
+    #[arg(long, value_name = "ROWS")]
+    pub cpu_vocab_suffix: Option<NonZeroUsize>,
     /// Model name in responses; defaults to the weight file's name.
     #[arg(short = 'a', long)]
     pub alias: Option<String>,

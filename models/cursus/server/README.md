@@ -50,6 +50,25 @@ cursus-server --model weights/loop.safetensors --tokenizer tokenizer.json -c 409
 
 The sampling, scoring, tool-call, structured-output and streaming behaviour below is the same for looped models.
 
+### Split vocabulary serving
+
+A positive `--cpu-vocab-suffix ROWS` requests mixed placement and returns
+`unsupported route: split vocabulary serving is unavailable`. This applies to
+the main model, inherited options for `--add-model`, and direct calls to
+`load_engine`. The server refuses the request before reading model or tokenizer
+files, probing a device, or starting a listener or model worker. An invalid row
+count is a command-line error.
+
+The hosted server tests use a private Flex route with a real looped checkpoint,
+F32 precision and one slot. The primary-only control skips the same prompt
+projections as the serial and concurrent split controls. The tests compare
+ordered rows and seeded chat, verify cache publication and cancellation, and
+trace server-owned loss and retirement. Explicit reservations cover model and
+request payloads. The loader and the tests report placement sizes and completed
+operations separately. Cache hits in this route require a private trusted
+scope. Native transfer completion, driver-level loss containment and
+performance require separate evidence.
+
 ## What Imperium needs (the `llama-server` contract)
 
 Imperium (`imperium-local`) starts `llama-server --model <path> --host 127.0.0.1 --ctx-size <total> --parallel <slots> --n-gpu-layers <n> --cache-type-k <t> --cache-type-v <t> --jinja [--mmproj <path>] <extra args> --port <port>`, polls `GET /health` until it answers 2xx (503 while loading; it gives up if the process exits), then talks to `<base>/v1`. The agent loop streams `POST /v1/chat/completions` (`stream: true`, `stream_options.include_usage`, `tools`) and reads `delta.content`, `delta.tool_calls[]` (`index`, `id`, `function.name`, `function.arguments`) and the final `usage` chunk (`prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`). For context breakdowns it also calls `POST /tokenize` (`content`, `add_special`, `parse_special`), `POST /apply-template` (`messages`, `tools` to `prompt`) and `GET /props` (`default_generation_settings.n_ctx`); all three are optional on Imperium's side.

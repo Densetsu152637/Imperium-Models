@@ -22,7 +22,7 @@ fn check_prompt(info: &ModelInfo, tokens: usize) -> Result<(), EngineError> {
 pub struct Engine {
     info: ModelInfo,
     vocab: Arc<Vocab>,
-    jobs: Mutex<mpsc::Sender<Job>>,
+    jobs: Mutex<JobSender>,
     /// Set when a request panicked on the worker thread or the device was lost; the thread then
     /// stops.
     dead: Arc<OnceLock<Stopped>>,
@@ -53,6 +53,87 @@ pub(crate) enum Event {
     Done(Result<GenStats, EngineError>),
 }
 
+enum JobSender {
+    Ordinary(mpsc::Sender<Job>),
+    #[cfg(test)]
+    Bounded {
+        sender: mpsc::SyncSender<Job>,
+        pending: Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    },
+}
+
+pub(super) enum WorkError {
+    Retry(EngineError),
+    Stop(Stopped),
+}
+
+impl From<EngineError> for WorkError {
+    fn from(error: EngineError) -> Self {
+        match error {
+            EngineError::DeviceLost(lost) => Self::Stop(Stopped::Lost(lost)),
+            other => Self::Retry(other),
+        }
+    }
+}
+
+// The owner never crosses threads. Only its factory and host-side request/result channels do.
+pub(super) trait WorkerOwner {
+    fn info(&self) -> &ModelInfo;
+
+    fn generate(
+        &mut self,
+        request: GenRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenStats, WorkError>;
+
+    fn serve_batch(
+        self,
+        _slots: usize,
+        _report: Arc<Mutex<crate::batch::SlotsReport>>,
+        _queue: mpsc::Receiver<Job>,
+        _dead: Arc<OnceLock<Stopped>>,
+    ) where
+        Self: Sized,
+    {
+        unreachable!("this model has only one slot");
+    }
+
+    fn quarantine(self)
+    where
+        Self: Sized,
+    {
+        // Dropping a model can free its buffers on the lost device.
+        std::mem::forget(self);
+    }
+}
+
+impl WorkerOwner for Core {
+    fn info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    fn generate(
+        &mut self,
+        request: GenRequest,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenStats, WorkError> {
+        Core::generate(self, request, cancel, on_token).map_err(WorkError::from)
+    }
+
+    fn serve_batch(
+        self,
+        slots: usize,
+        report: Arc<Mutex<crate::batch::SlotsReport>>,
+        queue: mpsc::Receiver<Job>,
+        dead: Arc<OnceLock<Stopped>>,
+    ) {
+        crate::batch::Batcher::new(self, slots, report).serve(queue, dead);
+    }
+}
+
 impl Engine {
     /// Builds the model (loading `options.weights` or initialising random weights) and
     /// allocates the caches for `options.ctx` tokens, on a new worker thread that then serves
@@ -77,11 +158,43 @@ impl Engine {
         vocab: Arc<Vocab>,
         build: impl FnOnce(Arc<Vocab>) -> Result<Core, EngineError> + Send + 'static,
     ) -> Result<Self, EngineError> {
+        Self::spawn_worker(
+            slots,
+            vocab,
+            #[cfg(test)]
+            None,
+            build,
+        )
+    }
+
+    pub(super) fn spawn_worker<W: WorkerOwner>(
+        slots: usize,
+        vocab: Arc<Vocab>,
+        #[cfg(test)] queue_limit: Option<usize>,
+        build: impl FnOnce(Arc<Vocab>) -> Result<W, EngineError> + Send + 'static,
+    ) -> Result<Self, EngineError> {
         let report =
             (slots > 1).then(|| Arc::new(Mutex::new(crate::batch::SlotsReport::default())));
         let worker_report = report.clone();
         let (ready, built) = mpsc::channel();
-        let (jobs, queue) = mpsc::channel::<Job>();
+        #[cfg(test)]
+        let (jobs, queue) = if let Some(limit) = queue_limit {
+            let (jobs, queue) = mpsc::sync_channel(limit);
+            (JobSender::Bounded { sender: jobs, pending: Default::default(), limit }, queue)
+        } else {
+            let (jobs, queue) = mpsc::channel();
+            (JobSender::Ordinary(jobs), queue)
+        };
+        #[cfg(not(test))]
+        let (jobs, queue) = {
+            let (jobs, queue) = mpsc::channel();
+            (JobSender::Ordinary(jobs), queue)
+        };
+        #[cfg(test)]
+        let pending = match &jobs {
+            JobSender::Bounded { pending, .. } => Some(pending.clone()),
+            JobSender::Ordinary(_) => None,
+        };
         let worker_vocab = vocab.clone();
         let dead = Arc::new(OnceLock::new());
         let worker_dead = dead.clone();
@@ -93,10 +206,10 @@ impl Engine {
             .name("cursus-engine".into())
             .spawn(move || {
                 let built = catch_unwind(AssertUnwindSafe(|| build(worker_vocab)));
-                let core = match built {
-                    Ok(Ok(core)) => {
-                        ready.send(Ok(core.info.clone())).ok();
-                        core
+                let owner = match built {
+                    Ok(Ok(owner)) => {
+                        ready.send(Ok(owner.info().clone())).ok();
+                        owner
                     }
                     Ok(Err(e)) => {
                         ready.send(Err(e)).ok();
@@ -107,49 +220,25 @@ impl Engine {
                             Stopped::Panicked(message) => {
                                 EngineError::Device(format!("loading panicked: {message}"))
                             }
-                            Stopped::Lost(lost) => lost.into(),
+                            other => other.error(),
                         };
                         ready.send(Err(error)).ok();
                         return;
                     }
                 };
                 if let Some(report) = worker_report {
-                    crate::batch::Batcher::new(core, slots, report).serve(queue, worker_dead);
+                    owner.serve_batch(slots, report, queue, worker_dead);
                     return;
                 }
-                // Ends when the engine (its sender) is dropped, or after a panic.
-                let mut waiting = std::collections::VecDeque::new();
-                while let Some(Job { request, events, cancel }) = next_job(&queue, &mut waiting) {
-                    let mut on_token = |token| {
-                        !cancel.load(Ordering::Relaxed) && events.send(Event::Token(token)).is_ok()
-                    };
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        #[cfg(debug_assertions)]
-                        {
-                            let ms = worker_panic_after.swap(0, Ordering::Relaxed);
-                            if ms > 0 {
-                                std::thread::sleep(std::time::Duration::from_millis(ms));
-                                panic!("the test hook's panic");
-                            }
-                        }
-                        core.generate(request, &cancel, &mut on_token)
-                    }));
-                    let stopped = match result {
-                        Ok(Err(EngineError::DeviceLost(lost))) => Stopped::Lost(lost),
-                        Ok(result) => {
-                            events.send(Event::Done(result)).ok();
-                            continue;
-                        }
-                        Err(panic) => Stopped::from_panic(panic.as_ref()),
-                    };
-                    worker_dead.set(stopped.clone()).ok();
-                    if stopped.lost().is_some() {
-                        // Dropping the model would free its buffers on the lost device.
-                        std::mem::forget(core);
-                    }
-                    events.send(Event::Done(Err(stopped.error()))).ok();
-                    return;
-                }
+                serve_sequential(
+                    owner,
+                    queue,
+                    worker_dead,
+                    #[cfg(test)]
+                    pending,
+                    #[cfg(debug_assertions)]
+                    worker_panic_after,
+                );
             })
             .map_err(|e| EngineError::Device(format!("cannot start the engine thread: {e}")))?;
         let info = built
@@ -165,6 +254,68 @@ impl Engine {
             #[cfg(debug_assertions)]
             panic_after,
         })
+    }
+
+    pub(super) fn submit(&self, request: GenRequest) -> Result<mpsc::Receiver<Event>, EngineError> {
+        check_prompt(&self.info, request.prompt.len())?;
+        if let Some(stopped) = self.dead.get() {
+            return Err(stopped.later_error());
+        }
+        // With batching, room for the whole reply: the worker never waits on one listener.
+        let room = self.in_flight.min(request.max_tokens.saturating_add(self.info.unit + 2));
+        let (events, received) = mpsc::sync_channel(room);
+        let cancel = request.cancel.clone();
+        let job = Job { request, events, cancel };
+        match &*self.jobs.lock().unwrap_or_else(|p| p.into_inner()) {
+            JobSender::Ordinary(sender) => sender.send(job).map_err(|_| self.stopped_error())?,
+            #[cfg(test)]
+            JobSender::Bounded { sender, pending, limit } => {
+                let full = || EngineError::Device("the engine request queue is full".into());
+                pending
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count < *limit).then_some(count + 1)
+                    })
+                    .map_err(|_| full())?;
+                if let Err(error) = sender.try_send(job) {
+                    pending.fetch_sub(1, Ordering::AcqRel);
+                    return Err(match error {
+                        mpsc::TrySendError::Full(_) => full(),
+                        mpsc::TrySendError::Disconnected(_) => self.stopped_error(),
+                    });
+                }
+            }
+        }
+        Ok(received)
+    }
+
+    pub(super) fn relay(
+        &self,
+        received: mpsc::Receiver<Event>,
+        cancel: &AtomicBool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenStats, EngineError> {
+        let gone = || self.stopped_error();
+        let mut listening = true;
+        loop {
+            match received.recv().map_err(|_| gone())? {
+                // Tokens the worker sent before it saw the cancel are dropped.
+                Event::Token(token) if listening && !cancel.load(Ordering::Acquire) => {
+                    if !on_token(token) {
+                        listening = false;
+                        cancel.store(true, Ordering::Release);
+                    }
+                }
+                Event::Token(_) => {}
+                Event::Done(result) => return result,
+            }
+        }
+    }
+
+    fn stopped_error(&self) -> EngineError {
+        match self.dead.get() {
+            Some(stopped) => stopped.later_error(),
+            None => EngineError::Device("the engine thread stopped".into()),
+        }
     }
 
     /// Test hook, debug builds only: the next request panics on the worker thread after
@@ -206,40 +357,97 @@ impl Backend for Engine {
         request: GenRequest,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenStats, EngineError> {
-        check_prompt(&self.info, request.prompt.len())?;
-        if let Some(stopped) = self.dead.get() {
-            return Err(stopped.later_error());
-        }
-        // With batching, room for the whole reply: the worker never waits on one listener.
-        let room = self.in_flight.min(request.max_tokens.saturating_add(self.info.unit + 2));
-        let (events, received) = mpsc::sync_channel(room);
         let cancel = request.cancel.clone();
-        let job = Job { request, events, cancel: cancel.clone() };
-        // A worker that stopped drops the queued jobs: say why.
-        let gone = || match self.dead.get() {
-            Some(stopped) => stopped.later_error(),
-            None => EngineError::Device("the engine thread stopped".into()),
-        };
-        self.jobs.lock().unwrap_or_else(|p| p.into_inner()).send(job).map_err(|_| gone())?;
-        let mut listening = true;
-        loop {
-            match received.recv().map_err(|_| gone())? {
-                // Tokens the worker sent before it saw the cancel are dropped.
-                Event::Token(token) if listening => {
-                    if !on_token(token) {
-                        listening = false;
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
-                Event::Token(_) => {}
-                Event::Done(result) => return result,
-            }
-        }
+        let received = self.submit(request)?;
+        self.relay(received, &cancel, on_token)
     }
+}
+
+pub(super) fn make_run<'a>(
+    request: GenRequest,
+    ids: Specials,
+    cancel: &'a AtomicBool,
+    on_token: &'a mut dyn FnMut(u32) -> bool,
+) -> (Vec<u32>, Run<'a>) {
+    let run = Run {
+        stable_prefix: request.stable_prefix,
+        sampler: Sampler::new(request.sampling),
+        params: request.sampling,
+        constraint: request.constraint,
+        ids,
+        on_token,
+        cancel,
+        max_tokens: request.max_tokens.max(1),
+        emitted: 0,
+    };
+    (request.prompt, run)
 }
 
 /// Tokens between two checks for NaN logits in a running reply.
 pub(crate) const NAN_CHECK_TOKENS: usize = 64;
+
+fn serve_sequential(
+    mut owner: impl WorkerOwner,
+    queue: mpsc::Receiver<Job>,
+    dead: Arc<OnceLock<Stopped>>,
+    #[cfg(test)] pending: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(debug_assertions)] panic_after: Arc<std::sync::atomic::AtomicU64>,
+) {
+    // Ends when the engine (its sender) is dropped, or after a panic.
+    let mut waiting = std::collections::VecDeque::new();
+    while let Some(Job { request, events, cancel }) = next_job(&queue, &mut waiting) {
+        #[cfg(test)]
+        if let Some(pending) = &pending {
+            // Moving a job into the priority deque does not free its queue charge.
+            pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        if cancel.load(Ordering::Acquire) {
+            events.send(Event::Done(Ok(aborted(request.prompt.len())))).ok();
+            continue;
+        }
+        let mut on_token = |token| {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            if events.send(Event::Token(token)).is_ok() {
+                return true;
+            }
+            cancel.store(true, Ordering::Release);
+            false
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(debug_assertions)]
+            {
+                let ms = panic_after.swap(0, Ordering::Relaxed);
+                if ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    panic!("the test hook's panic");
+                }
+            }
+            owner.generate(request, &cancel, &mut on_token)
+        }));
+        let stopped = match result {
+            Ok(Err(WorkError::Stop(stopped))) => stopped,
+            Ok(Err(WorkError::Retry(error))) => {
+                events.send(Event::Done(Err(error))).ok();
+                continue;
+            }
+            Ok(Ok(stats)) => {
+                events.send(Event::Done(Ok(stats))).ok();
+                continue;
+            }
+            Err(panic) => Stopped::from_panic(panic.as_ref()),
+        };
+        dead.set(stopped.clone()).ok();
+        if stopped.lost().is_some() {
+            owner.quarantine();
+        }
+        drop(waiting);
+        drop(queue);
+        events.send(Event::Done(Err(stopped.error()))).ok();
+        return;
+    }
+}
 
 fn next_job(
     incoming: &mpsc::Receiver<Job>,
@@ -261,6 +469,9 @@ impl Core {
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenStats, EngineError> {
         check_prompt(&self.info, request.prompt.len())?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(aborted(request.prompt.len()));
+        }
         self.check_pool(|| self.forget_kept())?;
         self.picked_from_nan(); // a note left by an earlier, abandoned request
         // The check reads the device once: before the first token leaves, then now and then.
@@ -284,29 +495,19 @@ impl Core {
         cancel: &AtomicBool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenStats, EngineError> {
-        let mut run = Run {
-            stable_prefix: request.stable_prefix,
-            sampler: Sampler::new(request.sampling),
-            params: request.sampling,
-            constraint: request.constraint,
-            ids: self.vocab.ids,
-            on_token,
-            cancel,
-            max_tokens: request.max_tokens.max(1),
-            emitted: 0,
-        };
+        let (prompt, mut run) = make_run(request, self.vocab.ids, cancel, on_token);
         if let Some(hybrid) = &self.hybrid {
             let mut hybrid = hybrid.lock().unwrap_or_else(|p| p.into_inner());
-            return self.generate_hybrid(&mut hybrid, &request.prompt, &mut run);
+            return self.generate_hybrid(&mut hybrid, &prompt, &mut run);
         }
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         match &mut *state {
             State::Tok { model, caches, kept, graphs } => {
-                self.generate_tok(model, caches, kept, graphs, &request.prompt, &mut run)
+                self.generate_tok(model, caches, kept, graphs, &prompt, &mut run)
             }
-            State::Looped(looped) => self.generate_looped(looped, &request.prompt, &mut run),
+            State::Looped(looped) => self.generate_looped(looped, &prompt, &mut run),
             State::Ncm { model, cache, kept, graphs } => {
-                self.generate_ncm(model, cache, kept, graphs, &request.prompt, &mut run)
+                self.generate_ncm(model, cache, kept, graphs, &prompt, &mut run)
             }
             State::Empty => unreachable!("the sequential loop keeps its model"),
         }

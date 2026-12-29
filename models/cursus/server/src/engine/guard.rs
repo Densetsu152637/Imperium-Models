@@ -36,6 +36,26 @@ impl DeviceGuard {
         self.sync(device)?;
         Ok(self.probe.reserved(device).filter(|held| *held > cap).map(|held| (held, cap)))
     }
+
+    /// Fails when the memory pool holds more than its cap. First it gives back what it can: the
+    /// kept prompt states (`drop_kept`), which only cost a later prefill, and unused memory.
+    /// Call it between requests.
+    pub(super) fn check_pool(
+        &self,
+        device: &Device,
+        drop_kept: impl FnOnce(),
+    ) -> Result<(), EngineError> {
+        if self.over_cap(device)?.is_none() {
+            return Ok(());
+        }
+        drop_kept();
+        self.sync(device)?;
+        self.probe.release_unused(device);
+        match self.over_cap(device)? {
+            None => Ok(()),
+            Some((held, cap)) => Err(EngineError::PoolFull { held: gib(held), cap: gib(cap) }),
+        }
+    }
 }
 
 /// Why an engine serves no more requests.
@@ -45,6 +65,8 @@ pub(crate) enum Stopped {
     Panicked(String),
     /// Nothing may touch the device again.
     Lost(DeviceLost),
+    #[cfg(test)]
+    WorkerStopped,
 }
 
 impl Stopped {
@@ -63,6 +85,8 @@ impl Stopped {
                 EngineError::Device(format!("generation panicked: {message}"))
             }
             Self::Lost(lost) => lost.clone().into(),
+            #[cfg(test)]
+            Self::WorkerStopped => EngineError::Device(self.message()),
         }
     }
 
@@ -73,6 +97,8 @@ impl Stopped {
                 EngineError::Device(format!("the engine stopped after a panic: {message}"))
             }
             Self::Lost(lost) => lost.clone().into(),
+            #[cfg(test)]
+            Self::WorkerStopped => EngineError::Device(self.message()),
         }
     }
 
@@ -80,37 +106,47 @@ impl Stopped {
         match self {
             Self::Panicked(message) => message.clone(),
             Self::Lost(lost) => lost.to_string(),
+            #[cfg(test)]
+            Self::WorkerStopped => "CPU projection worker stopped".into(),
         }
     }
 
     pub(crate) fn lost(&self) -> Option<&DeviceLost> {
         match self {
-            Self::Panicked(_) => None,
             Self::Lost(lost) => Some(lost),
+            _ => None,
         }
     }
 }
 
 impl Core {
+    // Keep the constructed owner available if its first pool check or warmup reports loss.
+    pub(super) fn finish_startup(self, warmup: bool) -> Result<Self, EngineError> {
+        let checked = cursus_guard::loss::catch_device_loss(|| {
+            if warmup {
+                self.warm_up()?;
+            }
+            self.check_pool(|| self.forget_kept())
+        })
+        .unwrap_or_else(|lost| Err(lost.into()));
+        match checked {
+            Ok(()) => Ok(self),
+            Err(error) => {
+                if matches!(error, EngineError::DeviceLost(_)) {
+                    std::mem::forget(self);
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Waits for the queued device work; an error means that the device was lost.
     pub(crate) fn sync(&self) -> Result<(), EngineError> {
         self.guard.sync(&self.device)
     }
 
-    /// Fails when the memory pool holds more than its cap. First it gives back what it can: the
-    /// kept prompt states (`drop_kept`), which only cost a later prefill, and unused memory.
-    /// Call it between requests.
     pub(crate) fn check_pool(&self, drop_kept: impl FnOnce()) -> Result<(), EngineError> {
-        if self.guard.over_cap(&self.device)?.is_none() {
-            return Ok(());
-        }
-        drop_kept();
-        self.guard.sync(&self.device)?;
-        self.guard.probe.release_unused(&self.device);
-        match self.guard.over_cap(&self.device)? {
-            None => Ok(()),
-            Some((held, cap)) => Err(EngineError::PoolFull { held: gib(held), cap: gib(cap) }),
-        }
+        self.guard.check_pool(&self.device, drop_kept)
     }
 
     /// Whether a token was picked from logits with a NaN since the last call.

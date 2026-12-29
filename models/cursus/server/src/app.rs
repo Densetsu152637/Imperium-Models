@@ -129,6 +129,7 @@ fn first_existing(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
 
 /// Turns the command line into a plan, checking the files it names.
 pub fn plan(cli: &Cli) -> Result<Plan, String> {
+    check_serving_route(cli).map_err(|e| e.to_string())?;
     if let Some(path) = cli.model.as_ref().filter(|p| !cli.random_weights && !p.is_file()) {
         return Err(format!("model file {} not found", path.display()));
     }
@@ -197,16 +198,23 @@ pub enum LoadError {
     Setup(String),
 }
 
+/// Checks serving placement before a caller starts any model or runtime work.
+pub fn check_serving_route(cli: &Cli) -> Result<(), LoadError> {
+    match cli.cpu_vocab_suffix {
+        Some(_) => Err(EngineError::Unsupported(
+            "unsupported route: split vocabulary serving is unavailable".into(),
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
 /// Loads the tokenizer, builds the model and allocates its caches, with the device checks of
 /// `guard`. Slow for big models.
 pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine, LoadError> {
-    let vocab_size = plan.config.vocab_size();
+    check_serving_route(cli)?;
     let quant = cli.quant_spec().map_err(LoadError::Setup)?;
-    let vocab = match &plan.tokenizer {
-        Some(path) => Vocab::from_file(path, vocab_size),
-        None => Vocab::new(byte_tokenizer(), vocab_size),
-    }
-    .map_err(EngineError::from)?;
+    let vocab = load_vocab(plan)?;
     // Before the device is first used: CubeCL reads its configuration once per process.
     #[cfg(feature = "cuda")]
     if plan.device == DeviceChoice::Cuda && !cli.no_kernel_cache {
@@ -256,6 +264,15 @@ pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine,
         slots: plan.slots,
     };
     Ok(Engine::guarded(options, Arc::new(vocab), guard)?)
+}
+
+pub(crate) fn load_vocab(plan: &Plan) -> Result<Vocab, EngineError> {
+    let vocab_size = plan.config.vocab_size();
+    match &plan.tokenizer {
+        Some(path) => Vocab::from_file(path, vocab_size),
+        None => Vocab::new(byte_tokenizer(), vocab_size),
+    }
+    .map_err(EngineError::from)
 }
 
 /// A server that is listening; the model loads in the background.
@@ -316,6 +333,7 @@ pub async fn device_loss(state: Arc<AppState>, grace: Duration) -> DeviceLost {
 
 /// The plan of an added model: the command line with the spec's source, alias, slots and context.
 fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
+    check_serving_route(cli).map_err(|e| e.to_string())?;
     let mut sub = cli.clone();
     sub.config = spec.config.clone();
     sub.tokenizer = None;
@@ -446,10 +464,7 @@ fn load_all(
                 entry.set_backend(Arc::new(engine));
             }
             Err(error) => {
-                if let LoadError::Engine(EngineError::DeviceLost(lost)) = &error {
-                    state.set_device_lost(lost.clone());
-                }
-                entry.set_failure(error.to_string());
+                record_load_failure(state, entry, &error);
                 return Err(format!("cannot load `{}`: {error}", plan.alias));
             }
         }
@@ -457,8 +472,16 @@ fn load_all(
     Ok(())
 }
 
+pub(crate) fn record_load_failure(state: &AppState, entry: &ModelEntry, error: &LoadError) {
+    if let LoadError::Engine(EngineError::DeviceLost(lost)) = error {
+        state.set_device_lost(lost.clone());
+    }
+    entry.set_failure(error.to_string());
+}
+
 /// Binds the listener at once and loads the models in the background.
 pub async fn start(cli: Cli) -> Result<Running, String> {
+    check_serving_route(&cli).map_err(|e| e.to_string())?;
     start_on(cli, &Machine::real()).await
 }
 
@@ -495,12 +518,17 @@ pub async fn run(cli: Cli, machine: &Machine) -> ExitCode {
         ended = running.wait() => ended.map_or_else(failed, |()| ExitCode::SUCCESS),
         // Not a return: ending the runtime waits for its threads, and one may be stuck in a call
         // to the lost device.
-        _ = device_loss => std::process::exit(DEVICE_LOST_EXIT.into()),
+        lost = device_loss => exit_after_device_loss(lost),
     }
+}
+
+pub(crate) fn exit_after_device_loss(_lost: DeviceLost) -> ! {
+    std::process::exit(DEVICE_LOST_EXIT.into());
 }
 
 /// [`start`] on `machine`.
 pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
+    check_serving_route(&cli).map_err(|e| e.to_string())?;
     let vision = VisionConfig::new(
         cli.vision_components,
         cli.vision_expert_url.clone(),
@@ -617,6 +645,21 @@ mod tests {
         let spec = format!("f={}", weights.display());
         let file = added(&["--random-weights", "--arch", "looped", "--add-model", &spec]);
         assert!(matches!(file.config, ModelConfig::Legacy(_)));
+    }
+
+    #[test]
+    fn added_model_refuses_the_inherited_split_before_resolving_its_files() {
+        let cli = Cli::try_parse_from([
+            "cursus-server",
+            "--random-weights",
+            "--cpu-vocab-suffix",
+            "16",
+            "--add-model",
+            "secondary=unread.safetensors,config=unread.toml",
+        ])
+        .unwrap();
+        let error = plan_added(&cli, &cli.add_models[0]).unwrap_err();
+        assert_eq!(error, "unsupported route: split vocabulary serving is unavailable");
     }
 
     #[tokio::test]
