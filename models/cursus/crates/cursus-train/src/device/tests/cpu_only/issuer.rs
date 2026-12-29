@@ -366,6 +366,8 @@ pub(super) struct Case {
     pub(super) data: Fixture,
     pub(super) issuer: Arc<Issuer>,
     pub(super) path: std::path::PathBuf,
+    pub(super) preregistration: Vec<u8>,
+    pub(super) positions: Vec<u8>,
     _dir: tempfile::TempDir,
 }
 
@@ -375,6 +377,7 @@ impl Case {
         let timestamp = now();
         data.grant["expires_unix"] = json!(timestamp + 600);
         data.run["ceilings"]["fixed_shared_middle"]["wall_ms"] = json!(120_000);
+        let (preregistration, positions) = pin_positions(&mut data, |_| {});
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("cpu-fit.ckp");
         let issuer = Issuer::new(json!({
@@ -395,11 +398,25 @@ impl Case {
                     "exports": 0, "failed_steps": 1},
             },
         }));
-        Self { data, issuer, path, _dir: dir }
+        Self { data, issuer, path, preregistration, positions, _dir: dir }
+    }
+
+    pub(super) fn set_positions(&mut self, edit: impl FnOnce(&mut Value)) {
+        (self.preregistration, self.positions) = pin_positions(&mut self.data, edit);
+        self.issuer.rotate();
+        self.issuer.edit(|state| {
+            state.configuration["scope"]["manifest_sha256"] = json!(sha256(&self.data.run_bytes()));
+        });
+    }
+
+    pub(super) fn checked_layout(&self, plan: &Plan) -> Result<Plan> {
+        plan.with_cpu_layout(&self.preregistration, &self.positions)
     }
 
     pub(super) fn run<T>(&self, work: impl FnOnce(&Plan, &LiveSource<'_, '_>) -> T) -> T {
-        with_plan(&self.data, |plan, authority| work(plan, &LiveSource(authority)))
+        with_plan(&self.data, |plan, authority| {
+            work(&self.checked_layout(plan).unwrap(), &LiveSource(authority))
+        })
     }
 
     pub(super) fn open(
@@ -436,6 +453,39 @@ impl Case {
         journal.push(".attempts.json");
         journal.into()
     }
+}
+
+fn pin_positions(data: &mut Fixture, edit: impl FnOnce(&mut Value)) -> (Vec<u8>, Vec<u8>) {
+    let plan = data.plan().unwrap();
+    let train: Vec<_> = plan
+        .training_shards()
+        .map(|index| {
+            let shard = &plan.input().token_shards[index];
+            let tokens = (shard.range.end - shard.range.start) / 4;
+            json!({
+                "shard_index": index, "object_sha256": shard.sha256, "range": shard.range,
+                "tokens": tokens, "segment_starts": [], "observed": vec![true; tokens - 1],
+            })
+        })
+        .collect();
+    let mut positions = json!({
+        "version": "princeps-pilot-positions/1",
+        "input_sha256": plan.run().input_sha256,
+        "checked_input_sha256": data.checked_input_sha256,
+        "evidence_sha256": plan.run().evidence_sha256,
+        "train": train,
+    });
+    edit(&mut positions);
+    let positions = serde_json::to_vec(&positions).unwrap();
+    let preregistration = serde_json::to_vec(&json!({
+        "version": "princeps-pilot-input-preregistration/1",
+        "checked_input_sha256": data.checked_input_sha256,
+        "positions_sha256": sha256(&positions),
+        "grant_ids": plan.run().grant_ids,
+    }))
+    .unwrap();
+    data.run["preregistration_sha256"] = json!(sha256(&preregistration));
+    (preregistration, positions)
 }
 
 pub(super) fn now() -> u64 {

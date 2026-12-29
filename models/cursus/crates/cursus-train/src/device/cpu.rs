@@ -187,6 +187,7 @@ impl CpuPolicy {
         {
             return Err(Error::Admission("invocation differs from dense CPU FIT scope"));
         }
+        plan.require_cpu_layout()?;
         limits.schedule.check(
             plan,
             invocation.arm,

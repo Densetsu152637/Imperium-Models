@@ -53,6 +53,34 @@ fn production_receiver_does_not_trust_transport_with_no_deployment_anchor() {
     }
 }
 
+#[test]
+fn cpu_only_production_receiver_requires_anchor_before_transport() {
+    use cursus_train::device::{FitReply, FitTransport, VerifiedFit};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingTransport(AtomicUsize);
+    impl FitTransport for CountingTransport {
+        fn exchange(&self, _: &[u8]) -> Result<FitReply> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(cursus_train::Error::Admission("inert test transport"))
+        }
+    }
+    let transport = Arc::new(CountingTransport(AtomicUsize::new(0)));
+    let refused = VerifiedFit::connect_cpu_only(&"a".repeat(64), transport.clone());
+    if option_env!("CURSUS_FIT_VERIFIER_ED25519").is_none() {
+        assert_eq!(transport.0.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            refused,
+            Err(cursus_train::Error::Admission("independent fit verification key is unconfigured"))
+        ));
+    } else {
+        assert!(refused.is_err());
+    }
+}
+
 struct Live<'a>(Authority<'a>);
 
 impl AuthorityProvider for Live<'_> {

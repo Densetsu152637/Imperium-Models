@@ -12,13 +12,12 @@ use crate::{
     admission::{Authority, AuthorityProvider, Purpose},
     checkpoint::{Checkpoint, ExpectedFrame, LockedJournal},
     device::{receiver::connect_pinned, session::CPU_ALLOCATIONS},
-    manifest::sha256,
     state::{Observation, ObservationPhase, StopReason},
     trainer::{RunIo, Trainer, effects::effects},
 };
 
 use super::super::{signed, support::D4};
-use super::{ARM, Case, Fault, no_cost, with_plan};
+use super::{ARM, Case, Fault, data, no_cost, with_plan};
 
 // The 12 MB capacities include 30 kB RAM and 40 kB storage reserve
 // plus independent simultaneous worker pressure of 4096 bytes of RAM.
@@ -317,11 +316,13 @@ fn cpu_fit_reconciles_lost_replies_without_duplicate_debits() {
 
 #[test]
 fn cpu_fit_restricted_staging_cannot_be_transferred_to_v1() {
-    let mut case = Case::new();
-    let legacy = signed::issuer(&mut case.data);
-    case.issuer.edit(|state| {
-        state.configuration["scope"]["manifest_sha256"] = json!(sha256(&case.data.run_bytes()));
-    });
+    let case = Case::new();
+    let mut legacy_data = data();
+    legacy_data.run = case.data.run.clone();
+    legacy_data.grant = case.data.grant.clone();
+    // V1 pins its reference set in the run. V2 pins producer positions in that slot.
+    let legacy = signed::issuer(&mut legacy_data);
+    assert_eq!(legacy_data.grant_bytes(), case.data.grant_bytes());
     let restricted = case.run(|plan, authority| {
         let fit = case.issuer.connect().unwrap();
         let mut trainer = case.open(plan, authority, &fit, false).unwrap();
@@ -335,7 +336,7 @@ fn cpu_fit_restricted_staging_cannot_be_transferred_to_v1() {
             .unwrap()
     });
 
-    with_plan(&case.data, |plan, authority| {
+    with_plan(&legacy_data, |plan, authority| {
         let start = |name| {
             let fit = connect_pinned(D4, legacy.clone(), legacy.anchor()).unwrap();
             Trainer::start_cpu(

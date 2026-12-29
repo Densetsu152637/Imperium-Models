@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    arms::{SelectedInputs, selected::SelectedRun},
+    arms::{
+        SelectedInputs,
+        selected::{CpuLayout, SelectedRun},
+    },
     manifest::{ArmId, InputManifest, Origin, Partition, RunManifest, Source, Stage, sha256},
 };
 
@@ -131,6 +134,7 @@ pub struct Plan {
     digest: String,
     checked_input_sha256: String,
     open_text: Option<OpenTextPins>,
+    cpu_layout: Option<CpuLayout>,
     pub(crate) selected: Option<Arc<SelectedRun>>,
 }
 
@@ -191,8 +195,26 @@ impl Plan {
             digest: sha256(run_bytes),
             checked_input_sha256,
             open_text,
+            cpu_layout: None,
             selected: None,
         })
+    }
+
+    /// Attaches the checked producer preregistration and positions for CPU-only FIT.
+    ///
+    /// The plan retains only the result of the bounded compatibility check. CPU-only
+    /// start and resume refuse independently pinned layouts the dense kernel cannot use.
+    pub fn with_cpu_layout(&self, preregistration: &[u8], positions: &[u8]) -> Result<Self> {
+        let cpu_layout = CpuLayout::parse(self, preregistration, positions)?;
+        Ok(Self { cpu_layout: Some(cpu_layout), ..self.clone() })
+    }
+
+    pub(crate) fn require_cpu_layout(&self) -> Result<()> {
+        match self.cpu_layout {
+            Some(CpuLayout::Compatible) => Ok(()),
+            Some(CpuLayout::Unsupported(reason)) => Err(Error::Admission(reason)),
+            None => Err(Error::Admission("CPU FIT requires checked producer positions")),
+        }
     }
 
     pub(crate) fn with_selection(&self, inputs: SelectedInputs<'_>) -> Result<Self> {

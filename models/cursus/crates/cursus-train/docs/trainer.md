@@ -67,12 +67,23 @@ exact allowed grant digests and the separately pinned FIT reference bytes.
 
 ### Dense CPU correctness FIT
 
-Use `VerifiedFit::connect_cpu_only` with the operator's selector and transport, then
-`Trainer::start_cpu` or `Trainer::resume_cpu` with that verifier. This profile covers
+Attach the exact producer preregistration and positions bytes to a parsed plan with
+`Plan::with_cpu_layout`. Use `VerifiedFit::connect_cpu_only` with the operator's
+selector and transport, then pass the prepared plan and verifier to
+`Trainer::start_cpu` or `Trainer::resume_cpu`. This profile covers
 the ordinary fixed shared-middle dense arm, training input and bounded read-only
 snapshots. Use a dedicated checkpoint path. The supported scope excludes selected
 extensions, evaluation, export, probes and accelerator use. Evidence from this
 profile supports correctness only.
+
+The run and independent issuer pin the producer preregistration, which pins the
+checked input, grant IDs and exact positions. The trainer checks the complete
+ordered training inventory against the approved input and receipt. Each lane
+uses one whole token object containing a single document, with every shifted
+target observed. Packed objects, partial ranges and excluded targets are
+refused before a CPU survey, one-use permit, ledger write, token read or model
+allocation, even on resume. Metadata verification uses a bounded parser and the
+fixed arm's host budget. The plan retains only the compatibility result.
 
 The operator provisions the existing build-pinned verification anchor and an
 independent issuer with a host-only collector. The issuer enforces exclusive CPU
