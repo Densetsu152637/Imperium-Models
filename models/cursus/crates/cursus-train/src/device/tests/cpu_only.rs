@@ -428,17 +428,48 @@ fn cpu_fit_refuses_wrong_profile_scope_and_replayed_authority() {
 
 #[test]
 fn cpu_fit_refuses_expired_or_mistargeted_one_use_permits() {
-    for fault in [Fault::ExpiredPermit, Fault::MismatchedPermit] {
+    issuer::assert_permit_window_timing();
+    for fault in [Fault::ExpiredPermit, Fault::MismatchedPermit, Fault::OverWindowPermit] {
+        let trace = Tripwire::arm();
         let case = Case::new();
         case.run(|plan, authority| {
             let fit = case.issuer.connect().unwrap();
             case.issuer.fault(fault);
             let before = CPU_ALLOCATIONS.with(Cell::get);
-            assert!(case.open(plan, authority, &fit, false).is_err());
+            let prior_effects = effects();
+            let writes = Cell::new(0);
+            let observations = Cell::new(0);
+            let result = Trainer::start_cpu(
+                plan,
+                authority,
+                ARM,
+                &fit,
+                RunIo {
+                    checkpoint: &case.path,
+                    observe: &mut |phase| {
+                        observations.set(observations.get() + 1);
+                        no_cost(phase)
+                    },
+                },
+                |_| {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(Error::Admission("dense CPU FIT permit is stale or mismatched"))
+            ));
+            assert_eq!(writes.get(), 0);
+            assert_eq!(observations.get(), 0);
             assert_eq!(CPU_ALLOCATIONS.with(Cell::get), before);
+            assert_eq!(effects(), prior_effects);
             assert_eq!(case.issuer.edit(|state| state.consumes), 1);
             assert_eq!(case.issuer.edit(|state| state.failures), 1);
+            assert!(case.issuer.edit(|state| state.latest.is_none()));
+            assert!(!case.path.exists());
             assert!(!case.journal_path().exists());
+            assert_eq!(trace.calls(), 0);
         });
     }
 }

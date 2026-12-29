@@ -27,6 +27,7 @@ pub(super) enum Fault {
     Replay,
     ExpiredPermit,
     MismatchedPermit,
+    OverWindowPermit,
     StaleSample,
     BadThreads,
     Nonexclusive,
@@ -64,6 +65,7 @@ pub(super) struct IssuerState {
     pub(super) samples: usize,
     pub(super) failures: usize,
     pub(super) steps: usize,
+    window_issued: bool,
     active: Option<Value>,
     pending: Option<(Value, Value, Value)>,
     first_consume: Option<(Vec<u8>, [u8; 64])>,
@@ -94,13 +96,7 @@ impl Issuer {
     }
 
     pub(super) fn rotate(&self) {
-        self.edit(|state| {
-            let window = &mut state.configuration["window"];
-            let next = window["generation"].as_u64().unwrap() + 1;
-            window["generation"] = json!(next);
-            state.active = None;
-            state.reconciled = None;
-        });
+        self.edit(IssuerState::rotate_window);
     }
 
     pub(super) fn connect(self: &Arc<Self>) -> Result<VerifiedFit> {
@@ -122,7 +118,7 @@ impl FitTransport for Issuer {
         let value = &request["payload"];
         let mut state = self.state.lock().unwrap();
         let payload = match operation {
-            "configure_cpu_only" => state.configuration.clone(),
+            "configure_cpu_only" => state.configure_at(now()),
             "survey" => state.observe(&value[0], &value[1]),
             "consume" => {
                 state.consumes += 1;
@@ -136,9 +132,8 @@ impl FitTransport for Issuer {
                 {
                     return Ok(FitReply { body: body.clone(), signature: *signature });
                 }
+                let expires_unix = state.permit_expiry(now())?;
                 state.active = Some(value.clone());
-                let expires_unix =
-                    if matches!(state.fault, Fault::ExpiredPermit) { now() } else { now() + 55 };
                 let mut binding = value.clone();
                 if matches!(state.fault, Fault::MismatchedPermit) {
                     binding["invocation"] = json!(D5);
@@ -216,6 +211,43 @@ impl FitTransport for Issuer {
 }
 
 impl IssuerState {
+    fn configure_at(&mut self, unix: u64) -> Value {
+        if !self.window_issued {
+            assert!(self.active.is_none());
+            let window = &mut self.configuration["window"];
+            window["starts_unix"] = json!(unix.saturating_sub(3));
+            window["ends_unix"] = json!(unix.saturating_add(120));
+            self.window_issued = true;
+        }
+        self.configuration.clone()
+    }
+
+    fn rotate_window(&mut self) {
+        let window = &mut self.configuration["window"];
+        let next = window["generation"].as_u64().unwrap() + 1;
+        window["generation"] = json!(next);
+        self.active = None;
+        self.reconciled = None;
+        self.window_issued = false;
+    }
+
+    fn permit_expiry(&self, unix: u64) -> Result<u64> {
+        assert!(self.window_issued);
+        let window = &self.configuration["window"];
+        let start = window["starts_unix"].as_u64().unwrap();
+        let end = window["ends_unix"].as_u64().unwrap();
+        if !(start..end).contains(&unix) {
+            return Err(Error::Admission("synthetic CPU FIT host window is not current"));
+        }
+        Ok(match self.fault {
+            Fault::ExpiredPermit => unix,
+            Fault::OverWindowPermit => {
+                end.checked_add(1).ok_or(Error::Admission("synthetic CPU FIT permit overflow"))?
+            }
+            _ => unix.saturating_add(55).min(end),
+        })
+    }
+
     pub(super) fn lineage(&self) -> &str {
         self.active.as_ref().unwrap()["lineage"].as_str().unwrap()
     }
@@ -389,8 +421,7 @@ impl Case {
                 "route": "train", "backend": "cpu", "purpose": "train",
                 "arm": "fixed_shared_middle", "shape": [2, 8],
             },
-            "window": {"lease_sha256": "b".repeat(64), "host_sha256": "c".repeat(64), "generation": 1,
-                "starts_unix": timestamp.saturating_sub(3), "ends_unix": timestamp + 120},
+            "window": {"lease_sha256": "b".repeat(64), "host_sha256": "c".repeat(64), "generation": 1},
             "limits": {
                 "threads": 2, "session_ms": 60_000, "reserve": {"host": 30000, "storage": 40000},
                 "ceiling": {"host": 12000000, "storage": 12000000},
@@ -486,6 +517,45 @@ fn pin_positions(data: &mut Fixture, edit: impl FnOnce(&mut Value)) -> (Vec<u8>,
     .unwrap();
     data.run["preregistration_sha256"] = json!(sha256(&preregistration));
     (preregistration, positions)
+}
+
+pub(super) fn assert_permit_window_timing() {
+    let settled = json!({"rows": 4, "settled": {"wall_ms": 17}});
+    let mut state = IssuerState {
+        configuration: json!({"window": {"lease_sha256": D4, "host_sha256": D5, "generation": 1}}),
+        latest: Some(settled.clone()),
+        ..IssuerState::default()
+    };
+
+    let first = state.configure_at(1_000);
+    assert_eq!(
+        first["window"],
+        json!({"lease_sha256": D4, "host_sha256": D5, "generation": 1,
+            "starts_unix": 997, "ends_unix": 1_120})
+    );
+    for (unix, expected) in [(997, 1_052), (1_065, 1_120), (1_066, 1_120), (1_119, 1_120)] {
+        assert_eq!(state.permit_expiry(unix).unwrap(), expected, "permit expiry at {unix}");
+    }
+    for unix in [996, 1_120, 1_121] {
+        assert!(matches!(
+            state.permit_expiry(unix),
+            Err(Error::Admission("synthetic CPU FIT host window is not current"))
+        ));
+    }
+
+    state.active = Some(json!({"window": first["window"]}));
+    assert_eq!(state.configure_at(1_119), first);
+    assert_eq!(state.configure_at(1_120), first);
+    state.rotate_window();
+    assert!(state.active.is_none());
+    let renewed = state.configure_at(1_121);
+    assert_eq!(
+        renewed["window"],
+        json!({"lease_sha256": D4, "host_sha256": D5, "generation": 2,
+            "starts_unix": 1_118, "ends_unix": 1_241})
+    );
+    assert_eq!(state.permit_expiry(1_121).unwrap(), 1_176);
+    assert_eq!(state.latest, Some(settled));
 }
 
 pub(super) fn now() -> u64 {
