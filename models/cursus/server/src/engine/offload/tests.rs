@@ -140,7 +140,7 @@ async fn seeded_chat_and_stream_match_across_projection_modes() {
         let notes = trace.notes();
         assert!(notes.iter().any(|n| matches!(n, Note::RuntimeDropped)));
         let (rows, stats) = calls(&notes);
-        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.len(), 8, "only selected readout rows may be projected");
         for (a, b) in rows[..4].iter().zip(&rows[4..]) {
             assert_eq!(a.0.position, b.0.position);
             assert_eq!(a.1, b.1);
@@ -224,6 +224,7 @@ fn check_call_counts(
 fn prefix_hits_are_exact_and_private_to_an_explicit_trusted_scope() {
     let fixture = Fixture::new();
     let placement = split(SplitExecution::Concurrent);
+    assert_equal_length_cache_miss(&fixture, placement);
     let a = Arc::new(Trace::default());
     let b = Arc::new(Trace::default());
     let c = Arc::new(Trace::default());
@@ -244,7 +245,11 @@ fn prefix_hits_are_exact_and_private_to_an_explicit_trusted_scope() {
         let actual = sampled_rows(&a, attempt);
         for (control, control_trace) in [(&fresh, &b), (&untrusted, &c)] {
             let (comparison, stats) = finish(&control.submit(request(control, prompt)).unwrap());
-            assert_eq!(length(stats.unwrap()).cached_tokens, 0);
+            assert_eq!(
+                length(stats.unwrap()).cached_tokens,
+                0,
+                "untrusted and reuse-disabled scopes must replay cold"
+            );
             assert_eq!(tokens, comparison, "{prompt}");
             compare_sampled(&actual, &sampled_rows(control_trace, attempt));
         }
@@ -267,6 +272,16 @@ fn prefix_hits_are_exact_and_private_to_an_explicit_trusted_scope() {
     for no_reuse in [&b, &c] {
         assert!(!no_reuse.notes().iter().any(|note| matches!(note, Note::Published(_))));
     }
+}
+
+fn assert_equal_length_cache_miss(fixture: &Fixture, placement: VocabularyPlacement) {
+    let trace = Arc::new(Trace::default());
+    let (engine, _) =
+        fixture.engine(placement, CacheScope::Trusted { reuse: true }, &trace, &Probe::new(&trace));
+    let (_, seeded) = finish(&engine.submit(request(&engine, "BCAA")).unwrap());
+    assert_eq!(length(seeded.unwrap()).cached_tokens, 0);
+    let (_, unrelated) = finish(&engine.submit(request(&engine, "BDAA")).unwrap());
+    assert_eq!(length(unrelated.unwrap()).cached_tokens, 0, "different prompt reused a row");
 }
 
 fn sampled_rows(trace: &Trace, attempt: u64) -> Vec<(usize, Vec<f32>)> {
@@ -328,7 +343,8 @@ fn cancelled_queued_request_never_enters_guard_or_model() {
     let notes = trace.notes();
     assert_eq!(
         notes.iter().filter(|n| matches!(n, Note::ProbeEntered(_, ProbeOp::Sync))).count(),
-        3
+        3,
+        "cancelled queued work entered the guard"
     );
     assert!(
         !notes
@@ -391,7 +407,7 @@ fn cancelled_or_failed_steps_cannot_publish_a_candidate_prefix() {
         drop(candidate);
         await_channels(&engine, |stats| stats.live == 0);
         let after = trace.notes();
-        assert_eq!(calls(&after).1, before);
+        assert_eq!(calls(&after).1, before, "cancelled or failed step committed model work");
         assert!(
             !after
                 .iter()
@@ -422,16 +438,48 @@ async fn streaming_disconnect_reaches_the_parked_prefill_and_retires_accounting(
     );
     let http = Http::ready(engine, reservation).await;
     let hold = trace.arm(Phase::Prefill);
+    let entry = &http.state.models()[0];
+    let (closed, after_close) = tokio::sync::oneshot::channel();
+    entry.lifecycle_observations.observe_close(
+        lifecycle_fault("disconnect-cancel"),
+        move |cancelled| {
+            let _ = closed.send(cancelled);
+        },
+    );
+    let (between, pending_retirement) = handshake();
+    let (settled, after_retirement) = tokio::sync::oneshot::channel();
+    entry.lifecycle_observations.observe_retirement(
+        lifecycle_fault("omit-served"),
+        move || assert!(matches!(pending_retirement.enter(()), Outcome::Success)),
+        move || {
+            let _ = settled.send(());
+        },
+    );
     let response = http.chat(true).await.error_for_status().unwrap();
     let (step, cancelled) = hold.pending();
     assert!(!cancelled);
-    assert_eq!(http.state.models()[0].processing(), 1);
+    assert_eq!(entry.processing(), 1);
     drop(response);
+    assert!(
+        tokio::time::timeout(TIMEOUT, after_close).await.unwrap().unwrap(),
+        "disconnect watcher left cancel clear"
+    );
     hold.release(Outcome::AwaitCancel);
 
     assert!(trace.await_note(TIMEOUT, |n| matches!(
         n, Note::Completed(s, None, stats) if *s == step && stats.committed_tokens == 0
     )));
+    between.pending();
+    assert_eq!(entry.processing(), 0);
+    assert_eq!(entry.served(), 0);
+    {
+        let mut idle = std::pin::pin!(http.idle(1));
+        let poll = std::future::poll_fn(|cx| std::task::Poll::Ready(idle.as_mut().poll(cx))).await;
+        assert!(poll.is_pending(), "idle completed between the retirement counters");
+    }
+    between.release(Outcome::Success);
+    tokio::time::timeout(TIMEOUT, after_retirement).await.unwrap().unwrap();
+    assert_eq!(entry.served(), 1, "retired stream did not increment served");
     http.idle(1).await;
     assert_eq!(http.state.models()[0].served(), 1);
     let output: Value = http.chat(false).await.error_for_status().unwrap().json().await.unwrap();
@@ -472,7 +520,10 @@ fn cancel_at_final_guard_after_model_completion_keeps_previous_snapshot() {
             .iter()
             .any(|n| matches!(n, Note::ProbeCompleted(id, ProbeOp::Sync) if *id == guard_ticket))
     );
-    assert!(!notes.iter().any(|n| matches!(n, Note::Published(2))));
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Published(2))),
+        "candidate published before final guard completed"
+    );
     let (tokens, retry) = finish(&engine.submit(request(&engine, "BCAAD")).unwrap());
     assert_eq!(length(retry.unwrap()).cached_tokens, 4);
     let cold_trace = Arc::new(Trace::default());
@@ -510,7 +561,8 @@ fn guarded_pool_pressure_retires_without_model_work_and_replays_cold() {
     assert_eq!(calls(&notes).1, before);
     assert_eq!(
         notes.iter().filter(|n| matches!(n, Note::ProbeCompleted(_, ProbeOp::Release))).count(),
-        1
+        1,
+        "pool refusal omitted the release operation"
     );
     probe.set_reserved(0);
     let (recovered, next) = finish(&engine.submit(request(&engine, "BCAA")).unwrap());

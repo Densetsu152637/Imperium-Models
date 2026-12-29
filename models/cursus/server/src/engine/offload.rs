@@ -13,6 +13,7 @@ use cursus_model::looped::offload::{
     OffloadError, OffloadFootprint, OffloadLm, OffloadOptions, OffloadStats, VocabularyPlacement,
 };
 
+use super::lifecycle_control::active as lifecycle_fault;
 use crate::app::{LoadError, Plan, load_vocab};
 use crate::model_config::ModelConfig;
 
@@ -86,7 +87,9 @@ struct Lifetime {
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
-        self.observe.retired(self.disposition);
+        if self.disposition != Disposition::Quarantined || !lifecycle_fault("omit-retirement") {
+            self.observe.retired(self.disposition);
+        }
     }
 }
 
@@ -109,6 +112,11 @@ fn load_flex(
     if plan.device != DeviceChoice::Cpu {
         return Err(EngineError::Unsupported("validation requires a Flex primary".into()).into());
     }
+    let scope = if matches!(scope, CacheScope::Untrusted) && lifecycle_fault("untrusted-reuse") {
+        CacheScope::Trusted { reuse: true }
+    } else {
+        scope
+    };
     let (mut reservation, mut options) =
         Reservation::admit(&plan, placement, limits, scope.can_reuse())?;
     let checkpoint = plan.weights.as_deref().expect("admission checked the checkpoint");
@@ -199,6 +207,9 @@ impl WorkerOwner for Owner {
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenStats, WorkError> {
         if cancel.load(Ordering::Acquire) {
+            if lifecycle_fault("cancelled-queued-guard") {
+                self.runtime.sync()?;
+            }
             return Ok(aborted(request.prompt.len()));
         }
         self.lifetime.observe.queued_payload(request.prompt.len(), request.prompt.capacity());
@@ -207,6 +218,10 @@ impl WorkerOwner for Owner {
         let observer = self.lifetime.observe.as_ref();
         match self.runtime.chat(&prompt, &mut run, observer) {
             Ok(stats) => {
+                let published_early = stats.cached_tokens > 0 && lifecycle_fault("publish-early");
+                if published_early {
+                    self.runtime.publish(observer);
+                }
                 if !cancel.load(Ordering::Acquire) {
                     // Between model completion and cache publication, preserve terminal
                     // ownership if the server's own guard discovers loss.
@@ -219,7 +234,9 @@ impl WorkerOwner for Owner {
                         ..aborted(prompt.len())
                     });
                 }
-                self.runtime.publish(observer);
+                if !published_early {
+                    self.runtime.publish(observer);
+                }
                 Ok(stats)
             }
             Err(OffloadError::Cancelled) => {
@@ -240,7 +257,11 @@ impl WorkerOwner for Owner {
         let Self { runtime, mut lifetime, .. } = self;
         // This also retains any internal CPU worker still owned by the library. The library
         // exposes no host-only teardown following loss observed by an external guard.
-        std::mem::forget(runtime);
+        if lifecycle_fault("drop-after-loss") {
+            drop(runtime);
+        } else {
+            std::mem::forget(runtime);
+        }
         lifetime.disposition = Disposition::Quarantined;
     }
 }
@@ -258,6 +279,9 @@ fn runtime_error(error: OffloadError) -> WorkError {
             WorkError::Stop(Stopped::Lost(cursus_guard::loss::DeviceLost::from_sync(reason)))
         }
         OffloadError::PrimaryPanicked(message) => WorkError::Stop(Stopped::Panicked(message)),
+        OffloadError::WorkerStopped if lifecycle_fault("worker-retry") => {
+            WorkError::Retry(Stopped::ProjectionWorkerUnavailable.error())
+        }
         OffloadError::WorkerStopped => WorkError::Stop(Stopped::ProjectionWorkerUnavailable),
         OffloadError::Model(error) => EngineError::from(error).into(),
         other => EngineError::Device(other.to_string()).into(),

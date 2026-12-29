@@ -778,6 +778,8 @@ enum Emit {
 mod guard;
 mod hook;
 mod inference;
+#[cfg(test)]
+pub(crate) mod lifecycle_control;
 mod looped;
 #[cfg(test)]
 mod offload;

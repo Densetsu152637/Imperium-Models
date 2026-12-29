@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+use super::lifecycle_control::active as lifecycle_fault;
+
 /// Rejects a prompt of `tokens` that a model of `info` cannot serve.
 fn check_prompt(info: &ModelInfo, tokens: usize) -> Result<(), EngineError> {
     if tokens == 0 {
@@ -90,7 +93,13 @@ struct ChannelBudget {
     quota_attempts: std::sync::atomic::AtomicUsize,
     locked_refusals: std::sync::atomic::AtomicUsize,
     enqueued: std::sync::atomic::AtomicUsize,
-    before_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    send_observers: Mutex<Option<SendObservers>>,
+}
+
+#[cfg(test)]
+struct SendObservers {
+    before: Box<dyn FnOnce() + Send>,
+    committed: Box<dyn FnOnce() + Send>,
 }
 
 #[cfg(test)]
@@ -423,10 +432,19 @@ impl Engine {
 
     pub(super) fn enqueue(&self, submission: Submission) -> Result<EventReceiver, EngineError> {
         let _admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(stopped) = self.dead.get() {
+        let stopped = self.dead.get();
+        #[cfg(test)]
+        let stopped = stopped.filter(|_| {
+            !matches!(&self.jobs, JobSender::Bounded { .. })
+                || !lifecycle_fault("skip-locked-refusal")
+        });
+        if let Some(stopped) = stopped {
             #[cfg(test)]
             if let JobSender::Bounded { channels, .. } = &self.jobs {
                 channels.locked_refusals.fetch_add(1, Ordering::Release);
+                if lifecycle_fault("ack-refused-contender") {
+                    channels.enqueued.fetch_add(1, Ordering::Release);
+                }
             }
             return Err(stopped.later_error());
         }
@@ -462,16 +480,27 @@ impl Engine {
                 received._permit = Some(permit);
                 // Park the submitter after both charges and allocation, just before the send.
                 // The observer mutex is released before calling the one-shot observer.
-                let observer =
-                    channels.before_send.lock().unwrap_or_else(|p| p.into_inner()).take();
-                if let Some(observer) = observer {
-                    observer();
+                let observers =
+                    channels.send_observers.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let acknowledge_early = observers.is_some() && lifecycle_fault("early-stream-ack");
+                let omit_ack = observers.is_some() && lifecycle_fault("omit-stream-ack");
+                if acknowledge_early {
+                    channels.enqueued.fetch_add(1, Ordering::Release);
                 }
+                let committed = observers.map(|observers| {
+                    (observers.before)();
+                    observers.committed
+                });
                 sender.try_send(job).map_err(|error| match error {
                     mpsc::TrySendError::Full(_) => queue_full(),
                     mpsc::TrySendError::Disconnected(_) => self.stopped_error(),
                 })?;
-                channels.enqueued.fetch_add(1, Ordering::Release);
+                if !acknowledge_early && !omit_ack {
+                    channels.enqueued.fetch_add(1, Ordering::Release);
+                }
+                if let Some(committed) = committed {
+                    committed();
+                }
                 Ok(received)
             }
         }
@@ -487,12 +516,17 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(super) fn observe_next_send(&self, observer: impl FnOnce() + Send + 'static) {
+    pub(super) fn observe_next_send(
+        &self,
+        before: impl FnOnce() + Send + 'static,
+        committed: impl FnOnce() + Send + 'static,
+    ) {
         let JobSender::Bounded { channels, .. } = &self.jobs else {
             unreachable!("only bounded sends have enqueue observations");
         };
-        let mut slot = channels.before_send.lock().unwrap_or_else(|p| p.into_inner());
-        assert!(slot.replace(Box::new(observer)).is_none(), "enqueue observation already armed");
+        let mut slot = channels.send_observers.lock().unwrap_or_else(|p| p.into_inner());
+        let observers = SendObservers { before: Box::new(before), committed: Box::new(committed) };
+        assert!(slot.replace(observers).is_none(), "enqueue observation already armed");
     }
 
     #[cfg(test)]
@@ -623,7 +657,10 @@ fn serve_sequential<W: WorkerOwner>(
         let _sender_permit = job.sender_permit;
         let Job { request, events, cancel, .. } = job;
         #[cfg(test)]
-        if W::SKIP_CANCELLED_AT_DEQUEUE && cancel.load(Ordering::Acquire) {
+        if W::SKIP_CANCELLED_AT_DEQUEUE
+            && cancel.load(Ordering::Acquire)
+            && !lifecycle_fault("cancelled-queued-guard")
+        {
             events.send(Event::Done(Ok(aborted(request.prompt.len())))).ok();
             continue;
         }
@@ -658,7 +695,18 @@ fn serve_sequential<W: WorkerOwner>(
                 events.send(Event::Done(Ok(stats))).ok();
                 continue;
             }
-            Err(panic) => Stopped::from_panic(panic.as_ref()),
+            Err(panic) => {
+                let stopped = Stopped::from_panic(panic.as_ref());
+                #[cfg(test)]
+                if W::SKIP_CANCELLED_AT_DEQUEUE
+                    && lifecycle_fault("panic-retry")
+                    && matches!(&stopped, Stopped::Panicked(reason) if reason == "scripted owner panic")
+                {
+                    events.send(Event::Done(Err(stopped.error()))).ok();
+                    continue;
+                }
+                stopped
+            }
         };
         {
             let _admission = admission.lock().unwrap_or_else(|p| p.into_inner());

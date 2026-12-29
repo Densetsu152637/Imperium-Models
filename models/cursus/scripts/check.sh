@@ -66,3 +66,5 @@ cargo run --locked --quiet -p cursus-bench -- --tiny --device cpu --context 64 -
     --repeats 1 > /dev/null
 # Type-check both user-facing CUDA paths on the hosted CPU runner. This does not run a GPU.
 bash scripts/check-cuda.sh
+# Disposable lifecycle controls run only after every ordinary check succeeds.
+bash scripts/check-offload-lifecycle.sh

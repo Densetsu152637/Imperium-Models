@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::{Child, Command};
 use std::sync::mpsc;
 use std::thread;
@@ -12,6 +13,7 @@ use super::super::*;
 use super::fixture::*;
 use crate::app::{device_loss, exit_after_device_loss, record_load_failure};
 use crate::engine::Backend;
+use crate::engine::lifecycle_control::{CHILD_ENV, FAULT_ENV};
 use crate::engine::worker::{ChannelStats, EventReceiver};
 use crate::server::AppState;
 
@@ -50,11 +52,16 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
 
         let channel = engine.submit(request(&engine, "channel")).unwrap();
         assert_eq!(engine.waiting_charges(), 2, "the second job remains in the channel");
-        let (parked, release, acknowledged) = park_caller(&engine);
+        let parked = park_caller(&engine);
         assert_waiting(&priority);
         assert_waiting(&channel);
         hold_second.release(outcome);
         assert!(finish(&active).1.unwrap_err().to_string().contains(reason));
+        assert_eq!(
+            engine.broken().as_deref(),
+            Some(reason),
+            "owner failure was routed to retry: {reason}"
+        );
         drop(active);
         for queued in [priority, channel] {
             assert_disconnected(&queued);
@@ -69,16 +76,8 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
         assert_eq!(engine.waiting_charges(), 0);
         await_channels(&engine, |stats| stats.live == 0);
         let before = engine.channel_stats();
-        release.try_send(()).unwrap();
-        assert!(
-            acknowledged
-                .recv_timeout(TIMEOUT)
-                .expect("parked caller retirement")
-                .unwrap_err()
-                .to_string()
-                .contains(reason)
-        );
-        parked.join().unwrap();
+        parked.release();
+        assert!(parked.acknowledge().unwrap_err().to_string().contains(reason));
         assert_refused_under_lock(&engine, before);
         assert_eq!(engine.device_lost(), None);
         assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Dropped))));
@@ -108,19 +107,23 @@ fn child_fixture() -> Fixture {
 #[test]
 fn startup_guard_stream_guard_and_typed_model_loss_exit_88() {
     let (_, module) = module_path!().split_once("::").unwrap();
+    let selected = std::env::var(CHILD_ENV).ok();
+    let scratch = tempfile::tempdir().unwrap();
     for name in ["child_startup_guard_loss", "child_stream_guard_loss", "child_typed_model_loss"] {
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir_in(scratch.path()).unwrap();
         let fixture_path = fixture.path().to_owned();
-        let mut child = ExitingChild(
-            Command::new(std::env::current_exe().unwrap())
-                .arg("--ignored")
-                .arg("--exact")
-                .arg(format!("{module}::{name}"))
-                .arg("--nocapture")
-                .env(CHILD_FIXTURE, &fixture_path)
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("--ignored")
+            .arg("--exact")
+            .arg(format!("{module}::{name}"))
+            .arg("--nocapture")
+            .env(CHILD_FIXTURE, &fixture_path)
+            .env_remove(CHILD_ENV);
+        if selected.as_deref() != Some(name) {
+            command.env_remove(FAULT_ENV);
+        }
+        let mut child = ExitingChild(command.spawn().unwrap());
         let deadline = Instant::now() + 2 * TIMEOUT;
         let status = loop {
             if let Some(status) = child.0.try_wait().unwrap() {
@@ -129,11 +132,16 @@ fn startup_guard_stream_guard_and_typed_model_loss_exit_88() {
             assert!(Instant::now() < deadline, "{name} failed to acknowledge process exit");
             thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(status.code(), Some(i32::from(DEVICE_LOST_EXIT)), "{name}");
+        assert_eq!(status.code(), Some(i32::from(DEVICE_LOST_EXIT)), "{name} did not exit 88");
         assert!(fixture_path.join("weights.safetensors").is_file());
         assert!(fixture_path.join("tokenizer.json").is_file());
-        fixture.close().unwrap();
+        if name == "child_startup_guard_loss" && lifecycle_fault("omit-child-cleanup") {
+            let _ = fixture.keep();
+        } else {
+            fixture.close().unwrap();
+        }
         assert!(!fixture_path.exists(), "{name} left its fixture behind");
+        println!("lifecycle child cleaned: {name} exit=88");
     }
 }
 
@@ -151,6 +159,7 @@ impl Drop for ExitingChild {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "launched in a subprocess by startup_guard_stream_guard_and_typed_model_loss_exit_88"]
 async fn child_startup_guard_loss() {
+    println!("lifecycle child started: child_startup_guard_loss");
     let fixture = child_fixture();
     let trace = Arc::new(Trace::default());
     let probe = Probe::new(&trace);
@@ -189,8 +198,11 @@ async fn child_startup_guard_loss() {
     record_load_failure(&state, &state.models()[0], &error);
     assert_503(http.health().await).await;
     assert_503(http.chat(false).await).await;
-    assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Quarantined))));
-    assert_eq!(check_guard_loss(&trace.notes()), Ok(startup));
+    // The completed startup result already followed the real quarantine operation.
+    if lifecycle_fault("late-probe") {
+        let _ = probe.reserved(&Device::flex());
+    }
+    assert_eq!(check_guard_loss(&trace.notes()), Ok(startup), "startup guard quarantine trace");
     let _ = probe.reserved(&Device::flex());
     assert_eq!(check_guard_loss(&trace.notes()), Err("late probe entry"));
     finish_process(state, LOSS_MESSAGE).await;
@@ -199,6 +211,7 @@ async fn child_startup_guard_loss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "launched in a subprocess by startup_guard_stream_guard_and_typed_model_loss_exit_88"]
 async fn child_stream_guard_loss() {
+    println!("lifecycle child started: child_stream_guard_loss");
     let fixture = child_fixture();
     let trace = Arc::new(Trace::default());
     let probe = Probe::new(&trace);
@@ -226,11 +239,14 @@ async fn child_stream_guard_loss() {
     let stream_enqueued = |stats: &ChannelStats| stats.enqueued == before_stream.enqueued + 1;
 
     let (pause, reserved) = handshake();
-    engine.observe_next_send(move || {
-        assert!(matches!(reserved.enter(()), Outcome::Success));
-    });
+    let (sent, committed) = mpsc::sync_channel(1);
+    engine.observe_next_send(
+        move || assert!(matches!(reserved.enter(()), Outcome::Success)),
+        move || sent.try_send(()).unwrap(),
+    );
     let response = http.chat(true).await.error_for_status().unwrap();
     pause.pending();
+    assert_eq!(committed.try_recv(), Err(mpsc::TryRecvError::Empty));
     assert_eq!(engine.waiting_charges(), 2);
     let before_send = engine.channel_stats();
     assert_eq!(before_send.live, before_stream.live + 1);
@@ -241,7 +257,11 @@ async fn child_stream_guard_loss() {
         "reservation and allocation must not acknowledge stream enqueue"
     );
     pause.release(Outcome::Success);
-    await_channels(&engine, stream_enqueued);
+    committed.recv_timeout(TIMEOUT).expect("raw stream send must commit");
+    assert!(
+        stream_enqueued(&engine.channel_stats()),
+        "committed stream send omitted its acknowledgement"
+    );
 
     // The leading call's final check and the SSE call's entry check succeed.
     // The next ticket belongs to the server after model work and before publication.
@@ -263,26 +283,29 @@ async fn child_stream_guard_loss() {
             .contains("queue is full")
     );
 
-    let (parked, release, acknowledged) = park_caller(&engine);
+    let parked = park_caller(&engine);
     assert!(!trace.await_note(Duration::ZERO, |n| matches!(n, Note::Retired(_))));
     hold.release(Outcome::Lost);
     assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Quarantined))));
-    let before = engine.channel_stats();
-    release.try_send(()).unwrap();
 
     let text = response.text().await.unwrap();
     let stream = sse(&text);
     assert!(!contents(&stream).is_empty());
     assert!(stream.iter().any(|chunk| chunk["error"]["reason"] == "device_lost"));
     assert!(stream.iter().all(|chunk| chunk["choices"][0]["finish_reason"].is_null()));
+
+    // Keep both queued receivers held. Only the stream permit must retire before the
+    // contender can reach the disconnected send when the locked refusal is omitted.
+    await_channels(&engine, |stats| stats.live == 2);
+    let before = engine.channel_stats();
+    parked.release();
+    assert_lost(parked.acknowledge());
+    assert_refused_under_lock(&engine, before);
     for queued in [first, second] {
         assert_disconnected(&queued);
         assert_lost(engine.relay(queued, &AtomicBool::new(false), &mut |_| true));
     }
     assert_eq!(engine.waiting_charges(), 0);
-    assert_lost(acknowledged.recv_timeout(TIMEOUT).expect("late caller must acknowledge refusal"));
-    parked.join().unwrap();
-    assert_refused_under_lock(&engine, before);
     await_channels(&engine, |stats| stats.live == 0);
     assert_503(http.health().await).await;
     assert_503(http.chat(false).await).await;
@@ -320,13 +343,30 @@ async fn recoverable_stream_then_retry(http: &Http, trace: &Trace) {
     http.idle(2).await;
 }
 
-type Parked =
-    (thread::JoinHandle<()>, mpsc::SyncSender<()>, mpsc::Receiver<Result<GenStats, EngineError>>);
+struct Parked {
+    caller: thread::JoinHandle<()>,
+    release: mpsc::SyncSender<()>,
+    acknowledged: mpsc::Receiver<Result<GenStats, EngineError>>,
+    settled: mpsc::Receiver<()>,
+}
+
+impl Parked {
+    fn release(&self) {
+        self.release.try_send(()).unwrap();
+    }
+
+    fn acknowledge(self) -> Result<GenStats, EngineError> {
+        self.settled.recv_timeout(TIMEOUT).expect("released contender must finish enqueue");
+        self.caller.join().unwrap();
+        self.acknowledged.try_recv().expect("released contender omitted its acknowledgement")
+    }
+}
 
 fn park_caller(engine: &Arc<Engine>) -> Parked {
     let (entered, at_boundary) = mpsc::sync_channel(1);
     let (release, released) = mpsc::sync_channel(1);
     let (ack, acknowledged) = mpsc::sync_channel(1);
+    let (settle, settled) = mpsc::sync_channel(1);
     let engine = engine.clone();
     let caller = thread::spawn(move || {
         let submission = engine.prepare(request(&engine, "later")).unwrap();
@@ -337,18 +377,25 @@ fn park_caller(engine: &Arc<Engine>) -> Parked {
                 panic!("a refused caller received a token")
             })
         });
-        ack.try_send(outcome).unwrap();
+        if !lifecycle_fault("omit-contender-ack") {
+            ack.try_send(outcome).unwrap();
+        }
+        settle.try_send(()).unwrap();
     });
     at_boundary.recv_timeout(TIMEOUT).expect("contender must be parked");
-    (caller, release, acknowledged)
+    Parked { caller, release, acknowledged, settled }
 }
 
 fn assert_refused_under_lock(engine: &Engine, before: ChannelStats) {
     let after = engine.channel_stats();
-    assert_eq!(after.locked_refusals, before.locked_refusals + 1);
+    assert_eq!(
+        after.locked_refusals,
+        before.locked_refusals + 1,
+        "prepared contender missed the locked terminal refusal"
+    );
     assert_eq!(after.quota_attempts, before.quota_attempts);
     assert_eq!(after.allocated, before.allocated);
-    assert_eq!(after.enqueued, before.enqueued);
+    assert_eq!(after.enqueued, before.enqueued, "refused contender was acknowledged as sent");
 }
 
 fn assert_waiting(events: &EventReceiver) {
@@ -400,6 +447,7 @@ fn check_guard_loss(notes: &[Note]) -> Result<usize, &'static str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "launched in a subprocess by startup_guard_stream_guard_and_typed_model_loss_exit_88"]
 async fn child_typed_model_loss() {
+    println!("lifecycle child started: child_typed_model_loss");
     let fixture = child_fixture();
     let trace = Arc::new(Trace::default());
     let probe = Probe::new(&trace);
@@ -425,7 +473,7 @@ async fn child_typed_model_loss() {
         engine.generate(request(&engine, "late"), &mut |_| true),
         Err(EngineError::DeviceLost(_))
     ));
-    assert!(clean_after_typed_loss(&trace.notes(), step));
+    assert!(clean_after_typed_loss(&trace.notes(), step), "typed loss dropped the actual runtime");
     let _ = probe.reserved(&Device::flex());
     assert!(!clean_after_typed_loss(&trace.notes(), step));
     finish_process(http.state.clone(), "scripted stale context").await;
@@ -453,6 +501,8 @@ async fn finish_process(state: Arc<AppState>, reason: &str) -> ! {
     let lost: DeviceLost =
         tokio::time::timeout(TIMEOUT, device_loss(state, Duration::ZERO)).await.unwrap();
     assert_eq!(lost.reason, reason);
+    println!("lifecycle terminal dispatcher: {}", i32::from(DEVICE_LOST_EXIT));
+    std::io::stdout().flush().unwrap();
     exit_after_device_loss(lost)
 }
 

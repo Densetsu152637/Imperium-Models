@@ -445,9 +445,21 @@ fn start_generation(
     // A client that leaves drops the receiver: abandon the request then, even mid-prefill,
     // before any token would have noticed.
     let (watch, cancel) = (tx.clone(), request.cancel.clone());
+    #[cfg(test)]
+    let close_observer = running.take_close_observer();
     tokio::spawn(async move {
         watch.closed().await;
-        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        let cancel_on_close = close_observer.as_ref().is_none_or(|observer| !observer.omit_cancel);
+        #[cfg(not(test))]
+        let cancel_on_close = true;
+        if cancel_on_close {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        if let Some(observer) = close_observer {
+            (observer.closed)(cancel.load(std::sync::atomic::Ordering::Acquire));
+        }
     });
     tokio::task::spawn_blocking(move || {
         let _running = running;

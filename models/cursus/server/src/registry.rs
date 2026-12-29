@@ -175,6 +175,8 @@ pub struct ModelEntry {
     failure: OnceLock<String>,
     active: AtomicUsize,
     served: AtomicU64,
+    #[cfg(test)]
+    pub(crate) lifecycle_observations: crate::engine::lifecycle_control::HttpObservations,
 }
 
 impl ModelEntry {
@@ -188,6 +190,8 @@ impl ModelEntry {
             failure: OnceLock::new(),
             active: AtomicUsize::new(0),
             served: AtomicU64::new(0),
+            #[cfg(test)]
+            lifecycle_observations: Default::default(),
         }
     }
 
@@ -246,10 +250,34 @@ impl ModelEntry {
 /// Keeps a model's request counted as running; dropping it counts it as served.
 pub struct ActiveGuard(Arc<ModelEntry>);
 
+#[cfg(test)]
+impl ActiveGuard {
+    pub(crate) fn take_close_observer(
+        &self,
+    ) -> Option<crate::engine::lifecycle_control::CloseObserver> {
+        self.0.lifecycle_observations.take_close()
+    }
+}
+
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::AcqRel);
-        self.0.served.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        let settled = self.0.lifecycle_observations.take_retirement().map(|observer| {
+            (observer.between_counts)();
+            (observer.omit_served, observer.settled)
+        });
+        #[cfg(test)]
+        let record_served = settled.as_ref().is_none_or(|(omit, _)| !omit);
+        #[cfg(not(test))]
+        let record_served = true;
+        if record_served {
+            self.0.served.fetch_add(1, Ordering::AcqRel);
+        }
+        #[cfg(test)]
+        if let Some((_, settled)) = settled {
+            settled();
+        }
     }
 }
 

@@ -1,14 +1,16 @@
 //! Fixed-loop chat state. Draft prefixes remain owner-local until the request completes.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use burn::tensor::Device;
 use cursus_model::looped::LoopError;
 use cursus_model::looped::offload::{OffloadError, OffloadLm, OffloadSnapshot, OffloadState};
 
-use super::{CacheScope, DeviceGuard, EngineError, GenStats, Observe, Phase, Step};
+use super::{
+    CacheScope, DeviceGuard, EngineError, GenStats, Observe, Phase, Step, lifecycle_fault,
+};
 use crate::engine::{DecodePath, Emit, Finish, Run};
 
 struct Prefix {
@@ -48,7 +50,13 @@ impl Lineage {
             .iter()
             .enumerate()
             .filter_map(|(index, prefix)| {
-                prefix.as_ref().filter(|p| prompt.starts_with(&p.ids)).map(|p| (index, p.ids.len()))
+                prefix
+                    .as_ref()
+                    .filter(|p| {
+                        prompt.starts_with(&p.ids)
+                            || (p.ids.len() == prompt.len() && lifecycle_fault("prefix-identity"))
+                    })
+                    .map(|p| (index, p.ids.len()))
             })
             .max_by_key(|&(_, len)| len)
             .map(|(index, _)| index)
@@ -228,10 +236,16 @@ impl Turn<'_> {
             token,
             phase,
         };
-        let result = self
-            .observer
-            .submitted(step, run.cancel)
-            .and_then(|()| self.model.step(state, token as usize, project, run.cancel));
+        let project = project || (phase == Phase::Prefill && lifecycle_fault("extra-projection"));
+        let uncancelled = AtomicBool::new(false);
+        let result = self.observer.submitted(step, run.cancel).and_then(|()| {
+            let cancel = if phase == Phase::Prefill && lifecycle_fault("cancelled-model-step") {
+                &uncancelled
+            } else {
+                run.cancel
+            };
+            self.model.step(state, token as usize, project, cancel)
+        });
         self.observer.completed(
             step,
             result.as_ref().ok().and_then(|row| row.as_deref()),

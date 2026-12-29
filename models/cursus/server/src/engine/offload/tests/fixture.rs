@@ -414,7 +414,9 @@ impl DeviceProbe for Probe {
             Outcome::Lost => Err(DeviceLost::from_sync("scripted guard loss")),
             _ => panic!("unsupported guard script"),
         };
-        self.complete(id, ProbeOp::Sync);
+        if result.is_ok() || !lifecycle_fault("omit-guard-completion") {
+            self.complete(id, ProbeOp::Sync);
+        }
         if result.is_err() {
             self.trace.push(Note::ReportedLoss(id));
         }
@@ -429,6 +431,9 @@ impl DeviceProbe for Probe {
     }
 
     fn release_unused(&self, device: &Device) {
+        if lifecycle_fault("omit-pool-release") {
+            return;
+        }
         let id = self.enter(ProbeOp::Release);
         device.memory_cleanup();
         self.complete(id, ProbeOp::Release);
