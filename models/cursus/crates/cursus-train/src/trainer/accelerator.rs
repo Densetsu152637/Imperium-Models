@@ -29,6 +29,12 @@ fn reader() -> Box<dyn cursus_guard::start::GpuReader + Send + Sync> {
 }
 
 #[cfg(test)]
+pub(crate) use inert::{
+    Call, Tripwire, before_driver, discovery_control, loader_control, require_flex,
+    worker_unwind_control,
+};
+
+#[cfg(test)]
 mod inert {
     use std::sync::{
         Mutex, MutexGuard,
@@ -156,9 +162,3 @@ mod inert {
         })
     }
 }
-
-#[cfg(test)]
-pub(crate) use inert::{
-    Call, Tripwire, before_driver, discovery_control, loader_control, require_flex,
-    worker_unwind_control,
-};
