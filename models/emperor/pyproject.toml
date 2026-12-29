@@ -24,7 +24,7 @@ data = ["httpx>=0.27"]
 # keys come from the OS credential store through keyring.
 hosted = ["keyring>=25"]
 # Reading the Parquet shards of open datasets for grafting (`uv run --group graft graft fetch`).
-graft = ["pyarrow>=17"]
+graft = ["pyarrow>=27.0.0"]
 # Uploading to the Hugging Face Hub (`uv run --group publish release publish --confirm ...`).
 publish = ["huggingface_hub>=0.30"]
 # bf16 LoRA fine-tuning and merging. The torch wheel comes from the CUDA 12.8 index because
