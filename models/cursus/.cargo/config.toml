@@ -1,7 +1,7 @@
 [env]
 # cudarc (under burn-cuda) lists supported CUDA toolkits and stops at 13.4, but the 13.x runtime
 # is ABI compatible, so a local CUDA 13.5 build binds the 13.4 symbols. Only the `cuda` feature
-# reads it; CI never builds that feature.
+# reads it; hosted CI type-checks the feature without linking or executing a GPU binary.
 CUDARC_CUDA_VERSION = "13040"
 
 # rust-lld links faster and with less memory than MSVC link.exe (benchmark 2026-12-15).
