@@ -17,34 +17,34 @@ release = "emperor.release.cli:main"
 graft = "emperor.graft.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.8"]
+dev = ["pytest>=8", "ruff>=0.17.8"]
 # Synthetic data generation against a local llama-server (`uv run --group data data ...`).
-data = ["httpx>=0.27"]
+data = ["httpx>=0.29.0"]
 # Hosted teacher, simulator and judge (`uv run --group data --group hosted hosted ...`): API
 # keys come from the OS credential store through keyring.
 hosted = ["keyring>=25"]
 # Reading the Parquet shards of open datasets for grafting (`uv run --group graft graft fetch`).
 graft = ["pyarrow>=17"]
 # Uploading to the Hugging Face Hub (`uv run --group publish release publish --confirm ...`).
-publish = ["huggingface_hub>=0.30"]
+publish = ["huggingface_hub>=2.8.0"]
 # bf16 LoRA fine-tuning and merging. The torch wheel comes from the CUDA 12.8 index because
 # Blackwell cards (RTX 50 series) need cu128 or newer. Not synced by default: it is multi-GB.
 train = [
     "torch>=2.8",
-    "transformers>=4.56",
-    "peft>=0.17",
-    "trl>=1.0",
+    "transformers>=5.27.1",
+    "peft>=0.22.0",
+    "trl>=1.20.0",
     "datasets>=4.0",
-    "accelerate>=1.10",
+    "accelerate>=1.16.0",
     "safetensors>=0.5",
     # Qwen3.5's Gated DeltaNet layers: Triton kernels instead of the reference PyTorch loop
     # (3x faster steps, 1.6 GiB less peak VRAM at 6144 tokens on the RTX 5080). On Windows,
     # Triton comes from triton-windows, which bundles its own C compiler (TinyCC).
-    "flash-linear-attention>=0.6",
+    "flash-linear-attention>=0.6.2",
     "triton-windows>=3.9,<3.10; sys_platform == 'win32'",
     # llama.cpp's convert_hf_to_gguf.py (GGUF export) imports these.
     "sentencepiece>=0.2",
-    "protobuf>=4",
+    "protobuf>=7.37.1",
 ]
 
 [tool.uv]
