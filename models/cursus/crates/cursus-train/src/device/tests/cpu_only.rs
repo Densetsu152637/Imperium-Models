@@ -210,6 +210,15 @@ fn cpu_fit_layout_proof_checks_exact_pins_and_ordered_inventory() {
     let mut case = Case::new();
     with_plan(&case.data, |plan, _| {
         assert!(case.checked_layout(plan).is_ok());
+        let mut altered_preregistration = case.preregistration.clone();
+        altered_preregistration.push(b' ');
+        assert!(
+            matches!(
+                plan.with_cpu_layout(&altered_preregistration, &case.positions),
+                Err(Error::Admission("selected identity or input preregistration differs"))
+            ),
+            "changed preregistration bytes must fail the original run pin"
+        );
         let mut altered: Value = serde_json::from_slice(&case.positions).unwrap();
         altered["train"][0]["observed"][1] = json!(false);
         let altered = serde_json::to_vec(&altered).unwrap();
@@ -223,22 +232,47 @@ fn cpu_fit_layout_proof_checks_exact_pins_and_ordered_inventory() {
             Err(Error::Admission("selected metadata exceeds its byte bound"))
         ));
     });
-    for field in ["order", "digest", "range", "tokens", "shifted length"] {
+    for field in [
+        "order",
+        "shard index",
+        "digest",
+        "range",
+        "tokens and shifted length",
+        "tokens",
+        "shifted length",
+    ] {
         case.set_positions(|positions| match field {
             "order" => positions["train"].as_array_mut().unwrap().swap(0, 1),
+            "shard index" => positions["train"][0]["shard_index"] = json!(1),
             "digest" => positions["train"][0]["object_sha256"] = json!(D5),
             "range" => positions["train"][0]["range"]["start"] = json!(4),
-            "tokens" => positions["train"][0]["tokens"] = json!(1),
+            "tokens and shifted length" => positions["train"][0]["tokens"] = json!(1),
+            "tokens" => {
+                positions["train"][0]["tokens"] = json!(3);
+                positions["train"][0]["observed"] = json!([true, true]);
+            }
             "shifted length" => positions["train"][0]["observed"] = json!([]),
             _ => unreachable!(),
         });
         with_plan(&case.data, |plan, _| {
-            assert!(matches!(
-                case.checked_layout(plan),
-                Err(Error::Admission("selected source positions, segments or mask differ"))
-            ));
+            assert!(
+                matches!(
+                    case.checked_layout(plan),
+                    Err(Error::Admission("selected source positions, segments or mask differ"))
+                ),
+                "changed layout field must be refused: {field}"
+            );
         });
     }
+    case.set_positions(|positions| {
+        positions["train"].as_array_mut().unwrap().pop().unwrap();
+    });
+    with_plan(&case.data, |plan, _| {
+        assert!(matches!(
+            case.checked_layout(plan),
+            Err(Error::Admission("selected positions inventory differs"))
+        ));
+    });
     case.data.run["ceilings"]["fixed_shared_middle"]["host_bytes"] = json!(4096);
     case.set_positions(|_| {});
     with_plan(&case.data, |plan, _| {
