@@ -9,6 +9,9 @@ use crate::{
     optional::draft::{DraftAccumulator, DraftSelection, DraftWork, TrainConfig},
 };
 
+#[cfg(test)]
+use crate::cpu_fit_control::{Fault, active, reject};
+
 pub(crate) const WORK_REVISION: &str = "cursus-selected-arm-macs-v1";
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -211,21 +214,48 @@ pub(crate) enum CpuLayout {
 
 impl CpuLayout {
     pub(crate) fn parse(plan: &Plan, preregistration: &[u8], positions: &[u8]) -> Result<Self> {
-        if metadata_bytes(&[preregistration, positions])?
-            > plan.run().budget(ArmId::FixedSharedMiddle).host_bytes
-        {
+        let bytes = metadata_bytes(&[preregistration, positions]);
+        #[cfg(test)]
+        let bytes = bytes.or_else(|error| {
+            if active(Fault::ByteBound)
+                && matches!(error, Error::Admission("selected metadata exceeds its byte bound"))
+            {
+                crate::cpu_fit_control::record_boundary(Fault::ByteBound);
+                Ok(0)
+            } else {
+                Err(error)
+            }
+        });
+        let over_budget = bytes? > plan.run().budget(ArmId::FixedSharedMiddle).host_bytes;
+        #[cfg(test)]
+        let over_budget = reject(over_budget, Fault::HostBound);
+        if over_budget {
             return Err(Error::Admission("CPU FIT layout metadata exceeds the host budget"));
         }
         let (_, _, positions) = Positions::parse_pinned(plan, preregistration, positions)?;
         for position in positions.train {
             let shard = &plan.input().token_shards[position.shard_index];
-            if position.range.start != 0 || position.range.end != shard.bytes {
+            let partial = position.range.start != 0 || position.range.end != shard.bytes;
+            #[cfg(test)]
+            let partial = reject(partial, Fault::PartialObject);
+            if partial {
                 return Ok(Self::Unsupported("CPU FIT requires a whole token object per lane"));
             }
-            if !position.segment_starts.is_empty() {
+            let packed = !position.segment_starts.is_empty();
+            #[cfg(test)]
+            let packed = if packed && active(Fault::PackedLayout) {
+                crate::cpu_fit_control::record_boundary(Fault::PackedLayout);
+                false
+            } else {
+                packed
+            };
+            if packed {
                 return Ok(Self::Unsupported("CPU FIT does not support packed documents"));
             }
-            if position.observed.contains(&false) {
+            let masked = position.observed.contains(&false);
+            #[cfg(test)]
+            let masked = reject(masked, Fault::MaskLayout);
+            if masked {
                 return Ok(Self::Unsupported("CPU FIT does not support excluded targets"));
             }
         }
@@ -239,14 +269,20 @@ impl Positions {
         preregistration: &[u8],
         positions: &[u8],
     ) -> Result<(Preregistration, String, Self)> {
-        if sha256(preregistration) != plan.run().preregistration_sha256 {
+        let changed_preregistration = sha256(preregistration) != plan.run().preregistration_sha256;
+        #[cfg(test)]
+        let changed_preregistration = reject(changed_preregistration, Fault::Preregistration);
+        if changed_preregistration {
             return Err(Error::Admission("selected identity or input preregistration differs"));
         }
         let pin: Preregistration = serde_json::from_slice(preregistration)?;
         let positions_sha256 = sha256(positions);
+        let changed_positions = pin.positions_sha256 != positions_sha256;
+        #[cfg(test)]
+        let changed_positions = reject(changed_positions, Fault::PositionPin);
         if pin.version != "princeps-pilot-input-preregistration/1"
             || pin.checked_input_sha256 != plan.checked_input_sha256()
-            || pin.positions_sha256 != positions_sha256
+            || changed_positions
             || pin.grant_ids != plan.run().grant_ids
         {
             return Err(Error::Admission("selected input preregistration fields differ"));
@@ -259,11 +295,14 @@ impl Positions {
     fn verify(&self, plan: &Plan) -> Result<()> {
         let run = plan.run();
         let input = plan.input();
+        let count_differs = || self.train.len() != plan.training_shards().count();
+        #[cfg(test)]
+        let count_differs = || reject(count_differs(), Fault::Inventory);
         if self.version != "princeps-pilot-positions/1"
             || self.input_sha256 != run.input_sha256
             || self.checked_input_sha256 != plan.checked_input_sha256()
             || self.evidence_sha256 != run.evidence_sha256
-            || self.train.len() != plan.training_shards().count()
+            || count_differs()
         {
             return Err(Error::Admission("selected positions inventory differs"));
         }
@@ -295,11 +334,19 @@ impl Position {
     }
 
     fn verify(&self, index: usize, shard: &TokenShard) -> Result<()> {
-        if self.shard_index != index
+        #[cfg(not(test))]
+        let lane_differs = self.shard_index != index
             || self.object_sha256 != shard.sha256
             || self.range != shard.range
             || self.tokens != (shard.range.end - shard.range.start) / 4
-            || self.observed.len() != self.tokens.saturating_sub(1)
+            || self.observed.len() != self.tokens.saturating_sub(1);
+        #[cfg(test)]
+        let lane_differs = reject(self.shard_index != index, Fault::LaneIndex)
+            || reject(self.object_sha256 != shard.sha256, Fault::LaneObject)
+            || reject(self.range != shard.range, Fault::LaneRange)
+            || reject(self.tokens != (shard.range.end - shard.range.start) / 4, Fault::LaneTokens)
+            || reject(self.observed.len() != self.tokens.saturating_sub(1), Fault::MaskLength);
+        if lane_differs
             || self.segment_starts.windows(2).any(|pair| pair[0] >= pair[1])
             || self
                 .segment_starts

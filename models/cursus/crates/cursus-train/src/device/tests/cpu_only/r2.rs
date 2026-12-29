@@ -9,6 +9,7 @@ use crate::{
     Error, Result,
     admission::{Authority, AuthorityProvider, Purpose},
     checkpoint::{Checkpoint, ExpectedFrame, LockedJournal},
+    cpu_fit_control::{Fault as Control, take_boundary},
     device::{receiver::connect_pinned, session::CPU_ALLOCATIONS},
     state::{Observation, ObservationPhase, StopReason},
     trainer::{RunIo, Trainer, effects::effects},
@@ -45,8 +46,10 @@ fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
                     .unwrap();
                 let before = trainer.state().clone();
                 let counts = effects();
+                let mut reported_peak = false;
                 let step = trainer.step(authority, &stage, &mut |at| {
                     Ok(if at == phase {
+                        reported_peak = true;
                         Observation {
                             host_bytes: ram,
                             ssd_bytes: storage,
@@ -60,6 +63,7 @@ fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
                         Observation::default()
                     })
                 });
+                assert!(reported_peak, "step did not reach the selected peak observation");
                 let record = trainer.attempts().last().unwrap();
                 assert_eq!(record.cost.ssd_write_bytes, 17);
                 assert!(record.cost.write_debit_bytes >= record.cost.reserved_write_bytes);
@@ -67,7 +71,15 @@ fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
                     step.unwrap();
                     assert_eq!(effects().publish, counts.publish + 1);
                 } else {
-                    assert!(matches!(step, Err(Error::Stop(StopReason::Resource))));
+                    match step {
+                        Err(Error::Stop(StopReason::Resource)) => {}
+                        Err(error) => panic!("unrelated observed-peak denial: {error:?}"),
+                        Ok(()) => {
+                            assert_eq!(effects().publish, counts.publish + 1);
+                            assert_eq!(trainer.state().step, before.step + 1);
+                            panic!("{phase:?} peak at [{ram}, {storage}]");
+                        }
+                    }
                     assert_eq!(trainer.state(), &before);
                     assert_eq!(effects().publish, counts.publish);
                     if phase == ObservationPhase::Live {
@@ -76,6 +88,22 @@ fn cpu_fit_live_and_terminal_peaks_respect_pressure_and_reserves() {
                 }
             });
         }
+    }
+}
+
+fn settled_peak_dimension(available: [u64; 2]) -> Control {
+    if available == LOWER_CAPACITIES[0] { Control::KeepRam } else { Control::KeepStorage }
+}
+
+fn after_settled_peak<T>(result: Result<T>, operation: &str, available: [u64; 2]) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error @ Error::Stop(StopReason::Resource))
+            if take_boundary(settled_peak_dimension(available)) =>
+        {
+            panic!("{operation} at {available:?}: {error:?}");
+        }
+        Err(error) => panic!("unrelated {operation} failure after settlement: {error:?}"),
     }
 }
 
@@ -101,7 +129,12 @@ fn cpu_fit_checkpoints_after_settled_step_peaks() {
             let published = effects().publish;
 
             case.issuer.edit(|state| state.available_bytes = Some(available));
-            let checkpoint = trainer.checkpoint(authority, &mut no_cost).unwrap();
+            let _ = take_boundary(settled_peak_dimension(available));
+            let checkpoint = after_settled_peak(
+                trainer.checkpoint(authority, &mut no_cost),
+                "checkpoint",
+                available,
+            );
             assert_eq!(&checkpoint.header.state, trainer.state());
             assert_eq!(checkpoint.header.state.step, 1);
             assert_eq!(effects().publish, published);
@@ -128,7 +161,8 @@ fn cpu_fit_steps_after_settled_staging_peaks() {
             let published = effects().publish;
 
             case.issuer.edit(|state| state.available_bytes = Some(available));
-            trainer.step(authority, &stage, &mut no_cost).unwrap();
+            let _ = take_boundary(settled_peak_dimension(available));
+            after_settled_peak(trainer.step(authority, &stage, &mut no_cost), "step", available);
             let checkpoint = Checkpoint::read(&case.path).unwrap();
             assert_eq!(&checkpoint.header.state, trainer.state());
             assert_eq!(checkpoint.header.state.step, 1);
@@ -177,7 +211,16 @@ fn cpu_fit_refuses_lower_capacity_before_step_publication() {
             });
             let refreshed_surveys = case.issuer.edit(|state| state.surveys);
             assert!(refreshed_surveys > surveys_at_terminal.unwrap());
-            assert!(matches!(step, Err(Error::Stop(StopReason::Resource))));
+            match step {
+                Err(Error::Stop(StopReason::Resource)) => {}
+                Err(error) => panic!("unrelated lower-capacity denial: {error:?}"),
+                Ok(()) => {
+                    assert_eq!(effects().publish, published + 1);
+                    assert_eq!(trainer.state().step, before.step + 1);
+                    assert_ne!(fs::read(&case.path).unwrap(), committed);
+                    panic!("{peak_phase:?} at {available:?}");
+                }
+            }
             assert_eq!(trainer.state(), &before);
             assert_eq!(effects().publish, published);
             assert_eq!(fs::read(&case.path).unwrap(), committed);
@@ -349,10 +392,22 @@ fn cpu_fit_restricted_staging_cannot_be_transferred_to_v1() {
         };
         let mut refused = start("legacy-restricted.ckp");
         let counts = effects();
-        assert!(matches!(
-            refused.step(authority, &restricted, &mut no_cost),
-            Err(Error::Admission("CPU FIT staging belongs to another session"))
-        ));
+        let _ = take_boundary(Control::LegacyStaging);
+        let crossed = match refused.step(authority, &restricted, &mut no_cost) {
+            Err(Error::Admission("CPU FIT staging belongs to another session")) => false,
+            Err(Error::Admission("staged plan or purpose differs"))
+                if take_boundary(Control::LegacyStaging) =>
+            {
+                true
+            }
+            Err(error) => panic!("unrelated legacy staging denial: {error:?}"),
+            Ok(()) => {
+                assert!(effects().sample > counts.sample);
+                assert_eq!(refused.state().step, 1);
+                true
+            }
+        };
+        assert!(!crossed, "legacy sampler crossed the CPU staging boundary");
         assert_eq!(effects().sample, counts.sample);
         assert_eq!(effects().forward, counts.forward);
         assert_eq!(refused.state().step, 0);
@@ -396,8 +451,9 @@ fn cpu_fit_rereads_the_exact_frame_after_reconciliation_before_allocation() {
             RunIo {
                 checkpoint: &case.path,
                 observe: &mut |phase| {
-                    if phase == ObservationPhase::Live && !swapped.replace(true) {
+                    if phase == ObservationPhase::Live && !swapped.get() {
                         fs::write(&case.path, &old)?;
+                        swapped.set(true);
                     }
                     no_cost(phase)
                 },
@@ -405,10 +461,15 @@ fn cpu_fit_rereads_the_exact_frame_after_reconciliation_before_allocation() {
             |_| Ok(()),
         );
         assert!(swapped.get());
-        assert!(matches!(
-            result,
-            Err(Error::Admission("resume frame changed during its locked read"))
-        ));
+        match result {
+            Err(Error::Admission("resume frame changed during its locked read")) => {}
+            Err(error) => panic!("unrelated reread denial: {error:?}"),
+            Ok(resumed) => {
+                assert_eq!(resumed.state().step, 1);
+                assert!(CPU_ALLOCATIONS.with(Cell::get) > allocations);
+                panic!("restored the replaced frame");
+            }
+        }
         assert_eq!(CPU_ALLOCATIONS.with(Cell::get), allocations);
         assert_eq!(case.issuer.edit(|state| state.restores.len()), 1);
     });
@@ -466,7 +527,7 @@ fn cpu_fit_final_issuer_decision_observes_withdrawal_during_the_input_callback()
             let prior = trainer.state().clone();
             let frame = fs::read(&case.path).unwrap();
             let counts = effects();
-            std::thread::scope(|scope| {
+            let accepted = std::thread::scope(|scope| {
                 let (request, ingress) = sync_channel(1);
                 let (egress, confirmed) = sync_channel(1);
                 let issuer = &case.issuer;
@@ -504,18 +565,26 @@ fn cpu_fit_final_issuer_decision_observes_withdrawal_during_the_input_callback()
                 });
                 worker.join().unwrap();
                 assert!(authority.triggered.get());
-                assert!(matches!(
-                    result,
-                    Err(Error::Admission("independent CPU FIT approval was withdrawn"))
-                ));
+                match result {
+                    Err(Error::Admission("independent CPU FIT approval was withdrawn")) => false,
+                    Err(error) => panic!("unrelated revocation denial: {error:?}"),
+                    Ok(()) => true,
+                }
             });
-            assert_eq!(effects().publish, counts.publish);
+            if matches!(point, Revocation::Publish) && accepted {
+                assert_eq!(effects().publish, counts.publish + 1);
+                assert_eq!(trainer.state().step, prior.step + 1);
+                assert_ne!(fs::read(&case.path).unwrap(), frame);
+                panic!("published after withdrawal in the authority callback");
+            }
             if matches!(point, Revocation::Sample) {
                 assert_eq!(effects().sample, counts.sample);
             }
             if !matches!(point, Revocation::Publish) {
                 assert_eq!(effects().apply, counts.apply);
             }
+            assert!(!accepted, "unexpected completion after sample or apply withdrawal");
+            assert_eq!(effects().publish, counts.publish);
             assert_eq!(trainer.state(), &prior);
             assert_eq!(fs::read(&case.path).unwrap(), frame);
         });

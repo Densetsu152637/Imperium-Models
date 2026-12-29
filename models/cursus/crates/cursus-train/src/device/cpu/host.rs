@@ -6,6 +6,9 @@ use crate::{Error, Result, manifest::Budget, state::StopReason};
 
 use super::{Binding, Boundary, HostLimits, HostWindow, MAX_AGE_SECONDS};
 
+#[cfg(test)]
+use crate::cpu_fit_control::{Fault, active, reject};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HostBytes {
@@ -41,10 +44,13 @@ impl HostBytes {
 
 impl HostLimits {
     pub(super) fn check(&self) -> Result<()> {
+        let missing_storage_reserve = self.reserve.storage == 0;
+        #[cfg(test)]
+        let missing_storage_reserve = reject(missing_storage_reserve, Fault::ZeroStorageReserve);
         if self.threads == 0
             || self.session_ms == 0
             || self.reserve.host == 0
-            || self.reserve.storage == 0
+            || missing_storage_reserve
             || !self.reserve.within(self.ceiling)
             || self.schedule.evaluations != 0
             || self.schedule.exports != 0
@@ -111,8 +117,11 @@ impl Observation {
         if self.withdrawn {
             return Err(Error::Admission("independent CPU FIT approval was withdrawn"));
         }
+        let nonexclusive = !self.exclusive;
+        #[cfg(test)]
+        let nonexclusive = reject(nonexclusive, Fault::Nonexclusive);
         if !self.monitored
-            || !self.exclusive
+            || nonexclusive
             || self.window != binding.window
             || self.observed_unix < binding.window.starts_unix
             || self.observed_unix > now
@@ -127,11 +136,23 @@ impl Observation {
             return Err(Error::Admission("this CPU optimizer update lacks permission"));
         }
         let pressure = self.pressure.total(limits.threads)?;
+        let overhead = pressure.add(limits.reserve)?;
+        #[cfg(test)]
+        let overhead = if active(Fault::RamReserve) {
+            HostBytes { host: pressure.host, ..overhead }
+        } else if active(Fault::StorageReserve) {
+            HostBytes { storage: pressure.storage, ..overhead }
+        } else if active(Fault::WorkerPressure) {
+            let workers = self.pressure.workers.iter().map(|worker| worker.host).sum::<u64>();
+            HostBytes { host: overhead.host - workers, ..overhead }
+        } else {
+            overhead
+        };
         let headroom = self
             .available
             .minimum(limits.ceiling)
             .minimum(HostBytes { host: budget.host_bytes, storage: budget.ssd_bytes })
-            .headroom(pressure.add(limits.reserve)?)?;
+            .headroom(overhead)?;
         if self.required_spill
             || !self.observed.within(binding.peak.add(pressure)?)
             || !binding.peak.within(headroom)
@@ -157,14 +178,58 @@ impl HostMeter {
     }
 
     pub(super) fn clear_peak(&self) -> Result<()> {
-        self.lock()?.peak = HostBytes::default();
+        let mut operation = self.lock()?;
+        let cleared = HostBytes::default();
+        #[cfg(test)]
+        let cleared = if active(Fault::KeepRam) {
+            HostBytes { host: operation.peak.host, ..cleared }
+        } else if active(Fault::KeepStorage) {
+            HostBytes { storage: operation.peak.storage, ..cleared }
+        } else {
+            cleared
+        };
+        operation.peak = cleared;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn control_peak(&self, host: bool) -> Result<u64> {
+        let peak = self.lock()?.peak;
+        Ok(if host { peak.host } else { peak.storage })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_control_peak(&self, host: bool, previous: u64) -> Result<()> {
+        let mut operation = self.lock()?;
+        if host {
+            operation.peak.host = previous;
+        } else {
+            operation.peak.storage = previous;
+        }
         Ok(())
     }
 
     pub(super) fn survey(&self, headroom: HostBytes) -> Result<()> {
         let mut operation = self.lock()?;
         operation.headroom = headroom;
-        operation.check()
+        #[cfg(not(test))]
+        {
+            operation.check()
+        }
+        #[cfg(test)]
+        {
+            let result = operation.check();
+            if matches!(result, Err(Error::Stop(StopReason::Resource))) {
+                let ram = operation.peak.host > headroom.host;
+                let storage = operation.peak.storage > headroom.storage;
+                if ram && !storage && active(Fault::KeepRam) {
+                    crate::cpu_fit_control::record_boundary(Fault::KeepRam);
+                } else if storage && !ram && active(Fault::KeepStorage) {
+                    crate::cpu_fit_control::record_boundary(Fault::KeepStorage);
+                }
+            }
+            result
+        }
     }
 
     pub(crate) fn observe(&self, host: u64, storage: u64) -> Result<()> {
