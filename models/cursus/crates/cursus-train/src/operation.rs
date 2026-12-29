@@ -121,6 +121,13 @@ impl Pending {
     }
 
     pub(crate) fn precharge_work(&mut self, additional: u128) -> Result<()> {
+        #[cfg(test)]
+        let additional = if crate::cpu_fit_control::active(crate::cpu_fit_control::Fault::WorkFloor)
+        {
+            0
+        } else {
+            additional
+        };
         let total = self
             .record
             .cost
@@ -147,14 +154,53 @@ impl Pending {
 
     pub(crate) fn poll(&mut self, observe: &mut Observe<'_>) -> Result<()> {
         let value = read_observer(observe, ObservationPhase::Live)?;
-        self.update(value)
+        #[cfg(test)]
+        {
+            self.update_controlled(value, ObservationPhase::Live)
+        }
+        #[cfg(not(test))]
+        {
+            self.update(value)
+        }
     }
 
     pub(crate) fn measure_terminal(&mut self, observe: &mut Observe<'_>) -> Result<()> {
         self.terminal = Terminal::Unknown;
+        #[cfg(test)]
+        if crate::cpu_fit_control::active(crate::cpu_fit_control::Fault::TerminalKnown) {
+            self.terminal = Terminal::Known;
+        }
         let value = read_observer(observe, ObservationPhase::Terminal)?;
         self.terminal = Terminal::Known;
-        self.update(value)
+        #[cfg(test)]
+        {
+            self.update_controlled(value, ObservationPhase::Terminal)
+        }
+        #[cfg(not(test))]
+        {
+            self.update(value)
+        }
+    }
+
+    #[cfg(test)]
+    fn update_controlled(
+        &mut self,
+        observation: Observation,
+        phase: ObservationPhase,
+    ) -> Result<()> {
+        use crate::cpu_fit_control::{Fault, selected};
+
+        let host = match (selected(), phase) {
+            (Some(Fault::ForgetLiveRam), ObservationPhase::Live)
+            | (Some(Fault::ForgetTerminalRam), ObservationPhase::Terminal) => true,
+            (Some(Fault::ForgetLiveStorage), ObservationPhase::Live)
+            | (Some(Fault::ForgetTerminalStorage), ObservationPhase::Terminal) => false,
+            _ => return self.update(observation),
+        };
+        let Some(meter) = self.host_meter.clone() else { return self.update(observation) };
+        let peak = meter.control_peak(host)?;
+        self.update(observation)?;
+        meter.restore_control_peak(host, peak)
     }
 
     pub(crate) fn before_write(&self, remaining: u64) -> Result<()> {
@@ -245,8 +291,18 @@ impl Pending {
         if self.durable_settlement
             && let Some(session) = session
         {
-            guarded(|| session.settle(&self.journal, self.record.operation, self.record.sequence))
-                .inspect_err(|error| session.failed(error))?;
+            let ack = guarded(|| {
+                session.settle(&self.journal, self.record.operation, self.record.sequence)
+            })
+            .inspect_err(|error| session.failed(error));
+            #[cfg(test)]
+            if ack.is_err()
+                && self.record.operation == Operation::Step
+                && crate::cpu_fit_control::active(crate::cpu_fit_control::Fault::MissingAck)
+            {
+                return completed;
+            }
+            ack?;
         }
         completed
     }
