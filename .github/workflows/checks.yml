@@ -36,6 +36,11 @@ jobs:
         run: bash .github/scripts/docs-only-test.sh
       - name: Test the affected-models script
         run: bash .github/scripts/affected-test.sh
+      - name: Test the Emperor contract importer and proposal flow
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/train/')
+        run: |
+          python3 .github/scripts/test_emperor_contract.py -v
+          bash .github/scripts/propose-emperor-contract-test.sh
       - name: Documentation only, on a green base?
         id: decide
         env:

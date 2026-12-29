@@ -1,0 +1,50 @@
+name: Emperor contract updates
+
+on:
+  schedule:
+    - cron: '19 5 * * 2'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: emperor-contract-updates
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.repository == 'Densetsu152637/Imperium-Models' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read only App's exported data at one experimental commit
+        id: snapshot
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/app.git"
+          archive="$RUNNER_TEMP/contract.tar"
+          git clone --bare --depth=1 --single-branch --branch experimental --filter=blob:none \
+            https://github.com/Densetsu152637/Imperium-App.git "$repo"
+          revision=$(git -C "$repo" rev-parse 'refs/heads/experimental^{commit}')
+          git -C "$repo" archive --format=tar -o "$archive" \
+            "$revision:crates/imperium-protocol/schemas" tools prompts
+          python3 -I .github/scripts/emperor_contract.py "$archive" "$revision"
+          vendor=models/emperor/src/emperor/eval/vendor/imperium
+          git add -A -- "$vendor/tools" "$vendor/prompts" "$vendor/SOURCE"
+          if git diff --cached --quiet; then
+            echo "App exports are unchanged"
+            exit 0
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Propose the contract for manual review
+        if: steps.snapshot.outputs.revision != ''
+        env:
+          GH_TOKEN: ${{ secrets.IMPERIUM_UPDATE_TOKEN || github.token }}
+          APP_REVISION: ${{ steps.snapshot.outputs.revision }}
+        run: bash .github/scripts/propose-emperor-contract.sh
