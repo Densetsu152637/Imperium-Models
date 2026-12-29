@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::super::support::{ARM, D4, D5, Source, data, no_cost, with_plan};
+use crate::cpu_fit_control::{Fault as Control, active};
 use crate::device::{FitReply, FitTransport, VerifiedFit, receiver::connect_cpu_only_fixture};
 
 #[derive(Clone, Default)]
@@ -228,7 +229,9 @@ impl IssuerState {
         window["generation"] = json!(next);
         self.active = None;
         self.reconciled = None;
-        self.window_issued = false;
+        if !active(Control::ReuseIssuedWindow) {
+            self.window_issued = false;
+        }
     }
 
     fn permit_expiry(&self, unix: u64) -> Result<u64> {
@@ -236,7 +239,9 @@ impl IssuerState {
         let window = &self.configuration["window"];
         let start = window["starts_unix"].as_u64().unwrap();
         let end = window["ends_unix"].as_u64().unwrap();
-        if !(start..end).contains(&unix) {
+        let current =
+            (start..end).contains(&unix) || (active(Control::IncludeWindowEnd) && unix == end);
+        if !current {
             return Err(Error::Admission("synthetic CPU FIT host window is not current"));
         }
         Ok(match self.fault {
@@ -244,6 +249,7 @@ impl IssuerState {
             Fault::OverWindowPermit => {
                 end.checked_add(1).ok_or(Error::Admission("synthetic CPU FIT permit overflow"))?
             }
+            _ if active(Control::UnclippedPermit) => unix.saturating_add(55),
             _ => unix.saturating_add(55).min(end),
         })
     }
@@ -324,7 +330,7 @@ impl IssuerState {
                         && history["rows"] == 0
                         && history["frame_sha256"].is_null()
                 }
-                Some(latest) => history == latest && operation != "start",
+                Some(latest) => same_history(latest, history) && operation != "start",
             }
             && (action != "restore"
                 || (operation == "resume"
@@ -344,7 +350,8 @@ impl IssuerState {
         {
             return false;
         }
-        if self.pending.is_some() && self.independently_resolved {
+        let had_pending = self.pending.is_some();
+        if had_pending && self.independently_resolved {
             let Some(approved) = self.withheld.clone() else { return false };
             if approved["history"] != *history
                 || approved["binding"]["lineage"] != binding["lineage"]
@@ -354,9 +361,18 @@ impl IssuerState {
             }
             self.withheld = None;
         }
-        let exact = self.pending.is_none() && self.latest.as_ref() == Some(history);
+        let exact = self.pending.is_none()
+            && self.latest.as_ref().is_some_and(|latest| same_history(latest, history));
         if exact {
             self.reconciled = Some(binding.clone());
+            if !had_pending
+                && self.independently_resolved
+                && history["cpu_settlement"]["operation"] == "step"
+                && active(Control::DuplicateDebit)
+            {
+                // Reapply the acknowledged synthetic step while retaining its sealed history.
+                self.steps += 1;
+            }
         }
         exact
     }
@@ -383,6 +399,21 @@ impl IssuerState {
         self.pending = None;
         self.latest = Some(history.clone());
         true
+    }
+}
+
+fn same_history(latest: &Value, presented: &Value) -> bool {
+    if active(Control::HistoryDigest)
+        && let (Some(latest), Some(presented)) = (latest.as_object(), presented.as_object())
+    {
+        latest.len() == presented.len()
+            && latest.iter().all(|(field, value)| {
+                presented
+                    .get(field)
+                    .is_some_and(|actual| field == "history_sha256" || actual == value)
+            })
+    } else {
+        latest == presented
     }
 }
 
@@ -537,10 +568,13 @@ pub(super) fn assert_permit_window_timing() {
         assert_eq!(state.permit_expiry(unix).unwrap(), expected, "permit expiry at {unix}");
     }
     for unix in [996, 1_120, 1_121] {
-        assert!(matches!(
-            state.permit_expiry(unix),
-            Err(Error::Admission("synthetic CPU FIT host window is not current"))
-        ));
+        assert!(
+            matches!(
+                state.permit_expiry(unix),
+                Err(Error::Admission("synthetic CPU FIT host window is not current"))
+            ),
+            "closed synthetic window at {unix}"
+        );
     }
 
     state.active = Some(json!({"window": first["window"]}));
@@ -552,7 +586,8 @@ pub(super) fn assert_permit_window_timing() {
     assert_eq!(
         renewed["window"],
         json!({"lease_sha256": D4, "host_sha256": D5, "generation": 2,
-            "starts_unix": 1_118, "ends_unix": 1_241})
+            "starts_unix": 1_118, "ends_unix": 1_241}),
+        "fresh generation has a new signed window"
     );
     assert_eq!(state.permit_expiry(1_121).unwrap(), 1_176);
     assert_eq!(state.latest, Some(settled));

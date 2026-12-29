@@ -25,6 +25,9 @@ use super::{
     schedule::ScheduleLimits,
 };
 
+#[cfg(test)]
+use crate::cpu_fit_control::{Fault, active, reject};
+
 mod host;
 mod session;
 
@@ -126,9 +129,17 @@ impl CpuPolicy {
             return Err(Error::Admission("invalid dense CPU FIT scope or lease"));
         }
         limits.check()?;
-        if scope.executable_sha256 != executable_digest()? {
+        let changed_executable = scope.executable_sha256 != executable_digest()?;
+        #[cfg(test)]
+        let changed_executable = reject(changed_executable, Fault::Executable);
+        if changed_executable {
             return Err(Error::Admission("dense CPU FIT executable differs"));
         }
+        #[cfg(test)]
+        let control_scope = active(Fault::GrantLineage)
+            .then(|| Scope { grants_sha256: String::new(), ..(*scope).clone() });
+        #[cfg(test)]
+        let scope = control_scope.as_ref().unwrap_or(scope);
         let lineage = canonical(&("cpu-only-fit-v2", &receiver.selector, scope, limits))?;
         Ok(Self { configuration, receiver, lineage, claimed: AtomicBool::new(false) })
     }
@@ -187,7 +198,28 @@ impl CpuPolicy {
         {
             return Err(Error::Admission("invocation differs from dense CPU FIT scope"));
         }
-        plan.require_cpu_layout()?;
+        let layout = plan.require_cpu_layout();
+        #[cfg(test)]
+        let layout = if request.resume {
+            match (&layout, crate::cpu_fit_control::selected()) {
+                (
+                    Err(Error::Admission("CPU FIT requires checked producer positions")),
+                    Some(Fault::MissingLayoutResume),
+                )
+                | (
+                    Err(Error::Admission("CPU FIT does not support packed documents")),
+                    Some(Fault::PackedResume),
+                )
+                | (
+                    Err(Error::Admission("CPU FIT does not support excluded targets")),
+                    Some(Fault::MaskResume),
+                ) => Ok(()),
+                _ => layout,
+            }
+        } else {
+            layout
+        };
+        layout?;
         limits.schedule.check(
             plan,
             invocation.arm,
@@ -211,10 +243,15 @@ impl CpuPolicy {
 
     fn consume(&self, binding: &Binding) -> Result<u64> {
         let permit: Permit = self.receiver.call(Action::Consume, binding)?;
-        if &permit.binding != binding
-            || permit.expires_unix > binding.window.ends_unix
-            || permit.expires_unix <= wall_time()?
-        {
+        let changed_binding = &permit.binding != binding;
+        let beyond_window = permit.expires_unix > binding.window.ends_unix;
+        #[cfg(test)]
+        let changed_binding = reject(changed_binding, Fault::PermitBinding);
+        #[cfg(test)]
+        let beyond_window = beyond_window
+            && !(permit.expires_unix.checked_sub(binding.window.ends_unix) == Some(1)
+                && crate::cpu_fit_control::bypass_fixture_window_end());
+        if changed_binding || beyond_window || permit.expires_unix <= wall_time()? {
             return Err(Error::Admission("dense CPU FIT permit is stale or mismatched"));
         }
         Ok(permit.expires_unix)
@@ -228,8 +265,17 @@ impl CpuPolicy {
         plan: &Plan,
         provider: &dyn AuthorityProvider,
     ) -> Result<HostBytes> {
+        #[cfg(test)]
+        let early = ((active(Fault::SurveySample) && boundary == Boundary::Sample)
+            || (active(Fault::SurveyUpdate) && matches!(boundary, Boundary::Update { .. }))
+            || (active(Fault::SurveyPublish) && boundary == Boundary::Publication))
+            .then(|| self.receiver.call(Action::Survey, (binding, boundary)));
         let authority = current(plan, provider, Purpose::Train)?;
         // The signed lease decision follows the fallible input-authority callback.
+        #[cfg(test)]
+        let observation: Observation =
+            early.unwrap_or_else(|| self.receiver.call(Action::Survey, (binding, boundary)))?;
+        #[cfg(not(test))]
         let observation: Observation = self.receiver.call(Action::Survey, (binding, boundary))?;
         let now = wall_time()?;
         let CpuConfiguration { scope, limits, window } = &self.configuration;
