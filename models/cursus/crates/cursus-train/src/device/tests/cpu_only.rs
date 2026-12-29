@@ -142,7 +142,8 @@ fn cpu_fit_requires_checked_positions_for_start_and_resume() {
 
 #[test]
 fn cpu_fit_refuses_packed_and_masked_positions_before_start_and_resume() {
-    let layouts: [(fn(&mut Value), &str); 2] = [
+    type LayoutCase = (fn(&mut Value), &'static str);
+    let layouts: [LayoutCase; 2] = [
         (
             |positions| {
                 positions["train"][0]["segment_starts"] = json!([2]);

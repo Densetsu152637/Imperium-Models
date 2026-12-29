@@ -5,8 +5,6 @@ use std::{
     time::Duration,
 };
 
-use serde_json::json;
-
 use crate::{
     Error, Result,
     admission::{Authority, AuthorityProvider, Purpose},
