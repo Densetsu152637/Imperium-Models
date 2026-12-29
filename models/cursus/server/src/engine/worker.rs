@@ -89,6 +89,8 @@ struct ChannelBudget {
     departed_senders: std::sync::atomic::AtomicUsize,
     quota_attempts: std::sync::atomic::AtomicUsize,
     locked_refusals: std::sync::atomic::AtomicUsize,
+    enqueued: std::sync::atomic::AtomicUsize,
+    before_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(test)]
@@ -99,6 +101,7 @@ pub(super) struct ChannelStats {
     pub departed_senders: usize,
     pub quota_attempts: usize,
     pub locked_refusals: usize,
+    pub enqueued: usize,
 }
 
 #[cfg(test)]
@@ -119,6 +122,7 @@ impl ChannelBudget {
             departed_senders: self.departed_senders.load(Ordering::Acquire),
             quota_attempts: self.quota_attempts.load(Ordering::Acquire),
             locked_refusals: self.locked_refusals.load(Ordering::Acquire),
+            enqueued: self.enqueued.load(Ordering::Acquire),
         }
     }
 }
@@ -452,21 +456,39 @@ impl Engine {
                 job.pending = Some(charge);
                 job.sender_permit = Some(SenderPermit(permit.clone()));
                 received._permit = Some(permit);
+                // Park the submitter after both charges and allocation, just before the send.
+                // The observer mutex is released before calling the one-shot observer.
+                let observer =
+                    channels.before_send.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(observer) = observer {
+                    observer();
+                }
                 sender.try_send(job).map_err(|error| match error {
                     mpsc::TrySendError::Full(_) => queue_full(),
                     mpsc::TrySendError::Disconnected(_) => self.stopped_error(),
                 })?;
+                channels.enqueued.fetch_add(1, Ordering::Release);
                 Ok(received)
             }
         }
     }
 
     #[cfg(test)]
-    pub(super) fn queued(&self) -> usize {
+    /// Counts waiting charges, including reservations whose jobs have not yet been sent.
+    pub(super) fn waiting_charges(&self) -> usize {
         match &self.jobs {
             JobSender::Bounded { pending, .. } => pending.load(Ordering::Acquire),
             JobSender::Ordinary(_) => unreachable!("only bounded jobs have a queue charge"),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_next_send(&self, observer: impl FnOnce() + Send + 'static) {
+        let JobSender::Bounded { channels, .. } = &self.jobs else {
+            unreachable!("only bounded sends have enqueue observations");
+        };
+        let mut slot = channels.before_send.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(slot.replace(Box::new(observer)).is_none(), "enqueue observation already armed");
     }
 
     #[cfg(test)]

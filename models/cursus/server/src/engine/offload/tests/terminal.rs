@@ -11,7 +11,8 @@ use serde_json::Value;
 use super::super::*;
 use super::fixture::*;
 use crate::app::{device_loss, exit_after_device_loss, record_load_failure};
-use crate::engine::{Backend, worker::EventReceiver};
+use crate::engine::Backend;
+use crate::engine::worker::{ChannelStats, EventReceiver};
 use crate::server::AppState;
 
 const LOSS_MESSAGE: &str = "scripted guard loss";
@@ -45,10 +46,10 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
         drop(first);
         let (step, _) = hold_second.pending();
         assert_eq!(step.attempt, 2);
-        assert_eq!(engine.queued(), 1, "background job waits in the priority deque");
+        assert_eq!(engine.waiting_charges(), 1, "background job waits in the priority deque");
 
         let channel = engine.submit(request(&engine, "channel")).unwrap();
-        assert_eq!(engine.queued(), 2, "the second job remains in the channel");
+        assert_eq!(engine.waiting_charges(), 2, "the second job remains in the channel");
         let (parked, release, acknowledged) = park_caller(&engine);
         assert_waiting(&priority);
         assert_waiting(&channel);
@@ -65,7 +66,7 @@ async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_c
                     .contains(reason)
             );
         }
-        assert_eq!(engine.queued(), 0);
+        assert_eq!(engine.waiting_charges(), 0);
         await_channels(&engine, |stats| stats.live == 0);
         let before = engine.channel_stats();
         release.try_send(()).unwrap();
@@ -218,14 +219,29 @@ async fn child_stream_guard_loss() {
     let mut background = request(&engine, "queued background");
     background.background = true;
     let first = engine.submit(background).unwrap();
+    // The two completed HTTP calls, lead, and background have each sent a job.
+    // The stream below is the sole additional submitter while the lead is parked.
+    let before_stream = engine.channel_stats();
+    assert_eq!(before_stream.enqueued, 4);
+    let stream_enqueued = |stats: &ChannelStats| stats.enqueued == before_stream.enqueued + 1;
+
+    let (pause, reserved) = handshake();
+    engine.observe_next_send(move || {
+        assert!(matches!(reserved.enter(()), Outcome::Success));
+    });
     let response = http.chat(true).await.error_for_status().unwrap();
-    tokio::time::timeout(TIMEOUT, async {
-        while engine.queued() != 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("stream and background job must both enter the channel");
+    pause.pending();
+    assert_eq!(engine.waiting_charges(), 2);
+    let before_send = engine.channel_stats();
+    assert_eq!(before_send.live, before_stream.live + 1);
+    assert_eq!(before_send.quota_attempts, before_stream.quota_attempts + 1);
+    assert_eq!(before_send.allocated, before_stream.allocated + 1);
+    assert!(
+        !stream_enqueued(&before_send),
+        "reservation and allocation must not acknowledge stream enqueue"
+    );
+    pause.release(Outcome::Success);
+    await_channels(&engine, stream_enqueued);
 
     // The leading call's final check and the SSE call's entry check succeed.
     // The next ticket belongs to the server after model work and before publication.
@@ -234,7 +250,7 @@ async fn child_stream_guard_loss() {
     assert!(finish(&lead_request).1.is_ok());
     drop(lead_request);
     let guard_ticket = hold.pending();
-    assert_eq!(engine.queued(), 1);
+    assert_eq!(engine.waiting_charges(), 1);
     let second = engine.submit(request(&engine, "queued in channel")).unwrap();
     assert_waiting(&first);
     assert_waiting(&second);
@@ -263,7 +279,7 @@ async fn child_stream_guard_loss() {
         assert_disconnected(&queued);
         assert_lost(engine.relay(queued, &AtomicBool::new(false), &mut |_| true));
     }
-    assert_eq!(engine.queued(), 0);
+    assert_eq!(engine.waiting_charges(), 0);
     assert_lost(acknowledged.recv_timeout(TIMEOUT).expect("late caller must acknowledge refusal"));
     parked.join().unwrap();
     assert_refused_under_lock(&engine, before);
@@ -327,11 +343,12 @@ fn park_caller(engine: &Arc<Engine>) -> Parked {
     (caller, release, acknowledged)
 }
 
-fn assert_refused_under_lock(engine: &Engine, before: crate::engine::worker::ChannelStats) {
+fn assert_refused_under_lock(engine: &Engine, before: ChannelStats) {
     let after = engine.channel_stats();
     assert_eq!(after.locked_refusals, before.locked_refusals + 1);
     assert_eq!(after.quota_attempts, before.quota_attempts);
     assert_eq!(after.allocated, before.allocated);
+    assert_eq!(after.enqueued, before.enqueued);
 }
 
 fn assert_waiting(events: &EventReceiver) {

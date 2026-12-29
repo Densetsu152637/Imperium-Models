@@ -207,7 +207,7 @@ impl<T> Control<T> {
 }
 
 impl<T> Pending<T> {
-    fn enter(self, value: T) -> Outcome {
+    pub fn enter(self, value: T) -> Outcome {
         self.entered
             .try_send(value)
             .unwrap_or_else(|_| panic!("observer closed before submission"));

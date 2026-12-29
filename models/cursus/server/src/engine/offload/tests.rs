@@ -570,11 +570,11 @@ fn bounded_queue_retains_only_the_admitted_short_prompt() {
     assert!(overallocated.capacity() > 128);
     short.prompt = overallocated;
     let queued = engine.submit(short).unwrap();
-    assert_eq!(engine.queued(), 1);
+    assert_eq!(engine.waiting_charges(), 1);
     hold.release(Outcome::Success);
     assert!(finish(&active).1.is_ok());
     assert!(finish(&queued).1.is_ok());
-    assert_eq!(engine.queued(), 0);
+    assert_eq!(engine.waiting_charges(), 0);
     let accepted: Vec<_> = trace
         .notes()
         .into_iter()
@@ -619,7 +619,7 @@ fn completed_parked_relays_keep_channel_quota_until_their_receiver_retires() {
             observed.recv_timeout(TIMEOUT).expect("relay must receive its first token");
             await_channels(engine, |stats| stats.departed_senders == ordinal);
             assert_eq!(engine.channel_stats().live, ordinal);
-            assert_eq!(engine.queued(), 0);
+            assert_eq!(engine.waiting_charges(), 0);
             parked.push((release, finished, thread));
         }
 
@@ -629,7 +629,7 @@ fn completed_parked_relays_keep_channel_quota_until_their_receiver_retires() {
         assert!(denied.to_string().contains("event-channel quota"));
         assert_eq!(engine.channel_stats().allocated, before.allocated);
         assert_eq!(engine.channel_stats().live, BOUNDED_CHANNEL_LIMIT);
-        assert_eq!(engine.queued(), 0);
+        assert_eq!(engine.waiting_charges(), 0);
 
         let (release, finished, thread) = parked.remove(0);
         release.try_send(()).unwrap();
