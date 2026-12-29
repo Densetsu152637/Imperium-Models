@@ -124,9 +124,6 @@ pub struct Cli {
     /// `bf16` on CUDA, `f32` on CPU.
     #[arg(long, value_enum)]
     pub dtype: Option<DtypeArg>,
-    /// Request a CPU vocabulary suffix for the looped decoder. Split serving is unavailable.
-    #[arg(long, value_name = "ROWS")]
-    pub cpu_vocab_suffix: Option<NonZeroUsize>,
     /// Model name in responses; defaults to the weight file's name.
     #[arg(short = 'a', long)]
     pub alias: Option<String>,
@@ -219,6 +216,41 @@ pub struct Cli {
     pub no_context_shift: bool,
     #[arg(long)]
     pub metrics: bool,
+}
+
+/// Vocabulary placement selected independently of the legacy server options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServingPlacement {
+    /// Existing unsplit serving.
+    #[default]
+    Ordinary,
+    /// An explicit CPU vocabulary suffix. Production currently refuses this placement.
+    SplitVocabulary { cpu_suffix: NonZeroUsize },
+}
+
+/// Process arguments for selecting a serving placement.
+#[derive(Parser, Debug)]
+#[command(
+    name = "cursus-server",
+    version,
+    about = "The Cursus runtime: an OpenAI-compatible server, started like llama-server.",
+    after_help = "Weights: a safetensors file written by cursus_model::weights (the config is in its header)."
+)]
+pub struct ServingArgs {
+    #[command(flatten)]
+    pub cli: Cli,
+    /// Request a CPU vocabulary suffix. Split serving is unavailable.
+    #[arg(long, value_name = "ROWS")]
+    pub cpu_vocab_suffix: Option<NonZeroUsize>,
+}
+
+impl ServingArgs {
+    /// The explicit placement corresponding to the parsed argument.
+    pub fn placement(&self) -> ServingPlacement {
+        self.cpu_vocab_suffix.map_or(ServingPlacement::Ordinary, |cpu_suffix| {
+            ServingPlacement::SplitVocabulary { cpu_suffix }
+        })
+    }
 }
 
 /// llama.cpp's single-dash long flags, which clap cannot express as short options.

@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cursus_guard::loss::{DEVICE_LOST_EXIT, DeviceLost};
+use cursus_guard::probe::DeviceProbe;
 use cursus_model::looped::offload::SplitExecution;
 use serde_json::Value;
 
@@ -15,63 +16,102 @@ use crate::server::AppState;
 
 const LOSS_MESSAGE: &str = "scripted guard loss";
 
-#[test]
-fn stopped_worker_and_panicking_owner_retire_active_queued_and_later_calls() {
+#[tokio::test]
+async fn stopped_worker_and_panicking_owner_retire_channel_priority_and_parked_calls() {
     let fixture = Fixture::new();
     for (outcome, reason) in [
         (Outcome::WorkerStopped, "CPU projection worker stopped"),
         (Outcome::Panic, "scripted owner panic"),
     ] {
         let trace = Arc::new(Trace::default());
-        let (engine, _) = fixture.engine(
+        let (engine, reservation) = fixture.engine(
             split(SplitExecution::Concurrent),
             CacheScope::Trusted { reuse: true },
             &trace,
             &Probe::new(&trace),
         );
-        let hold = trace.arm(Phase::Prefill);
-        let active = engine.submit(request(&engine, "BCAA")).unwrap();
-        let (step, _) = hold.pending();
-        let queued = engine.submit(request(&engine, "BCAAD")).unwrap();
-        assert_eq!(queued.try_recv().err(), Some(mpsc::TryRecvError::Empty));
-        hold.release(outcome);
+        let http = Http::ready(engine.clone(), reservation).await;
+
+        let hold_first = trace.arm_at(Phase::Prefill, Some(1));
+        let first = engine.submit(request(&engine, "BCAA")).unwrap();
+        assert_eq!(hold_first.pending().0.attempt, 1);
+        let hold_second = trace.arm_at(Phase::Prefill, Some(2));
+        let mut background = request(&engine, "background");
+        background.background = true;
+        let priority = engine.submit(background).unwrap();
+        let active = engine.submit(request(&engine, "CABC")).unwrap();
+        hold_first.release(Outcome::Success);
+        assert!(finish(&first).1.is_ok());
+        let (step, _) = hold_second.pending();
+        assert_eq!(step.attempt, 2);
+        assert_eq!(engine.queued(), 1, "background job waits in the priority deque");
+
+        let channel = engine.submit(request(&engine, "channel")).unwrap();
+        assert_eq!(engine.queued(), 2, "the second job remains in the channel");
+        let (parked, release, acknowledged) = park_caller(&engine);
+        assert_waiting(&priority);
+        assert_waiting(&channel);
+        hold_second.release(outcome);
         assert!(finish(&active).1.unwrap_err().to_string().contains(reason));
-        assert_disconnected(&queued);
+        for queued in [priority, channel] {
+            assert_disconnected(&queued);
+            assert!(
+                engine
+                    .relay(queued, &AtomicBool::new(false), &mut |_| true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(reason)
+            );
+        }
+        assert_eq!(engine.queued(), 0);
+        release.try_send(()).unwrap();
         assert!(
-            engine
-                .relay(queued, &AtomicBool::new(false), &mut |_| true)
+            acknowledged
+                .recv_timeout(TIMEOUT)
+                .expect("parked caller retirement")
                 .unwrap_err()
                 .to_string()
                 .contains(reason)
         );
-        assert!(
-            engine
-                .generate(request(&engine, "BCAA"), &mut |_| true)
-                .unwrap_err()
-                .to_string()
-                .contains(reason)
-        );
+        parked.join().unwrap();
         assert_eq!(engine.device_lost(), None);
         assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Dropped))));
         let notes = trace.notes();
-        assert!(!notes.iter().any(|n| matches!(n, Note::Published(_))));
-        assert_eq!(notes.iter().filter(|n| matches!(n, Note::Submitted(_))).count(), 1);
+        assert!(notes.iter().any(|n| matches!(n, Note::RuntimeDropped)));
+        assert!(!notes.iter().any(|n| matches!(n, Note::Published(2))));
         let submitted =
             notes.iter().position(|n| matches!(n, Note::Submitted(s) if *s == step)).unwrap();
         assert!(!notes[submitted + 1..].iter().any(|n| matches!(n, Note::ProbeEntered(..))));
+        for response in [http.health().await, http.chat(false).await] {
+            assert_eq!(response.status(), 503);
+            let body: Value = response.json().await.unwrap();
+            assert!(body["error"]["message"].as_str().unwrap().contains(reason));
+        }
+        http.close().await;
     }
+}
+
+const CHILD_FIXTURE: &str = "CURSUS_SERVER_TEST_CHILD_FIXTURE";
+
+fn child_fixture() -> Fixture {
+    let directory =
+        std::env::var_os(CHILD_FIXTURE).expect("test parent supplied a fixture directory");
+    Fixture::at(std::path::Path::new(&directory), 5)
 }
 
 #[test]
 fn startup_guard_stream_guard_and_typed_model_loss_exit_88() {
     let (_, module) = module_path!().split_once("::").unwrap();
     for name in ["child_startup_guard_loss", "child_stream_guard_loss", "child_typed_model_loss"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture_path = fixture.path().to_owned();
         let mut child = ExitingChild(
             Command::new(std::env::current_exe().unwrap())
                 .arg("--ignored")
                 .arg("--exact")
                 .arg(format!("{module}::{name}"))
                 .arg("--nocapture")
+                .env(CHILD_FIXTURE, &fixture_path)
                 .spawn()
                 .unwrap(),
         );
@@ -84,6 +124,10 @@ fn startup_guard_stream_guard_and_typed_model_loss_exit_88() {
             thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(status.code(), Some(i32::from(DEVICE_LOST_EXIT)), "{name}");
+        assert!(fixture_path.join("weights.safetensors").is_file());
+        assert!(fixture_path.join("tokenizer.json").is_file());
+        fixture.close().unwrap();
+        assert!(!fixture_path.exists(), "{name} left its fixture behind");
     }
 }
 
@@ -101,7 +145,7 @@ impl Drop for ExitingChild {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "launched in a subprocess by startup_guard_stream_guard_and_typed_model_loss_exit_88"]
 async fn child_startup_guard_loss() {
-    let fixture = Fixture::new();
+    let fixture = child_fixture();
     let trace = Arc::new(Trace::default());
     let probe = Probe::new(&trace);
     let hold = probe.arm(0);
@@ -141,13 +185,15 @@ async fn child_startup_guard_loss() {
     assert_503(http.chat(false).await).await;
     assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Quarantined))));
     assert_eq!(check_guard_loss(&trace.notes()), Ok(startup));
+    let _ = probe.reserved(&Device::flex());
+    assert_eq!(check_guard_loss(&trace.notes()), Err("late probe entry"));
     finish_process(state, LOSS_MESSAGE).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "launched in a subprocess by startup_guard_stream_guard_and_typed_model_loss_exit_88"]
 async fn child_stream_guard_loss() {
-    let fixture = Fixture::new();
+    let fixture = child_fixture();
     let trace = Arc::new(Trace::default());
     let probe = Probe::new(&trace);
     let (engine, reservation) = fixture.engine(
@@ -159,13 +205,31 @@ async fn child_stream_guard_loss() {
     let http = Http::ready(engine.clone(), reservation).await;
     recoverable_stream_then_retry(&http, &trace).await;
 
-    // One already successful check precedes the final guard, after the actual split steps
-    // and before cache publication. This pending ticket belongs to the server's guard.
-    let hold = probe.arm(1);
+    // Stage an interactive SSE request and a background request behind a real call.
+    // The SSE request takes the next slot, leaving the background job in the priority deque.
+    let lead = trace.arm_at(Phase::Prefill, Some(3));
+    let lead_request = engine.submit(request(&engine, "lead")).unwrap();
+    assert_eq!(lead.pending().0.attempt, 3);
+    let mut background = request(&engine, "queued background");
+    background.background = true;
+    let first = engine.submit(background).unwrap();
     let response = http.chat(true).await.error_for_status().unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while engine.queued() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stream and background job must both enter the channel");
+
+    // The leading call's final check and the SSE call's entry check succeed.
+    // The next ticket belongs to the server after model work and before publication.
+    let hold = probe.arm(2);
+    lead.release(Outcome::Success);
+    assert!(finish(&lead_request).1.is_ok());
     let guard_ticket = hold.pending();
-    let first = engine.submit(request(&engine, "queued one")).unwrap();
-    let second = engine.submit(request(&engine, "queued two")).unwrap();
+    assert_eq!(engine.queued(), 1);
+    let second = engine.submit(request(&engine, "queued in channel")).unwrap();
     assert_waiting(&first);
     assert_waiting(&second);
     assert!(
@@ -192,20 +256,19 @@ async fn child_stream_guard_loss() {
         assert_disconnected(&queued);
         assert_lost(engine.relay(queued, &AtomicBool::new(false), &mut |_| true));
     }
+    assert_eq!(engine.queued(), 0);
     assert_lost(acknowledged.recv_timeout(TIMEOUT).expect("late caller must acknowledge refusal"));
     parked.join().unwrap();
     assert_503(http.health().await).await;
     assert_503(http.chat(false).await).await;
-    http.idle().await;
-    assert_eq!(http.state.models()[0].served(), 3);
+    http.idle(3).await;
 
     let notes = trace.notes();
-    assert!(!notes.iter().any(|n| matches!(n, Note::Published(3))));
+    assert!(!notes.iter().any(|n| matches!(n, Note::Published(4))));
     assert_eq!(check_guard_loss(&notes), Ok(guard_ticket));
-    let mut planted = notes.clone();
-    planted.push(Note::ProbeEntered(guard_ticket + 1, ProbeOp::Release));
-    assert_eq!(check_guard_loss(&planted), Err("late probe entry"));
-    planted = notes;
+    let _ = probe.reserved(&Device::flex());
+    assert_eq!(check_guard_loss(&trace.notes()), Err("late probe entry"));
+    let mut planted = notes;
     planted.retain(|note| !matches!(note, Note::Retired(_)));
     assert_eq!(check_guard_loss(&planted), Err("retirement acknowledgement missing"));
     finish_process(http.state.clone(), LOSS_MESSAGE).await;
@@ -229,8 +292,7 @@ async fn recoverable_stream_then_retry(http: &Http, trace: &Trace) {
     assert_eq!(contents(&chunks).chars().count(), 4);
     assert!(chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "length"));
     assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Published(2))));
-    http.idle().await;
-    assert_eq!(http.state.models()[0].served(), 2);
+    http.idle(2).await;
 }
 
 type Parked =
@@ -242,11 +304,14 @@ fn park_caller(engine: &Arc<Engine>) -> Parked {
     let (ack, acknowledged) = mpsc::sync_channel(1);
     let engine = engine.clone();
     let caller = thread::spawn(move || {
-        let request = request(&engine, "later");
+        let submission = engine.prepare(request(&engine, "later")).unwrap();
         entered.try_send(()).unwrap();
         released.recv_timeout(TIMEOUT).expect("released contender");
-        let outcome =
-            engine.generate(request, &mut |_| panic!("a refused caller received a token"));
+        let outcome = engine.enqueue(submission).and_then(|events| {
+            engine.relay(events, &AtomicBool::new(false), &mut |_| {
+                panic!("a refused caller received a token")
+            })
+        });
         ack.try_send(outcome).unwrap();
     });
     at_boundary.recv_timeout(TIMEOUT).expect("contender must be parked");
@@ -288,6 +353,9 @@ fn check_guard_loss(notes: &[Note]) -> Result<usize, &'static str> {
     if after.iter().any(|note| matches!(note, Note::ProbeEntered(..) | Note::Submitted(_))) {
         return Err("late probe entry");
     }
+    if after.iter().any(|note| matches!(note, Note::RuntimeDropped)) {
+        return Err("primary runtime was actually dropped after loss");
+    }
     if !after.iter().any(|note| matches!(note, Note::Retired(Disposition::Quarantined)))
         || after.iter().any(|note| matches!(note, Note::Retired(Disposition::Dropped)))
     {
@@ -299,13 +367,14 @@ fn check_guard_loss(notes: &[Note]) -> Result<usize, &'static str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "launched in a subprocess by startup_guard_stream_guard_and_typed_model_loss_exit_88"]
 async fn child_typed_model_loss() {
-    let fixture = Fixture::new();
+    let fixture = child_fixture();
     let trace = Arc::new(Trace::default());
+    let probe = Probe::new(&trace);
     let (engine, reservation) = fixture.engine(
         split(SplitExecution::Concurrent),
         CacheScope::Trusted { reuse: true },
         &trace,
-        &Probe::new(&trace),
+        &probe,
     );
     let http = Http::ready(engine.clone(), reservation).await;
     let hold = trace.arm(Phase::Decode);
@@ -316,17 +385,34 @@ async fn child_typed_model_loss() {
     assert!(chunks.iter().any(|c| c["error"]["reason"] == "device_lost"));
     assert!(trace.await_note(TIMEOUT, |n| matches!(n, Note::Retired(Disposition::Quarantined))));
     assert_503(http.health().await).await;
-    let notes = trace.notes();
+    assert_503(http.chat(false).await).await;
+    http.idle(1).await;
+    assert!(matches!(
+        engine.generate(request(&engine, "late"), &mut |_| true),
+        Err(EngineError::DeviceLost(_))
+    ));
+    assert!(clean_after_typed_loss(&trace.notes(), step));
+    let _ = probe.reserved(&Device::flex());
+    assert!(!clean_after_typed_loss(&trace.notes(), step));
+    finish_process(http.state.clone(), "scripted stale context").await;
+}
+
+fn clean_after_typed_loss(notes: &[Note], step: Step) -> bool {
     let complete = notes
         .iter()
         .position(|n| matches!(n, Note::Completed(s, None, _) if *s == step))
         .expect("typed loss completed at the service boundary");
-    assert!(
-        !notes[complete + 1..]
-            .iter()
-            .any(|n| matches!(n, Note::Published(_) | Note::ProbeEntered(..)))
-    );
-    finish_process(http.state.clone(), "scripted stale context").await;
+    let after = &notes[complete + 1..];
+    after.iter().any(|n| matches!(n, Note::Retired(Disposition::Quarantined)))
+        && !after.iter().any(|n| {
+            matches!(
+                n,
+                Note::Published(_)
+                    | Note::ProbeEntered(..)
+                    | Note::Submitted(_)
+                    | Note::RuntimeDropped
+            )
+        })
 }
 
 async fn finish_process(state: Arc<AppState>, reason: &str) -> ! {

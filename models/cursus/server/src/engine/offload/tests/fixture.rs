@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -31,20 +32,31 @@ pub(super) fn split(execution: SplitExecution) -> VocabularyPlacement {
 }
 
 pub(super) struct Fixture {
-    dir: tempfile::TempDir,
+    dir: PathBuf,
+    _owned: Option<tempfile::TempDir>,
     config: LoopConfig,
 }
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_ff(5)
+    }
+
+    pub fn with_ff(ff: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Self::at(dir.path(), ff);
+        fixture._owned = Some(dir);
+        fixture
+    }
+
+    pub fn at(dir: &Path, ff: usize) -> Self {
         let config = LoopConfig {
             vocab: BYTE_TOKENIZER_SIZE,
             width: 4,
             heads: 1,
             kv_heads: 1,
             head_dim: 4,
-            ff: 5,
+            ff,
             middle_passes: 3,
             middle_weights: MiddleWeights::Shared,
             window: Some(3),
@@ -52,7 +64,7 @@ impl Fixture {
             rope_scale: 1.0,
             norm_eps: 1e-6,
         };
-        let fixture = Self { dir, config };
+        let fixture = Self { dir: dir.to_owned(), _owned: None, config };
         let plan = fixture.plan();
         let device = Device::flex();
         let weights =
@@ -69,8 +81,8 @@ impl Fixture {
                 config: self.config.clone(),
                 schedule: Schedule { executed: 2, readout: 1 },
             },
-            weights: Some(self.dir.path().join("weights.safetensors")),
-            tokenizer: Some(self.dir.path().join("tokenizer.json")),
+            weights: Some(self.dir.join("weights.safetensors")),
+            tokenizer: Some(self.dir.join("tokenizer.json")),
             device: DeviceChoice::Cpu,
             dtype: FloatDType::F32,
             ctx: 128,
@@ -107,6 +119,7 @@ impl ModuleMapper for Assign {
 
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
         let name = self.0.join(".");
+        let phase: usize = name.bytes().map(usize::from).sum();
         param.map(|tensor| {
             let dims = tensor.dims();
             let size = dims.iter().product::<usize>();
@@ -119,11 +132,25 @@ impl ModuleMapper for Assign {
                             id if id == SEAM + 1 => 1.8,
                             _ => 0.2,
                         };
-                        [strength, (id % 11) as f32 * 0.005, 0.0, 0.0]
+                        let history = match id {
+                            SEAM => 0.8,
+                            id if id == SEAM + 1 => -0.45,
+                            id if id == SEAM + 2 => -0.8,
+                            _ => (id % 11) as f32 * 0.005,
+                        };
+                        [strength, history, 0.04, 0.02]
                     })
                     .collect(),
                 name if name.ends_with(".gamma") => vec![1.0; size],
-                _ => vec![0.0; size],
+                name if name.ends_with(".attn.qkv.weight") => {
+                    (0..size).map(|i| if i / 12 == i % 4 { 0.35 } else { 0.002 }).collect()
+                }
+                name if name.ends_with(".attn.o.weight") => {
+                    (0..size).map(|i| if i / 4 == i % 4 { 0.25 } else { 0.003 }).collect()
+                }
+                _ => (0..size)
+                    .map(|i| ((phase + i * 17 + i / 7) % 29) as f32 * 0.002 - 0.028)
+                    .collect(),
             };
             Tensor::from_data(TensorData::new(values, dims), &tensor.device())
         })
@@ -181,6 +208,9 @@ pub(super) enum Note {
     Placed(OffloadFootprint),
     Submitted(Step),
     Completed(Step, Option<Vec<f32>>, OffloadStats),
+    Sampled(u64, usize, Vec<f32>),
+    QueuedPayload(usize, usize),
+    RuntimeDropped,
     Published(u64),
     Retired(Disposition),
     ProbeEntered(usize, ProbeOp),
@@ -195,11 +225,17 @@ pub(super) enum ProbeOp {
     Release,
 }
 
+struct PauseStep {
+    phase: Phase,
+    attempt: Option<u64>,
+    pending: Pending<(Step, bool)>,
+}
+
 #[derive(Default)]
 pub(super) struct Trace {
     notes: Mutex<Vec<Note>>,
     changed: Condvar,
-    pause: Mutex<Option<(Phase, Pending<(Step, bool)>)>>,
+    pause: Mutex<Option<PauseStep>>,
 }
 
 impl Trace {
@@ -215,8 +251,14 @@ impl Trace {
     }
 
     pub fn arm(&self, phase: Phase) -> Control<(Step, bool)> {
+        self.arm_at(phase, None)
+    }
+
+    pub fn arm_at(&self, phase: Phase, attempt: Option<u64>) -> Control<(Step, bool)> {
         let (control, pending) = handshake();
-        assert!(self.pause.lock().unwrap().replace((phase, pending)).is_none());
+        assert!(
+            self.pause.lock().unwrap().replace(PauseStep { phase, attempt, pending }).is_none()
+        );
         control
     }
 
@@ -239,13 +281,15 @@ impl Observe for Trace {
         self.push(Note::Submitted(step));
         let pending = {
             let mut pause = self.pause.lock().unwrap();
-            if pause.as_ref().is_some_and(|(phase, _)| *phase == step.phase) {
+            if pause.as_ref().is_some_and(|p| {
+                p.phase == step.phase && p.attempt.is_none_or(|n| n == step.attempt)
+            }) {
                 pause.take()
             } else {
                 None
             }
         };
-        if let Some((_, pending)) = pending {
+        if let Some(PauseStep { pending, .. }) = pending {
             match pending.enter((step, cancel.load(Ordering::Acquire))) {
                 Outcome::Success => {}
                 Outcome::AwaitCancel => {
@@ -273,6 +317,18 @@ impl Observe for Trace {
 
     fn completed(&self, step: Step, row: Option<&[f32]>, stats: OffloadStats) {
         self.push(Note::Completed(step, row.map(<[f32]>::to_vec), stats));
+    }
+
+    fn sampled(&self, attempt: u64, position: usize, row: &[f32]) {
+        self.push(Note::Sampled(attempt, position, row.to_vec()));
+    }
+
+    fn queued_payload(&self, len: usize, capacity: usize) {
+        self.push(Note::QueuedPayload(len, capacity));
+    }
+
+    fn runtime_dropped(&self) {
+        self.push(Note::RuntimeDropped);
     }
 
     fn published(&self, attempt: u64) {
@@ -455,9 +511,10 @@ impl Http {
         self.client.get(format!("{}/health", self.root)).send().await.unwrap()
     }
 
-    pub async fn idle(&self) {
+    pub async fn idle(&self, served: u64) {
         tokio::time::timeout(TIMEOUT, async {
-            while self.state.models()[0].processing() != 0 {
+            let entry = &self.state.models()[0];
+            while entry.processing() != 0 || entry.served() != served {
                 tokio::task::yield_now().await;
             }
         })

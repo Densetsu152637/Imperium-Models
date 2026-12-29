@@ -68,6 +68,12 @@ trait Observe: Send + Sync {
 
     fn completed(&self, _step: Step, _row: Option<&[f32]>, _stats: OffloadStats) {}
 
+    fn sampled(&self, _attempt: u64, _position: usize, _row: &[f32]) {}
+
+    fn queued_payload(&self, _len: usize, _capacity: usize) {}
+
+    fn runtime_dropped(&self) {}
+
     fn published(&self, _attempt: u64) {}
 
     fn retired(&self, _disposition: Disposition) {}
@@ -157,7 +163,7 @@ impl Owner {
             vocab_size: config.vocab,
             unit: 1,
         };
-        let runtime = Runtime::new(model, device, guard, plan.ctx, load.scope);
+        let runtime = Runtime::new(model, device, guard, plan.ctx, load.scope, observe.clone());
         let mut owner = Self {
             runtime,
             info,
@@ -193,6 +199,7 @@ impl WorkerOwner for Owner {
         if cancel.load(Ordering::Acquire) {
             return Ok(aborted(request.prompt.len()));
         }
+        self.lifetime.observe.queued_payload(request.prompt.len(), request.prompt.capacity());
         self.runtime.check_pool()?;
         let (prompt, mut run) = make_run(request, self.vocab.ids, cancel, on_token);
         let observer = self.lifetime.observe.as_ref();

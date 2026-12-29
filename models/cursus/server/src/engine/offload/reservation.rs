@@ -2,11 +2,13 @@
 
 use std::mem::size_of;
 
-use burn::tensor::FloatDType;
+use burn::tensor::{FloatDType, Tensor};
 use cursus_model::looped::offload::{OffloadFootprint, OffloadOptions, VocabularyPlacement};
 use cursus_model::looped::{CachedToken, KvRow};
 
 use super::{EngineError, LoopError, ModelConfig, Plan};
+use crate::engine::GenRequest;
+use crate::engine::worker::{EVENTS_IN_FLIGHT, Event};
 
 /// Two queued callers plus the owner’s active request.
 pub(super) const QUEUE_LIMIT: usize = 2;
@@ -26,6 +28,7 @@ pub(super) struct Reservation {
     pub primary: usize,
     pub checkpoint_file: usize,
     pub primary_weights: usize,
+    pub scratch: usize,
     pub primary_tied: usize,
     pub cpu_tied: usize,
     pub kv: usize,
@@ -72,11 +75,18 @@ impl Reservation {
         let max_kv = ctx * kv_per_position;
         let kv = plan.ctx.min(config.window.unwrap_or(plan.ctx)) as u128 * kv_per_position;
         let keys = config.window.map_or(plan.ctx, |n| plan.ctx.min(n.saturating_add(1))) as u128;
-        let attention_scratch = keys
-            * (config.heads as u128 * 4 + config.kv_heads as u128 * config.head_dim as u128 * 8);
+        let heads = config.heads as u128;
+        let kv_width = config.kv_heads as u128 * config.head_dim as u128;
+        // One streaming block runs at a time. Charge the pending row at every depth,
+        // concatenated keys/values, masks and separate score/softmax buffers. F32 Flex
+        // can materialize the scaled and masked scores and repeat the boolean mask.
+        let attention = keys * (24 * heads + 8 * kv_width + 8) + kv_per_position;
+        // Keep the wide gate/up output, both chunks, SiLU and product together.
+        // Charge QKV, rotary rows, normalized/selected residuals and MLP outputs too.
+        let block_rows = (6 * config.ff as u128 + 24 * width + 16 * kv_width) * 4;
         let primary_row = (width * 3 + primary_rows) * 4;
-        let primary =
-            primary_weights + max_kv * if reuse { 2 } else { 1 } + attention_scratch + primary_row;
+        let scratch = attention + block_rows + primary_row;
+        let primary = primary_weights + max_kv * if reuse { 2 } else { 1 } + scratch;
         // Host-side explicit row/readback, sampling arrays, prompt/queued IDs, and retained logits.
         let row_host = (width * 4 + vocab * 3) * 4;
         let row_buffers = vocab * if reuse { 5 } else { 1 } * 4;
@@ -87,8 +97,17 @@ impl Reservation {
             // Include the receipt vector and each depth's shared receipt.
             + (schedule.executed as u128 + 5) * size_of::<usize>() as u128;
         let cache_descriptors = ctx * cached_row_descriptors * if reuse { 6 } else { 1 };
-        let host_live =
-            cpu_tied + row_host + row_buffers + sampler_scratch + token_buffers + cache_descriptors;
+        let gather_descriptors = keys * (2 * size_of::<Tensor<4>>() + size_of::<i32>()) as u128;
+        let jobs = (QUEUE_LIMIT + 1) as u128
+            * (size_of::<GenRequest>() + EVENTS_IN_FLIGHT * size_of::<Event>()) as u128;
+        let host_live = cpu_tied
+            + row_host
+            + row_buffers
+            + sampler_scratch
+            + token_buffers
+            + cache_descriptors
+            + gather_descriptors
+            + jobs;
         let host_load =
             weights.unique as u128 * 4 + weights.embedding.max(weights.block) as u128 * 24;
 
@@ -98,6 +117,7 @@ impl Reservation {
             primary: to_bytes(primary)?,
             checkpoint_file: 0,
             primary_weights: to_bytes(primary_weights)?,
+            scratch: to_bytes(scratch)?,
             primary_tied: to_bytes(primary_rows * width * 4)?,
             cpu_tied: to_bytes(cpu_tied)?,
             kv: to_bytes(kv)?,

@@ -1,6 +1,7 @@
 mod fixture;
 mod terminal;
 
+use burn::tensor::FloatDType;
 use cursus_model::looped::offload::SplitExecution;
 use serde_json::Value;
 
@@ -127,7 +128,7 @@ async fn seeded_chat_and_stream_match_across_projection_modes() {
         assert_eq!(contents(&chunks), text);
         assert!(chunks.iter().any(|chunk| chunk["choices"][0]["finish_reason"] == "length"));
         assert_eq!(chunks.last().unwrap()["usage"], output["usage"]);
-        http.idle().await;
+        http.idle(2).await;
         assert_eq!(http.state.models()[0].served(), 2);
         http.close().await;
         assert!(
@@ -135,6 +136,7 @@ async fn seeded_chat_and_stream_match_across_projection_modes() {
         );
 
         let notes = trace.notes();
+        assert!(notes.iter().any(|n| matches!(n, Note::RuntimeDropped)));
         let (rows, stats) = calls(&notes);
         assert_eq!(rows.len(), 8);
         for (a, b) in rows[..4].iter().zip(&rows[4..]) {
@@ -229,15 +231,28 @@ fn prefix_hits_are_exact_and_private_to_an_explicit_trusted_scope() {
         fixture.engine(placement, CacheScope::Trusted { reuse: false }, &b, &Probe::new(&b));
     let (untrusted, _) = fixture.engine(placement, CacheScope::Untrusted, &c, &Probe::new(&c));
 
-    for (prompt, cached) in [("BCAA", 0), ("BCAA", 4), ("BCAAD", 4), ("DD", 0), ("BCAA", 0)] {
+    for (index, (prompt, cached)) in
+        [("BCAA", 0), ("BCAA", 4), ("BCAAD", 4), ("BDAA", 0), ("DD", 0), ("BCAA", 0)]
+            .into_iter()
+            .enumerate()
+    {
+        let attempt = index as u64 + 1;
         let (tokens, stats) = finish(&trusted.submit(request(&trusted, prompt)).unwrap());
         assert_eq!(length(stats.unwrap()).cached_tokens, cached);
-        for control in [&fresh, &untrusted] {
+        let actual = sampled_rows(&a, attempt);
+        for (control, control_trace) in [(&fresh, &b), (&untrusted, &c)] {
             let (comparison, stats) = finish(&control.submit(request(control, prompt)).unwrap());
             assert_eq!(length(stats.unwrap()).cached_tokens, 0);
             assert_eq!(tokens, comparison, "{prompt}");
+            compare_sampled(&actual, &sampled_rows(control_trace, attempt));
         }
     }
+    // Same length and last token, different visible history. A cache-blind model
+    // fixture cannot satisfy this discriminator.
+    let cold_a = sampled_rows(&b, 1);
+    let cold_b = sampled_rows(&b, 4);
+    assert_eq!(cold_a[0].0, cold_b[0].0);
+    assert!(cold_a[0].1.iter().zip(&cold_b[0].1).any(|(a, b)| (a - b).abs() > 1e-4));
     let trace = a.notes();
     assert!(trace.iter().any(|note| matches!(
         note,
@@ -249,6 +264,35 @@ fn prefix_hits_are_exact_and_private_to_an_explicit_trusted_scope() {
     )));
     for no_reuse in [&b, &c] {
         assert!(!no_reuse.notes().iter().any(|note| matches!(note, Note::Published(_))));
+    }
+}
+
+fn sampled_rows(trace: &Trace, attempt: u64) -> Vec<(usize, Vec<f32>)> {
+    trace
+        .notes()
+        .into_iter()
+        .filter_map(|note| match note {
+            Note::Sampled(id, position, row) if attempt == id => Some((position, row)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn compare_sampled(actual: &[(usize, Vec<f32>)], expected: &[(usize, Vec<f32>)]) {
+    assert_eq!(actual.len(), 4);
+    assert_eq!(actual.len(), expected.len());
+    for ((actual_position, actual_row), (expected_position, expected_row)) in
+        actual.iter().zip(expected)
+    {
+        assert_eq!(actual_position, expected_position);
+        assert_eq!(actual_row.len(), BYTE_TOKENIZER_SIZE);
+        assert_eq!(actual_row.len(), expected_row.len());
+        for (actual, expected) in actual_row.iter().zip(expected_row) {
+            assert!(
+                (actual - expected).abs() <= 2e-5,
+                "stale row at position {actual_position}: {actual} vs {expected}"
+            );
+        }
     }
 }
 
@@ -306,11 +350,21 @@ fn cancelled_or_failed_steps_cannot_publish_a_candidate_prefix() {
         length(finish(&engine.submit(request(&engine, "BCAA")).unwrap()).1.unwrap()).cached_tokens,
         0
     );
-    for (phase, text, fail, expected_cache) in [
+    let cold_trace = Arc::new(Trace::default());
+    let (cold, _) = fixture.engine(
+        split(SplitExecution::Serial),
+        CacheScope::Untrusted,
+        &cold_trace,
+        &Probe::new(&cold_trace),
+    );
+    for (index, (phase, text, fail, expected_cache)) in [
         (Phase::Prefill, "BCAAD", false, 4),
         (Phase::Decode, "BCAAD", false, 5),
         (Phase::Decode, "BCAAD", true, 5),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let before = calls(&trace.notes()).1;
         let held = trace.arm(phase);
         let candidate = request(&engine, text);
@@ -336,7 +390,14 @@ fn cancelled_or_failed_steps_cannot_publish_a_candidate_prefix() {
                 .iter()
                 .any(|n| matches!(n, Note::Published(attempt) if *attempt == step.attempt))
         );
-        let (_, retry) = finish(&engine.submit(request(&engine, text)).unwrap());
+        let (tokens, retry) = finish(&engine.submit(request(&engine, text)).unwrap());
+        let (expected, result) = finish(&cold.submit(request(&cold, text)).unwrap());
+        assert_eq!(length(result.unwrap()).cached_tokens, 0);
+        assert_eq!(tokens, expected);
+        compare_sampled(
+            &sampled_rows(&trace, step.attempt + 1),
+            &sampled_rows(&cold_trace, index as u64 + 1),
+        );
         assert_eq!(length(retry.unwrap()).cached_tokens, expected_cache);
         assert!(calls(&trace.notes()).1.committed_tokens > before.committed_tokens);
     }
@@ -364,7 +425,7 @@ async fn streaming_disconnect_reaches_the_parked_prefill_and_retires_accounting(
     assert!(trace.await_note(TIMEOUT, |n| matches!(
         n, Note::Completed(s, None, stats) if *s == step && stats.committed_tokens == 0
     )));
-    http.idle().await;
+    http.idle(1).await;
     assert_eq!(http.state.models()[0].served(), 1);
     let output: Value = http.chat(false).await.error_for_status().unwrap().json().await.unwrap();
     assert_eq!(output["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
@@ -405,8 +466,19 @@ fn cancel_at_final_guard_after_model_completion_keeps_previous_snapshot() {
             .any(|n| matches!(n, Note::ProbeCompleted(id, ProbeOp::Sync) if *id == guard_ticket))
     );
     assert!(!notes.iter().any(|n| matches!(n, Note::Published(2))));
-    let retry = finish(&engine.submit(request(&engine, "BCAAD")).unwrap()).1.unwrap();
-    assert_eq!(length(retry).cached_tokens, 4);
+    let (tokens, retry) = finish(&engine.submit(request(&engine, "BCAAD")).unwrap());
+    assert_eq!(length(retry.unwrap()).cached_tokens, 4);
+    let cold_trace = Arc::new(Trace::default());
+    let (cold, _) = fixture.engine(
+        split(SplitExecution::Concurrent),
+        CacheScope::Untrusted,
+        &cold_trace,
+        &Probe::new(&cold_trace),
+    );
+    let (expected, result) = finish(&cold.submit(request(&cold, "BCAAD")).unwrap());
+    assert_eq!(length(result.unwrap()).cached_tokens, 0);
+    assert_eq!(tokens, expected);
+    compare_sampled(&sampled_rows(&trace, 3), &sampled_rows(&cold_trace, 1));
 }
 
 #[test]
@@ -437,4 +509,73 @@ fn guarded_pool_pressure_retires_without_model_work_and_replays_cold() {
     let (recovered, next) = finish(&engine.submit(request(&engine, "BCAA")).unwrap());
     assert_eq!(length(next.unwrap()).cached_tokens, 0);
     assert_eq!(recovered, baseline);
+}
+
+#[test]
+fn wide_feed_forward_runtime_payload_fits_exactly_and_rejects_one_byte_less() {
+    const FF: usize = 1024;
+    let fixture = Fixture::with_ff(FF);
+    let placement = split(SplitExecution::Concurrent);
+    let planned = || {
+        let mut plan = fixture.plan();
+        plan.ctx = 2;
+        plan
+    };
+    let plan = planned();
+    let (need, _) = Reservation::admit(&plan, placement, LIMITS, false).unwrap();
+    // Independently count the F32 output of the gate/up projection, both materialized
+    // chunks, the SiLU result, and the product. All use FF elements except gate/up.
+    let swiglu = (2 * FF + FF + FF + FF + FF) * std::mem::size_of::<f32>();
+    assert!(need.scratch >= swiglu && need.primary >= need.primary_weights + swiglu);
+    let trace = Arc::new(Trace::default());
+    let probe = Probe::new(&trace);
+    let short = Limits { primary: need.primary - 1, ..LIMITS };
+    let error =
+        load_flex(plan, placement, short, CacheScope::Untrusted, probe.guard(), trace.clone())
+            .err()
+            .expect("wide placement must refuse one byte below its reservation");
+    assert!(error.to_string().contains("primary limit"));
+    assert!(trace.notes().is_empty());
+
+    let exact = Limits { primary: need.primary, ..LIMITS };
+    let (engine, used) =
+        load_flex(planned(), placement, exact, CacheScope::Untrusted, probe.guard(), trace.clone())
+            .unwrap();
+    assert_eq!(used.primary, exact.primary);
+    assert!(!finish(&engine.submit(request(&engine, "B")).unwrap()).0.is_empty());
+}
+
+#[test]
+fn bounded_queue_retains_only_the_admitted_short_prompt() {
+    let fixture = Fixture::new();
+    let trace = Arc::new(Trace::default());
+    let (engine, _) = fixture.engine(
+        split(SplitExecution::Concurrent),
+        CacheScope::Untrusted,
+        &trace,
+        &Probe::new(&trace),
+    );
+    let hold = trace.arm(Phase::Prefill);
+    let active = engine.submit(request(&engine, "ABC")).unwrap();
+    assert_eq!(hold.pending().0.attempt, 1);
+    let mut short = request(&engine, "BA");
+    let mut overallocated = Vec::with_capacity(1 << 18);
+    overallocated.extend_from_slice(&short.prompt);
+    assert!(overallocated.capacity() > 128);
+    short.prompt = overallocated;
+    let queued = engine.submit(short).unwrap();
+    assert_eq!(engine.queued(), 1);
+    hold.release(Outcome::Success);
+    assert!(finish(&active).1.is_ok());
+    assert!(finish(&queued).1.is_ok());
+    assert_eq!(engine.queued(), 0);
+    let accepted: Vec<_> = trace
+        .notes()
+        .into_iter()
+        .filter_map(|n| match n {
+            Note::QueuedPayload(len, capacity) => Some((len, capacity)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(accepted, [(3, 3), (2, 2)]);
 }

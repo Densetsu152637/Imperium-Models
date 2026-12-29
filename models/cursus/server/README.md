@@ -53,21 +53,27 @@ The sampling, scoring, tool-call, structured-output and streaming behaviour belo
 ### Split vocabulary serving
 
 A positive `--cpu-vocab-suffix ROWS` requests mixed placement and returns
-`unsupported route: split vocabulary serving is unavailable`. This applies to
-the main model, inherited options for `--add-model`, and direct calls to
-`load_engine`. The server refuses the request before reading model or tokenizer
-files, probing a device, or starting a listener or model worker. An invalid row
-count is a command-line error.
+`unsupported route: split vocabulary serving is unavailable`. The refusal also
+applies when `--add-model` inherits the request. The CLI checks placement before
+starting the async runtime. Library callers pass an explicit `ServingPlacement`
+to `plan_with_placement`, `load_engine_with_placement`, or a startup method
+with the same suffix. Existing `Cli` literals and ordinary launch functions
+continue to select ordinary serving. Zero rows are a command-line error.
 
-The hosted server tests use a private Flex route with a real looped checkpoint,
-F32 precision and one slot. The primary-only control skips the same prompt
+The hosted server tests use a private single-slot F32 Flex route for plain chat
+with a real looped checkpoint. The primary-only control skips the same prompt
 projections as the serial and concurrent split controls. The tests compare
-ordered rows and seeded chat, verify cache publication and cancellation, and
-trace server-owned loss and retirement. Explicit reservations cover model and
-request payloads. The loader and the tests report placement sizes and completed
-operations separately. Cache hits in this route require a private trusted
-scope. Native transfer completion, driver-level loss containment and
-performance require separate evidence.
+ordered rows from a history-sensitive checkpoint and witness cancellation,
+queue retirement, and server-observed loss.
+
+The test route charges checkpoint mapping and staging, both vocabulary
+placements, retained cache rows, per-position attention and feed-forward
+intermediates, and admitted request buffers. It retains at most two compacted
+queued prompts and one active request. Reservation estimates describe explicit
+payloads. Backend allocator overhead and HTTP transport buffers are outside
+these estimates. Cache hits require a private trusted scope. Native transfer
+completion, driver-level loss containment and performance require separate
+evidence.
 
 ## What Imperium needs (the `llama-server` contract)
 

@@ -22,7 +22,8 @@ fn check_prompt(info: &ModelInfo, tokens: usize) -> Result<(), EngineError> {
 pub struct Engine {
     info: ModelInfo,
     vocab: Arc<Vocab>,
-    jobs: Mutex<JobSender>,
+    jobs: JobSender,
+    admission: Arc<Mutex<()>>,
     /// Set when a request panicked on the worker thread or the device was lost; the thread then
     /// stops.
     dead: Arc<OnceLock<Stopped>>,
@@ -38,7 +39,7 @@ pub struct Engine {
 
 /// Events in flight between the worker and a request's caller: about two NCM concepts'
 /// tokens, so the worker cannot run far ahead of a slow listener.
-const EVENTS_IN_FLIGHT: usize = 8;
+pub(super) const EVENTS_IN_FLIGHT: usize = 8;
 
 /// A request for the worker thread, the channel its events go back on, and the flag the caller
 /// sets when its listener left.
@@ -46,7 +47,34 @@ pub(crate) struct Job {
     pub(crate) request: GenRequest,
     pub(crate) events: mpsc::SyncSender<Event>,
     pub(crate) cancel: Arc<AtomicBool>,
+    #[cfg(test)]
+    pending: Option<QueueCharge>,
 }
+
+impl Job {
+    pub(crate) fn new(request: GenRequest, events: mpsc::SyncSender<Event>) -> Self {
+        let cancel = request.cancel.clone();
+        Self {
+            request,
+            events,
+            cancel,
+            #[cfg(test)]
+            pending: None,
+        }
+    }
+}
+
+#[cfg(test)]
+struct QueueCharge(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl Drop for QueueCharge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(super) struct Submission(GenRequest);
 
 pub(crate) enum Event {
     Token(u32),
@@ -190,14 +218,11 @@ impl Engine {
             let (jobs, queue) = mpsc::channel();
             (JobSender::Ordinary(jobs), queue)
         };
-        #[cfg(test)]
-        let pending = match &jobs {
-            JobSender::Bounded { pending, .. } => Some(pending.clone()),
-            JobSender::Ordinary(_) => None,
-        };
         let worker_vocab = vocab.clone();
         let dead = Arc::new(OnceLock::new());
         let worker_dead = dead.clone();
+        let admission = Arc::new(Mutex::new(()));
+        let worker_admission = admission.clone();
         #[cfg(debug_assertions)]
         let panic_after = Arc::new(std::sync::atomic::AtomicU64::new(0));
         #[cfg(debug_assertions)]
@@ -234,8 +259,7 @@ impl Engine {
                     owner,
                     queue,
                     worker_dead,
-                    #[cfg(test)]
-                    pending,
+                    worker_admission,
                     #[cfg(debug_assertions)]
                     worker_panic_after,
                 );
@@ -247,7 +271,8 @@ impl Engine {
         Ok(Self {
             info,
             vocab,
-            jobs: Mutex::new(jobs),
+            jobs,
+            admission,
             dead,
             report,
             in_flight: if slots > 1 { usize::MAX } else { EVENTS_IN_FLIGHT },
@@ -257,35 +282,72 @@ impl Engine {
     }
 
     pub(super) fn submit(&self, request: GenRequest) -> Result<mpsc::Receiver<Event>, EngineError> {
+        self.enqueue(self.prepare(request)?)
+    }
+
+    pub(super) fn prepare(&self, request: GenRequest) -> Result<Submission, EngineError> {
         check_prompt(&self.info, request.prompt.len())?;
         if let Some(stopped) = self.dead.get() {
             return Err(stopped.later_error());
         }
+        Ok(Submission(request))
+    }
+
+    fn job_channel(&self, request: GenRequest) -> (Job, mpsc::Receiver<Event>) {
         // With batching, room for the whole reply: the worker never waits on one listener.
         let room = self.in_flight.min(request.max_tokens.saturating_add(self.info.unit + 2));
         let (events, received) = mpsc::sync_channel(room);
-        let cancel = request.cancel.clone();
-        let job = Job { request, events, cancel };
-        match &*self.jobs.lock().unwrap_or_else(|p| p.into_inner()) {
-            JobSender::Ordinary(sender) => sender.send(job).map_err(|_| self.stopped_error())?,
+        (Job::new(request, events), received)
+    }
+
+    pub(super) fn enqueue(
+        &self,
+        submission: Submission,
+    ) -> Result<mpsc::Receiver<Event>, EngineError> {
+        let _admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(stopped) = self.dead.get() {
+            return Err(stopped.later_error());
+        }
+        let Submission(request) = submission;
+        match &self.jobs {
+            JobSender::Ordinary(sender) => {
+                let (job, received) = self.job_channel(request);
+                sender.send(job).map_err(|_| self.stopped_error())?;
+                Ok(received)
+            }
             #[cfg(test)]
             JobSender::Bounded { sender, pending, limit } => {
-                let full = || EngineError::Device("the engine request queue is full".into());
+                if request.constraint.is_some() {
+                    return Err(EngineError::Unsupported(
+                        "split validation accepts plain chat only".into(),
+                    ));
+                }
                 pending
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                        (count < *limit).then_some(count + 1)
+                        (count < *limit).then(|| count + 1)
                     })
-                    .map_err(|_| full())?;
-                if let Err(error) = sender.try_send(job) {
-                    pending.fetch_sub(1, Ordering::AcqRel);
-                    return Err(match error {
-                        mpsc::TrySendError::Full(_) => full(),
-                        mpsc::TrySendError::Disconnected(_) => self.stopped_error(),
-                    });
-                }
+                    .map_err(|_| queue_full())?;
+                let charge = QueueCharge(pending.clone());
+                // An externally supplied Vec can have capacity far above its admitted length.
+                let mut request = request;
+                request.prompt = request.prompt.into_boxed_slice().into_vec();
+                let (mut job, received) = self.job_channel(request);
+                job.pending = Some(charge);
+                sender.try_send(job).map_err(|error| match error {
+                    mpsc::TrySendError::Full(_) => queue_full(),
+                    mpsc::TrySendError::Disconnected(_) => self.stopped_error(),
+                })?;
+                Ok(received)
             }
         }
-        Ok(received)
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> usize {
+        match &self.jobs {
+            JobSender::Bounded { pending, .. } => pending.load(Ordering::Acquire),
+            JobSender::Ordinary(_) => unreachable!("only bounded jobs have a queue charge"),
+        }
     }
 
     pub(super) fn relay(
@@ -325,6 +387,11 @@ impl Engine {
     pub fn panic_next_request_after(&self, delay: std::time::Duration) {
         self.panic_after.store(delay.as_millis().max(1) as u64, Ordering::Relaxed);
     }
+}
+
+#[cfg(test)]
+fn queue_full() -> EngineError {
+    EngineError::Device("the engine request queue is full".into())
 }
 
 impl Backend for Engine {
@@ -390,17 +457,15 @@ fn serve_sequential(
     mut owner: impl WorkerOwner,
     queue: mpsc::Receiver<Job>,
     dead: Arc<OnceLock<Stopped>>,
-    #[cfg(test)] pending: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    admission: Arc<Mutex<()>>,
     #[cfg(debug_assertions)] panic_after: Arc<std::sync::atomic::AtomicU64>,
 ) {
     // Ends when the engine (its sender) is dropped, or after a panic.
     let mut waiting = std::collections::VecDeque::new();
-    while let Some(Job { request, events, cancel }) = next_job(&queue, &mut waiting) {
+    while let Some(job) = next_job(&queue, &mut waiting) {
         #[cfg(test)]
-        if let Some(pending) = &pending {
-            // Moving a job into the priority deque does not free its queue charge.
-            pending.fetch_sub(1, Ordering::AcqRel);
-        }
+        drop(job.pending);
+        let Job { request, events, cancel, .. } = job;
         if cancel.load(Ordering::Acquire) {
             events.send(Event::Done(Ok(aborted(request.prompt.len())))).ok();
             continue;
@@ -438,12 +503,16 @@ fn serve_sequential(
             }
             Err(panic) => Stopped::from_panic(panic.as_ref()),
         };
-        dead.set(stopped.clone()).ok();
-        if stopped.lost().is_some() {
-            owner.quarantine();
+        {
+            let _admission = admission.lock().unwrap_or_else(|p| p.into_inner());
+            // Earlier prepared submissions must recheck this latch under the same lock.
+            dead.set(stopped.clone()).ok();
         }
         drop(waiting);
         drop(queue);
+        if stopped.lost().is_some() {
+            owner.quarantine();
+        }
         events.send(Event::Done(Err(stopped.error()))).ok();
         return;
     }
@@ -533,7 +602,7 @@ mod tests {
                 constraint: None,
                 cancel: Arc::clone(&cancel),
             };
-            sender.send(Job { request, events, cancel }).unwrap();
+            sender.send(Job::new(request, events)).unwrap();
         }
         drop(sender);
         let mut waiting = std::collections::VecDeque::new();

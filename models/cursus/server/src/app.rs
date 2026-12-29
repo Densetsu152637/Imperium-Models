@@ -19,7 +19,7 @@ use cursus_model::{Config, ncm_250m, tok_250m};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::cli::{ArchArg, Cli, DeviceArg, DtypeArg, QuantArg};
+use crate::cli::{ArchArg, Cli, DeviceArg, DtypeArg, QuantArg, ServingPlacement};
 use crate::engine::{
     DeviceChoice, DeviceGuard, Engine, EngineError, EngineOptions, LoopedOptions, make_device,
 };
@@ -68,21 +68,31 @@ fn check_arch(
 /// random weights have a default for it (`loop-tiny`).
 fn resolve_config(cli: &Cli) -> Result<ModelConfig, String> {
     if let Some(path) = &cli.config {
+        #[cfg(test)]
+        admission_tests::entered(admission_tests::Effect::Config);
         let config = ModelConfig::load(path)?;
         return check_arch(config, cli.arch, &path.display().to_string());
     }
     if let Some(model) = cli.model.as_deref().filter(|_| !cli.random_weights) {
         let shown = model.display().to_string();
+        #[cfg(test)]
+        admission_tests::entered(admission_tests::Effect::Checkpoint);
         if let Some(config) =
             LoopLm::read_checkpoint_config(model).map_err(|e| format!("{shown}: {e}"))?
         {
             return check_arch(ModelConfig::looped(config), cli.arch, &shown);
         }
+        #[cfg(test)]
+        admission_tests::entered(admission_tests::Effect::Checkpoint);
         if let Some(config) = weights::read_config(model).map_err(|e| e.to_string())? {
             return check_arch(ModelConfig::Legacy(config), cli.arch, &shown);
         }
         let beside = model.with_file_name("config.toml");
+        #[cfg(test)]
+        admission_tests::entered(admission_tests::Effect::Config);
         if beside.is_file() {
+            #[cfg(test)]
+            admission_tests::entered(admission_tests::Effect::Config);
             let config = ModelConfig::load(&beside)?;
             return check_arch(config, cli.arch, &beside.display().to_string());
         }
@@ -124,13 +134,29 @@ fn check_looped(cli: &Cli, config: &mut ModelConfig) -> Result<(), String> {
 }
 
 fn first_existing(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    paths.into_iter().find(|p| p.is_file())
+    paths.into_iter().find(|p| {
+        #[cfg(test)]
+        admission_tests::entered(admission_tests::Effect::Tokenizer);
+        p.is_file()
+    })
 }
 
 /// Turns the command line into a plan, checking the files it names.
 pub fn plan(cli: &Cli) -> Result<Plan, String> {
-    check_serving_route(cli).map_err(|e| e.to_string())?;
-    if let Some(path) = cli.model.as_ref().filter(|p| !cli.random_weights && !p.is_file()) {
+    plan_with_placement(cli, ServingPlacement::Ordinary)
+}
+
+/// Plans a launch after admitting its explicitly requested placement.
+pub fn plan_with_placement(cli: &Cli, placement: ServingPlacement) -> Result<Plan, String> {
+    check_serving_route(placement).map_err(|e| e.to_string())?;
+    if let Some(path) = cli.model.as_ref().filter(|p| {
+        if cli.random_weights {
+            return false;
+        }
+        #[cfg(test)]
+        admission_tests::entered(admission_tests::Effect::Checkpoint);
+        !p.is_file()
+    }) {
         return Err(format!("model file {} not found", path.display()));
     }
     let mut config = resolve_config(cli)?;
@@ -199,31 +225,45 @@ pub enum LoadError {
 }
 
 /// Checks serving placement before a caller starts any model or runtime work.
-pub fn check_serving_route(cli: &Cli) -> Result<(), LoadError> {
-    match cli.cpu_vocab_suffix {
-        Some(_) => Err(EngineError::Unsupported(
+pub fn check_serving_route(placement: ServingPlacement) -> Result<(), LoadError> {
+    match placement {
+        ServingPlacement::SplitVocabulary { .. } => Err(EngineError::Unsupported(
             "unsupported route: split vocabulary serving is unavailable".into(),
         )
         .into()),
-        None => Ok(()),
+        ServingPlacement::Ordinary => Ok(()),
     }
 }
 
 /// Loads the tokenizer, builds the model and allocates its caches, with the device checks of
 /// `guard`. Slow for big models.
 pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine, LoadError> {
-    check_serving_route(cli)?;
+    load_engine_with_placement(plan, cli, guard, ServingPlacement::Ordinary)
+}
+
+/// Admits placement even when the caller supplies a plan created by another entry point.
+pub fn load_engine_with_placement(
+    plan: &Plan,
+    cli: &Cli,
+    guard: DeviceGuard,
+    placement: ServingPlacement,
+) -> Result<Engine, LoadError> {
+    check_serving_route(placement)?;
     let quant = cli.quant_spec().map_err(LoadError::Setup)?;
     let vocab = load_vocab(plan)?;
     // Before the device is first used: CubeCL reads its configuration once per process.
     #[cfg(feature = "cuda")]
     if plan.device == DeviceChoice::Cuda && !cli.no_kernel_cache {
+        #[cfg(test)]
+        admission_tests::entered(admission_tests::Effect::Device);
         match cursus_model::kernels::enable_kernel_cache(cli.kernel_cache_dir.clone()) {
             Some(dir) => eprintln!("cursus-server: kernel cache in {}", dir.display()),
             None => eprintln!("cursus-server: kernel cache not enabled (no cache directory)"),
         }
     }
     // The first use of the device: CubeCL panics where the driver refuses.
+    #[cfg(test)]
+    admission_tests::entered(admission_tests::Effect::Device);
     let device =
         catch_device_loss(|| make_device(plan.device, plan.dtype)).map_err(EngineError::from)??;
     let device_name = format!("{:?}", plan.device).to_lowercase();
@@ -241,6 +281,8 @@ pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine,
                 seed: cli.weights_seed,
                 prefix_reuse: !cli.no_prefix_reuse,
             };
+            #[cfg(test)]
+            admission_tests::entered(admission_tests::Effect::Worker);
             return Ok(Engine::looped(options, Arc::new(vocab), guard)?);
         }
     };
@@ -263,13 +305,19 @@ pub fn load_engine(plan: &Plan, cli: &Cli, guard: DeviceGuard) -> Result<Engine,
         warmup: !cli.no_warmup,
         slots: plan.slots,
     };
+    #[cfg(test)]
+    admission_tests::entered(admission_tests::Effect::Worker);
     Ok(Engine::guarded(options, Arc::new(vocab), guard)?)
 }
 
 pub(crate) fn load_vocab(plan: &Plan) -> Result<Vocab, EngineError> {
     let vocab_size = plan.config.vocab_size();
     match &plan.tokenizer {
-        Some(path) => Vocab::from_file(path, vocab_size),
+        Some(path) => {
+            #[cfg(test)]
+            admission_tests::entered(admission_tests::Effect::Tokenizer);
+            Vocab::from_file(path, vocab_size)
+        }
         None => Vocab::new(byte_tokenizer(), vocab_size),
     }
     .map_err(EngineError::from)
@@ -332,8 +380,8 @@ pub async fn device_loss(state: Arc<AppState>, grace: Duration) -> DeviceLost {
 }
 
 /// The plan of an added model: the command line with the spec's source, alias, slots and context.
-fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
-    check_serving_route(cli).map_err(|e| e.to_string())?;
+fn plan_added(cli: &Cli, spec: &ModelSpec, placement: ServingPlacement) -> Result<Plan, String> {
+    check_serving_route(placement).map_err(|e| e.to_string())?;
     let mut sub = cli.clone();
     sub.config = spec.config.clone();
     sub.tokenizer = None;
@@ -377,7 +425,7 @@ fn plan_added(cli: &Cli, spec: &ModelSpec) -> Result<Plan, String> {
             ignored.push("--readout");
         }
     }
-    let mut plan = plan(&sub).map_err(failed)?;
+    let mut plan = plan_with_placement(&sub, placement).map_err(failed)?;
     if !ignored.is_empty() {
         plan.notes.push(format!(
             "--add-model {}: {} do not apply to this model and are ignored for it",
@@ -394,15 +442,17 @@ fn is_looped(arch: ArchArg) -> bool {
 
 /// Every model to serve, main first, each with its estimated device bytes, checked together
 /// against `--vram-budget`.
-fn plan_all(cli: &Cli) -> Result<Vec<(Plan, usize)>, String> {
-    let mut plans = vec![plan(cli)?];
+fn plan_all(cli: &Cli, placement: ServingPlacement) -> Result<Vec<(Plan, usize)>, String> {
+    let mut plans = vec![plan_with_placement(cli, placement)?];
     for spec in &cli.add_models {
-        plans.push(plan_added(cli, spec)?);
+        plans.push(plan_added(cli, spec, placement)?);
     }
     let mut seen = std::collections::HashSet::new();
     if let Some(dup) = plans.iter().find(|p| !seen.insert(p.alias.clone())) {
         return Err(format!("two models are named `{}`", dup.alias));
     }
+    #[cfg(test)]
+    admission_tests::entered(admission_tests::Effect::Reserve);
     let sized = plans
         .into_iter()
         .map(|p| {
@@ -431,6 +481,8 @@ fn check_gpu(plans: &[(Plan, usize)], cli: &Cli, reader: &dyn GpuReader) -> Resu
     if plans.iter().all(|(p, _)| p.device != DeviceChoice::Cuda) {
         return Ok(Start::default());
     }
+    #[cfg(test)]
+    admission_tests::entered(admission_tests::Effect::Probe);
     let start = check_start(reader, &cli.gpu, Load::Serving, None)?;
     let cap = start.cap.map(|c| usize::try_from(c).unwrap_or(usize::MAX));
     admit(&reservations(plans), cap)
@@ -444,10 +496,11 @@ fn load_all(
     plans: &[(Plan, usize)],
     cli: &Cli,
     guard: &DeviceGuard,
+    placement: ServingPlacement,
 ) -> Result<(), String> {
     for ((plan, _), entry) in plans.iter().zip(state.models()) {
         let started = std::time::Instant::now();
-        match load_engine(plan, cli, guard.clone()) {
+        match load_engine_with_placement(plan, cli, guard.clone(), placement) {
             Ok(engine) => {
                 let info = crate::engine::Backend::info(&engine).clone();
                 eprintln!(
@@ -481,8 +534,16 @@ pub(crate) fn record_load_failure(state: &AppState, entry: &ModelEntry, error: &
 
 /// Binds the listener at once and loads the models in the background.
 pub async fn start(cli: Cli) -> Result<Running, String> {
-    check_serving_route(&cli).map_err(|e| e.to_string())?;
-    start_on(cli, &Machine::real()).await
+    start_with_placement(cli, ServingPlacement::Ordinary).await
+}
+
+/// Starts the server after admitting an explicitly selected placement.
+pub async fn start_with_placement(
+    cli: Cli,
+    placement: ServingPlacement,
+) -> Result<Running, String> {
+    check_serving_route(placement).map_err(|e| e.to_string())?;
+    start_on_with_placement(cli, &Machine::real(), placement).await
 }
 
 /// The computer as the server sees it: what its cards report, and its device's health.
@@ -500,11 +561,20 @@ impl Machine {
 /// Serves until Ctrl-C, a model that fails to load (exit code 1) or a lost device, which ends the
 /// process here with [`DEVICE_LOST_EXIT`].
 pub async fn run(cli: Cli, machine: &Machine) -> ExitCode {
+    run_with_placement(cli, machine, ServingPlacement::Ordinary).await
+}
+
+/// Runs the server with an explicitly selected placement.
+pub async fn run_with_placement(
+    cli: Cli,
+    machine: &Machine,
+    placement: ServingPlacement,
+) -> ExitCode {
     let failed = |message: String| {
         eprintln!("cursus-server: {message}");
         ExitCode::FAILURE
     };
-    let running = match start_on(cli, machine).await {
+    let running = match start_on_with_placement(cli, machine, placement).await {
         Ok(running) => running,
         Err(message) => return failed(message),
     };
@@ -528,20 +598,31 @@ pub(crate) fn exit_after_device_loss(_lost: DeviceLost) -> ! {
 
 /// [`start`] on `machine`.
 pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
-    check_serving_route(&cli).map_err(|e| e.to_string())?;
+    start_on_with_placement(cli, machine, ServingPlacement::Ordinary).await
+}
+
+/// Starts on `machine` after refusing unavailable serving placements.
+pub async fn start_on_with_placement(
+    cli: Cli,
+    machine: &Machine,
+    placement: ServingPlacement,
+) -> Result<Running, String> {
+    check_serving_route(placement).map_err(|e| e.to_string())?;
     let vision = VisionConfig::new(
         cli.vision_components,
         cli.vision_expert_url.clone(),
         cli.vision_expert_model.clone(),
     )
     .map_err(|message| format!("invalid vision configuration: {message}"))?;
-    let plans = plan_all(&cli)?;
+    let plans = plan_all(&cli, placement)?;
     let Start { cap, warnings } = check_gpu(&plans, &cli, machine.reader.as_ref())?;
     let guard = DeviceGuard { probe: machine.probe.clone(), cap };
     let notes = plans.iter().flat_map(|(p, _)| p.notes.clone());
     for note in cli.warnings().into_iter().chain(warnings).chain(notes) {
         eprintln!("cursus-server: {note}");
     }
+    #[cfg(test)]
+    admission_tests::entered(admission_tests::Effect::Listener);
     let listener = tokio::net::TcpListener::bind((cli.host.as_str(), cli.port))
         .await
         .map_err(|e| format!("cannot listen on {}:{}: {e}", cli.host, cli.port))?;
@@ -564,6 +645,8 @@ pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
         let stop = stop.clone();
         async move { stop.notified().await }
     };
+    #[cfg(test)]
+    admission_tests::entered(admission_tests::Effect::Worker);
     let server = tokio::spawn(serve(listener, state.clone(), shutdown));
 
     let loader = {
@@ -571,7 +654,7 @@ pub async fn start_on(cli: Cli, machine: &Machine) -> Result<Running, String> {
         tokio::spawn(async move {
             let loaded = tokio::task::spawn_blocking({
                 let state = state.clone();
-                move || load_all(&state, &plans, &cli, &guard)
+                move || load_all(&state, &plans, &cli, &guard, placement)
             })
             .await;
             let failed = match loaded {
@@ -602,7 +685,7 @@ mod tests {
     fn added(args: &[&str]) -> Plan {
         let cli = Cli::try_parse_from(["cursus-server"].iter().chain(args)).expect("arguments");
         plan(&cli).expect("the main model");
-        plan_added(&cli, &cli.add_models[0]).expect("the added model")
+        plan_added(&cli, &cli.add_models[0], ServingPlacement::Ordinary).expect("the added model")
     }
 
     #[test]
@@ -647,21 +730,6 @@ mod tests {
         assert!(matches!(file.config, ModelConfig::Legacy(_)));
     }
 
-    #[test]
-    fn added_model_refuses_the_inherited_split_before_resolving_its_files() {
-        let cli = Cli::try_parse_from([
-            "cursus-server",
-            "--random-weights",
-            "--cpu-vocab-suffix",
-            "16",
-            "--add-model",
-            "secondary=unread.safetensors,config=unread.toml",
-        ])
-        .unwrap();
-        let error = plan_added(&cli, &cli.add_models[0]).unwrap_err();
-        assert_eq!(error, "unsupported route: split vocabulary serving is unavailable");
-    }
-
     #[tokio::test]
     async fn start_rejects_invalid_vision_options_before_model_planning() {
         const LOCAL_EXPERT: &str = "http://127.0.0.1:9090/v1/chat/completions";
@@ -685,3 +753,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod admission_tests;

@@ -12,9 +12,11 @@ use cursus_guard::probe::{BurnProbe, DeviceProbe};
 use cursus_guard::start::{Card, GpuReader, PciAddress};
 use cursus_model::looped::LoopLm;
 use cursus_server::app::{
-    LoadError, Machine, check_serving_route, load_engine, plan, run, start, start_on,
+    LoadError, Machine, check_serving_route, load_engine, load_engine_with_placement, plan,
+    plan_with_placement, run_with_placement, start_on, start_on_with_placement,
+    start_with_placement,
 };
-use cursus_server::cli::Cli;
+use cursus_server::cli::{Cli, ServingArgs};
 use cursus_server::engine::{Backend, DeviceGuard, EngineError};
 use cursus_server::model_config::ModelConfig;
 use cursus_server::testing::byte_tokenizer_json;
@@ -106,8 +108,8 @@ impl Launch {
     }
 }
 
-fn parse(args: &[String], extra: &[&str]) -> Cli {
-    Cli::try_parse_from(
+fn parse(args: &[String], extra: &[&str]) -> ServingArgs {
+    ServingArgs::try_parse_from(
         ["cursus-server"]
             .into_iter()
             .chain(args.iter().map(String::as_str))
@@ -131,21 +133,43 @@ async fn public_planning_start_and_direct_load_refuse_before_protected_effects()
     let guard = DeviceGuard { probe: effects.clone(), cap: Some(1 << 20) };
     for inherited in [false, true] {
         let args = fixture.arguments(inherited, "cpu");
-        let ordinary = parse(&args, &[]);
+        let ordinary = parse(&args, &[]).cli;
         let mut ready_plan = plan(&ordinary).unwrap();
         let split = parse(&args, &["--cpu-vocab-suffix", "32"]);
-        assert_unsupported(check_serving_route(&split));
-        assert_eq!(plan(&split).unwrap_err(), REFUSAL);
-        assert_eq!(start(split.clone()).await.err().unwrap(), REFUSAL);
-        assert_eq!(start_on(split.clone(), &machine).await.err().unwrap(), REFUSAL);
-        let exit = tokio::time::timeout(TIMEOUT, run(split.clone(), &machine)).await.unwrap();
+        let placement = split.placement();
+        assert_unsupported(check_serving_route(placement));
+        assert_eq!(plan_with_placement(&split.cli, placement).unwrap_err(), REFUSAL);
+        assert_eq!(
+            start_with_placement(split.cli.clone(), placement).await.err().unwrap(),
+            REFUSAL
+        );
+        assert_eq!(
+            start_on_with_placement(split.cli.clone(), &machine, placement).await.err().unwrap(),
+            REFUSAL
+        );
+        let exit = tokio::time::timeout(
+            TIMEOUT,
+            run_with_placement(split.cli.clone(), &machine, placement),
+        )
+        .await
+        .unwrap();
         assert_eq!(exit, std::process::ExitCode::FAILURE);
-        assert_unsupported(load_engine(&ready_plan, &split, guard.clone()));
+        assert_unsupported(load_engine_with_placement(
+            &ready_plan,
+            &split.cli,
+            guard.clone(),
+            placement,
+        ));
 
         // The direct loader can receive a plan unrelated to its new CLI. If it touches
         // the supplied tokenizer, this known-missing file changes the error category.
         ready_plan.tokenizer = Some(fixture.directory.path().join("missing-tokenizer.json"));
-        assert_unsupported(load_engine(&ready_plan, &split, guard.clone()));
+        assert_unsupported(load_engine_with_placement(
+            &ready_plan,
+            &split.cli,
+            guard.clone(),
+            placement,
+        ));
 
         assert!(matches!(
             load_engine(&ready_plan, &ordinary, guard.clone()),
@@ -154,24 +178,30 @@ async fn public_planning_start_and_direct_load_refuse_before_protected_effects()
 
         let gpu = fixture.arguments(inherited, "cuda");
         let gpu_split = parse(&gpu, &["--cpu-vocab-suffix", "32"]);
-        assert_eq!(start_on(gpu_split, &machine).await.err().unwrap(), REFUSAL);
+        let placement = gpu_split.placement();
+        assert_eq!(
+            start_on_with_placement(gpu_split.cli, &machine, placement).await.err().unwrap(),
+            REFUSAL
+        );
         assert_eq!(effects.counts(), [0, 0, 0, 0]);
 
         let bad_config = fixture.directory.path().join("missing-config.toml");
         let bad_config = bad_config.to_str().unwrap();
         let poisoned = parse(&args, &["--config", bad_config, "--cpu-vocab-suffix", "32"]);
-        assert_eq!(plan(&poisoned).unwrap_err(), REFUSAL);
+        assert_eq!(plan_with_placement(&poisoned.cli, poisoned.placement()).unwrap_err(), REFUSAL);
         let ordinary_bad = parse(&args, &["--config", bad_config]);
-        assert!(plan(&ordinary_bad).unwrap_err().contains("cannot read"));
+        assert!(plan(&ordinary_bad.cli).unwrap_err().contains("cannot read"));
     }
 
     let gpu = parse(&fixture.arguments(false, "cuda"), &[]);
-    let error =
-        start_on(gpu, &machine).await.err().expect("the reader sentinel must stop GPU preflight");
+    let error = start_on(gpu.cli, &machine)
+        .await
+        .err()
+        .expect("the reader sentinel must stop GPU preflight");
     assert!(error.contains("not starting on the GPU"), "{error}");
     assert_eq!(effects.counts(), [2, 0, 0, 0]);
 
-    let ordinary = parse(&fixture.arguments(false, "cpu"), &[]);
+    let ordinary = parse(&fixture.arguments(false, "cpu"), &[]).cli;
     let engine = load_engine(&plan(&ordinary).unwrap(), &ordinary, guard).unwrap();
     assert_eq!(engine.info().arch, "looped");
     assert_eq!(effects.counts(), [2, 1, 1, 0]);
@@ -198,7 +228,8 @@ fn binary_refuses_valid_split_before_listener_and_distinguishes_malformed_rows()
     let port = occupied.local_addr().unwrap().port().to_string();
     for inherited in [false, true] {
         let mut args = fixture.arguments(inherited, "cpu");
-        *args.iter_mut().last().unwrap() = port.clone();
+        let flag = args.iter().position(|arg| arg == "--port").unwrap();
+        args[flag + 1] = port.clone();
 
         let output = cli_output(&args, &["--cpu-vocab-suffix", "32"]);
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -245,4 +276,112 @@ fn cli_output(args: &[String], extra: &[&str]) -> Output {
         std::thread::sleep(Duration::from_millis(10));
     }
     child.0.take().unwrap().wait_with_output().unwrap()
+}
+
+#[test]
+fn preexisting_exhaustive_cli_literals_still_compile() {
+    let old = Cli::try_parse_from(["cursus-server", "--random-weights"]).unwrap();
+    let Cli {
+        model,
+        tokenizer,
+        config,
+        arch,
+        depth,
+        readout,
+        random_weights,
+        weights_seed,
+        host,
+        port,
+        ctx_size,
+        parallel,
+        add_models,
+        vram_budget_mib,
+        gpu,
+        device,
+        dtype,
+        alias,
+        temp,
+        top_k,
+        top_p,
+        prefill_chunk,
+        speculate,
+        no_prefix_reuse,
+        no_warmup,
+        kernel_cache_dir,
+        no_kernel_cache,
+        quant,
+        quant_group,
+        dense_head,
+        vision_components,
+        vision_expert_url,
+        vision_expert_model,
+        n_gpu_layers,
+        cache_type_k,
+        cache_type_v,
+        jinja,
+        mmproj,
+        threads,
+        threads_batch,
+        batch_size,
+        ubatch_size,
+        flash_attn,
+        no_mmap,
+        mlock,
+        no_webui,
+        cont_batching,
+        no_context_shift,
+        metrics,
+    } = old;
+    let rebuilt = Cli {
+        model,
+        tokenizer,
+        config,
+        arch,
+        depth,
+        readout,
+        random_weights,
+        weights_seed,
+        host,
+        port,
+        ctx_size,
+        parallel,
+        add_models,
+        vram_budget_mib,
+        gpu,
+        device,
+        dtype,
+        alias,
+        temp,
+        top_k,
+        top_p,
+        prefill_chunk,
+        speculate,
+        no_prefix_reuse,
+        no_warmup,
+        kernel_cache_dir,
+        no_kernel_cache,
+        quant,
+        quant_group,
+        dense_head,
+        vision_components,
+        vision_expert_url,
+        vision_expert_model,
+        n_gpu_layers,
+        cache_type_k,
+        cache_type_v,
+        jinja,
+        mmproj,
+        threads,
+        threads_batch,
+        batch_size,
+        ubatch_size,
+        flash_attn,
+        no_mmap,
+        mlock,
+        no_webui,
+        cont_batching,
+        no_context_shift,
+        metrics,
+    };
+    assert!(plan(&rebuilt).is_ok());
 }

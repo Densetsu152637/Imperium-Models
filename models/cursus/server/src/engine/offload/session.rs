@@ -1,5 +1,6 @@
 //! Fixed-loop chat state. Draft prefixes remain owner-local until the request completes.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -54,6 +55,14 @@ impl Lineage {
     }
 }
 
+struct ActualDrop(Arc<dyn Observe>);
+
+impl Drop for ActualDrop {
+    fn drop(&mut self) {
+        self.0.runtime_dropped();
+    }
+}
+
 pub(super) struct Runtime {
     model: OffloadLm,
     device: Device,
@@ -64,6 +73,8 @@ pub(super) struct Runtime {
     reusable: Option<Lineage>,
     active: Option<Lineage>,
     restored: bool,
+    // This field drops only after the real model, guard and all lineages have dropped.
+    _actual_drop: ActualDrop,
 }
 
 impl Runtime {
@@ -73,6 +84,7 @@ impl Runtime {
         guard: DeviceGuard,
         capacity: usize,
         scope: CacheScope,
+        observe: Arc<dyn Observe>,
     ) -> Self {
         Self {
             model,
@@ -84,6 +96,7 @@ impl Runtime {
             reusable: None,
             active: None,
             restored: false,
+            _actual_drop: ActualDrop(observe),
         }
     }
 
@@ -247,6 +260,7 @@ impl Turn<'_> {
             if !row.iter().all(|logit| logit.is_finite()) {
                 return Err(OffloadError::Reply("the projection row is nonfinite"));
             }
+            self.observer.sampled(self.attempt, history.len() - 1, row);
             let token = run.choose(row, None);
             run.advance(token);
             match run.emit(token) {
