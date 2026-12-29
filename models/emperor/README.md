@@ -317,9 +317,25 @@ set is a directory of `*.json` files or a `*.jsonl` file of objects with these k
 | `haystack` | `{tokens: n \| "tier", needles: [{key, value, depth}], question}` for retrieval tasks |
 | `reference` | The reference assistant turns, played by `--dry-run` |
 
-The tool schemas and prompts are vendored from Imperium under `src/emperor/eval/vendor/imperium/`;
-`SOURCE` names the commit. To update, copy `crates/imperium-protocol/schemas/{tools,prompts}`
-from the new commit and update `SOURCE`.
+### Reviewing App contract updates
+
+[Emperor contract updates](../../.github/workflows/emperor-contract.yml) checks App's
+`experimental` branch weekly. You can also run it from Actions on Models `main`.
+It reads `crates/imperium-protocol/schemas/{tools,prompts}` at one commit and proposes
+changed exports under `src/emperor/eval/vendor/imperium/` along with that commit in
+`SOURCE`. Identical files keep their original pin. An open proposal pauses further
+proposals. Closing one without merging declines that export until its contents change.
+
+Review the prompt text, the tool list in `eval/contract.py` and the parameter schemas
+before merging. The [contract checks](tests/test_contract.py) and evaluation dry run
+must pass. A larger App tool catalogue can require an explicit decision about which
+tools Emperor should offer. The workflow never changes that selection or merges a PR.
+
+For unattended CI, set the Actions secret `IMPERIUM_UPDATE_TOKEN` to a Models-only
+credential with Contents and Pull requests write access. Without it, enable PR creation
+in Actions settings and [approve the workflow runs](https://docs.github.com/en/actions/concepts/security/github_token)
+on each proposal created with the built-in token. Dependabot separately checks Actions,
+NCM Cargo and the Emperor and Consul uv projects weekly.
 
 ## Licence
 

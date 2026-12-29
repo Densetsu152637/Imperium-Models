@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: cargo
+    directory: /models/ncm
+    schedule:
+      interval: weekly
+    groups:
+      ncm:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: uv
+    directories:
+      - /models/emperor
+      - /models/consul
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        update-types: ["minor", "patch"]

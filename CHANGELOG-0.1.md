@@ -4,6 +4,8 @@
 
 #### Added
 
+- Propose reviewed App contract updates for Emperor and group weekly Dependabot updates.
+
 - (#42) Add the NCM runtime and model configurations, including variable-length batching, hybrid memory, fused and graphed decode paths, and 1B configurations.
 - (#68) Add issue and pull request templates that describe node and release-train workflow and validation expectations.
 - (#69) Reuse aligned concept prefixes and prioritize interactive NCM requests, with cancellation-aware batching and cache-hit comparisons.
