@@ -142,7 +142,13 @@ fn cpu_fit_steps_after_settled_staging_peaks() {
 
 #[test]
 fn cpu_fit_refuses_lower_capacity_before_step_publication() {
-    for available in LOWER_CAPACITIES {
+    let [lower_ram, lower_storage] = LOWER_CAPACITIES;
+    for (peak_phase, available) in [
+        (ObservationPhase::Live, lower_ram),
+        (ObservationPhase::Live, lower_storage),
+        (ObservationPhase::Terminal, lower_ram),
+        (ObservationPhase::Terminal, lower_storage),
+    ] {
         let case = Case::new();
         case.run(|plan, authority| {
             let fit = case.issuer.connect().unwrap();
@@ -160,14 +166,20 @@ fn cpu_fit_refuses_lower_capacity_before_step_publication() {
             let committed = fs::read(&case.path).unwrap();
             let published = effects().publish;
 
+            let mut surveys_at_terminal = None;
             let step = trainer.step(authority, &stage, &mut |at| {
                 if at == ObservationPhase::Terminal {
-                    case.issuer.edit(|state| state.available_bytes = Some(available));
-                    no_cost(at)
-                } else {
-                    exact_peak(at)
+                    // Meter this receipt against the previous survey. Only the next
+                    // signed survey sees the lower capacity.
+                    surveys_at_terminal = Some(case.issuer.edit(|state| {
+                        state.available_bytes = Some(available);
+                        state.surveys
+                    }));
                 }
+                if at == peak_phase { exact_peak(at) } else { no_cost(at) }
             });
+            let refreshed_surveys = case.issuer.edit(|state| state.surveys);
+            assert!(refreshed_surveys > surveys_at_terminal.unwrap());
             assert!(matches!(step, Err(Error::Stop(StopReason::Resource))));
             assert_eq!(trainer.state(), &before);
             assert_eq!(effects().publish, published);
