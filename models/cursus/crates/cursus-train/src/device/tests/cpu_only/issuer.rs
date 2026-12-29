@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    admission::{Authority, AuthorityProvider, Plan, Purpose},
+    admission::{Authority, AuthorityProvider, ManifestPins, Plan, Purpose},
     manifest::sha256,
     tests::fixtures::Fixture,
     trainer::{RunIo, Trainer},
@@ -65,6 +66,7 @@ pub(super) struct IssuerState {
     pub(super) samples: usize,
     pub(super) failures: usize,
     pub(super) steps: usize,
+    window_deadline: Option<u64>,
     window_issued: bool,
     active: Option<Value>,
     pending: Option<(Value, Value, Value)>,
@@ -80,11 +82,46 @@ pub(super) struct Issuer {
 }
 
 impl Issuer {
-    fn new(configuration: Value) -> Arc<Self> {
+    fn new(configuration: Value, window_deadline: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             key: Ed25519KeyPair::from_seed_unchecked(&[31; 32]).unwrap(),
-            state: Mutex::new(IssuerState { configuration, ..IssuerState::default() }),
+            state: Mutex::new(IssuerState {
+                configuration,
+                window_deadline,
+                ..IssuerState::default()
+            }),
         })
+    }
+
+    pub(super) fn for_run(
+        pins: &ManifestPins,
+        grant_sha256: &str,
+        checkpoint: &Path,
+        shape: [usize; 2],
+        window_deadline: Option<u64>,
+        session_ms: u64,
+    ) -> Arc<Self> {
+        Self::new(
+            json!({
+                "scope": {
+                    "manifest_sha256": pins.run_sha256, "executable_sha256": executable(),
+                    "storage_sha256": sha256(checkpoint.as_os_str().as_encoded_bytes()),
+                    "grants_sha256": sha256(&serde_json::to_vec(&[grant_sha256]).unwrap()),
+                    "checked_input_sha256": pins.checked_input_sha256,
+                    "route": "train", "backend": "cpu", "purpose": "train",
+                    "arm": "fixed_shared_middle", "shape": shape,
+                },
+                "window": {"lease_sha256": "b".repeat(64), "host_sha256": "c".repeat(64), "generation": 1},
+                "limits": {
+                    "threads": 2, "session_ms": session_ms,
+                    "reserve": {"host": 30000, "storage": 40000},
+                    "ceiling": {"host": 12000000, "storage": 12000000},
+                    "schedule": {"resumes": 3, "stages": 4, "evaluations": 0, "captures": 3,
+                        "exports": 0, "failed_steps": 1},
+                },
+            }),
+            window_deadline,
+        )
     }
 
     pub(super) fn edit<T>(&self, update: impl FnOnce(&mut IssuerState) -> T) -> T {
@@ -216,7 +253,8 @@ impl IssuerState {
             assert!(self.active.is_none());
             let window = &mut self.configuration["window"];
             window["starts_unix"] = json!(unix.saturating_sub(3));
-            window["ends_unix"] = json!(unix.saturating_add(120));
+            let end = unix.saturating_add(120);
+            window["ends_unix"] = json!(self.window_deadline.map_or(end, |limit| end.min(limit)));
             self.window_issued = true;
         }
         self.configuration.clone()
@@ -412,23 +450,14 @@ impl Case {
         let (preregistration, positions) = pin_positions(&mut data, |_| {});
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("cpu-fit.ckp");
-        let issuer = Issuer::new(json!({
-            "scope": {
-                "manifest_sha256": sha256(&data.run_bytes()), "executable_sha256": executable(),
-                "storage_sha256": sha256(path.as_os_str().as_encoded_bytes()),
-                "grants_sha256": sha256(&serde_json::to_vec(&[sha256(&data.grant_bytes())]).unwrap()),
-                "checked_input_sha256": data.checked_input_sha256,
-                "route": "train", "backend": "cpu", "purpose": "train",
-                "arm": "fixed_shared_middle", "shape": [2, 8],
-            },
-            "window": {"lease_sha256": "b".repeat(64), "host_sha256": "c".repeat(64), "generation": 1},
-            "limits": {
-                "threads": 2, "session_ms": 60_000, "reserve": {"host": 30000, "storage": 40000},
-                "ceiling": {"host": 12000000, "storage": 12000000},
-                "schedule": {"resumes": 3, "stages": 4, "evaluations": 0, "captures": 3,
-                    "exports": 0, "failed_steps": 1},
-            },
-        }));
+        let issuer = Issuer::for_run(
+            &data.pins(),
+            &sha256(&data.grant_bytes()),
+            &path,
+            [2, 8],
+            None,
+            60_000,
+        );
         Self { data, issuer, path, preregistration, positions, _dir: dir }
     }
 

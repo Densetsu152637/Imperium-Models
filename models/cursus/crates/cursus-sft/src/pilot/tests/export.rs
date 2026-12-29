@@ -9,7 +9,7 @@ use cursus_train::manifest::sha256;
 use serde_json::{Value, json};
 
 use super::super::CheckedPilot;
-use super::fixture::{Fixture, Origins};
+use super::fixture::{Fixture, MODEL, Origins, TRAIN};
 use super::wire::Wire;
 
 const SCHEMA: &str = "princeps-pilot-fixture/1";
@@ -18,8 +18,12 @@ const SCRATCH: &str = "CURSUS_PILOT_SYNTHETIC_SCRATCH";
 fn bundle() -> Vec<u8> {
     let fixture = Fixture::new(Origins::ModelWritten);
     let pilot = fixture.build().unwrap();
-    let mut wire = Wire::new(&pilot);
     let positions = synthetic_positions(&pilot);
+    encode_bundle(pilot, positions)
+}
+
+fn encode_bundle(pilot: CheckedPilot, positions: String) -> Vec<u8> {
+    let mut wire = Wire::new(&pilot);
     let checkpoint = pilot.into_private_checkpoint();
     let positions_sha256 = sha256(positions.as_bytes());
     let preregistration = json!({
@@ -149,6 +153,25 @@ fn export_pilot_fixture_bundle() {
     let path =
         write_bundle(&root, &name, &bytes).expect("create a fresh private pilot scratch file");
     println!("princeps pilot fixture sha256={} path={}", sha256(&bytes), path.display());
+}
+
+#[test]
+#[ignore = "exports the independently checked single-document synthetic CPU fixture"]
+fn export_cpu_fit_single_document_bundle() {
+    let mut fixture = Fixture::new(Origins::Human);
+    fixture.plan.shards[0].records.retain(|record| record.material == TRAIN);
+    assert_eq!(fixture.plan.shards[0].records.len(), 1);
+    assert_eq!(fixture.plan.shards[1].records.len(), 1);
+    assert!(fixture.plan.materials.remove(MODEL).is_some());
+    fixture.approve_sources();
+    let pilot = fixture.build().unwrap();
+    pilot.verify_positions_bytes(pilot.positions_bytes()).unwrap();
+    let positions = String::from_utf8(pilot.positions_bytes().to_vec()).unwrap();
+    let bytes = encode_bundle(pilot, positions);
+    let name = std::env::var(SCRATCH).expect("set the explicit scratch directory name");
+    let root = std::env::temp_dir().canonicalize().unwrap();
+    write_bundle(&root, &name, &bytes).expect("create a fresh private CPU pilot scratch file");
+    println!("cpu-fit bridge export sha256={}", sha256(&bytes));
 }
 
 fn write_bundle(root: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {

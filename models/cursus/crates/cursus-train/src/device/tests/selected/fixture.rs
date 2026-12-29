@@ -43,24 +43,24 @@ const CHECKED_SHA: &str = "e2af8cffbbc485f7dd2023b61733f7f421b7f97cd9cf123f5300d
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Bundle {
+pub(in crate::device::tests) struct Bundle {
     schema: String,
-    now_unix: u64,
-    run_json: String,
+    pub(in crate::device::tests) now_unix: u64,
+    pub(in crate::device::tests) run_json: String,
     input_json: String,
     receipt_json: String,
-    preregistration_json: String,
-    positions_json: String,
-    grant_json: String,
+    pub(in crate::device::tests) preregistration_json: String,
+    pub(in crate::device::tests) positions_json: String,
+    pub(in crate::device::tests) grant_json: String,
     pins: Value,
-    staged_objects: Vec<Object>,
+    pub(in crate::device::tests) staged_objects: Vec<Object>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Object {
-    sha256: String,
-    pub(super) bytes: Vec<u8>,
+pub(in crate::device::tests) struct Object {
+    pub(in crate::device::tests) sha256: String,
+    pub(in crate::device::tests) bytes: Vec<u8>,
 }
 
 pub(super) struct Case {
@@ -79,14 +79,9 @@ pub(super) struct Case {
 }
 
 impl Bundle {
-    fn verified() -> Self {
+    pub(in crate::device::tests) fn verified() -> Self {
         let directory = std::env::var("CURSUS_PILOT_SYNTHETIC_SCRATCH").unwrap();
-        let nonce = directory.strip_prefix("princeps-pilot-").unwrap();
-        assert!((1..=64).contains(&nonce.len()));
-        assert!(nonce.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'));
-        let path = std::env::temp_dir().join(directory).join("bundle.json");
-        let mut bytes = Vec::new();
-        File::open(path).unwrap().take(FROZEN_LEN as u64 + 1).read_to_end(&mut bytes).unwrap();
+        let bytes = Self::read(&directory, FROZEN_LEN);
         assert_eq!((bytes.len(), sha256(&bytes).as_str()), (FROZEN_LEN, FROZEN_SHA));
         let bundle: Self = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(bundle.schema, "princeps-pilot-fixture/1");
@@ -105,46 +100,81 @@ impl Bundle {
         assert_eq!(bundle.pins["checked_input_sha256"], CHECKED_SHA);
         bundle
     }
+
+    pub(in crate::device::tests) fn ordinary(directory: &str, expected_sha256: &str) -> Self {
+        let bytes = Self::read(directory, 64 * 1024);
+        assert_eq!(sha256(&bytes), expected_sha256, "cpu-fit bridge: artifact digest");
+        let bundle: Self = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bundle.schema, "princeps-pilot-fixture/1");
+        assert_eq!(bundle.now_unix, 10);
+        for (field, document) in [
+            ("run_sha256", &bundle.run_json),
+            ("input_sha256", &bundle.input_json),
+            ("receipt_sha256", &bundle.receipt_json),
+            ("preregistration_sha256", &bundle.preregistration_json),
+            ("positions_sha256", &bundle.positions_json),
+            ("grant_sha256", &bundle.grant_json),
+        ] {
+            assert_eq!(sha256(document.as_bytes()), bundle.pins[field]);
+        }
+        bundle
+    }
+
+    fn read(directory: &str, limit: usize) -> Vec<u8> {
+        let nonce = directory.strip_prefix("princeps-pilot-").unwrap();
+        assert!((1..=64).contains(&nonce.len()));
+        assert!(nonce.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'));
+        let path = std::env::temp_dir().join(directory).join("bundle.json");
+        let file = File::open(path).unwrap();
+        assert!(file.metadata().unwrap().is_file());
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).unwrap();
+        assert!(bytes.len() <= limit);
+        bytes
+    }
+
+    pub(in crate::device::tests) fn manifest_pins(&self) -> ManifestPins {
+        let field = |key: &str| self.pins[key].as_str().unwrap().to_owned();
+        let text = &self.pins["open_text"];
+        ManifestPins {
+            run_sha256: field("run_sha256"),
+            protocol_sha256: field("protocol_sha256"),
+            exclusion_sha256: field("exclusion_sha256"),
+            preregistration_sha256: field("preregistration_sha256"),
+            receipt_sha256: field("receipt_sha256"),
+            evidence_sha256: field("evidence_sha256"),
+            checker_revision: field("checker_revision"),
+            code_revision: field("code_revision"),
+            control_sha256: field("control_sha256"),
+            input_sha256: field("input_sha256"),
+            checked_input_sha256: field("checked_input_sha256"),
+            open_text: Some(OpenTextPins {
+                grant_sha256: text["grant_sha256"].as_str().unwrap().into(),
+                tokenizer_binding_sha256: text["tokenizer_binding_sha256"].as_str().unwrap().into(),
+            }),
+        }
+    }
+
+    pub(in crate::device::tests) fn checked_plan(&self, run: &[u8]) -> Plan {
+        let plan =
+            Plan::parse(run, self.input_json.as_bytes(), self.receipt_json.as_bytes()).unwrap();
+        assert_eq!(self.staged_objects.len(), plan.input().token_shards.len());
+        for (object, shard) in self.staged_objects.iter().zip(&plan.input().token_shards) {
+            assert_eq!(&object.sha256, &shard.sha256);
+            assert_eq!(object.bytes.len(), shard.bytes);
+            assert_eq!(sha256(&object.bytes), shard.sha256);
+        }
+        plan
+    }
 }
 
 impl Case {
     pub(super) fn exported() -> Self {
         let bundle = Bundle::verified();
-        let plan = Plan::parse(
-            bundle.run_json.as_bytes(),
-            bundle.input_json.as_bytes(),
-            bundle.receipt_json.as_bytes(),
-        )
-        .unwrap();
-        let field = |key: &str| bundle.pins[key].as_str().unwrap().to_owned();
-        let pins = ManifestPins {
-            run_sha256: RUN_SHA.into(),
-            protocol_sha256: field("protocol_sha256"),
-            exclusion_sha256: field("exclusion_sha256"),
-            preregistration_sha256: PREREG_SHA.into(),
-            receipt_sha256: RECEIPT_SHA.into(),
-            evidence_sha256: field("evidence_sha256"),
-            checker_revision: field("checker_revision"),
-            code_revision: field("code_revision"),
-            control_sha256: field("control_sha256"),
-            input_sha256: INPUT_SHA.into(),
-            checked_input_sha256: CHECKED_SHA.into(),
-            open_text: Some(OpenTextPins {
-                grant_sha256: bundle.pins["open_text"]["grant_sha256"].as_str().unwrap().into(),
-                tokenizer_binding_sha256: bundle.pins["open_text"]["tokenizer_binding_sha256"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
-            }),
-        };
+        let plan = bundle.checked_plan(bundle.run_json.as_bytes());
+        let pins = bundle.manifest_pins();
         let (arm_manifest, arm_spec, arm) =
             treatment(bundle.run_json.as_bytes(), Mechanism::DelayedFeedback, None, true);
-        assert_eq!(bundle.staged_objects.len(), plan.input().token_shards.len());
-        for (object, shard) in bundle.staged_objects.iter().zip(&plan.input().token_shards) {
-            assert_eq!(&object.sha256, &shard.sha256);
-            assert_eq!(object.bytes.len(), shard.bytes);
-            assert_eq!(sha256(&object.bytes), shard.sha256);
-        }
         Self {
             plan,
             pins,

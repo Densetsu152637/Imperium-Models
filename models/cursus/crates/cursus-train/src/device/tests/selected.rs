@@ -17,7 +17,7 @@ mod comparison;
 mod draft;
 mod draft_history;
 mod export;
-mod fixture;
+pub(super) mod fixture;
 
 use fixture::{Case, connect};
 
