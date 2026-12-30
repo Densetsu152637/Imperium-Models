@@ -65,6 +65,8 @@ bindings. A signed selected configuration identifies the original run and
 checked positions, the arm and control, the work accounting revision, the
 exact allowed grant digests and the separately pinned FIT reference bytes.
 
+Use the [selected CUDA forecast](selected-cuda-forecast.md) for conditional per-arm resource sizing.
+
 ### Dense CPU correctness FIT
 
 Attach the exact producer preregistration and positions bytes to a parsed plan with

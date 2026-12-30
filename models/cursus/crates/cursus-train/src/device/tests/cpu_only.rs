@@ -25,6 +25,10 @@ mod r2;
 
 use issuer::{Case, Fault, LiveSource, now};
 
+pub(super) fn connected_fixture() -> crate::device::VerifiedFit {
+    Case::new().issuer.connect().unwrap()
+}
+
 #[test]
 fn cpu_fit_starts_updates_and_resumes_only_the_latest_settled_run() {
     let case = Case::new();

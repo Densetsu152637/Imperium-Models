@@ -77,7 +77,7 @@ impl ArmSpec {
         Ok(dense)
     }
 
-    pub(super) fn side_gradients(&self, delayed_reads: bool) -> bool {
+    pub(crate) fn side_gradients(&self, delayed_reads: bool) -> bool {
         match self.options {
             ArmOptions::DelayedFeedback { .. } => delayed_reads && self.feedback_gradients(),
             ArmOptions::OneCorrection { .. } => self.feedback_gradients(),

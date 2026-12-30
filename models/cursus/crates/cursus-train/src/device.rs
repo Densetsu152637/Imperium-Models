@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod cpu;
+mod cuda_forecast;
 mod legacy_session;
 mod policy;
 mod receiver;
@@ -23,6 +24,12 @@ mod trials;
 #[cfg(test)]
 mod tests;
 
+pub use cuda_forecast::{
+    CheckedSelectedCase, CudaBackendBounds, CudaCapacityAxis, CudaCapacityBytes,
+    CudaCapacityPressure, CudaCapacityScenario, CudaDraftForecast, CudaScheduleForecast,
+    SelectedCudaForecast, SelectedCudaForecastError, SelectedCudaPhases, SelectedCudaScope,
+    forecast_selected_cuda,
+};
 pub use policy::VerifiedFit;
 pub use receiver::{FitReply, FitTransport};
 pub use resources::DEPLOYMENT_DEVICE_BYTES;

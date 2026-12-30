@@ -19,6 +19,12 @@ pub(super) struct TensorRecord {
     time: u64,
 }
 
+impl TensorRecord {
+    pub(super) fn export_directory(name: String, shape: Vec<usize>) -> Self {
+        Self { name, shape, weight: Vec::new(), first: Vec::new(), second: Vec::new(), time: 0 }
+    }
+}
+
 pub(super) fn capture(
     values: Values,
     shape: &Inventory,

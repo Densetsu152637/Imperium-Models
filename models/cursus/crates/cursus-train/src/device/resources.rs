@@ -9,7 +9,8 @@ pub const DEPLOYMENT_DEVICE_BYTES: u64 = 16_000_000_000;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Bytes {
+/// Simultaneous device, host and storage byte limits or charges.
+pub struct Bytes {
     pub device: u64,
     pub host: u64,
     pub storage: u64,
@@ -60,7 +61,7 @@ impl Bytes {
 /// in the checked wire object. A known zero is an assertion about that category.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Pressure {
+pub struct Pressure {
     pub transfers: Bytes,
     pub pinned_buffers: Bytes,
     pub fragmentation: Bytes,

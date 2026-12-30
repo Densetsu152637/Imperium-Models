@@ -24,6 +24,7 @@ pub struct AttemptLog {
     arm: ArmId,
     records: Vec<AttemptRecord>,
     draft_training: std::collections::BTreeMap<u64, crate::arms::DraftTrainingWork>,
+    frame_sha256: Option<String>,
     digest: String,
 }
 
@@ -82,7 +83,15 @@ impl AttemptLog {
         } else {
             sha256(&serde_json::to_vec(&(plan.digest(), arm, capacity, &records, &draft_training))?)
         };
-        Ok(Self { plan_sha256: plan.digest().into(), arm, records, draft_training, digest })
+        let frame_sha256 = locked.frame.as_ref().map(|frame| frame.digest.clone());
+        Ok(Self {
+            plan_sha256: plan.digest().into(),
+            arm,
+            records,
+            draft_training,
+            frame_sha256,
+            digest,
+        })
     }
 
     /// A separately captured receipt pin used to reconcile the complete assigned cell.
@@ -130,6 +139,11 @@ impl SelectedAttemptLog {
     /// The selected manifest, source layout and work recipe bound to all rows.
     pub fn selection_sha256(&self) -> &str {
         &self.selection_sha256
+    }
+
+    /// Exact committed frame identity at the resolved read boundary, if a Step committed.
+    pub fn frame_sha256(&self) -> Option<&str> {
+        self.log.frame_sha256.as_deref()
     }
 
     /// Fingerprint of the complete settled evidence.
