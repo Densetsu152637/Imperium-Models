@@ -1,0 +1,927 @@
+"""Fail-closed Linux/glibc inspection and tracing for the disposable CUDA-linked CPU tests."""
+
+from collections import Counter
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import shutil
+import site
+import stat
+import subprocess
+import sys
+import sysconfig
+import time
+import tomllib
+
+
+PREFIX = "device::tests::cpu_only::"
+NVIDIA_NAME = re.compile(
+    r"(?i)(?:^|[^a-z0-9_])(?:lib)?(?:nvcuda|cuda(?:rt)?|cublas|cufft|curand|cusolver|"
+    r"cusparse|cudnn|cupti|nvidia|nvml|nvrtc|nvjitlink|nvfatbin|nvtoolsext|nccl|"
+    r"nvjpeg|nvblas|cufile|cudss|cutensor|nvtx)[a-z0-9_-]*(?:\.so\b|\.a\b|$)"
+)
+ACCELERATOR_NODE = re.compile(
+    r'(?i)/dev/(?:nvidia[^/"\s]*|dri|dxg|kfd|accel|vfio|iommu|char/(?:10|226|261):\d+)(?=$|[/",\s])'
+)
+LOADER = Path("/lib64/ld-linux-x86-64.so.2")
+DEFAULT_LIBS = (
+    "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/lib/x86_64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+)
+SCCACHE = Path("/opt/hostedtoolcache/sccache/0.10.0/x64/sccache")
+SCCACHE_ENV = {
+    "RUSTC_WRAPPER": "sccache",
+    "SCCACHE_PATH": str(SCCACHE),
+    "SCCACHE_GHA_ENABLED": "true",
+    "SCCACHE_IGNORE_SERVER_IO_ERROR": "1",
+}
+LIBRARY_FILE = re.compile(r"\.(?:so|a)(?:\.|$)")
+CALIBRATION = "libprinceps-linked-calibration-absent.so"
+FIXTURE = Path("crates/cursus-train/scripts/fixture-clearance.py")
+CONTROL_TEST = PREFIX + "cpu_fit_has_no_accelerator_effects"
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit("CPU-linked witness blocked: " + message)
+
+
+def command(*arguments):
+    result = subprocess.run(
+        arguments, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "LC_ALL": "C"}, check=False,
+    )
+    require(result.returncode == 0 and not result.stderr, f"inspection failed: {arguments[0]} ({result.returncode})")
+    return result.stdout
+
+
+def tool(name):
+    found = shutil.which(name)
+    require(found is not None, f"stock {name} is unavailable")
+    return str(Path(found).resolve(strict=True))
+
+
+def no_accelerator(text, context):
+    require(NVIDIA_NAME.search(text) is None, f"accelerator library encountered in {context}")
+    require(ACCELERATOR_NODE.search(text) is None, f"accelerator device encountered in {context}")
+
+
+def no_accelerator_devices(*, controls=False):
+    classifier = runpy.run_path(str(Path(__file__).with_name("check-cpu-fit-linked-devices.py")))
+    if controls:
+        try:
+            classifier["classification_controls"](no_accelerator)
+            for device in ("/dev/dri/card0", "/dev/vfio/vfio", "/dev/iommu", "/dev/char/226:0"):
+                expect_block("accelerator device encountered in inert path control",
+                             lambda: no_accelerator(device, "inert path control"))
+        except classifier["DeviceRefusal"] as error:
+            require(False, str(error))
+    return classifier["check_devices"](no_accelerator)
+
+
+def raise_scan(error):
+    raise SystemExit(f"CPU-linked witness blocked: directory inventory is incomplete: {error}")
+
+
+def check_cargo_config():
+    root = Path.cwd().resolve()
+    workspace = root / ".cargo" / "config.toml"
+    require(tomllib.loads(workspace.read_text(encoding="utf-8")) == {
+        "env": {"CUDARC_CUDA_VERSION": "13040"},
+        "target": {"x86_64-pc-windows-msvc": {"linker": "rust-lld.exe"}},
+    }, "unexpected workspace Cargo configuration")
+    cargo_home = Path.home() / ".cargo"
+    override = Path(os.environ.get("CARGO_HOME", cargo_home))
+    require(override == cargo_home, "non-stock Cargo home")
+    locations = {folder / ".cargo" for folder in (root, *root.parents)} | {cargo_home}
+    configs = {workspace}
+    for location in locations:
+        for name in ("config", "config.toml"):
+            path = location / name
+            if path != workspace and os.path.lexists(path):
+                other = tomllib.loads(path.read_text(encoding="utf-8"))
+                require(other.keys() <= {"net", "registry", "registries"},
+                        "another Cargo configuration could override the linked inputs")
+                configs.add(path)
+    return configs
+
+
+def reject_build_overrides(env):
+    prefixes = (
+        "LD_", "DYLD_", "CARGO_TARGET_", "CARGO_PROFILE_", "CUDA_", "CUDARC_", "NVIDIA_",
+        "PKG_CONFIG", "CMAKE_", "VCPKG_", "BASH_FUNC_", "BINDGEN_", "RUSTUP_",
+        "TARGET_", "HOST_", "DEP_", "LIBCLANG_", "OPENSSL_", "CC_", "CXX_", "AR_",
+        "CFLAGS_", "CPPFLAGS_", "CXXFLAGS_", "LDFLAGS_", "RANLIB_", "NM_",
+        "CARGO_CFG_", "CARGO_FEATURE_", "RUSTC_", "NVCC_", "CUDNN_",
+    )
+    overrides = {
+        "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH", "PYTHONHOME", "PYTHONPATH",
+        "PYTHONUSERBASE", "PYTHONEXECUTABLE", "PYTHONPLATLIBDIR", "PYTHONSTARTUP",
+        "PYTHONPYCACHEPREFIX", "VIRTUAL_ENV", "BASH_ENV", "ENV",
+        "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
+        "CARGO_INCREMENTAL", "CARGO_TARGET_DIR", "CARGO", "CARGO_PATH", "CARGO_MAKEFLAGS",
+        "RUSTC", "RUSTDOC", "RUSTC_WORKSPACE_WRAPPER", "RUSTC_LINKER", "RUSTC_BOOTSTRAP",
+        "RUSTC_FORCE_UNSTABLE", "RUSTC_LOG", "RUST_LIB_BACKTRACE", "RUST_MIN_STACK",
+        "CC", "CXX", "AR", "AS", "LD", "NM", "RANLIB", "CPP", "CFLAGS", "CXXFLAGS",
+        "CPPFLAGS", "LDFLAGS", "LIBS", "ARFLAGS", "RANLIBFLAGS", "LIBRARY_PATH", "OUT_DIR", "OPT_LEVEL",
+        "PROFILE", "CUDACXX", "NVCC", "CUDA",
+        "COMPILER_PATH", "GCC_EXEC_PREFIX", "GCC_SPECS", "CPATH", "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "MAKEFLAGS", "MFLAGS",
+        "CURSUS_FIT_VERIFIER_ED25519", "CURSUS_LINKED_TRIPWIRE",
+    }
+    allowed = {
+        "CARGO_INCREMENTAL": {"0"},
+        **{key: {value} for key, value in SCCACHE_ENV.items()},
+        "RUSTUP_HOME": {str(Path.home() / ".rustup")},
+    }
+    for key, value in env.items():
+        if key in allowed:
+            require(value in allowed[key], f"unexpected linked build input {key}")
+        elif (key in overrides or key.startswith(prefixes)
+              or key.lower().startswith(("cc_", "cxx_", "ar_", "cflags_", "cxxflags_"))
+              or key.startswith(("CARGO_BUILD_", "SCCACHE_"))):
+            require(False, f"unexpected linked build input {key}")
+
+
+def wrapper_path(env, resolved):
+    present = env.keys() & SCCACHE_ENV.keys()
+    if not present:
+        return None
+    require(present == SCCACHE_ENV.keys(), "incomplete stock sccache settings")
+    require(all(env[key] == value for key, value in SCCACHE_ENV.items()),
+            "unexpected stock sccache settings")
+    # The caller resolves the PATH-selected executable before comparing it to this path.
+    require(resolved == SCCACHE, "sccache executable differs from SCCACHE_PATH")
+    return resolved
+
+
+def toolchain_inputs(configs, host_inputs):
+    channel = "1.99.1"
+    host = "x86_64-unknown-linux-gnu"
+    pin = Path("rust-toolchain.toml")
+    require(tomllib.loads(pin.read_text(encoding="utf-8")) == {
+        "toolchain": {"channel": channel, "components": ["clippy", "rustfmt"], "profile": "minimal"},
+    }, "unexpected Rust toolchain pin")
+    proxies = Path.home() / ".cargo" / "bin"
+    rustup = proxies / "rustup"
+    for name in ("cargo", "rustc", "rustup"):
+        proxy = proxies / name
+        require(Path(tool(name)) == proxy.resolve(strict=True) and proxy.samefile(rustup),
+                f"{name} does not resolve to the stock rustup proxy")
+    stock = {Path(tool(name)) for name in ("cc", "gcc", "c++", "as", "ld", "ar", "ranlib")}
+    require(all(path.parent == Path("/usr/bin") for path in stock), "non-stock native tool path")
+    resolved = Path(tool("sccache")) if "RUSTC_WRAPPER" in os.environ else None
+    wrapper = wrapper_path(os.environ, resolved)
+    if wrapper is not None:
+        require(command(str(wrapper), "--version").strip() == "sccache 0.10.0",
+                "unexpected sccache version")
+        stock.add(wrapper)
+    selected = Path.home() / ".rustup" / "toolchains" / f"{channel}-{host}" / "bin"
+    for name in ("cargo", "rustc"):
+        require((selected / name).is_file(), f"pinned {name} is unavailable")
+        resolved = Path(command(str(rustup), "which", name).strip())
+        require(resolved == selected / name and resolved.resolve(strict=True) == resolved,
+                f"unexpected active {name} toolchain")
+        stock.add(resolved)
+    inputs = sorted(configs | stock | {rustup, pin, Path("Cargo.lock")})
+    receipt = [(str(path), digest(path)) for path in inputs]
+    receipt += [(key, os.environ.get(key)) for key in (
+        "PATH", "CARGO_HOME", "RUSTUP_HOME", "CARGO_INCREMENTAL", *SCCACHE_ENV,
+    )]
+    receipt += host_inputs
+    return hashlib.sha256(json.dumps(receipt).encode("utf-8")).hexdigest()
+
+
+def check_environment():
+    reject_build_overrides(os.environ)
+    for executable in ("readelf", "ldconfig", "strace", "python3", "dpkg-query"):
+        path = Path(tool(executable))
+        require(path.parent in (Path("/usr/bin"), Path("/usr/sbin")),
+                f"{executable} is outside the stock system paths")
+    libc = (os.confstr("CS_GNU_LIBC_VERSION") or "").split()
+    release = platform.freedesktop_os_release()
+    require((release.get("ID"), release.get("VERSION_ID")) == ("ubuntu", "26.04")
+            and os.uname().machine == "x86_64" and libc == ["glibc", "2.43"],
+            "unsupported platform or glibc lookup rules")
+    require(os.getuid() == os.geteuid() and os.getgid() == os.getegid(), "secure-exec context")
+    preload = Path("/etc/ld.so.preload")
+    if os.path.lexists(preload):
+        require(not config_lines(preload), "system loader preloads are configured")
+    iommu_number = no_accelerator_devices()
+    return check_cargo_config(), iommu_number
+
+
+def host_inputs(python):
+    # These are passive tool identities and distro package versions, never an environment dump.
+    query = tool("dpkg-query")
+    packages = {
+        package: command(query, "-W", "-f=${Version}", package).strip()
+        for package in ("libc6:amd64", "libc-bin")
+    }
+    require(all(re.fullmatch(r"2\.43-[a-zA-Z0-9.+~]+", value)
+                for value in packages.values()), "unknown stock libc packages")
+    strace = Path(tool("strace"))
+    version = command(str(strace), "--version").splitlines()
+    require(version and re.fullmatch(r"strace -- version \d+\.\d+(?:\.\d+)?", version[0]),
+            "unknown stock strace version")
+    print(f"CPU-linked host prerequisites: libc6={packages['libc6:amd64']}, libc-bin={packages['libc-bin']}, {version[0]}",
+          flush=True)
+    tools = (LOADER, python, strace, Path(tool("readelf")), Path(tool("ldconfig")))
+    return [("libc packages", packages), ("strace version", version[0])] + [
+        (str(path), digest(path.resolve(strict=True))) for path in tools
+    ]
+
+
+def config_lines(path):
+    return [line.split("#", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines()
+            if line.split("#", 1)[0].strip()]
+
+
+def directory_entries(path, *, optional=False):
+    try:
+        return sorted(path.iterdir())
+    except FileNotFoundError:
+        require(optional and not path.is_symlink(), "missing loader or startup directory")
+        return []
+    except OSError as error:
+        raise_scan(error)
+
+
+def configured_dirs(path, seen):
+    physical = path.resolve(strict=True)
+    require(physical.is_relative_to("/etc"), "loader configuration leaves the system directory")
+    if physical in seen:
+        return set()
+    seen.add(physical)
+    result = set()
+    for line in config_lines(physical):
+        if line.startswith("include "):
+            pattern = Path(line.removeprefix("include ").strip())
+            require(pattern.is_relative_to("/etc") and ".." not in pattern.parts
+                    and not any(char in str(pattern.parent) for char in "*?[]"),
+                    "opaque loader include directive")
+            for included in directory_entries(pattern.parent):
+                if fnmatch.fnmatchcase(included.name, pattern.name):
+                    result.update(configured_dirs(included, seen))
+        else:
+            folder = Path(line)
+            require(folder.is_absolute() and not any(char in line for char in "$= \t"),
+                    "opaque loader search directory")
+            result.add(folder)
+    return result
+
+
+def search_directories(roots):
+    search = set()
+    for root in roots:
+        try:
+            resolved = root.resolve(strict=True)
+        except FileNotFoundError:
+            require(not root.is_symlink(), "dangling loader search root")
+            continue
+        no_accelerator(str(root), "loader search root")
+        no_accelerator(str(resolved), "resolved loader search root")
+        require("stubs" not in root.parts and "stubs" not in resolved.parts, "loader search root is a stub")
+        search.add(resolved)
+        hwcaps = resolved / "glibc-hwcaps"
+        require(not hwcaps.is_symlink(), "symlinked loader hwcaps directory")
+        for entry in directory_entries(hwcaps, optional=True):
+            require(entry.name in {"x86-64-v2", "x86-64-v3", "x86-64-v4"}
+                    and not entry.is_symlink() and entry.is_dir(),
+                    "unknown or symlinked loader hwcaps subdirectory")
+            search.add(entry)
+    return search
+
+
+def scan_libraries(directories):
+    for root in sorted(directories):
+        # Inspect each effective directory even if a recursive walk would skip an alias.
+        for entry in directory_entries(root):
+            inspect_library_name(entry)
+    scan_roots = {path for path in directories if not any(p in directories for p in path.parents)}
+    for root in sorted(scan_roots):
+        for parent, directories, files in os.walk(root, onerror=raise_scan, followlinks=False):
+            for name in directories + files:
+                # Only actual library candidates below an effective root count here.
+                # In particular a nested compiler header directory may contain "cuda".
+                if LIBRARY_FILE.search(name):
+                    inspect_library_name(Path(parent) / name)
+
+
+def inspect_library_name(path):
+    no_accelerator(path.name, "loader directory inventory")
+    require(path.name != CALIBRATION, "harmless calibration name already exists")
+    if LIBRARY_FILE.search(path.name):
+        require("stubs" not in path.parts, "loader library candidate is a stub")
+        if path.is_symlink():
+            target = path.resolve(strict=True)
+            no_accelerator(str(target), "loader library link target")
+            require(target.name != CALIBRATION, "harmless calibration link already exists")
+            require("stubs" not in target.parts, "loader library alias is a stub")
+
+
+def parse_cache(entries):
+    cache = {}
+    header = re.fullmatch(r"(\d+) libs? found in cache .*", entries[0]) if entries else None
+    require(header, "opaque loader cache")
+    count = 0
+    for entry in entries[1:]:
+        if re.fullmatch(r"\s*Cache generated by: .*", entry):
+            continue
+        row = re.fullmatch(r"\s*(\S+)\s+\(([^)]*)\)\s+=>\s+(/\S+)", entry)
+        require(row, "unrecognized entry in effective loader cache")
+        name, _flags, path = row.groups()
+        no_accelerator(f"{name}\n{path}", "effective loader cache")
+        require(CALIBRATION not in (name, Path(path).name), "harmless calibration name in cache")
+        inspect_library_name(Path(path))
+        cache.setdefault(name, set()).add(Path(path))
+        count += 1
+    require(count == int(header[1]), "incomplete loader cache inventory")
+    return cache
+
+
+def loader_inventory():
+    cache = parse_cache(command(tool("ldconfig"), "-p").splitlines())
+    configured = configured_dirs(Path("/etc/ld.so.conf"), set())
+    defaults = {Path(name) for name in DEFAULT_LIBS}
+    roots = configured | defaults | {path.parent for paths in cache.values() for path in paths}
+    # Include default paths, all cache targets and configured roots conservatively.
+    search = search_directories(roots)
+    scan_libraries(search)
+    return cache, search
+
+
+def python_roots(python):
+    require(Path(sys.executable).resolve(strict=True) == python, "fixture Python resolution differs")
+    sites = {Path(path) for path in site.getsitepackages()} | {Path(site.getusersitepackages())}
+    roots = {Path(path) for path in sys.path if path} | sites
+    roots |= {Path.cwd(), FIXTURE.resolve(strict=True).parent,
+              Path("../../experiments/princeps-evidence").resolve(strict=True)}
+    for folder in sites:
+        for path in directory_entries(folder, optional=True):
+            if path.name.endswith(".pth"):
+                for entry in config_lines(path):
+                    require(not entry.startswith(("import ", "import\t")), "opaque Python site startup code")
+                    roots.add((folder / entry).resolve())
+    modules = set()
+    shared = sysconfig.get_config_var("DESTSHARED")
+    require(shared and Path(shared).is_dir(), "Python native-extension directory is opaque")
+    for root in roots | {Path(shared)}:
+        for entry in directory_entries(root, optional=True):
+            require(entry.name.split(".", 1)[0] not in {"sitecustomize", "usercustomize"},
+                    "unexpected executable Python startup customization")
+            if entry.name.endswith(".so"):
+                modules.add(entry)
+    require(any(path.name.startswith("_ctypes.") for path in modules),
+            "the harmless loader calibration module is unavailable")
+    return modules
+
+
+def safe_elf(path):
+    require(path.is_file(), "unavailable ELF dependency")
+    path = path.resolve(strict=True)
+    no_accelerator(str(path), "ELF image")
+    attrs = path.stat()
+    require(not attrs.st_mode & (stat.S_ISUID | stat.S_ISGID), "secure ELF entry point")
+    try:
+        os.getxattr(path, "security.capability")
+    except OSError as error:
+        import errno
+        require(error.errno in (errno.ENODATA, errno.ENOTSUP), "cannot verify ELF capabilities")
+    else:
+        require(False, "file capabilities could disable loader diagnostics")
+    return path
+
+
+def elf_needed(path):
+    header = command(tool("readelf"), "-W", "-h", str(path))
+    require(re.search(r"^\s*Class:\s+ELF64\s*$", header, re.M)
+            and re.search(r"^\s*Data:\s+2's complement, little endian\s*$", header, re.M)
+            and re.search(r"^\s*Machine:\s+Advanced Micro Devices X86-64\s*$", header, re.M)
+            and re.search(r"^\s*Type:\s+(?:DYN|EXEC)\s", header, re.M), "unsupported ELF identity")
+    dynamic = command(tool("readelf"), "-W", "-d", str(path))
+    no_accelerator(dynamic, "ELF dynamic section")
+    tags = {
+        "NULL", "NEEDED", "SONAME", "INIT", "FINI", "INIT_ARRAY", "INIT_ARRAYSZ",
+        "FINI_ARRAY", "FINI_ARRAYSZ", "PREINIT_ARRAY", "PREINIT_ARRAYSZ",
+        "HASH", "GNU_HASH", "STRTAB", "STRSZ", "SYMTAB", "SYMENT", "VERSYM", "VERDEF",
+        "VERDEFNUM", "VERNEED", "VERNEEDNUM", "PLTGOT", "PLTREL", "PLTRELSZ", "JMPREL",
+        "RELA", "RELASZ", "RELAENT", "RELACOUNT", "REL", "RELSZ", "RELENT", "RELCOUNT",
+        "RELR", "RELRSZ", "RELRENT", "FLAGS", "FLAGS_1", "DEBUG", "BIND_NOW", "SYMBOLIC",
+    }
+    header = re.search(r"^Dynamic section at offset \S+ contains (\d+) entr(?:y|ies):$", dynamic, re.M)
+    rows = re.findall(r"^\s*0x[0-9a-f]+\s+\(([^)]+)\)\s+([^\n]+)$", dynamic, re.M)
+    require(header and len(rows) == int(header[1]) and rows and rows[-1][0] == "NULL",
+            f"opaque ELF dynamic table in {path.name}")
+    needed = set()
+    for tag, value in rows:
+        require(tag in tags, f"unsupported loader metadata {tag} in {path.name}")
+        if tag == "FLAGS":
+            require(set(value.split()) <= {"BIND_NOW", "STATIC_TLS", "SYMBOLIC"},
+                    f"unsupported ELF flags in {path.name}")
+        if tag == "FLAGS_1":
+            require(value.startswith("Flags: ") and set(value.split()[1:]) <= {"NOW", "PIE"},
+                    f"unsupported ELF extended flags in {path.name}")
+        if tag == "NEEDED":
+            match = re.fullmatch(r"Shared library: \[([A-Za-z0-9_.+-]+)\]", value.strip())
+            require(match and match[1] not in {".", ".."}, "opaque ELF dependency name")
+            needed.add(match[1])
+    return needed
+
+
+def elf_closure(executables, extensions, cache, search):
+    loader = safe_elf(LOADER)
+    pending = {safe_elf(path) for path in executables | extensions} | {loader}
+    images = set()
+    for binary in executables:
+        headers = command(tool("readelf"), "-W", "-l", str(binary))
+        interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)", headers)
+        require(len(interpreters) == 1 and Path(interpreters[0]).is_absolute()
+                and Path(interpreters[0]).resolve(strict=True) == loader, "unexpected ELF interpreter")
+    while pending:
+        path = pending.pop()
+        if path in images:
+            continue
+        images.add(path)
+        for name in elf_needed(path):
+            candidates = cache.get(name, set()) | {
+                folder / name for folder in search if os.path.lexists(folder / name)
+            }
+            require(candidates, f"unresolved ELF dependency {name}")
+            pending.update(safe_elf(candidate) for candidate in candidates)
+    return images
+
+
+def digest(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def artifact(messages):
+    binaries = set()
+    abi_records = []
+    finished = []
+    for line in messages.read_text(encoding="utf-8").splitlines():
+        entry = json.loads(line)
+        if entry.get("reason") == "build-finished":
+            finished.append(entry.get("success"))
+        if entry.get("reason") == "build-script-executed":
+            for item in entry["linked_libs"] + entry["linked_paths"]:
+                no_accelerator(item.removeprefix("static=").removeprefix("native="), "Cargo link input")
+                require(not re.search(r"(?:^|/)(?:cuda[^/]*|nvidia[^/]*|stubs)(?:/|$)", item, re.I),
+                        "accelerator link path or stub directory")
+            if re.search(r"#cudarc@0\.19\.10$", entry["package_id"]):
+                abi_records.append(set(entry["cfgs"]))
+        if (entry.get("reason") == "compiler-artifact" and entry.get("executable")
+                and entry["target"]["name"] == "cursus_train" and entry["profile"]["test"]
+                and "lib" in entry["target"]["kind"] and "cuda" in entry["features"]):
+            executable = safe_elf(Path(entry["executable"]))
+            require(executable.parent == Path("target/debug/deps").resolve(strict=True)
+                    and re.fullmatch(r"cursus_train-[0-9a-f]+", executable.name),
+                    "unexpected linked artifact location or name")
+            binaries.add(executable)
+    require(finished == [True] and len(binaries) == 1 and len(abi_records) == 1
+            and {'feature="cuda-13040"', 'feature="dynamic-loading"'} <= abi_records[0],
+            "missing exact linked Train artifact, fallback ABI or completed build receipt")
+    return binaries.pop()
+
+
+def no_accelerator_descriptor(records, iommu_number):
+    # strace -yy decodes the character number independently of the path spelling.
+    for major, minor in re.findall(r"<char\s+(\d+):(\d+)>", records):
+        number = (int(major), int(minor))
+        require(number[0] not in (226, 261) and number not in ((10, 196), iommu_number),
+                "accelerator or global control descriptor encountered in syscall trace")
+
+
+def syscall_receipt(records, iommu_number):
+    no_accelerator(records, "syscall trace")
+    no_accelerator_descriptor(records, iommu_number)
+    require(not re.search(r"\b(?:DRM_IOCTL|NVIDIA_IOCTL|KFD_IOC|VFIO_|IOMMU_|CLONE_UNTRACED|CLONE_NEW[A-Z]+)",
+                          records), "unexpected accelerator ioctl or unobserved process")
+    require(records.endswith("\n"), "partial syscall trace")
+    lines = records.splitlines()
+    exit_record = re.fullmatch(r"\+\+\+ exited with (\d+) \+\+\+", lines[-1]) if lines else None
+    require(exit_record, "a traced process or worker has no normal exit receipt")
+    children = []
+    executable = None
+    for line in lines[:-1]:
+        require(not line.startswith(("execveat(", "unshare(", "setns(", "<..."))
+                and "<unfinished ...>" not in line,
+                "incomplete or unsupported syscall record")
+        spawn = re.match(r"(?:clone3?|fork|vfork)\(.*\)\s+= ([1-9]\d*)$", line)
+        if spawn:
+            children.append(spawn[1])
+        if line.startswith("execve(") and re.search(r" = 0$", line):
+            require(executable is None, "re-exec would make the loader receipt ambiguous")
+            decoder = json.JSONDecoder()
+            try:
+                path, end = decoder.raw_decode(line[len("execve("):])
+                args, _ = decoder.raw_decode(line[len("execve(") + end + 2:])
+            except ValueError:
+                require(False, "opaque executable arguments")
+            require(isinstance(path, str) and Path(path).is_absolute()
+                    and isinstance(args, list) and args and all(isinstance(arg, str) for arg in args),
+                    "incomplete executable arguments")
+            executable = (Path(path).resolve(strict=True), args)
+    if executable:
+        require(len(lines) >= 3 and re.fullmatch(rf"exit_group\({exit_record[1]}\)\s+= \?", lines[-2]),
+                "an exec is missing its exit_group receipt")
+    return executable, int(exit_record[1]), children
+
+
+def loader_receipt(records, pid, executable, argv0, images):
+    no_accelerator(records, "loader diagnostics")
+    require(records.endswith("\n"), "partial loader diagnostic line")
+    lines = records.splitlines()
+    bodies = [re.fullmatch(rf"\s*{pid}:\t(.*)", line) for line in lines]
+    require(bodies and all(bodies), "unrecognized loader diagnostic stream")
+    messages = [match[1].strip() for match in bodies if match[1].strip()]
+    transfer = [i for i, line in enumerate(messages) if line.startswith("transferring control:")]
+    require(len(transfer) == 1, "loader diagnostics did not cover exact program entry")
+    # glibc 2.43 reports argv[0]. The absolute execve path is verified independently.
+    entry = messages[transfer[0]].removeprefix("transferring control:").strip()
+    require(entry == argv0, "loader entry differs from traced argv0")
+    startup = messages[:transfer[0]]
+    require(startup.count(f"initialize program: {argv0}") == 1
+            and startup.count("runtime linker statistics:") == 1, "missing loader startup evidence")
+    require(len(messages) >= 3
+            and re.fullmatch(r"final number of relocations:\s+\d+", messages[-2])
+            and re.fullmatch(r"final number of relocations from cache:\s+\d+", messages[-1]),
+            "loader diagnostics do not reach final relocation statistics")
+
+    initialized = Counter()
+    finalized = Counter()
+    main_fini = []
+    for index, line in enumerate(messages):
+        if line.startswith(("calling init:", "calling fini:")):
+            match = re.fullmatch(r"calling (init):\s+(/\S+)", line)
+            if match is None:
+                match = re.fullmatch(r"calling (fini):\s+(.*?)\s*\[0\]", line)
+            require(match, "opaque loader init or fini record")
+            kind, name = match.groups()
+            if kind == "fini" and not name:
+                main_fini.append(index)
+                continue
+            require(Path(name).is_absolute(), "non-absolute loader callback image")
+            image = Path(name).resolve(strict=True)
+            if kind == "fini" and image == executable:
+                main_fini.append(index)
+                continue
+            require(image in images, "loader callback image is outside the inspected closure")
+            (initialized if kind == "init" else finalized)[image] += 1
+    require(len(main_fini) == 1 and main_fini[0] > transfer[0],
+            "missing main-image finalization after entry")
+    require(initialized and initialized == finalized, "ELF init and fini inventory differs")
+
+
+def verify_children(main, receipts):
+    visited = set()
+    pending = [main]
+    while pending:
+        pid = pending.pop()
+        require(pid in receipts and pid not in visited, "missing or duplicate traced child or worker stream")
+        visited.add(pid)
+        pending.extend(receipts[pid][2])
+    require(visited == receipts.keys(), "orphan traced child or worker stream")
+
+
+def verify_trace(syscalls, loaders, images, primary, iommu_number, child=None):
+    require(syscalls and loaders, "missing syscall or loader diagnostics")
+    receipts = {pid: syscall_receipt(records, iommu_number) for pid, records in syscalls.items()}
+    execs = {pid: receipt[0] for pid, receipt in receipts.items() if receipt[0]}
+
+    # The calibration and its child resolve to the same ELF, but have distinct execs.
+    spawned = {pid for receipt in receipts.values() for pid in receipt[2]}
+    roots = receipts.keys() - spawned
+    require(len(roots) == 1, "missing or duplicate primary process")
+    main = roots.pop()
+    expected_path, expected_args, status = primary
+    require(execs.get(main) == (expected_path, expected_args) and receipts[main][1] == status,
+            "unexpected primary executable, arguments or exit status")
+    children = [pid for pid in execs if pid != main]
+    require(len(children) == int(child is not None), "missing or duplicate fixture Python exec")
+    if child is not None:
+        pid = children[0]
+        expected_path, expected_args, status = child
+        require(execs[pid] == (expected_path, expected_args) and receipts[pid][1] == status,
+                "unexpected fixture executable, arguments or exit status")
+    require(execs.keys() == loaders.keys(), "loader trace does not match the exact execution inventory")
+    verify_children(main, receipts)
+    for pid, (path, args) in execs.items():
+        loader_receipt(loaders[pid], pid, path, args[0], images)
+    return main, children
+
+
+def check_trace_controls(syscalls, loaders, verify, main, children, iommu_number):
+    for pid in (main, *children):
+        # Real through-exit logs establish the positive case. Keep entry intact for the negative.
+        intact = loaders[pid].splitlines(keepends=True)
+        transfer = next(i for i, line in enumerate(intact) if "transferring control:" in line)
+        expect_block("loader diagnostics do not reach final relocation statistics",
+                     lambda: verify(syscalls, {**loaders, pid: "".join(intact[:transfer + 1])}))
+        expect_block("a traced process or worker has no normal exit receipt",
+                     lambda: verify({**syscalls, pid: syscalls[pid].rsplit("\n", 2)[0] + "\n"}, loaders))
+    for pid in children:
+        expect_block("missing or duplicate fixture Python exec", lambda: verify(
+            {key: records for key, records in syscalls.items() if key != pid},
+            {key: records for key, records in loaders.items() if key != pid},
+        ))
+        expect_block("loader trace does not match", lambda: verify(
+            syscalls, {key: records for key, records in loaders.items() if key != pid},
+        ))
+        expect_block("loader entry differs from traced argv0", lambda: verify(
+            syscalls, {**loaders, pid: loaders[pid].replace("transferring control: python3",
+                                                          "transferring control: wrong-python")},
+        ))
+        for pattern, replacement in (
+            (r'^(execve\("[^"]+", \[)"python3"(.*\) = 0)$', r'\1"wrong-python"\2'),
+            (r'^execve\("[^"]+", (\["python3".*\) = 0)$', r'execve("/dev/null", \1'),
+        ):
+            changed, count = re.subn(pattern, replacement, syscalls[pid], flags=re.M)
+            require(count == 1, "could not alter the observed fixture exec for a control")
+            expect_block("unexpected fixture executable, arguments or exit status",
+                         lambda: verify({**syscalls, pid: changed}, loaders))
+        status = syscall_receipt(syscalls[pid], iommu_number)[1]
+        changed = re.sub(rf"(?m)^exit_group\({status}\)(\s+= \?)$", r"exit_group(17)\1", syscalls[pid])
+        changed = changed.replace(f"+++ exited with {status} +++", "+++ exited with 17 +++")
+        expect_block("unexpected fixture executable, arguments or exit status",
+                     lambda: verify({**syscalls, pid: changed}, loaders))
+
+
+def trace_run(label, args, work, images, iommu_number, status=0, mode=None, child=None):
+    stage = work / label
+    stage.mkdir()
+    launch = [
+        tool("strace"), "--kill-on-exit", "-ff", "-yy", "-s", "4096",
+        "-e", "trace=%file,%process,ioctl,unshare,setns",
+        "-o", str(stage / "syscall"), "-E", "LD_DEBUG=files,libs,statistics",
+        "-E", f"LD_DEBUG_OUTPUT={stage / 'loader'}",
+    ]
+    if mode is not None:
+        launch += ["-E", f"CURSUS_LINKED_TRIPWIRE={mode}"]
+    started = time.monotonic()
+    result = subprocess.run(launch + args, text=True, input="", stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, check=False, env={**os.environ, "LC_ALL": "C"})
+    elapsed = time.monotonic() - started
+    print(result.stdout, end="", flush=True)
+    require(result.returncode == status, f"unexpected traced process status in {label}")
+    paths = directory_entries(stage)
+    records = {
+        kind: {path.suffix[1:]: path.read_text(encoding="utf-8")
+               for path in paths if re.fullmatch(rf"{kind}\.[1-9]\d*", path.name)}
+        for kind in ("syscall", "loader")
+    }
+    syscalls, loaders = records["syscall"], records["loader"]
+    require(len(syscalls) + len(loaders) == len(paths), "unknown trace file")
+    primary = (Path(args[0]), args, status)
+
+    def verify(syscall_records, loader_records):
+        return verify_trace(syscall_records, loader_records, images, primary, iommu_number, child)
+
+    main, children = verify(syscalls, loaders)
+    check_trace_controls(syscalls, loaders, verify, main, children, iommu_number)
+    if label == "calibration-child":
+        workers = syscalls.keys() - loaders.keys()
+        require(len(workers) == 1, "expected exactly one harmless calibration worker")
+        worker = next(iter(workers))
+        require(syscall_receipt(syscalls[worker], iommu_number)[1] == 0,
+                "harmless calibration worker did not exit normally")
+        expect_block("missing or duplicate traced child or worker stream",
+                     lambda: verify({pid: log for pid, log in syscalls.items() if pid != worker}, loaders))
+    receipt = hashlib.sha256()
+    for kind in sorted(records):
+        for pid, log in sorted(records[kind].items()):
+            receipt.update(f"{kind}.{pid}\0".encode("ascii"))
+            receipt.update(hashlib.sha256(log.encode("utf-8")).digest())
+    print(f"CPU-linked trace complete: {label}, status={status}, execs={len(loaders)}, "
+          f"fixture={len(children)}, syscall streams={len(syscalls)}, wall_s={elapsed:.3f}, "
+          f"receipt controls passed, sha256={receipt.hexdigest()}",
+          flush=True)
+    return result, syscalls.values(), loaders.values()
+
+
+def calibrate(python, work, images, iommu_number):
+    descriptor = "openat(AT_FDCWD, \"synthetic\", O_RDONLY) = 7</dev/synthetic<char {}:{}>>"
+    no_accelerator_descriptor(descriptor.format(1, 3), (10, 125))
+    for number in ((226, 0), (261, 0), (10, 196), (10, 125)):
+        expect_block("accelerator or global control descriptor encountered",
+                     lambda: no_accelerator_descriptor(descriptor.format(*number), (10, 125)))
+    source = (
+        "import ctypes\n"
+        f"try:\n    ctypes.CDLL({CALIBRATION!r})\n"
+        "except OSError as error:\n"
+        f"    assert {CALIBRATION!r} in str(error)\n"
+        "else:\n    raise SystemExit('the missing calibration library exists')\n"
+    )
+    _, traces, loads = trace_run("calibration-search", [str(python), "-I", "-B", "-S", "-c", source],
+                                  work, images, iommu_number)
+    loader_text = "".join(loads)
+    require("find library=" + CALIBRATION in loader_text
+            and any("trying file=" in line and CALIBRATION in line for line in loader_text.splitlines()),
+            "loader diagnostics missed the known failed search")
+    require(any(CALIBRATION in line and "ENOENT" in line
+                for log in traces for line in log.splitlines()),
+            "syscall trace missed the known failed search")
+    # Match the fixture's bare-name startup and require both child and parent statuses.
+    child_args = ["python3", "-B", "-c", "raise SystemExit(9)"]
+    source = (
+        "import subprocess, threading\n"
+        "worker = threading.Thread(target=lambda: None)\n"
+        "worker.start()\nworker.join()\n"
+        f"assert subprocess.run({child_args!r}, check=False).returncode == 9\n"
+        "raise SystemExit(101)\n"
+    )
+    trace_run("calibration-child", [str(python), "-I", "-B", "-S", "-c", source],
+              work, images, iommu_number, status=101, child=(python, child_args, 9))
+    print("CPU-linked calibration saw harmless failed search, bare Python child and worker exit", flush=True)
+
+
+def run_cases(binary, initial, python, work, images, iommu_number, selectors):
+    require(digest(binary) == initial, "inspected binary changed before listing")
+    discovery, _, _ = trace_run("list", [str(binary), PREFIX, "--list"], work, images, iommu_number)
+    listed = {line.removesuffix(": test") for line in discovery.stdout.splitlines()
+              if line.endswith(": test")}
+    require(discovery.returncode == 0 and listed == set(selectors), "exact CPU test inventory differs")
+    fixture = (python, ["python3", "-B", str(FIXTURE.resolve(strict=True))], 0)
+    faults = {
+        "omit-discovery": "discovery", "omit-loader": "loader", "omit-runtime": "runtime",
+        "omit-guard": "guard", "omit-worker": "worker", "omit-unwind": "unwind drop",
+        "add-seed": "Flex seed", "add-sync": "Flex sync", "add-normal-drop": "normal Flex drop",
+        "add-failed-drop": "failed Flex drop",
+    }
+    for mode, marker in faults.items():
+        require(digest(binary) == initial, "linked test binary changed")
+        result, _, _ = trace_run(
+            mode, [str(binary), CONTROL_TEST, "--exact", "--test-threads=1", "--show-output"],
+            work, images, iommu_number, status=101, mode=mode, child=fixture,
+        )
+        if mode == "add-failed-drop":
+            require("synthetic stage callback panic" in result.stdout, "failed-drop callback did not panic")
+        require(result.returncode == 101 and f"test {CONTROL_TEST} ... FAILED" in result.stdout
+                and "test result: FAILED. 0 passed; 1 failed;" in result.stdout
+                and f"linked tripwire: {marker}" in result.stdout, f"wrong failure for {mode}")
+    require(digest(binary) == initial, "linked test binary changed before restored execution")
+    result, _, _ = trace_run("restored", [str(binary), *selectors, "--exact", "--test-threads=1",
+                                        "--show-output"], work, images, iommu_number, child=fixture)
+    lines = set(result.stdout.splitlines())
+    require(result.returncode == 0 and all(f"test {name} ... ok" in lines for name in selectors)
+            and "test result: ok. 24 passed; 0 failed;" in result.stdout
+            and "synthetic stage callback panic" in result.stdout
+            and "linked tripwire: early refusal excluded" in result.stdout,
+            "the restored 24-case outcome differs")
+    require(digest(binary) == initial, "linked test binary changed")
+    print(f"CPU-linked restored cases: 24; tripwire faults: {len(faults)}; artifact sha256: {initial}")
+
+
+def expect_block(reason, action):
+    try:
+        action()
+    except SystemExit as error:
+        require(str(error).startswith("CPU-linked witness blocked: " + reason),
+                f"wrong synthetic refusal, expected {reason}")
+    else:
+        require(False, f"missing synthetic refusal: {reason}")
+
+
+def build_override_controls():
+    reject_build_overrides({})
+    require(wrapper_path({}, None) is None, "wrapper-absent control resolved a wrapper")
+    reject_build_overrides({"CARGO_INCREMENTAL": "0", **SCCACHE_ENV})
+    require(wrapper_path(SCCACHE_ENV, SCCACHE) == SCCACHE, "stock sccache control did not resolve")
+    expect_block("incomplete stock sccache settings", lambda: wrapper_path({"RUSTC_WRAPPER": "sccache"}, SCCACHE))
+    expect_block("sccache executable differs from SCCACHE_PATH",
+                 lambda: wrapper_path(SCCACHE_ENV, Path("/usr/bin/sccache")))
+    for key in ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "LIBRARY_PATH", "RUSTC_WRAPPER",
+                "SCCACHE_PATH", "VCPKG_INSTALLATION_ROOT", "VCPKG_ROOT"):
+        expect_block(f"unexpected linked build input {key}",
+                     lambda: reject_build_overrides({key: "inert-control"}))
+
+
+def lookup_controls(work):
+    root = work / "lookup-control"
+    external = work / "outside-lookup-control"
+    hwcaps = root / "glibc-hwcaps"
+    hwcaps.mkdir(parents=True)
+    external.mkdir()
+    forbidden = "libnvidia-ml.so.1"
+    (external / forbidden).touch()
+    symlink = hwcaps / "x86-64-v3"
+
+    # Header directories are outside effective library lookup and contain no library.
+    headers = root / "compiler" / "include" / "cuda_wrappers"
+    headers.mkdir(parents=True)
+    (headers / "cuda_lanemask.h").touch()
+    configured = work / "configured-lookup-control"
+    configured.mkdir()
+    scan_libraries(search_directories({root, configured}))
+    symlink.symlink_to(external, target_is_directory=True)
+    expect_block("unknown or symlinked loader hwcaps subdirectory",
+                 lambda: scan_libraries(search_directories({root})))
+    symlink.unlink()
+    symlink.mkdir()
+    search = search_directories({root, configured})
+    for folder in search:
+        candidate = folder / forbidden
+        candidate.touch()
+        expect_block("accelerator library encountered in loader directory inventory",
+                     lambda: scan_libraries(search))
+        candidate.unlink()
+    alias = configured / "libsafe.a"
+    alias.symlink_to(external / forbidden)
+    expect_block("accelerator library encountered in loader library link target",
+                 lambda: scan_libraries(search))
+    alias.unlink()
+    stubs = work / "stubs"
+    stubs.mkdir()
+    expect_block("loader search root is a stub", lambda: search_directories({stubs}))
+
+    harmless_cache = ["1 lib found in cache /etc/ld.so.cache",
+                      f"  libsafe.so (libc6,x86-64) => {configured}/libsafe.so"]
+    require(parse_cache(harmless_cache) == {"libsafe.so": {configured / "libsafe.so"}},
+            "innocuous cache row was not inventoried")
+    expect_block("accelerator library encountered in effective loader cache",
+                 lambda: parse_cache([harmless_cache[0],
+                                      f"  {forbidden} (libc6,x86-64) => {external}/{forbidden}"]))
+
+    calibration_name = symlink / CALIBRATION
+    calibration_name.touch()
+    expect_block("harmless calibration name already exists",
+                 lambda: scan_libraries(search_directories({root})))
+    calibration_name.unlink()
+    hwcaps.chmod(0)
+    try:
+        expect_block("directory inventory is incomplete",
+                     lambda: scan_libraries(search_directories({root})))
+    finally:
+        hwcaps.chmod(0o700)
+    scan_libraries(search_directories({root}))
+    print("CPU-linked passive controls passed: nested headers, effective roots, cache, aliases, "
+          "stubs, symlinked and unreadable hwcaps", flush=True)
+
+
+def early_inspection(early, category, inspect):
+    if not early:
+        return inspect()
+    try:
+        return inspect()
+    except (SystemExit, OSError, ValueError, RuntimeError):
+        require(False, f"early passive preflight could not verify {category}")
+
+
+def main():
+    if sys.argv[1:] == ["device-preflight"]:
+        no_accelerator_devices(controls=True)
+        print("CPU-linked early device preflight complete", flush=True)
+        return
+    early = sys.argv[1:] == ["early-preflight"]
+    configs, iommu_number = early_inspection(early, "stock host, tools and Cargo configuration", check_environment)
+    cache, directories = early_inspection(early, "effective loader directories", loader_inventory)
+    python = Path(tool("python3"))
+    extensions = early_inspection(early, "Python resolution and startup", lambda: python_roots(python))
+    inputs = early_inspection(early, "stock wrapper and compiler inputs",
+                              lambda: toolchain_inputs(configs, host_inputs(python)
+                                                       + [("iommu control", iommu_number)]))
+    if early:
+        early_inspection(True, "passive interpreter ELF closure",
+                         lambda: elf_closure({python}, extensions, cache, directories))
+        print("CPU-linked early passive pre-link inspection complete", flush=True)
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "preflight":
+        work = Path(sys.argv[2])
+        build_override_controls()
+        lookup_controls(work)
+        images = elf_closure({python}, extensions, cache, directories)
+        calibration = work / "prelink-calibration"
+        calibration.mkdir()
+        calibrate(python, calibration, images, iommu_number)
+        (work / "build-inputs").write_text(inputs, encoding="ascii")
+        print(f"CPU-linked passive host preflight complete, build inputs sha256: {inputs}", flush=True)
+        return
+    require(len(sys.argv) == 4, "expected Cargo messages, scratch directory and case manifest")
+    messages, work, manifest = map(Path, sys.argv[1:])
+    require((work / "build-inputs").read_text(encoding="ascii") == inputs,
+            "linked build or calibration inputs changed")
+    binary = artifact(messages)
+    binary_hash = digest(binary)
+    images = elf_closure({binary, python}, extensions, cache, directories)
+    require(digest(binary) == binary_hash, "linked binary changed during ELF inspection")
+    print(f"CPU-linked ELF closure: {len(images)}; lock sha256: {digest(Path('Cargo.lock'))}; "
+          f"link messages sha256: {digest(messages)}", flush=True)
+    selectors = manifest.read_text(encoding="utf-8").splitlines()
+    require(len(set(selectors)) == len(selectors) == 24 and CONTROL_TEST in selectors
+            and all(name.startswith(PREFIX) for name in selectors), "invalid pinned selector list")
+    calibrate(python, work, images, iommu_number)
+    run_cases(binary, binary_hash, python, work, images, iommu_number, selectors)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, UnicodeError, ValueError) as error:
+        require(False, f"incomplete inspection or trace ({type(error).__name__})")
