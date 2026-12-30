@@ -625,11 +625,7 @@ impl Core {
             hybrid,
             guard,
         };
-        if warmup {
-            core.warm_up()?;
-        }
-        core.check_pool(|| core.forget_kept())?;
-        Ok(core)
+        core.finish_startup(warmup)
     }
 
     /// Compiles the prefill kernels for a full prefill chunk (on a throwaway cache:
@@ -783,6 +779,8 @@ mod guard;
 mod hook;
 mod inference;
 mod looped;
+#[cfg(test)]
+mod offload;
 mod worker;
 
 pub use guard::DeviceGuard;

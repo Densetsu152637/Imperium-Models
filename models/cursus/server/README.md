@@ -50,6 +50,33 @@ cursus-server --model weights/loop.safetensors --tokenizer tokenizer.json -c 409
 
 The sampling, scoring, tool-call, structured-output and streaming behaviour below is the same for looped models.
 
+### Split vocabulary serving
+
+A positive `--cpu-vocab-suffix ROWS` requests mixed placement and returns
+`unsupported route: split vocabulary serving is unavailable`. The refusal also
+applies when `--add-model` inherits the request. The CLI checks placement before
+starting the async runtime. Library callers pass an explicit `ServingPlacement`
+to `plan_with_placement`, `load_engine_with_placement`, or a startup method
+with the same suffix. Existing `Cli` literals and ordinary launch functions
+continue to select ordinary serving. Zero rows are a command-line error.
+
+The hosted server tests use a private single-slot F32 Flex route for plain chat
+with a real looped checkpoint. The primary-only control skips the same prompt
+projections as the serial and concurrent split controls. The tests compare
+ordered rows from a history-sensitive checkpoint and witness cancellation,
+queue retirement, and server-observed loss.
+
+The test route charges checkpoint mapping and staging, both vocabulary
+placements, cache descriptor growth, snapshot and gather overlap, attention and
+feed-forward intermediates, and admitted request buffers. It accepts at most two
+compacted waiting prompts and three live engine event channels. A channel's
+quota remains charged while either half exists, including completed generation
+whose receiver is still relaying tokens. Reservation estimates describe explicit
+payloads. Backend allocator overhead and HTTP transport buffers are outside
+these estimates. Cache hits require a private trusted scope. Native transfer
+completion, driver-level loss containment and performance require separate
+evidence.
+
 ## What Imperium needs (the `llama-server` contract)
 
 Imperium (`imperium-local`) starts `llama-server --model <path> --host 127.0.0.1 --ctx-size <total> --parallel <slots> --n-gpu-layers <n> --cache-type-k <t> --cache-type-v <t> --jinja [--mmproj <path>] <extra args> --port <port>`, polls `GET /health` until it answers 2xx (503 while loading; it gives up if the process exits), then talks to `<base>/v1`. The agent loop streams `POST /v1/chat/completions` (`stream: true`, `stream_options.include_usage`, `tools`) and reads `delta.content`, `delta.tool_calls[]` (`index`, `id`, `function.name`, `function.arguments`) and the final `usage` chunk (`prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`). For context breakdowns it also calls `POST /tokenize` (`content`, `add_special`, `parse_special`), `POST /apply-template` (`messages`, `tools` to `prompt`) and `GET /props` (`default_generation_settings.n_ctx`); all three are optional on Imperium's side.

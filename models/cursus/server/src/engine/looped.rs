@@ -119,8 +119,7 @@ impl Core {
             hybrid: None,
             guard,
         };
-        core.check_pool(|| core.forget_kept())?;
-        Ok(core)
+        core.finish_startup(false)
     }
 
     pub(super) fn generate_looped(

@@ -577,7 +577,7 @@ impl Batcher {
     /// leaves the rest of the prompt to prefill.
     fn start(&mut self, i: usize, w: Waiting) -> Result<(), EngineError> {
         let Waiting { job, queued } = w;
-        let Job { request, events, cancel } = job;
+        let Job { request, events, cancel, .. } = job;
         let (stream, pending, pad) = self.stream_of(&request.prompt);
         let reuse = self.core.prefix_reuse;
         let slot = &mut self.slots[i];
@@ -788,8 +788,7 @@ mod tests {
             constraint: None,
             cancel: Default::default(),
         };
-        let cancel = Arc::clone(&request.cancel);
-        (Waiting { job: Job { request, events, cancel }, queued: Instant::now() }, receiver)
+        (Waiting { job: Job::new(request, events), queued: Instant::now() }, receiver)
     }
 
     fn two_slot_batch(vocab: Arc<Vocab>) -> Batcher {
