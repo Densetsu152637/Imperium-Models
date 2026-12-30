@@ -254,6 +254,8 @@ mod tests {
         let geometry = Geometry::new(&config, [1, 512]).unwrap();
         let stabilized = dense_250m().unwrap();
         assert_eq!(geometry.layers, 6);
+        // Two independently rounded 512 x 64 x F32 tables. Host retains one bounce each.
+        assert_eq!(geometry.rotary(512, 1).unwrap(), (262_144, 524_288));
         assert_eq!(stabilized.baseline.weights, 248_523_264);
         // Tied embedding, three stored blocks, final RMS. Six applications still keep
         // the complete padded backward graph. These payloads align without pitch loss.

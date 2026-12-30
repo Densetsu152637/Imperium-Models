@@ -218,12 +218,30 @@ impl Case {
     }
 
     pub(super) fn small_from(
-        mut source: Fixture,
+        source: Fixture,
         mechanism: Mechanism,
         control: Option<crate::arms::Control>,
         data_seed: u64,
         stop: bool,
         draft_run: Option<(&str, usize)>,
+    ) -> Self {
+        Self::small_with_positions(
+            source,
+            (mechanism, control),
+            data_seed,
+            stop,
+            draft_run,
+            |_, _| {},
+        )
+    }
+
+    pub(super) fn small_with_positions(
+        mut source: Fixture,
+        (mechanism, control): (Mechanism, Option<crate::arms::Control>),
+        data_seed: u64,
+        stop: bool,
+        draft_run: Option<(&str, usize)>,
+        edit_position: impl Fn(usize, &mut Value),
     ) -> Self {
         source.run["seeds"]["data"] = json!(data_seed);
         if let Some((task, accumulation)) = draft_run {
@@ -245,10 +263,12 @@ impl Case {
                     observed[0] = false;
                 }
                 let segment_starts = if framing { vec![1] } else { Vec::new() };
-                json!({
+                let mut position = json!({
                     "shard_index":index, "object_sha256":shard.sha256, "range":shard.range,
                     "tokens":tokens, "observed":observed, "segment_starts":segment_starts,
-                })
+                });
+                edit_position(index, &mut position);
+                position
             }).collect::<Vec<_>>(),
         }))
         .unwrap();
@@ -267,7 +287,7 @@ impl Case {
         let grant_pin = sha256(&grant);
         let (arm_manifest, arm_spec, arm) =
             treatment(&source.run_bytes(), mechanism, control, stop);
-        let shape = [2, plan.run().max_eval_positions];
+        let shape = [plan.training_shards().count().min(2), plan.run().max_eval_positions];
         let objects = source
             .objects
             .into_iter()
