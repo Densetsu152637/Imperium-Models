@@ -411,21 +411,21 @@ impl Trainer {
         #[cfg(not(test))]
         drop(self.runtime.take());
         #[cfg(test)]
-        self.drop_runtime();
+        self.drop_runtime(accelerator::Call::FailedDrop);
         if let Some(session) = &self.fit_session {
             session.failed(error);
         }
     }
 
     #[cfg(test)]
-    fn drop_runtime(&mut self) {
+    fn drop_runtime(&mut self, call: accelerator::Call) {
         #[cfg(feature = "cuda")]
         if let Some(guard) = self.guard.take() {
             let _refused = accelerator::before_driver(accelerator::Call::Teardown);
             std::mem::forget(guard);
         }
         if let Some(runtime) = self.runtime.take()
-            && accelerator::require_flex(&runtime.device, accelerator::Call::Teardown).is_err()
+            && accelerator::require_flex(&runtime.device, call).is_err()
         {
             std::mem::forget(runtime);
         }
@@ -690,7 +690,7 @@ impl Trainer {
 #[cfg(test)]
 impl Drop for Trainer {
     fn drop(&mut self) {
-        self.drop_runtime();
+        self.drop_runtime(accelerator::Call::NormalDrop);
     }
 }
 

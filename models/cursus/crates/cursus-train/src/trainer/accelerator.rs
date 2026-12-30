@@ -34,6 +34,9 @@ pub(crate) use inert::{
     worker_unwind_control,
 };
 
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use super::cuda::{guard_control, runtime_control};
+
 #[cfg(test)]
 mod inert {
     use std::sync::{
@@ -46,7 +49,7 @@ mod inert {
 
     use crate::{Error, Result, operation::guarded};
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Eq, PartialEq)]
     pub(crate) enum Call {
         Discovery,
         Loader,
@@ -58,11 +61,45 @@ mod inert {
         Sync,
         Worker,
         Teardown,
+        NormalDrop,
+        FailedDrop,
+    }
+
+    #[cfg(feature = "cuda")]
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Control {
+        Omit(Call),
+        Add(Call),
+    }
+
+    #[cfg(feature = "cuda")]
+    fn linked_control() -> Option<Control> {
+        static CONTROL: std::sync::OnceLock<Option<Control>> = std::sync::OnceLock::new();
+        *CONTROL.get_or_init(|| {
+            use Call::*;
+            use Control::{Add, Omit};
+
+            match std::env::var("CURSUS_LINKED_TRIPWIRE").as_deref() {
+                Err(std::env::VarError::NotPresent) => None,
+                Ok("omit-discovery") => Some(Omit(Discovery)),
+                Ok("omit-loader") => Some(Omit(Loader)),
+                Ok("omit-runtime") => Some(Omit(Runtime)),
+                Ok("omit-guard") => Some(Omit(Guard)),
+                Ok("omit-worker") => Some(Omit(Worker)),
+                Ok("omit-unwind") => Some(Omit(Teardown)),
+                Ok("add-seed") => Some(Add(Seed)),
+                Ok("add-sync") => Some(Add(Sync)),
+                Ok("add-normal-drop") => Some(Add(NormalDrop)),
+                Ok("add-failed-drop") => Some(Add(FailedDrop)),
+                _ => panic!("unknown linked synthetic tripwire control"),
+            }
+        })
     }
 
     static SERIAL: Mutex<()> = Mutex::new(());
     static ARMED: AtomicBool = AtomicBool::new(false);
-    static CALLS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+    const CALL_COUNT: usize = Call::FailedDrop as usize + 1;
+    static CALLS: [AtomicUsize; CALL_COUNT] = [const { AtomicUsize::new(0) }; CALL_COUNT];
 
     pub(crate) struct Tripwire {
         _serial: MutexGuard<'static, ()>,
@@ -94,6 +131,10 @@ mod inert {
     }
 
     fn record(call: Call) {
+        #[cfg(feature = "cuda")]
+        if linked_control() == Some(Control::Omit(call)) {
+            return;
+        }
         if ARMED.load(Ordering::Acquire) {
             CALLS[call as usize].fetch_add(1, Ordering::AcqRel);
         }
@@ -108,6 +149,11 @@ mod inert {
         if *device != Device::flex() {
             before_driver(call)?;
             return Err(Error::Admission("only Flex tensor I/O is available in trainer tests"));
+        }
+        #[cfg(feature = "cuda")]
+        if linked_control() == Some(Control::Add(call)) {
+            // Exercise the existing inert refusal independently of the successful Flex check.
+            assert!(before_driver(call).is_err());
         }
         Ok(())
     }

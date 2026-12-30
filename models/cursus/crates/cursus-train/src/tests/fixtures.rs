@@ -88,7 +88,7 @@ fn checked() -> &'static Value {
     static OUTPUT: OnceLock<Value> = OnceLock::new();
     OUTPUT.get_or_init(|| {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fixture-clearance.py");
-        let result = Command::new("python3").arg("-B").arg(path).output().unwrap();
+        let result = Command::new("python3").args(["-I", "-B", "-S"]).arg(path).output().unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         serde_json::from_slice(&result.stdout).unwrap()
     })
