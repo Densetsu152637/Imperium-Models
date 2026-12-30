@@ -64,3 +64,7 @@ trap - EXIT
 cargo test --locked -p cursus-server --test prefix_comparison -- --show-output
 cargo run --locked --quiet -p cursus-bench -- --tiny --device cpu --context 64 --new-tokens 8 \
     --repeats 1 > /dev/null
+
+echo 'CPU FIT package test begin'
+cargo test --locked -p cursus-train
+echo 'CPU FIT package test end'
