@@ -13,6 +13,7 @@ use super::{VerifiedFit, resources::Bytes, schedule::ScheduleLimits};
 
 mod capacity;
 mod payload;
+mod sampling;
 mod scope;
 
 pub use super::resources::{Bytes as CudaCapacityBytes, Pressure as CudaCapacityPressure};
@@ -179,9 +180,11 @@ pub fn forecast_selected_cuda(
     history: Option<&SelectedAttemptLog>,
 ) -> std::result::Result<SelectedCudaForecast, SelectedCudaForecastError> {
     let bounds = capacity::Bounds::new(case, scenario)?;
-    let phases = payload::forecast(case)?;
-    let schedule = capacity::schedule(case, history, bounds.write_limit, phases.frame_bytes)?;
-    let required = bounds.required(&phases.phases)?;
+    let frame = payload::frame_bytes(case)?;
+    let schedule = capacity::schedule(case, history, bounds.write_limit, frame)?;
+    sampling::check(case, history)?;
+    let phases = payload::forecast(case, frame)?;
+    let required = bounds.required(&phases)?;
     let headroom = bounds.check(required)?;
     Ok(SelectedCudaForecast {
         revision: 1,
@@ -189,7 +192,7 @@ pub fn forecast_selected_cuda(
         scenario: scenario.clone(),
         settled_history_sha256: history.map(|log| log.fingerprint().to_owned()),
         settled_frame_sha256: history.and_then(SelectedAttemptLog::frame_sha256).map(str::to_owned),
-        phases: phases.phases,
+        phases,
         required,
         limit: bounds.limit,
         headroom,

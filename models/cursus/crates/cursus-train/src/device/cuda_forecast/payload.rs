@@ -13,12 +13,16 @@ mod geometry;
 
 use self::geometry::{Geometry, ParameterPeak, add, product, sum};
 
-pub(super) struct Payload {
-    pub frame_bytes: u64,
-    pub phases: SelectedCudaPhases,
+pub(super) fn frame_bytes(case: &CheckedSelectedCase) -> Result<u64> {
+    let plan = &case.plan;
+    let selected = plan.selected.as_deref().ok_or(Error::Invalid("no arm selected"))?;
+    let [batch, tokens] = case.shape;
+    let dense = MemoryLedger::calculate(plan.run().arm(case.arm), batch, tokens)?;
+    // Preserve the existing CPU frame, selected export and draft sidecar reservation.
+    Ok(selected.cpu_ledger(plan, dense, case.shape)?.save)
 }
 
-pub(super) fn forecast(case: &CheckedSelectedCase) -> Result<Payload> {
+pub(super) fn forecast(case: &CheckedSelectedCase, frame: u64) -> Result<SelectedCudaPhases> {
     let plan = &case.plan;
     let selected = plan.selected.as_deref().ok_or(Error::Invalid("no arm selected"))?;
     let arm = plan.run().arm(case.arm);
@@ -40,11 +44,9 @@ pub(super) fn forecast(case: &CheckedSelectedCase) -> Result<Payload> {
     let extra =
         ParameterPeak::new(side.values().map(|dims| (dims.as_slice(), architecture.side_active)))?;
     let draft = draft::Draft::new(selected)?;
-    // Reuse the exact existing frame reservation, including the JSON architecture export
-    // allowance and draft sidecar. The legacy CPU/device peaks do not enter this forecast.
-    let [batch, tokens] = case.shape;
-    let base = MemoryLedger::calculate(arm, batch, tokens)?;
-    let frame = selected.cpu_ledger(plan, base, case.shape)?.save;
+    if case.schedule.exports != 0 && selected.draft.is_none() {
+        crate::arms::check_export_header(&selected.manifest, selected.arm_spec()?)?;
+    }
     let storage = sum(&[
         product(&[2, frame])?,
         3 * JOURNAL_LIMIT,
@@ -73,8 +75,7 @@ pub(super) fn forecast(case: &CheckedSelectedCase) -> Result<Payload> {
         architecture,
         evaluation,
     };
-    let phases = common.phases(case)?;
-    Ok(Payload { frame_bytes: frame, phases })
+    common.phases(case)
 }
 
 struct Architecture {
@@ -86,9 +87,10 @@ struct Architecture {
 impl Architecture {
     fn new(selected: &SelectedRun, geometry: &Geometry<'_>, accumulation: usize) -> Result<Self> {
         if selected.draft.is_some() {
+            let (device, host) = geometry.rotary(geometry.tokens, 1)?;
             return Ok(Self {
-                device_graph: geometry.dense_graph()?,
-                host_trace: 0,
+                device_graph: add(geometry.dense_graph()?, device)?,
+                host_trace: host,
                 side_active: false,
             });
         }
@@ -97,7 +99,7 @@ impl Architecture {
         // The validated controls preserve their matched compute even when the side
         // gradient is disconnected. Earlier delayed sums may survive inactive batches.
         let side_active = spec.side_gradients(true);
-        let device_graph = geometry.arm_graph(&spec.options)?;
+        let (device_graph, host_graph) = geometry.arm_graph(&spec.options, selected.positions())?;
         let positions = geometry.positions;
         let layers = geometry.layers;
         // Original/staged/restored cache handles and source trace at one token.
@@ -111,7 +113,7 @@ impl Architecture {
         } else {
             add(cache, trace)?
         };
-        Ok(Self { device_graph, host_trace, side_active })
+        Ok(Self { device_graph, host_trace: add(host_trace, host_graph)?, side_active })
     }
 }
 

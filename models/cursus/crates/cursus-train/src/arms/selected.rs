@@ -155,8 +155,8 @@ impl SelectedRun {
         })
     }
 
-    pub(crate) fn has_supervision(&self) -> bool {
-        self.positions.iter().any(|position| position.observed.contains(&true))
+    pub(crate) fn positions(&self) -> &[Position] {
+        &self.positions
     }
 
     pub fn has_adaptive_receipts(&self) -> Result<bool> {
@@ -287,6 +287,10 @@ impl Positions {
 }
 
 impl Position {
+    pub(crate) fn has_supervision(&self) -> bool {
+        self.observed.contains(&true)
+    }
+
     pub(crate) fn document_masks(&self) -> impl Iterator<Item = &[bool]> {
         self.segment_starts.iter().copied().chain(std::iter::once(self.tokens)).scan(
             0,

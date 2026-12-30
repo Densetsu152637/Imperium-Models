@@ -26,6 +26,8 @@ pub(crate) fn seeded_model_on_device(
 ) -> Result<(LoopLm, burn::tensor::Device)> {
     let _lock =
         MODEL_INITIALIZE.lock().map_err(|_| Error::Invalid("model initialization is poisoned"))?;
+    #[cfg(test)]
+    crate::trainer::effects::record(|effects| effects.model_creation += 1);
     let device = make_device()?;
     #[cfg(test)]
     crate::trainer::accelerator::require_flex(&device, crate::trainer::accelerator::Call::Seed)?;

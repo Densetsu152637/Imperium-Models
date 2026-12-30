@@ -26,6 +26,47 @@ struct Header {
     parameters: Vec<TensorRecord>,
 }
 
+/// Proves the unchanged selected export header fits without materializing weights.
+/// An empty directory gives the precise control, model and array framing lengths.
+pub(crate) fn check_export_header(manifest: &ArmManifest, spec: &ArmSpec) -> Result<()> {
+    let binding = Binding::new(manifest, spec)?;
+    let dense = spec.validate(manifest)?;
+    let config = &manifest.baseline().arm(dense).model;
+    let shapes = inventory(spec, config);
+    let weight_json = shapes
+        .values()
+        .try_fold(0usize, |total, dims| {
+            let values = dims.iter().try_fold(1usize, |count, &dim| count.checked_mul(dim))?;
+            // Unsigned f32 bit patterns use up to ten decimal digits plus a separator.
+            total.checked_add(values.checked_mul(11)?)
+        })
+        .ok_or(Error::Invalid("selected export header size overflow"))?;
+    check_header_size(weight_json)?;
+    let header = Header {
+        binding,
+        step: manifest.baseline().schedule.steps,
+        baseline_version: LOOP_WEIGHTS_VERSION,
+        config: config.clone(),
+        baseline_sha256: "0".repeat(64),
+        parameters: shapes
+            .into_iter()
+            .map(|(name, dims)| TensorRecord::export_directory(name, dims))
+            .collect(),
+    };
+    let upper = serde_json::to_vec(&header)?
+        .len()
+        .checked_add(weight_json)
+        .ok_or(Error::Invalid("selected export header size overflow"))?;
+    check_header_size(upper)
+}
+
+fn check_header_size(bytes: usize) -> Result<()> {
+    if bytes > MAX_HEADER_BYTES {
+        return Err(Error::Invalid("arm export header size"));
+    }
+    Ok(())
+}
+
 impl SyntheticArm {
     /// Encodes current trained weights as a versioned extension of cursus-loop-v1.
     pub fn export_bytes(&self) -> Result<Vec<u8>> {
@@ -70,9 +111,7 @@ pub(super) fn write_export(
         config: baseline.config,
     };
     let header = serde_json::to_vec(&header)?;
-    if header.len() > MAX_HEADER_BYTES {
-        return Err(Error::Invalid("arm export header size"));
-    }
+    check_header_size(header.len())?;
     let size = (MAGIC.len() + std::mem::size_of::<u32>()) as u64;
     if size
         .checked_add(header.len() as u64)

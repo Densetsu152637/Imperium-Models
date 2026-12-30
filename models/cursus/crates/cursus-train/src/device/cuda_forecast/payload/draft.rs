@@ -62,11 +62,12 @@ impl Draft {
         // Target sums and previous draft sums remain alive through detached replay.
         let retained = sum(&[dense.resident()?, dense.flat, self.held(true)?])?;
         let transfer = document.transfers()?;
+        let rotary = document.rotary(document.tokens, 1)?;
         let frozen_target =
             footprint.phase(add(retained, product(&[2, dense.native])?)?, batch_host)?;
         let replay = footprint.phase(
-            sum(&[retained, dense.native, document.dense_graph()?, transfer.0])?,
-            add(batch_host, transfer.1)?,
+            sum(&[retained, dense.native, document.dense_graph()?, transfer.0, rotary.0])?,
+            sum(&[batch_host, transfer.1, rotary.1])?,
         )?;
         let (head_device, head_host) = self.head_rows(&document)?;
         let head_backward = footprint.phase(

@@ -36,9 +36,8 @@ pub(super) fn prepare(
     if !matches!(policy.workload, Workload::Dense)
         || !policy.savings.is_empty()
         || !policy.enabled.is_empty()
-        || !selected.has_supervision()
     {
-        return Err(Error::Admission("selected CUDA forecast requires bounded dense supervision"));
+        return Err(Error::Admission("selected CUDA forecast requires a bounded dense workload"));
     }
     let required_stages = 1 + u64::from(policy.schedule.evaluations != 0);
     if policy.schedule.stages < required_stages {

@@ -1,6 +1,9 @@
 use cursus_model::looped::LoopConfig;
 
-use crate::{Error, Result, arms::ArmOptions};
+use crate::{
+    Error, Result,
+    arms::{ArmOptions, selected::Position},
+};
 
 pub(super) fn sum(terms: &[u64]) -> Result<u64> {
     terms.iter().copied().try_fold(0, add)
@@ -79,8 +82,8 @@ impl ParameterPeak {
     }
 
     pub(super) fn update(&self) -> Result<u64> {
-        // Current and candidate weights, flattened readers, accumulated gradients,
-        // both pairs of Adam moments and ten trainable-sized scratch tensors.
+        // Current and candidate weights, flattened readers, accumulated gradients and
+        // both pairs of moments, plus a policy reserve of ten trainable-sized scratch copies.
         sum(&[
             product(&[2, self.native])?,
             product(&[2, self.flat])?,
@@ -110,7 +113,7 @@ pub(super) struct Geometry<'a> {
 
 impl<'a> Geometry<'a> {
     pub(super) fn new(config: &'a LoopConfig, [batch, tokens]: [usize; 2]) -> Result<Self> {
-        if batch == 0 || tokens < 2 {
+        if batch == 0 || tokens == 0 {
             return Err(Error::Invalid("unsupported CUDA training extent"));
         }
         let positions = product(&[batch as u64, tokens as u64])?;
@@ -146,56 +149,117 @@ impl<'a> Geometry<'a> {
         ])
     }
 
-    pub(super) fn forward_cache(&self) -> Result<u64> {
-        // Cropped K/V views can pin QKV and rotated QK parents. Keep per-block
-        // residuals and the final normalized hidden in addition.
-        let parents = sum(&[
-            tensor(self.positions, add(self.width, product(&[2, self.kv_width])?)?, 4)?,
-            tensor(self.positions, self.width, 4)?,
-            tensor(self.positions, self.kv_width, 4)?,
-        ])?;
-        add(
-            product(&[self.layers, parents])?,
-            product(&[add(self.layers, 1)?, tensor(self.positions, self.width, 4)?])?,
-        )
+    fn parents(&self, positions: u64) -> Result<u64> {
+        let qkv = tensor(positions, add(self.width, product(&[2, self.kv_width])?)?, 4)?;
+        let qk_rows =
+            product(&[positions, add(self.config.heads as u64, self.config.kv_heads as u64)?])?;
+        let qk = tensor(qk_rows, self.config.head_dim as u64, 4)?;
+        add(qkv, qk)
     }
 
-    pub(super) fn arm_graph(&self, options: &ArmOptions) -> Result<u64> {
-        let twice_minus_one = product(&[2, self.layers])? - 1;
-        let applications =
-            if matches!(options, ArmOptions::OneCorrection { .. } | ArmOptions::DepthMixing) {
-                twice_minus_one
-            } else {
-                self.layers
-            };
-        let dense = if matches!(options, ArmOptions::DepthMixing) {
-            self.dense_graph()?
-        } else {
-            self.streaming_graph(applications)?
-        };
-        let packed = self.packed_attention(options, applications)?;
+    pub(super) fn forward_cache(&self) -> Result<u64> {
+        // Each layer can retain a QKV parent and a separately rotated QK parent.
+        // Keep corresponding adjoints, residual outputs and final normalized hidden.
+        let parents = product(&[2, self.layers, self.parents(self.positions)?])?;
+        add(parents, product(&[add(self.layers, 1)?, tensor(self.positions, self.width, 4)?])?)
+    }
+
+    pub(super) fn arm_graph(
+        &self,
+        options: &ArmOptions,
+        positions: &[Position],
+    ) -> Result<(u64, u64)> {
+        if matches!(options, ArmOptions::DepthMixing) {
+            return self.mixed_documents(positions);
+        }
+        let applications = self.applications(Some(options))?;
+        let table_pairs = product(&[self.positions, Self::stream_table_pairs(Some(options))])?;
+        let (rotary_device, rotary_host) = self.rotary(1, table_pairs)?;
+        let packed = self.packed_attention(self.keys, product(&[self.positions, applications])?)?;
         let extension = match options {
             ArmOptions::AdaptiveHalting { .. } => tensor(1, self.width, 4)?,
             ArmOptions::DelayedFeedback { bottleneck }
             | ArmOptions::OneCorrection { bottleneck } => {
-                let per_query = add(tensor(1, self.width, 4)?, tensor(1, *bottleneck as u64, 4)?)?;
-                product(&[8, self.positions, per_query])?
+                product(&[self.positions, self.feedback(*bottleneck)?])?
             }
-            ArmOptions::DepthMixing => {
-                // The earlier input is still projected by the matched controls.
-                let combined = tensor(self.positions, self.width, 4)?;
-                let qkv =
-                    tensor(self.positions, add(self.width, product(&[2, self.kv_width])?)?, 4)?;
-                // Extra mixed projection and its adjoints, plus the gate/interpolation.
-                let side_graph = add(product(&[7, combined])?, product(&[2, qkv])?)?;
-                product(&[self.layers - 1, side_graph])?
-            }
+            ArmOptions::DepthMixing => 0,
         };
-        sum(&[dense, packed, extension])
+        let token = add(self.stream_token(applications)?, self.tied_readout()?)?;
+        let padded_logits = self.padded_loss()?;
+        Ok((
+            sum(&[
+                product(&[self.positions, token])?,
+                packed,
+                extension,
+                rotary_device,
+                padded_logits,
+            ])?,
+            rotary_host,
+        ))
     }
 
-    fn streaming_graph(&self, applications: u64) -> Result<u64> {
-        add(product(&[self.positions, self.stream_token(applications)?])?, self.tied_readout()?)
+    fn mixed_documents(&self, positions: &[Position]) -> Result<(u64, u64)> {
+        // The padded loss joins every document graph. A shard can be sampled in any
+        // lane, so bound each lane by the worst complete signed document layout.
+        let (mut device, mut host) = (0, 0);
+        for lane in positions {
+            let (lane_device, lane_host) =
+                lane.document_masks().try_fold((0, 0), |(device, host), mask| {
+                    let segment = Self::new(self.config, [1, mask.len() + 1])?;
+                    let (segment_device, segment_host) = segment.mixed_document()?;
+                    Ok::<_, Error>((add(device, segment_device)?, add(host, segment_host)?))
+                })?;
+            device = device.max(lane_device);
+            host = host.max(lane_host);
+        }
+        let lanes = self.positions / self.tokens;
+        Ok((add(self.padded_loss()?, product(&[lanes, device])?)?, product(&[lanes, host])?))
+    }
+
+    fn mixed_document(&self) -> Result<(u64, u64)> {
+        let applications = product(&[2, self.layers])? - 1;
+        let attention = self.packed_attention(self.positions, applications)?;
+        let hidden = tensor(self.positions, self.width, 4)?;
+        let extension = product(&[
+            self.layers - 1,
+            add(product(&[7, hidden])?, product(&[2, self.parents(self.positions)?])?)?,
+        ])?;
+        let rotary = self.rotary(self.tokens, 1)?;
+        let transfer = self.transfers()?;
+        Ok((
+            sum(&[self.dense_graph()?, attention, extension, rotary.0, transfer.0])?,
+            add(rotary.1, transfer.1)?,
+        ))
+    }
+
+    fn padded_loss(&self) -> Result<u64> {
+        // Per-segment logits remain in their graphs while lane concatenations,
+        // padding, joint loss, log probabilities and adjoints occupy the padded ABI.
+        product(&[6, tensor(self.positions, self.config.vocab as u64, 4)?])
+    }
+
+    fn applications(&self, options: Option<&ArmOptions>) -> Result<u64> {
+        if matches!(options, Some(ArmOptions::OneCorrection { .. } | ArmOptions::DepthMixing)) {
+            Ok(product(&[2, self.layers])? - 1)
+        } else {
+            Ok(self.layers)
+        }
+    }
+
+    fn stream_table_pairs(options: Option<&ArmOptions>) -> u64 {
+        match options {
+            Some(ArmOptions::AdaptiveHalting { .. }) => 3, // stage, advance and tail
+            None => 2,                                     // dense streamed stage and tail
+            Some(
+                ArmOptions::DelayedFeedback { .. }
+                | ArmOptions::OneCorrection { .. }
+                | ArmOptions::DepthMixing,
+            ) => 1,
+        }
+    }
+
+    fn feedback(&self, bottleneck: usize) -> Result<u64> {
+        product(&[8, add(tensor(1, self.width, 4)?, tensor(1, bottleneck as u64, 4)?)?])
     }
 
     fn stream_token(&self, applications: u64) -> Result<u64> {
@@ -203,8 +267,6 @@ impl<'a> Geometry<'a> {
         let ff = tensor(1, self.config.ff as u64, 4)?;
         let scores = tensor(self.config.heads as u64, self.keys, 4)?;
         let logits = tensor(1, self.config.vocab as u64, 4)?;
-        let parents =
-            tensor(1, add(product(&[2, self.width])?, product(&[3, self.kv_width])?)?, 4)?;
         let masks = sum(&[
             product(&[3, tensor(1, self.keys, 4)?])?,
             product(&[4, tensor(1, self.keys, 1)?])?,
@@ -213,42 +275,25 @@ impl<'a> Geometry<'a> {
             product(&[17, hidden])?,
             product(&[5, ff])?,
             product(&[3, scores])?,
-            parents,
+            product(&[2, self.parents(1)?])?,
             masks,
         ])?;
         add(product(&[applications, block])?, product(&[6, logits])?)
     }
 
     pub(super) fn evaluation(&self, options: Option<&ArmOptions>) -> Result<(u64, u64)> {
-        let applications = if matches!(
-            options,
-            Some(ArmOptions::OneCorrection { .. } | ArmOptions::DepthMixing)
-        ) {
-            product(&[2, self.layers])? - 1
-        } else {
-            self.layers
-        };
-        // A streamed decode can hold independent pitched parents for every live KV row.
-        // Bound its current-token workspace separately from the training graph.
-        let parent_row = sum(&[
-            tensor(1, add(self.width, product(&[2, self.kv_width])?)?, 4)?,
-            tensor(1, self.width, 4)?,
-            tensor(1, self.kv_width, 4)?,
-        ])?;
+        let applications = self.applications(options)?;
+        // Evaluation may retain separate CUDA rows and transfer tables across calls.
+        // Keep the entire signed pad in the table count, even though work is streamed.
         let cached_rows = product(&[self.keys, applications])?;
-        let packed = product(&[
-            2,
-            tensor(
-                product(&[self.keys, self.config.kv_heads as u64])?,
-                self.config.head_dim as u64,
-                4,
-            )?,
-        ])?;
+        let parent_row = self.parents(1)?;
+        let rotary = self.rotary(1, product(&[self.tokens, Self::stream_table_pairs(options)])?)?;
+        let packed = product(&[2, self.attention_operand(self.keys)?])?;
         let extension = match options {
             Some(
                 ArmOptions::DelayedFeedback { bottleneck }
                 | ArmOptions::OneCorrection { bottleneck },
-            ) => product(&[8, add(tensor(1, self.width, 4)?, tensor(1, *bottleneck as u64, 4)?)?])?,
+            ) => self.feedback(*bottleneck)?,
             Some(ArmOptions::DepthMixing) => product(&[3, applications, parent_row])?,
             Some(ArmOptions::AdaptiveHalting { .. }) | None => 0,
         };
@@ -259,26 +304,30 @@ impl<'a> Geometry<'a> {
                 self.tied_readout()?,
                 packed,
                 extension,
+                rotary.0,
             ])?,
-            product(&[cached_rows, 512])?,
+            add(product(&[cached_rows, 512])?, rotary.1)?,
         ))
     }
 
     fn tied_readout(&self) -> Result<u64> {
-        // One materialized transpose for the current tied output projection.
-        // Any queued repacks surviving this phase belong to the independent backend bound.
         tensor(self.width, self.config.vocab as u64, 4)
     }
 
-    fn packed_attention(&self, options: &ArmOptions, applications: u64) -> Result<u64> {
-        let rectangular = matches!(options, ArmOptions::DepthMixing);
-        let rows = if rectangular { self.positions } else { self.keys };
-        let operand =
-            tensor(product(&[rows, self.config.kv_heads as u64])?, self.config.head_dim as u64, 4)?;
-        let calls =
-            if rectangular { applications } else { product(&[applications, self.positions])? };
-        // Four retained operands/adjoints per application and one in-flight packed pair.
+    fn attention_operand(&self, rows: u64) -> Result<u64> {
+        tensor(product(&[rows, self.config.kv_heads as u64])?, self.config.head_dim as u64, 4)
+    }
+
+    fn packed_attention(&self, rows: u64, calls: u64) -> Result<u64> {
+        let operand = self.attention_operand(rows)?;
         add(product(&[4, calls, operand])?, product(&[2, operand])?)
+    }
+
+    pub(super) fn rotary(&self, rows: u64, copies: u64) -> Result<(u64, u64)> {
+        let width = self.config.head_dim as u64;
+        // Cosine and sine are independent full-width F32 allocations, each with
+        // source bytes and one conversion or upload bounce. Only R is cached.
+        Ok((product(&[2, copies, tensor(rows, width, 4)?])?, product(&[16, copies, rows, width])?))
     }
 
     pub(super) fn transfers(&self) -> Result<(u64, u64)> {
@@ -286,22 +335,17 @@ impl<'a> Geometry<'a> {
         let indices = tensor(lane_count, self.tokens, 4)?;
         let mask = tensor(self.positions, self.tokens, 1)?;
         let ignore = tensor(lane_count, self.tokens, 1)?;
-        let rope = tensor(self.tokens, self.config.head_dim as u64 / 2, 4)?;
-        let rotation = tensor(self.config.head_dim as u64, self.config.head_dim as u64, 4)?;
+        let width = self.config.head_dim as u64;
+        let rotation = tensor(width, width, 4)?;
         let readback = product(&[8, add(self.width, self.config.vocab as u64)?])?;
         let host = sum(&[
             product(&[26, self.positions])?,
             product(&[2, self.positions, self.tokens])?,
-            // F32 sin/cos and rotation source plus one conversion/bounce copy.
-            product(&[
-                8,
-                self.config.head_dim as u64,
-                add(self.tokens, self.config.head_dim as u64)?,
-            ])?,
+            product(&[8, width, width])?,
             readback,
             512,
         ])?;
-        let device = sum(&[product(&[2, indices])?, mask, ignore, product(&[2, rope])?, rotation])?;
+        let device = sum(&[product(&[2, indices])?, mask, ignore, rotation])?;
         Ok((device, host))
     }
 }
