@@ -190,7 +190,7 @@ impl FitTransport for AuthorityFixture {
     }
 }
 
-fn issuer(fixture: &mut crate::tests::fixtures::Fixture) -> Arc<AuthorityFixture> {
+pub(super) fn issuer(fixture: &mut crate::tests::fixtures::Fixture) -> Arc<AuthorityFixture> {
     let start = reference(fixture, FitRoute::Train, Backend::Cpu, TRAIN, false, &Workload::Dense);
     build_issuer(fixture, &[start])
 }

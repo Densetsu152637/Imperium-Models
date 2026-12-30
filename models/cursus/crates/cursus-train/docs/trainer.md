@@ -65,6 +65,88 @@ bindings. A signed selected configuration identifies the original run and
 checked positions, the arm and control, the work accounting revision, the
 exact allowed grant digests and the separately pinned FIT reference bytes.
 
+### Dense CPU correctness FIT
+
+Attach the exact producer preregistration and positions bytes to a parsed plan with
+`Plan::with_cpu_layout`. Use `VerifiedFit::connect_cpu_only` with the operator's
+selector and transport, then pass the prepared plan and verifier to
+`Trainer::start_cpu` or `Trainer::resume_cpu`. This profile covers
+the ordinary fixed shared-middle dense arm, training input and bounded read-only
+snapshots. Use a dedicated checkpoint path. The supported scope excludes selected
+extensions, evaluation, export, probes and accelerator use. Evidence from this
+profile supports correctness only.
+
+The run and independent issuer pin the producer preregistration, which pins the
+checked input, grant IDs and exact positions. The trainer checks the complete
+ordered training inventory against the approved input and receipt. Each lane
+uses one whole token object containing a single document, with every shifted
+target observed. Packed objects, partial ranges and excluded targets are
+refused before a CPU survey, one-use permit, ledger write, token read or model
+allocation, even on resume. Metadata verification uses a bounded parser and the
+fixed arm's host budget. The plan retains only the compatibility result.
+
+The operator provisions the existing build-pinned verification anchor and an
+independent issuer with a host-only collector. The issuer enforces exclusive CPU
+access and the worker, RAM, storage and duration limits outside the training
+process. It verifies the running image, current grant and resolved storage scope.
+A fixture signature is evidence for the synthetic replay only.
+
+CPU FIT uses version 2 for every request and reply, with the detached signature over
+the exact reply body prefixed by `CURSUS-FIT-REPLY-V2` and a NUL byte. Requests and
+replies retain the selector, process, fresh challenge, exact request digest and
+freshness checks of FIT. The ordinary and selected version 1 exchanges retain their
+own wire contracts, including the device clocks and reserve checks.
+
+- A `configure_cpu_only` reply supplies `scope`, `window` and `limits`. Scope pins
+  the manifest, running executable, checkpoint path, checked input and exact grant
+  set by digest, along with CPU, train, the fixed arm and the batch/token shape.
+  The host window identifies the host and lease, generation and validity period.
+  Limits specify the enforced thread limit, session duration in milliseconds,
+  positive RAM and storage reserves and ceilings, and allowed operations.
+- A `survey` reply attests the lease and timestamp, enforced and active thread
+  counts, exclusivity and monitoring, observed and available RAM and storage,
+  simultaneous pressure and applicable stop or update decisions. The operation's
+  live and terminal peaks must fit the lesser of the observed capacity and signed
+  limits after simultaneous pressure and reserves. After the issuer acknowledges
+  the exact settlement, the trainer clears that operation's peaks. Later surveys
+  still check fresh observations and the bound residency forecast. Each dense
+  batch charges its incremental work above the larger of measured and accounted
+  work before starting.
+  The final issuer check follows local input and telemetry callbacks. External lease
+  enforcement must remain active through each effect after that sampled decision.
+  A `consume` reply returns one permit for the complete binding, including the
+  nonce-derived invocation fingerprint, lineage, policy digest, host window, restore flag,
+  and forecast peak. Obtain a fresh verifier for every start or resume. The issuer
+  keeps permit consumption across reconnects.
+- `begin` and `restore` request a transition for the same binding, operation and
+  next sequence under the checkpoint lock. An issuer must compare the exact latest
+  settled history, frame digest, step, cumulative costs and lineage against its
+  own durable state. It accepts a new start only on a fresh lineage and marks each
+  accepted transition open until settlement. Restore verifies the reread frame
+  before model allocation and requires a fresh permit and fresh staging.
+- `settle` reports the operation, sequence and complete settled history commitment
+  for the binding that opened the transition. The durable journal records that prior
+  invocation, operation and sequence in `cpu_settlement`. The issuer audits the exact
+  transition, persists the resulting commitment and debits the transition once
+  before acknowledging. The hash covers the bounded compact journal JSON after
+  applying the final footer to its row. An unconfirmed terminal observation, write or
+  issuer receipt stops the trainer. The issuer retains open transitions across lost
+  requests, lost replies, withdrawal, shutdown and reconnect.
+- A fresh resume permit requests `reconcile` with the new binding and the exact sealed
+  local history before requesting `restore`. A fresh permit provides only the right
+  to request this check when a prior transition is outstanding. The issuer confirms
+  the prior invocation, operation, sequence, frame and full history against its own
+  durable outcome. It reuses an existing debit when the earlier request applied, and
+  withholds affirmation for an open transition unless independently reconciled.
+  A different binding, rollback, mismatched history or failed acknowledgement
+  cannot admit restore. A CPU FIT staged handle stays confined to the session that
+  staged it, including at ordinary trainer entry points.
+
+The CPU FIT journal uses version 4 and carries a lineage commitment to the
+profile, selector, signed scope and limits. Version 3 journals retain their
+existing readers and writers. The version 4 journal uses the ordinary dense
+checkpoint payload. Review its exact history with the issuer before reuse.
+
 ## Checkpoint storage and recovery
 
 The checkpoint path, lock marker and checksummed attempt history form one run. Give each
@@ -101,7 +183,8 @@ anchor remain committed. The trainer returns a wall stop, disarms the session, a
 the timeout and full settlement charge in the attempt history. That charge prevents another
 operation under the exhausted wall budget.
 The final 41-byte checksummed footer, sync and journal replacement are administrative
-settlement. This bounded tail has a write debit and no further device work or callbacks.
+settlement. This bounded tail has a write debit and no further device work. CPU FIT
+requests its issuer acknowledgement after durable local settlement.
 Wall time is sampled before that footer. Failed footer or journal replacement leaves no
 usable settlement. Recovery requires a verified frame and a matching settled journal;
 a prepared but unsettled frame requires external reconciliation, even if it was published.

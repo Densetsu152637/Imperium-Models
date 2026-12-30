@@ -154,7 +154,7 @@ fn refusal_reads_nothing() {
         plan.sample_metered(
             &current,
             Purpose::Train,
-            &staged,
+            (&staged).into(),
             0,
             || Err(crate::Error::Admission("live fit withdrawn")),
             |_| reads.set(reads.get() + 1)

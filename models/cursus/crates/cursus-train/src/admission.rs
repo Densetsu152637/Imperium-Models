@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    arms::{SelectedInputs, selected::SelectedRun},
+    arms::{
+        SelectedInputs,
+        selected::{CpuLayout, SelectedRun},
+    },
     manifest::{ArmId, InputManifest, Origin, Partition, RunManifest, Source, Stage, sha256},
 };
 
@@ -131,6 +134,7 @@ pub struct Plan {
     digest: String,
     checked_input_sha256: String,
     open_text: Option<OpenTextPins>,
+    cpu_layout: Option<CpuLayout>,
     pub(crate) selected: Option<Arc<SelectedRun>>,
 }
 
@@ -140,15 +144,28 @@ pub struct StagedShards {
     purpose: Purpose,
     shards: Vec<Option<Box<[u8]>>>,
     _lease: Option<Arc<()>>,
+    cpu_restricted: bool,
 }
 
 impl StagedShards {
-    pub(crate) fn retain_for_session(&mut self, lease: Arc<()>) {
+    pub(crate) fn retain_for_session(&mut self, lease: Arc<()>, cpu_restricted: bool) {
         self._lease = Some(lease);
+        self.cpu_restricted = cpu_restricted;
     }
 
     pub(crate) fn session_lease(&self) -> Option<&Arc<()>> {
         self._lease.as_ref()
+    }
+}
+
+pub(crate) struct SampleSource<'a> {
+    pub(crate) staged: &'a StagedShards,
+    pub(crate) cpu_lease: Option<&'a std::sync::Weak<()>>,
+}
+
+impl<'a> From<&'a StagedShards> for SampleSource<'a> {
+    fn from(staged: &'a StagedShards) -> Self {
+        Self { staged, cpu_lease: None }
     }
 }
 
@@ -178,8 +195,26 @@ impl Plan {
             digest: sha256(run_bytes),
             checked_input_sha256,
             open_text,
+            cpu_layout: None,
             selected: None,
         })
+    }
+
+    /// Attaches the checked producer preregistration and positions for CPU-only FIT.
+    ///
+    /// The plan retains only the result of the bounded compatibility check. CPU-only
+    /// start and resume refuse independently pinned layouts the dense kernel cannot use.
+    pub fn with_cpu_layout(&self, preregistration: &[u8], positions: &[u8]) -> Result<Self> {
+        let cpu_layout = CpuLayout::parse(self, preregistration, positions)?;
+        Ok(Self { cpu_layout: Some(cpu_layout), ..self.clone() })
+    }
+
+    pub(crate) fn require_cpu_layout(&self) -> Result<()> {
+        match self.cpu_layout {
+            Some(CpuLayout::Compatible) => Ok(()),
+            Some(CpuLayout::Unsupported(reason)) => Err(Error::Admission(reason)),
+            None => Err(Error::Admission("CPU FIT requires checked producer positions")),
+        }
     }
 
     pub(crate) fn with_selection(&self, inputs: SelectedInputs<'_>) -> Result<Self> {
@@ -374,6 +409,7 @@ impl Plan {
             purpose,
             shards,
             _lease: None,
+            cpu_restricted: false,
         })
     }
 
@@ -387,7 +423,7 @@ impl Plan {
         index: usize,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
-        self.sample_metered(authority, purpose, staged, index, || Ok(()), read)
+        self.sample_metered(authority, purpose, staged.into(), index, || Ok(()), read)
     }
 
     /// Releases a retained range only after the live fit boundary.
@@ -395,11 +431,20 @@ impl Plan {
         &self,
         authority: &dyn AuthorityProvider,
         purpose: Purpose,
-        staged: &StagedShards,
+        source: SampleSource<'_>,
         index: usize,
         before_release: impl FnOnce() -> Result<()>,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
+        let SampleSource { staged, cpu_lease } = source;
+        if staged.cpu_restricted
+            && !staged
+                .session_lease()
+                .zip(cpu_lease)
+                .is_some_and(|(origin, consumer)| consumer.ptr_eq(&Arc::downgrade(origin)))
+        {
+            return Err(Error::Admission("CPU FIT staging belongs to another session"));
+        }
         self.authorize(authority, purpose)?;
         if staged.plan_sha256 != self.journal_digest() || staged.purpose != purpose {
             return Err(Error::Admission("staged plan or purpose differs"));

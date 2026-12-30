@@ -28,15 +28,19 @@ pub struct SelectedInputs<'a> {
 
 impl SelectedInputs<'_> {
     pub(crate) fn metadata_bytes(&self) -> Result<u64> {
-        let bytes = [self.arm_manifest, self.arm_spec, self.preregistration, self.positions]
-            .iter()
-            .try_fold(0usize, |sum, doc| sum.checked_add(doc.len()))
-            .filter(|&bytes| bytes <= METADATA_LIMIT)
-            .ok_or(Error::Admission("selected metadata exceeds its byte bound"))?;
-        // JSON offsets can be shorter than decoded usize offsets. Include parser growth
-        // alongside the retained selected metadata.
-        Ok(16 * bytes as u64 + 4_096)
+        metadata_bytes(&[self.arm_manifest, self.arm_spec, self.preregistration, self.positions])
     }
+}
+
+fn metadata_bytes(documents: &[&[u8]]) -> Result<u64> {
+    let bytes = documents
+        .iter()
+        .try_fold(0usize, |sum, doc| sum.checked_add(doc.len()))
+        .filter(|&bytes| bytes <= METADATA_LIMIT)
+        .ok_or(Error::Admission("selected metadata exceeds its byte bound"))?;
+    // JSON offsets can be shorter than decoded usize offsets. Include parser growth
+    // alongside the supplied metadata.
+    Ok(16 * bytes as u64 + 4_096)
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,20 +106,11 @@ impl SelectedRun {
         let metadata_bytes = inputs.metadata_bytes()?;
         let SelectedInputs { selector, arm_manifest, arm_spec, preregistration, positions } =
             inputs;
-        if !is_digest(selector) || sha256(preregistration) != plan.run().preregistration_sha256 {
+        if !is_digest(selector) {
             return Err(Error::Admission("selected identity or input preregistration differs"));
         }
-        let pin: Preregistration = serde_json::from_slice(preregistration)?;
-        let positions_sha256 = sha256(positions);
-        if pin.version != "princeps-pilot-input-preregistration/1"
-            || pin.checked_input_sha256 != plan.checked_input_sha256()
-            || pin.positions_sha256 != positions_sha256
-            || pin.grant_ids != plan.run().grant_ids
-        {
-            return Err(Error::Admission("selected input preregistration fields differ"));
-        }
-        let positions: Positions = serde_json::from_slice(positions)?;
-        positions.verify(plan)?;
+        let (pin, positions_sha256, positions) =
+            Positions::parse_pinned(plan, preregistration, positions)?;
         let manifest =
             ArmManifest::bind(plan.shared_run(), plan.digest().to_owned(), Some(arm_manifest))?;
         let marker: serde_json::Value = serde_json::from_slice(arm_spec)?;
@@ -208,7 +203,59 @@ impl SelectedRun {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CpuLayout {
+    Compatible,
+    Unsupported(&'static str),
+}
+
+impl CpuLayout {
+    pub(crate) fn parse(plan: &Plan, preregistration: &[u8], positions: &[u8]) -> Result<Self> {
+        if metadata_bytes(&[preregistration, positions])?
+            > plan.run().budget(ArmId::FixedSharedMiddle).host_bytes
+        {
+            return Err(Error::Admission("CPU FIT layout metadata exceeds the host budget"));
+        }
+        let (_, _, positions) = Positions::parse_pinned(plan, preregistration, positions)?;
+        for position in positions.train {
+            let shard = &plan.input().token_shards[position.shard_index];
+            if position.range.start != 0 || position.range.end != shard.bytes {
+                return Ok(Self::Unsupported("CPU FIT requires a whole token object per lane"));
+            }
+            if !position.segment_starts.is_empty() {
+                return Ok(Self::Unsupported("CPU FIT does not support packed documents"));
+            }
+            if position.observed.contains(&false) {
+                return Ok(Self::Unsupported("CPU FIT does not support excluded targets"));
+            }
+        }
+        Ok(Self::Compatible)
+    }
+}
+
 impl Positions {
+    fn parse_pinned(
+        plan: &Plan,
+        preregistration: &[u8],
+        positions: &[u8],
+    ) -> Result<(Preregistration, String, Self)> {
+        if sha256(preregistration) != plan.run().preregistration_sha256 {
+            return Err(Error::Admission("selected identity or input preregistration differs"));
+        }
+        let pin: Preregistration = serde_json::from_slice(preregistration)?;
+        let positions_sha256 = sha256(positions);
+        if pin.version != "princeps-pilot-input-preregistration/1"
+            || pin.checked_input_sha256 != plan.checked_input_sha256()
+            || pin.positions_sha256 != positions_sha256
+            || pin.grant_ids != plan.run().grant_ids
+        {
+            return Err(Error::Admission("selected input preregistration fields differ"));
+        }
+        let positions: Self = serde_json::from_slice(positions)?;
+        positions.verify(plan)?;
+        Ok((pin, positions_sha256, positions))
+    }
+
     fn verify(&self, plan: &Plan) -> Result<()> {
         let run = plan.run();
         let input = plan.input();
