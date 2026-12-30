@@ -800,23 +800,15 @@ fn cpu_fit_refuses_a_new_input_grant_for_an_existing_history() {
 
 #[test]
 fn cpu_fit_has_no_accelerator_effects() {
-    {
+    let case = {
         let trace = Tripwire::arm();
-        assert!(matches!(
-            discovery_control(),
-            Err(Error::Admission("synthetic accelerator tripwire"))
-        ));
-        assert_eq!(trace.calls(), 1);
-        assert_eq!(trace.at(Call::Discovery), 1);
-        loader_control().unwrap();
-        assert_eq!(trace.at(Call::Loader), 1);
-        assert!(worker_unwind_control().is_err());
-        assert_eq!(trace.at(Call::Worker), 1);
-        assert_eq!(trace.at(Call::Teardown), 1);
-    }
+        let case = Case::new();
+        assert_eq!(trace.calls(), 0);
+        case
+    };
+    assert_accelerator_tripwire_controls();
 
     let trace = Tripwire::arm();
-    let case = Case::new();
     case.run(|plan, authority| {
         let fit = case.issuer.connect().unwrap();
         let request = FitRequest {
@@ -868,18 +860,87 @@ fn cpu_fit_has_no_accelerator_effects() {
 
         let mut trainer = case.open(plan, authority, &fit, false).unwrap();
         case.train_once(&mut trainer, authority).unwrap();
-        assert!(
-            trainer
-                .stage::<std::io::Cursor<&[u8]>>(
-                    authority,
-                    Purpose::Train,
-                    |_, _| panic!("synthetic stage callback panic"),
-                    &mut no_cost,
-                )
-                .is_err()
-        );
+        let (entered, result) = stage_with_panicking_reader(&mut trainer, authority);
+        assert!(is_contained_stage_panic(entered, &result), "stage reader panic was not contained");
+    });
+    #[cfg(feature = "cuda")]
+    {
+        let normal = Case::new();
+        normal.run(|plan, authority| {
+            let fit = normal.issuer.connect().unwrap();
+            let trainer = normal.open(plan, authority, &fit, false).unwrap();
+            drop(trainer);
+        });
+        assert_eq!(trace.at(Call::Seed), 0, "linked tripwire: Flex seed");
+        assert_eq!(trace.at(Call::Sync), 0, "linked tripwire: Flex sync");
+        assert_eq!(trace.at(Call::NormalDrop), 0, "linked tripwire: normal Flex drop");
+        assert_eq!(trace.at(Call::FailedDrop), 0, "linked tripwire: failed Flex drop");
+    }
+    assert_eq!(trace.calls(), 0);
+    drop(trace);
+    assert_early_stage_refusal();
+}
+
+fn assert_accelerator_tripwire_controls() {
+    let trace = Tripwire::arm();
+    assert!(matches!(discovery_control(), Err(Error::Admission("synthetic accelerator tripwire"))));
+    assert_eq!(trace.calls(), 1, "linked tripwire: discovery");
+    assert_eq!(trace.at(Call::Discovery), 1);
+    loader_control().unwrap();
+    assert_eq!(trace.at(Call::Loader), 1, "linked tripwire: loader");
+    assert!(worker_unwind_control().is_err());
+    assert_eq!(trace.at(Call::Worker), 1, "linked tripwire: worker");
+    assert_eq!(trace.at(Call::Teardown), 1, "linked tripwire: unwind drop");
+    #[cfg(feature = "cuda")]
+    {
+        use crate::trainer::accelerator::{guard_control, runtime_control};
+
+        assert!(matches!(
+            runtime_control(),
+            Err(Error::Admission("synthetic accelerator tripwire"))
+        ));
+        assert_eq!(trace.at(Call::Runtime), 1, "linked tripwire: runtime");
+        assert!(matches!(guard_control(), Err(Error::Admission("synthetic accelerator tripwire"))));
+        assert_eq!(trace.at(Call::Guard), 1, "linked tripwire: guard");
+    }
+}
+
+fn stage_with_panicking_reader(
+    trainer: &mut Trainer,
+    authority: &dyn AuthorityProvider,
+) -> (bool, crate::Result<crate::admission::StagedShards>) {
+    let mut entered = false;
+    let result = trainer.stage::<std::io::Cursor<&[u8]>>(
+        authority,
+        Purpose::Train,
+        |_, _| {
+            entered = true;
+            panic!("synthetic stage callback panic");
+        },
+        &mut no_cost,
+    );
+    (entered, result)
+}
+
+fn is_contained_stage_panic<T>(entered: bool, result: &crate::Result<T>) -> bool {
+    entered && matches!(result, Err(Error::Journal("operation callback or model panicked")))
+}
+
+fn assert_early_stage_refusal() {
+    let trace = Tripwire::arm();
+    let case = Case::new();
+    case.run(|plan, authority| {
+        let fit = case.issuer.connect().unwrap();
+        let mut trainer = case.open(plan, authority, &fit, false).unwrap();
+        deny(&case, json!("sample"), 0);
+        let (entered, result) = stage_with_panicking_reader(&mut trainer, authority);
+        assert!(result.is_err());
+        assert!(!entered);
+        assert!(!is_contained_stage_panic(entered, &result));
+        assert_eq!(case.issuer.edit(|state| state.denied), 1);
     });
     assert_eq!(trace.calls(), 0);
+    println!("linked tripwire: early refusal excluded");
 }
 
 fn deny(case: &Case, boundary: Value, accept: usize) {
