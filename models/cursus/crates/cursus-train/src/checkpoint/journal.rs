@@ -143,12 +143,19 @@ impl LockedJournal {
     /// Worst-case compact JSON history plus one prepared attempt and its intent. The cap covers
     /// the footer too. Keep the framing allowances next to the actual journal representation.
     pub(crate) fn planned_bytes(rows: u64, samples: u64, transient_samples: u64) -> Result<u64> {
+        Self::check_planned_size(Self::planned_bytes_required(rows, samples, transient_samples)?)
+    }
+
+    pub(crate) fn planned_bytes_required(
+        rows: u64,
+        samples: u64,
+        transient_samples: u64,
+    ) -> Result<u64> {
         // The current version stores only bounded numeric fields and fixed strings. A base row
         // allows wider counters, both costs, the native receipt, and its history separator.
         // The header and transient intent include digests, shape, operation and charge floor.
         const HEADER_AND_INTENT: u64 = 1_024;
-        let required = rows
-            .checked_add(1)
+        rows.checked_add(1)
             .and_then(|rows| rows.checked_mul(ROW_ALLOWANCE as u64))
             .and_then(|rows| {
                 samples
@@ -157,8 +164,7 @@ impl LockedJournal {
                     .and_then(|samples| rows.checked_add(samples))
             })
             .and_then(|bytes| bytes.checked_add(HEADER_AND_INTENT + JOURNAL_TRAILER_BYTES as u64))
-            .ok_or(Error::Admission("unbounded journal schedule"))?;
-        Self::check_planned_size(required)
+            .ok_or(Error::Admission("unbounded journal schedule"))
     }
 
     pub(crate) fn check_planned_size(required: u64) -> Result<u64> {

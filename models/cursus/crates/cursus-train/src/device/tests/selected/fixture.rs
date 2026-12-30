@@ -28,6 +28,7 @@ use crate::{
     },
     manifest::{ArmId, sha256},
     optional::draft::{DraftSelection, TrainConfig},
+    tests::fixtures::Fixture,
     trainer::{RunIo, Trainer},
 };
 
@@ -206,7 +207,24 @@ impl Case {
         stop: bool,
         draft_run: Option<(&str, usize)>,
     ) -> Self {
-        let mut source = crate::tests::fixtures::fixture();
+        Self::small_from(
+            crate::tests::fixtures::fixture(),
+            mechanism,
+            control,
+            data_seed,
+            stop,
+            draft_run,
+        )
+    }
+
+    pub(super) fn small_from(
+        mut source: Fixture,
+        mechanism: Mechanism,
+        control: Option<crate::arms::Control>,
+        data_seed: u64,
+        stop: bool,
+        draft_run: Option<(&str, usize)>,
+    ) -> Self {
         source.run["seeds"]["data"] = json!(data_seed);
         if let Some((task, accumulation)) = draft_run {
             source.run["trial"]["task"] = json!(task);
@@ -249,6 +267,7 @@ impl Case {
         let grant_pin = sha256(&grant);
         let (arm_manifest, arm_spec, arm) =
             treatment(&source.run_bytes(), mechanism, control, stop);
+        let shape = [2, plan.run().max_eval_positions];
         let objects = source
             .objects
             .into_iter()
@@ -265,7 +284,7 @@ impl Case {
             arm_spec,
             objects,
             arm,
-            shape: [2, 8],
+            shape,
             enable_extra_operations: true,
         }
     }
@@ -312,6 +331,27 @@ impl Case {
     }
 
     pub(super) fn issuer_with_host_ceiling(&self, host_bytes: u64) -> Arc<AuthorityFixture> {
+        let extra = u64::from(self.enable_extra_operations);
+        self.issuer_for(
+            host_bytes,
+            ScheduleLimits {
+                resumes: 1,
+                stages: 2,
+                captures: extra,
+                evaluations: extra,
+                exports: extra,
+                failed_steps: 2,
+            },
+            true,
+        )
+    }
+
+    pub(super) fn issuer_for(
+        &self,
+        host_bytes: u64,
+        schedule: ScheduleLimits,
+        include_resume: bool,
+    ) -> Arc<AuthorityFixture> {
         // The expected configuration is assembled from the issuer's reviewed fixture
         // and exact pins, before it receives any candidate structure or invocation.
         let selection = SelectionBinding {
@@ -345,8 +385,8 @@ impl Case {
                 run.accumulation,
                 run.optimizer,
                 run.precision,
-                8usize,
-                3usize,
+                run.max_eval_positions,
+                run.max_decode_tokens,
             ))
             .unwrap(),
             work_revision: "cursus-selected-arm-macs-v1".into(),
@@ -363,11 +403,11 @@ impl Case {
             workload_sha256: canonical(&Workload::Dense).unwrap(),
             trial_step: None,
         };
-        let references = serde_json::to_vec(&ReferenceSet {
-            version: 1,
-            cases: vec![reference.clone(), Reference { resume: true, ..reference }],
-        })
-        .unwrap();
+        let mut cases = vec![reference.clone()];
+        if include_resume {
+            cases.push(Reference { resume: true, ..reference });
+        }
+        let references = serde_json::to_vec(&ReferenceSet { version: 1, cases }).unwrap();
         let approval = SelectedApproval {
             selection,
             grants_sha256: canonical(&[self.grant_pin.as_str()]).unwrap(),
@@ -378,7 +418,6 @@ impl Case {
         expected.ceiling.host = expected.ceiling.host.min(host_bytes);
         let mut telemetry = sim.edit(|events| events.live.clone());
         telemetry.observed_unix = 10;
-        let extra = u64::from(self.enable_extra_operations);
         let fit = Configuration {
             references: expected.references,
             driver: expected.driver,
@@ -386,14 +425,7 @@ impl Case {
             reserve: expected.reserve,
             ceiling: expected.ceiling,
             window: expected.window,
-            schedule: ScheduleLimits {
-                resumes: 1,
-                stages: 2,
-                captures: extra,
-                evaluations: extra,
-                exports: extra,
-                failed_steps: 2,
-            },
+            schedule,
             savings: vec![],
             enabled: vec![],
         };

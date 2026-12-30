@@ -187,7 +187,7 @@ impl VerifiedFit {
         Self(Profile::CpuOnly(Arc::new(policy)))
     }
 
-    fn legacy_policy(&self) -> Result<&Arc<Policy>> {
+    pub(super) fn legacy_policy(&self) -> Result<&Arc<Policy>> {
         match &self.0 {
             Profile::Legacy(policy) => Ok(policy),
             Profile::CpuOnly(_) => Err(Error::Admission("legacy FIT authority is absent")),
@@ -599,7 +599,7 @@ pub(super) struct Current {
     pub(super) checked_input: String,
 }
 
-struct Snapshot<'a>(Authority<'a>);
+pub(super) struct Snapshot<'a>(pub(super) Authority<'a>);
 
 impl AuthorityProvider for Snapshot<'_> {
     fn current(&self) -> Result<Authority<'_>> {

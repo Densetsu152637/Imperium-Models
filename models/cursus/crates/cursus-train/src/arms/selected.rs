@@ -155,6 +155,10 @@ impl SelectedRun {
         })
     }
 
+    pub(crate) fn has_supervision(&self) -> bool {
+        self.positions.iter().any(|position| position.observed.contains(&true))
+    }
+
     pub fn has_adaptive_receipts(&self) -> Result<bool> {
         if self.draft.is_some() {
             return Ok(false);

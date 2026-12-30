@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod comparison;
+mod cuda_forecast;
 mod draft;
 mod draft_history;
 mod export;
