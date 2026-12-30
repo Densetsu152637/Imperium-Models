@@ -18,6 +18,20 @@
       "brief": {
         "type": "string"
       },
+      "budget": {
+        "description": "With harness: spend cap {tokens, cost_usd, model_calls}.",
+        "type": "object"
+      },
+      "critiques": {
+        "description": "With role \"critic\": the id of the subagent task this critic reviews. The engine, not the critic's words, ties the critic to that task: when the user has bound escalation, a critic whose structured result (doctrine-result/1) fails a goal counts as a rejection of that task. Leave it out for any other subagent.",
+        "type": "string"
+      },
+      "deadline_s": {
+        "description": "The longest you can wait for this task's report, in seconds (10 to 86400). A local model that would load, queue and generate too slowly to make it (judged from its measured speed) is passed over for the next route, with a notice, so a deadline can move the task to a hosted model (a paid one, when the hosted row has a price) or the session's model, and the notice says so. A model you name in `model` is never passed over; an agent file's model is kept, with a notice. Leave it out when the task can take as long as it needs.",
+        "maximum": 86400,
+        "minimum": 10,
+        "type": "integer"
+      },
       "effort": {
         "description": "How hard the subagent's model thinks, if it can reason. Default: the session's effort.",
         "enum": [
@@ -26,6 +40,10 @@
           "high",
           "max"
         ],
+        "type": "string"
+      },
+      "harness": {
+        "description": "A Ratio harness package to run instead of the native loop, one harness.offered lists (e.g. std:default).",
         "type": "string"
       },
       "knowledge": {

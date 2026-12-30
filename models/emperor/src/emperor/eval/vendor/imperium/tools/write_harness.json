@@ -1,0 +1,27 @@
+{
+  "description": "Write a harness: a small program in Ratio that asks your own model several times and combines the answers, such as a vote or a draft, critique and revision. Stores a new version of authored:session/<name>, checks it and returns the checker's findings. Nothing runs; run it with run_harness. It may import only std packages and your other authored ones, holds no trust, as_task or declassify, has no @turn, and each parameter of a pub harness is untrusted (Untrusted<Str>, Int, Json).",
+  "name": "write_harness",
+  "parameters": {
+    "properties": {
+      "description": {
+        "description": "What it does, in a sentence",
+        "type": "string"
+      },
+      "name": {
+        "description": "The package's name: letters, digits and _, in words joined by a dot",
+        "type": "string"
+      },
+      "source": {
+        "description": "The Ratio source of its one file, main.ratio, at most 64 KiB",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name",
+      "source",
+      "description"
+    ],
+    "type": "object"
+  },
+  "status": "available"
+}

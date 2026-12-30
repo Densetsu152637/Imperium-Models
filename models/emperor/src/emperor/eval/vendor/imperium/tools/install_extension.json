@@ -1,0 +1,35 @@
+{
+  "description": "Install a skill (a folder with SKILL.md), a plugin (a folder with .claude-plugin/plugin.json), or a UI mod (a folder with mod.json) into the user's Imperium config, from a git repository or a folder on this machine, or a plugin by name@marketplace from a marketplace the user added. Every install asks the user first, in every permission mode, naming the kind and the source; no rule or earlier approval skips that, so never install anything the user did not ask for or agree to. Nothing in it runs at install. A skill or plugin you install is withheld, adding no skills, commands, agents, hooks or servers to any session, until the user approves it in the Imperium desktop app (a plugin with hooks or MCP servers also stays off, and activate_plugin cannot start it). A mod shows only after the user turns it on. Where it came from (URL and commit, or folder) is recorded, and the user can undo the install.",
+  "name": "install_extension",
+  "parameters": {
+    "properties": {
+      "kind": {
+        "description": "What to install",
+        "enum": [
+          "skill",
+          "plugin",
+          "mod"
+        ],
+        "type": "string"
+      },
+      "path": {
+        "description": "The folder inside the source that holds the extension, when it is not at the top, such as \"skills/pdf\"",
+        "type": "string"
+      },
+      "revision": {
+        "description": "For a git source: the branch, tag, or commit to install (default: the default branch)",
+        "type": "string"
+      },
+      "source": {
+        "description": "A git URL (https://, ssh://, git@host:path, or file://), a folder on this machine, or for a plugin name@marketplace (a plugin of a marketplace the user added)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "kind",
+      "source"
+    ],
+    "type": "object"
+  },
+  "status": "available"
+}

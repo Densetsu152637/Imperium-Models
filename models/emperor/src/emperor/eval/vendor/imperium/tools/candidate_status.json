@@ -1,0 +1,16 @@
+{
+  "description": "Read the verdict of a proposed candidate.",
+  "name": "candidate_status",
+  "parameters": {
+    "properties": {
+      "id": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "type": "object"
+  },
+  "status": "available"
+}
