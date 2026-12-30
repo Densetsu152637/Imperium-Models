@@ -107,6 +107,24 @@ fn make_guard(_: GuardConfig) -> Result<Guard> {
     Err(Error::Admission("native CUDA watchdog is unavailable in trainer tests"))
 }
 
+#[cfg(test)]
+pub(crate) fn runtime_control() -> Result<()> {
+    make_device().map(std::mem::forget)
+}
+
+#[cfg(test)]
+pub(crate) fn guard_control() -> Result<()> {
+    make_guard(GuardConfig {
+        check_every: 1,
+        step_budget_ms: None,
+        warmup_ms: 0.0,
+        total_timeout: None,
+        vram_cap: None,
+        timing: false,
+    })
+    .map(std::mem::forget)
+}
+
 pub(super) fn check_guard<T>(result: std::result::Result<T, GuardError>) -> Result<T> {
     result.map_err(|error| match error {
         GuardError::Lost(_) => Error::Stop(StopReason::DeviceLost),
