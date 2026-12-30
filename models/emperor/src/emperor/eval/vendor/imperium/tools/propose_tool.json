@@ -1,0 +1,28 @@
+{
+  "description": "Propose a tool package as a candidate.",
+  "name": "propose_tool",
+  "parameters": {
+    "properties": {
+      "hypothesis": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "predicted_effect": {
+        "type": "string"
+      },
+      "source": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "name",
+      "source",
+      "hypothesis",
+      "predicted_effect"
+    ],
+    "type": "object"
+  },
+  "status": "available"
+}

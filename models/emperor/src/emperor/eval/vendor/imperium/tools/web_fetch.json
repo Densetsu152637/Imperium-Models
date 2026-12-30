@@ -3,6 +3,10 @@
   "name": "web_fetch",
   "parameters": {
     "properties": {
+      "fresh": {
+        "description": "Ignore the cached copy of this page and fetch it again",
+        "type": "boolean"
+      },
       "limit": {
         "description": "Characters to return",
         "type": "integer"

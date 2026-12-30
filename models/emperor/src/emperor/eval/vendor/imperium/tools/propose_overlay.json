@@ -1,0 +1,28 @@
+{
+  "description": "Propose knob values for a harness package as a candidate. Nothing runs or changes until the user promotes it.",
+  "name": "propose_overlay",
+  "parameters": {
+    "properties": {
+      "hypothesis": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "predicted_effect": {
+        "type": "string"
+      },
+      "values": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "name",
+      "values",
+      "hypothesis",
+      "predicted_effect"
+    ],
+    "type": "object"
+  },
+  "status": "available"
+}

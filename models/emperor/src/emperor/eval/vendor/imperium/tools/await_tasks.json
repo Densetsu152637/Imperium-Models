@@ -1,5 +1,5 @@
 {
-  "description": "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting.",
+  "description": "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting. A report marked unfinished means the subagent stopped early with its conversation kept: continue it with resume_agent, do not spawn the same task again.",
   "name": "await_tasks",
   "parameters": {
     "properties": {

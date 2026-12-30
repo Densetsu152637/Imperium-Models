@@ -1,0 +1,16 @@
+{
+  "description": "List the adjustable knobs of a harness package.",
+  "name": "harness_knobs",
+  "parameters": {
+    "properties": {
+      "name": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "type": "object"
+  },
+  "status": "available"
+}

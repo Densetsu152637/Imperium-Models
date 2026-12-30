@@ -1,0 +1,31 @@
+{
+  "description": "Propose a source change to a harness package as a candidate.",
+  "name": "propose_patch",
+  "parameters": {
+    "properties": {
+      "hypothesis": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "ops": {
+        "items": {
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "predicted_effect": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "name",
+      "ops",
+      "hypothesis",
+      "predicted_effect"
+    ],
+    "type": "object"
+  },
+  "status": "available"
+}
