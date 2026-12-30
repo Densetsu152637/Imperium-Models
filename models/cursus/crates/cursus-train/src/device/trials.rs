@@ -191,7 +191,7 @@ impl TrialPlan {
         let started = Instant::now();
         let result = (|| {
             session.check(plan, authority, Purpose::Train)?;
-            let first = remaining(started, session.wall_budget_ms(), 0)?;
+            let first = remaining(started, session.wall_budget_ms()?, 0)?;
             let warmup_start = Instant::now();
             let warmup = run_phase(
                 session,
@@ -202,7 +202,7 @@ impl TrialPlan {
             )?;
             let warmup_extra = warmup.observed.elapsed_ms.saturating_sub(elapsed_ms(warmup_start));
             session.check(plan, authority, Purpose::Train)?;
-            let wall_remaining = remaining(started, session.wall_budget_ms(), warmup_extra)?;
+            let wall_remaining = remaining(started, session.wall_budget_ms()?, warmup_extra)?;
             let lease_remaining = remaining(warmup_start, warmup.sent_ms, warmup_extra)?;
             let measured_start = Instant::now();
             let measured = run_phase(
@@ -216,7 +216,7 @@ impl TrialPlan {
                 measured.observed.elapsed_ms.saturating_sub(elapsed_ms(measured_start)),
             );
             session.check(plan, authority, Purpose::Train)?;
-            if elapsed_ms(started).saturating_add(extra) > session.wall_budget_ms()
+            if elapsed_ms(started).saturating_add(extra) > session.wall_budget_ms()?
                 || elapsed_ms(warmup_start).saturating_add(extra) > warmup.sent_ms
             {
                 return Err(Error::Stop(StopReason::Wall));

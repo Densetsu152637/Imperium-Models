@@ -1,13 +1,14 @@
 use std::time::Duration;
 
-use burn::tensor::{Device, FloatDType};
+use burn::tensor::Device;
+#[cfg(not(test))]
+use burn::tensor::FloatDType;
 use cursus_guard::{
     loss::DeviceLost,
-    start::{GpuArgs, Load, check_start, system_reader},
     training::{Guard, GuardConfig, GuardError},
 };
 
-use super::{Launch, RunIo, StopReason, Trainer};
+use super::{Launch, RunIo, StopReason, Trainer, accelerator::probe_start};
 use crate::{
     Error, Result,
     admission::{AuthorityProvider, Plan, Purpose},
@@ -53,14 +54,7 @@ impl Trainer {
         let capacity = [request.batch, request.tokens];
         let cap = (|| {
             fit.check(plan, authority, Purpose::Train)?;
-            let stock = GpuArgs {
-                max_core_offset: Some(0),
-                max_memory_offset: Some(0),
-                ..GpuArgs::default()
-            };
-            let start =
-                check_start(system_reader().as_ref(), &stock, Load::Full, Some(fit.device_limit))
-                    .map_err(|error| start_refusal(&error))?;
+            let start = probe_start(Some(fit.device_limit))?;
             if start.warnings.iter().any(|warning| DeviceLost::from_message(warning).is_some()) {
                 return Err(Error::Stop(StopReason::DeviceLost));
             }
@@ -73,32 +67,44 @@ impl Trainer {
         })()
         .inspect_err(|error| fit.failed(error))?;
         let launch = Launch { plan, authority, arm, capacity, resume: request.resume, fit };
-        let mut trainer = Self::open(launch, io, || {
-            let mut device = Device::cuda(0).autodiff();
-            device
-                .configure(FloatDType::F32)
-                .map_err(|_| Error::Admission("device does not support f32"))?;
-            Ok(device)
-        })?;
+        let mut trainer = Self::open(launch, io, make_device)?;
         let wall_ms = plan.run().budget(arm).wall_ms;
-        trainer.guard = Some(Guard::new(GuardConfig {
+        trainer.guard = Some(make_guard(GuardConfig {
             check_every: 1,
             step_budget_ms: Some(wall_ms as f64),
             warmup_ms: 0.0,
             total_timeout: Some(Duration::from_millis(wall_ms)),
             vram_cap: Some(cap),
             timing: true,
-        }));
+        })?);
         Ok(trainer)
     }
 }
 
-fn start_refusal(message: &str) -> Error {
-    if DeviceLost::from_message(message).is_some() {
-        Error::Stop(StopReason::DeviceLost)
-    } else {
-        Error::Admission("device start guard refused")
-    }
+#[cfg(not(test))]
+fn make_device() -> Result<Device> {
+    let mut device = Device::cuda(0).autodiff();
+    device
+        .configure(FloatDType::F32)
+        .map_err(|_| Error::Admission("device does not support f32"))?;
+    Ok(device)
+}
+
+#[cfg(test)]
+fn make_device() -> Result<Device> {
+    super::accelerator::before_driver(super::accelerator::Call::Runtime)?;
+    Err(Error::Admission("native CUDA allocation is unavailable in trainer tests"))
+}
+
+#[cfg(not(test))]
+fn make_guard(config: GuardConfig) -> Result<Guard> {
+    Ok(Guard::new(config))
+}
+
+#[cfg(test)]
+fn make_guard(_: GuardConfig) -> Result<Guard> {
+    super::accelerator::before_driver(super::accelerator::Call::Guard)?;
+    Err(Error::Admission("native CUDA watchdog is unavailable in trainer tests"))
 }
 
 pub(super) fn check_guard<T>(result: std::result::Result<T, GuardError>) -> Result<T> {
